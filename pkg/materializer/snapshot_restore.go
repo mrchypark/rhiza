@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"io"
 	"net/url"
@@ -15,8 +16,95 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
+
+// snapshotRelay passes only cancellation into lock-protected storage calls.
+// No caller-owned Context method is invoked while materializer locks are held.
+type snapshotRelay struct {
+	caller context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// snapshotDeadlineError remaps the internal relay's cancellation without
+// allowing errors.Is to mistake the caller's deadline for manual cancellation.
+// It retains matching and typed access to all other original causes.
+type snapshotDeadlineError struct{ cause error }
+
+func (e snapshotDeadlineError) Error() string {
+	return e.cause.Error() + ": " + context.DeadlineExceeded.Error()
+}
+func (e snapshotDeadlineError) Is(target error) bool {
+	if target == context.Canceled {
+		return false
+	}
+	return target == context.DeadlineExceeded || errors.Is(e.cause, target)
+}
+func (e snapshotDeadlineError) As(target any) bool { return errors.As(e.cause, target) }
+
+// Unwrap exposes the effective caller outcome. The original cause remains
+// available through errors.Is and errors.As without re-exposing Canceled.
+func (e snapshotDeadlineError) Unwrap() error { return context.DeadlineExceeded }
+
+func newSnapshotRelay(ctx context.Context) (*snapshotRelay, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	callerDone := ctx.Done()
+	internal, cancel := context.WithCancel(context.Background())
+	r := &snapshotRelay{caller: ctx, ctx: internal, cancel: cancel}
+	if callerDone != nil {
+		r.done = make(chan struct{})
+		go func() {
+			defer close(r.done)
+			select {
+			case <-callerDone:
+				cancel()
+			case <-internal.Done():
+			}
+		}()
+	}
+	return r, nil
+}
+
+func (r *snapshotRelay) close() {
+	r.cancel()
+	if r.done != nil {
+		<-r.done
+	}
+}
+
+// mapError is called only after releasing materializer locks.
+func (r *snapshotRelay) mapError(err error) error {
+	if err == nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, sqlite3.INTERRUPT)) {
+		return err
+	}
+	if original := r.caller.Err(); original != nil {
+		if err == context.Canceled {
+			return original
+		}
+		if original == context.DeadlineExceeded && errors.Is(err, context.Canceled) {
+			return snapshotDeadlineError{cause: err}
+		}
+		return errors.Join(err, original)
+	}
+	return err
+}
+
+func (m *Materializer) snapshotReadHealth() error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.sqlReceiptReadLocked(); err != nil {
+		return err
+	}
+	if m.db == nil {
+		return sql.ErrConnDone
+	}
+	return nil
+}
 
 func (m *Materializer) Snapshot(ctx context.Context) ([]byte, error) {
 	data, _, err := m.SnapshotAt(ctx)
@@ -42,31 +130,65 @@ func (m *Materializer) SnapshotTo(ctx context.Context, writer io.Writer) (uint64
 }
 
 func (m *Materializer) beginSQLiteSnapshot(ctx context.Context) (*sqliteSnapshot, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.sqlReceiptReadLocked(); err != nil {
+	if err := m.snapshotReadHealth(); err != nil {
 		return nil, err
 	}
-	db := m.db
-	return beginSQLiteSnapshot(ctx, db)
-}
-
-func (m *Materializer) beginSQLiteReadSnapshot(ctx context.Context) (*sqliteSnapshot, error) {
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if healthErr := m.snapshotReadHealth(); healthErr != nil {
+			return nil, healthErr
+		}
+		return nil, err
+	}
 	m.mu.RLock()
 	if err := m.sqlReceiptReadLocked(); err != nil {
 		m.mu.RUnlock()
+		relay.close()
+		return nil, err
+	}
+	db := m.db
+	snapshot, err := beginSQLiteSnapshot(relay.ctx, db)
+	m.mu.RUnlock()
+	if err != nil {
+		relay.close()
+		return nil, relay.mapError(err)
+	}
+	snapshot.relay = relay
+	return snapshot, nil
+}
+
+func (m *Materializer) beginSQLiteReadSnapshot(ctx context.Context) (*sqliteSnapshot, error) {
+	if err := m.snapshotReadHealth(); err != nil {
+		return nil, err
+	}
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if healthErr := m.snapshotReadHealth(); healthErr != nil {
+			return nil, healthErr
+		}
+		return nil, err
+	}
+	m.mu.RLock()
+	if err := m.sqlReceiptReadLocked(); err != nil {
+		m.mu.RUnlock()
+		relay.close()
 		return nil, err
 	}
 	var reader *sql.DB
 	if len(m.readers) != 0 {
 		reader = m.readers[0]
 	}
-	snapshot, err := beginSQLiteSnapshot(ctx, reader)
+	snapshot, err := beginSQLiteSnapshot(relay.ctx, reader)
 	if err != nil || m.managedProtocol == "" {
 		m.mu.RUnlock()
 	} else {
 		snapshot.release = m.mu.RUnlock
 	}
+	if err != nil {
+		relay.close()
+		return nil, relay.mapError(err)
+	}
+	snapshot.relay = relay
 	return snapshot, err
 }
 
@@ -120,13 +242,17 @@ func (snapshot *sqliteSnapshot) Close() error {
 	if snapshot == nil || snapshot.conn == nil {
 		return nil
 	}
-	if snapshot.release != nil {
-		defer snapshot.release()
-		snapshot.release = nil
-	}
 	_, rollbackErr := snapshot.conn.ExecContext(context.Background(), "ROLLBACK")
 	closeErr := snapshot.conn.Close()
 	snapshot.conn = nil
+	if snapshot.release != nil {
+		snapshot.release()
+		snapshot.release = nil
+	}
+	if snapshot.relay != nil {
+		snapshot.relay.close()
+		snapshot.relay = nil
+	}
 	if rollbackErr != nil {
 		return rollbackErr
 	}
@@ -138,6 +264,44 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	if m.managedProtocol != "" && !graphProtocol(m.managedProtocol) {
 		return m.managedCheckpointFilesAt(ctx)
 	}
+	// Snapshot creation pins both stores under m.mu. Evaluate caller-owned
+	// context methods outside that lock, then relay only Done to a standard
+	// internal context. These snapshot operations do not consume context values.
+	m.mu.RLock()
+	preflightErr := m.graphReadableLocked()
+	m.mu.RUnlock()
+	if preflightErr != nil {
+		return nil, 0, nil, preflightErr
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.RLock()
+		stateErr := m.graphReadableLocked()
+		m.mu.RUnlock()
+		if stateErr != nil {
+			return nil, 0, nil, stateErr
+		}
+		return nil, 0, nil, err
+	}
+	callerDone := ctx.Done()
+	lockedCtx, cancelLocked := context.WithCancel(context.Background())
+	var relayDone chan struct{}
+	if callerDone != nil {
+		relayDone = make(chan struct{})
+		go func() {
+			defer close(relayDone)
+			select {
+			case <-callerDone:
+				cancelLocked()
+			case <-lockedCtx.Done():
+			}
+		}()
+	}
+	defer func() {
+		cancelLocked()
+		if relayDone != nil {
+			<-relayDone
+		}
+	}()
 	dir := filepath.Dir(m.dbPath)
 	sqlite, err := os.CreateTemp(dir, ".rhiza-checkpoint-sqlite-*")
 	if err != nil {
@@ -165,7 +329,7 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	err = m.graphReadableLocked()
 	var sqliteSnapshot *sqliteSnapshot
 	if err == nil {
-		sqliteSnapshot, err = m.beginSQLiteSnapshotLocked(ctx)
+		sqliteSnapshot, err = m.beginSQLiteSnapshotLocked(lockedCtx)
 	}
 	index := uint64(0)
 	if err == nil {
@@ -176,9 +340,18 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	}
 	var graphSnap *graphSnapshot
 	if err == nil {
-		graphSnap, err = m.beginGraphSnapshot(ctx)
+		graphSnap, err = m.beginGraphSnapshot(lockedCtx)
 	}
 	m.mu.Unlock()
+	err = (&snapshotRelay{caller: ctx}).mapError(err)
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
+		m.mu.RLock()
+		stateErr := m.graphReadableLocked()
+		m.mu.RUnlock()
+		if stateErr != nil {
+			err = stateErr
+		}
+	}
 	if err != nil {
 		if sqliteSnapshot != nil {
 			_ = sqliteSnapshot.Close()
@@ -191,12 +364,26 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	}
 	if err == nil {
 		err = graphSnap.Backup(graphPath)
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("materializer:graph:after-backup")
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
 	if closeErr := graphSnap.Close(); err == nil {
 		err = closeErr
 	}
 	if closeErr := sqliteSnapshot.Close(); err == nil {
 		err = closeErr
+	}
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
+		m.mu.RLock()
+		stateErr := m.graphReadableLocked()
+		m.mu.RUnlock()
+		if stateErr != nil {
+			err = stateErr
+		}
 	}
 	if err != nil {
 		cleanup()

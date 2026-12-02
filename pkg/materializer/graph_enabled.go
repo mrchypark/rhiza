@@ -18,6 +18,7 @@ import (
 
 	latticedb "github.com/mrchypark/latticedb-go"
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
@@ -40,6 +41,7 @@ var graphPendingKey = []byte("rhiza/pending_apply")
 
 var graphStoragePolicy = []byte("slot-publication-v2-policy-7")
 var graphOriginalStoragePolicy = []byte("slot-publication-v3-policy-10")
+var errGraphOrderedRetry = errors.New("ordered graph group safely rolled back")
 
 var (
 	ErrGraphResourceLimit  = errors.New("graph resource limit exceeded")
@@ -511,6 +513,29 @@ func (m *Materializer) applyGraph(ctx context.Context, slot uint64, value []byte
 		return nil
 	}
 
+	// The ordered transaction invokes Context methods under the LatticeDB lock.
+	// Use only standard roots or contexts made by our internal safe factory;
+	// arbitrary caller contexts must retain the sequential path.
+	if (ctx == context.Background() || ctx == context.TODO() || safeapply.IsTrusted(ctx)) && !g.originals && g.pending == nil && len(commands) > 1 {
+		eligible := true
+		for _, command := range commands {
+			if len(command.Events) != 0 || command.StreamOffset != nil || command.StreamTrim != nil {
+				eligible = false
+				break
+			}
+		}
+		if eligible {
+			err := g.applyOrderedCommands(ctx, slot, valueHash, commands, confirmedThrough)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, errGraphOrderedRetry) || errors.Is(err, ErrGraphCommitUnknown) {
+				return err
+			}
+			// A rejected group's rollback is confirmed; replay committed prefixes by receipt.
+		}
+	}
+
 	for i, command := range commands {
 		advance := i == len(commands)-1
 		fingerprint, err := prepareGraphCommand(command)
@@ -553,6 +578,125 @@ func (m *Materializer) applyGraph(ctx context.Context, slot uint64, value []byte
 			return err
 		}
 	}
+	g.signalPublicationChange()
+	return nil
+}
+
+func (g *graphState) applyOrderedCommands(ctx context.Context, slot uint64, hash [32]byte, commands []types.GraphCommand, confirmedThrough uint64) error {
+	for offset := 0; offset < len(commands); offset += 32 {
+		end := min(offset+32, len(commands))
+		callbacks := make([]func(*latticedb.Tx) error, 0, end-offset)
+		for i := offset; i < end; i++ {
+			command := commands[i]
+			advance := i == len(commands)-1
+			fingerprint, validationErr := prepareGraphCommand(command)
+			if validationErr != nil {
+				validationErr = &graphRejectedCommandError{err: validationErr}
+			}
+			args, argsErr := graphArgs(command.Args)
+			if argsErr != nil && validationErr == nil {
+				validationErr = &graphRejectedCommandError{err: argsErr}
+			}
+			callbacks = append(callbacks, func(tx *latticedb.Tx) error {
+				if localtesthooks.Enabled {
+					localtesthooks.Hit("materializer:graph:ordered-callback")
+				}
+				if validationErr != nil {
+					return validationErr
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := pruneGraphRequestsForApply(tx, slot, g.durableTip, g.idempotencyWindow); err != nil {
+					return err
+				}
+				existing, found, err := requestInTx(tx, command.RequestID)
+				if err != nil {
+					return err
+				}
+				if found {
+					if existing.Fingerprint != fingerprint {
+						return &graphRejectedCommandError{err: fmt.Errorf("request_id was already used for a different graph command")}
+					}
+				} else {
+					if g.queryError != nil {
+						err = g.queryError()
+					}
+					if err == nil {
+						_, err = tx.QueryContext(ctx, command.Cypher, args, graphQueryOptions())
+					}
+					if isDeterministicGraphQueryError(err) {
+						return &graphRejectedCommandError{err: err, errorCode: types.MutationErrorCodeExecutionFailed}
+					}
+					if isDeterministicGraphQueryBudgetError(err) {
+						return &graphRejectedCommandError{err: err, errorCode: types.MutationErrorCodeResourceLimit}
+					}
+					if err != nil {
+						return err
+					}
+					receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true, RetryThroughSlot: slot + g.idempotencyWindow - 1}
+					request, err := g.originalRequest(command, fingerprint, receipt, hash, []uint32{uint32(i)})
+					if err != nil {
+						return err
+					}
+					if err := putRequest(tx, command.RequestID, request); err != nil {
+						return err
+					}
+				}
+				if advance {
+					return g.advanceMetadata(tx, slot, hash, confirmedThrough)
+				}
+				return setPendingGraphApply(tx, slot, hash)
+			})
+		}
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("materializer:graph:ordered-group")
+		}
+		results, err := g.db.OrderedUpdateStopOnRejectionContext(ctx, callbacks)
+		if err == nil && g.afterCommitError != nil {
+			err = g.afterCommitError()
+			if err != nil {
+				g.poisonCommitOutcome()
+				return fmt.Errorf("%w: %w", ErrGraphCommitUnknown, err)
+			}
+		}
+		if errors.Is(err, latticedb.ErrCommitOutcomeUnknown) || errors.Is(err, latticedb.ErrRecoveryRequired) {
+			g.poisonCommitOutcome()
+			return fmt.Errorf("%w: %w", ErrGraphCommitUnknown, err)
+		}
+		if errors.Is(err, latticedb.ErrOrderedUpdateRejected) {
+			var causes []error
+			for _, result := range results {
+				if errors.Is(result.Err, latticedb.ErrCommitOutcomeUnknown) || errors.Is(result.Err, latticedb.ErrRecoveryRequired) {
+					g.poisonCommitOutcome()
+					return fmt.Errorf("%w: %w", ErrGraphCommitUnknown, result.Err)
+				}
+				if result.Err != nil {
+					causes = append(causes, result.Err)
+				}
+			}
+			for _, result := range results {
+				var rejected *graphRejectedCommandError
+				if errors.As(result.Err, &rejected) || (errors.Is(result.Err, latticedb.ErrResourceLimit) && !isNonBudgetInfrastructureGraphError(result.Err)) {
+					return fmt.Errorf("%w: %v", errGraphOrderedRetry, err)
+				}
+			}
+			if len(causes) != 0 {
+				return fmt.Errorf("ordered group rejected without safe retry classification: %w", errors.Join(causes...))
+			}
+			return fmt.Errorf("ordered group rejected without safe retry classification: %v", err)
+		}
+		if err != nil {
+			return err
+		}
+		if end == len(commands) {
+			g.pending = nil
+		} else {
+			g.pending = &graphJournalEntry{Slot: slot, Hash: hash}
+		}
+		g.signalPublicationChange()
+	}
+	g.tip, g.durableTip = slot, slot
 	g.signalPublicationChange()
 	return nil
 }
@@ -1046,10 +1190,16 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 		m.mu.RUnlock()
 		return types.GraphCommandResult{}, err
 	}
+	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
+		return types.GraphCommandResult{}, err
+	}
+	m.mu.RLock()
+	if err := m.graphReadableLocked(); err != nil {
 		m.mu.RUnlock()
 		return types.GraphCommandResult{}, err
 	}
+	g = m.graph
 	db := g.db
 	tx, err := db.BeginRead()
 	if err != nil {
@@ -1125,10 +1275,16 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 		m.mu.RUnlock()
 		return types.GraphReachableResult{}, err
 	}
+	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
+		return types.GraphReachableResult{}, err
+	}
+	m.mu.RLock()
+	if err := m.graphReadableLocked(); err != nil {
 		m.mu.RUnlock()
 		return types.GraphReachableResult{}, err
 	}
+	g = m.graph
 	tx, err := g.db.BeginRead()
 	if err != nil {
 		m.mu.RUnlock()
@@ -1265,10 +1421,16 @@ func (m *Materializer) GraphReadStream(ctx context.Context, stream string, after
 			m.mu.RUnlock()
 			return nil, 0, err
 		}
+		m.mu.RUnlock()
 		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		m.mu.RLock()
+		if err := m.graphReadableLocked(); err != nil {
 			m.mu.RUnlock()
 			return nil, 0, err
 		}
+		g = m.graph
 		g.mu.RLock()
 		records, err := g.db.ReadStream(stream, afterSequence, limit, 0)
 		appliedSlot := m.tip
@@ -1313,14 +1475,21 @@ func (m *Materializer) GraphStreamOffset(ctx context.Context, stream, consumer s
 		return 0, false, 0, err
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if m.graph == nil || m.graph.db == nil {
+		m.mu.RUnlock()
 		return 0, false, 0, fmt.Errorf("LatticeDB is not open")
 	}
 	if err := m.graphReadableLocked(); err != nil {
+		m.mu.RUnlock()
 		return 0, false, 0, err
 	}
+	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
+		return 0, false, 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err := m.graphReadableLocked(); err != nil {
 		return 0, false, 0, err
 	}
 	m.graph.mu.RLock()

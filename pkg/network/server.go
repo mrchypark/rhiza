@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
@@ -95,6 +96,7 @@ type Server struct {
 	admissionWaiters         int
 	inflight                 map[[32]byte]*proposalCall
 	proposalCtx              context.Context
+	proposalRoot             *safeapply.Root
 	proposalStop             context.CancelFunc
 	proposalWG               sync.WaitGroup
 	logicalWG                sync.WaitGroup
@@ -354,7 +356,8 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 			return nil, sqlpolicy.ErrIncompatible
 		}
 	}
-	proposalCtx, proposalStop := context.WithCancel(context.Background())
+	proposalRoot := safeapply.NewRoot()
+	proposalCtx, proposalStop := proposalRoot.Context(), proposalRoot.Cancel
 	localMode := core != nil && core.LocalMode()
 	localLimit := maxLocalProposals
 	if localMode {
@@ -372,6 +375,7 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 		inflight:         make(map[[32]byte]*proposalCall),
 		admissionChanged: make(chan struct{}),
 		proposalCtx:      proposalCtx,
+		proposalRoot:     proposalRoot,
 		proposalStop:     proposalStop,
 		operationCap:     make(chan struct{}, maxProposalOperations),
 		localCap:         make(chan struct{}, localLimit),
@@ -1056,13 +1060,13 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 
 func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, context.CancelFunc) {
 	if s.localMode && call.retentionControl {
-		return context.WithCancel(s.proposalCtx)
+		return s.proposalRoot.WithCancel()
 	}
 	deadline := time.Now().Add(30 * time.Second)
 	if call.hasDeadline && call.deadline.Before(deadline) {
 		deadline = call.deadline
 	}
-	return context.WithDeadline(s.proposalCtx, deadline)
+	return s.proposalRoot.WithDeadline(deadline)
 }
 
 func (s *Server) runProposalAttempt(ctx context.Context, value []byte) (quepaxa.Slot, error, bool, bool) {
