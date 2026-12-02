@@ -534,11 +534,9 @@ func TestCheckpointCancellationRelayConcurrentClose(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- m.Close() }()
 	cancel()
+	var checkpointErr error
 	select {
-	case err := <-checkpoint:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("checkpoint error=%v", err)
-		}
+	case checkpointErr = <-checkpoint:
 	case <-time.After(5 * time.Second):
 		t.Fatal("checkpoint did not cancel")
 	}
@@ -552,6 +550,9 @@ func TestCheckpointCancellationRelayConcurrentClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("close did not complete")
+	}
+	if !errors.Is(checkpointErr, context.Canceled) && !errors.Is(checkpointErr, errGraphNotOpen) {
+		t.Fatalf("checkpoint error=%v after completed close", checkpointErr)
 	}
 }
 

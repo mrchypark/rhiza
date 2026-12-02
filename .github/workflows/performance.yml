@@ -45,6 +45,10 @@ on:
         description: Compare actual Local backup compaction and BeforeAck foreground latency
         type: boolean
         default: false
+      graph_group_evidence:
+        description: Compare Graph group commit on three voters with Versity
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ concurrency:
 
 jobs:
   paired-go-benchmarks:
-    if: ${{ !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction }}
+    if: ${{ !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction && !inputs.graph_group_evidence }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -279,6 +283,68 @@ jobs:
         with:
           name: paired-performance-${{ github.run_id }}
           path: ${{ runner.temp }}/rhiza-performance
+          if-no-files-found: error
+          retention-days: 30
+
+  graph-group-evidence:
+    if: ${{ inputs.graph_group_evidence }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Graph baseline and candidate measurements
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          base_sha=$(git rev-parse FETCH_HEAD)
+          git fetch --no-tags origin "$CANDIDATE_REF"
+          candidate_sha=$(git rev-parse FETCH_HEAD)
+          git worktree add --detach "$RUNNER_TEMP/graph-base" "$base_sha"
+          git worktree add --detach "$RUNNER_TEMP/graph-candidate" "$candidate_sha"
+          out="$RUNNER_TEMP/graph-group-performance"
+          mkdir -p "$out"
+          printf 'base=%s\ncandidate=%s\nrunner=%s\ngo=%s\ninstrumentation=testhooks plus one atomic counter per successful group; timings instrumented\n' "$base_sha" "$candidate_sha" "$ImageOS-$ImageVersion" "$(go version)" > "$out/environment.txt"
+          sha256sum benchmarks/graph-group-hook.go.txt benchmarks/run-server-reference.sh >> "$out/environment.txt"
+          export RHIZA_SERVER_BENCH_PROFILE=graph RHIZA_SERVER_BENCH_REQUESTS=1000 RHIZA_SERVER_BENCH_CONCURRENCY=16
+          export RHIZA_SERVER_BENCH_SYNC_INTERVAL=1s RHIZA_GRAPH_WAIT_PUBLICATION=1 RHIZA_GRAPH_GROUP_WITNESS=1
+          for durability in async before-ack; do
+            export RHIZA_SERVER_BENCH_DURABILITY=$durability
+            for sample in 1 2 3; do
+              if (( sample % 2 )); then order=(base candidate); else order=(candidate base); fi
+              for variant in "${order[@]}"; do
+                require_commit=0
+                if [[ $variant == candidate ]]; then require_commit=1; fi
+                RHIZA_GRAPH_GROUP_REQUIRE_COMMIT=$require_commit benchmarks/run-server-reference.sh "$RUNNER_TEMP/graph-$variant" "$out/$durability-$variant-$sample.json"
+              done
+            done
+            # One uninstrumented candidate control provides context for hook overhead;
+            # a single run cannot establish a statistically reliable overhead estimate.
+            RHIZA_GRAPH_GROUP_WITNESS=0 RHIZA_GRAPH_GROUP_REQUIRE_COMMIT=0 benchmarks/run-server-reference.sh \
+              "$RUNNER_TEMP/graph-candidate" "$out/$durability-candidate-uninstrumented-control.json"
+          done
+          {
+            printf '## Graph three-voter Versity measurements\n\n'
+            printf 'Three interleaved instrumented samples per revision and durability mode. Timing includes test-hook and atomic-counter overhead; one uninstrumented candidate control per mode is provided separately.\n\n'
+            for file in "$out"/{async,before-ack}-{base,candidate}-[123].json; do
+              jq -r '"- `" + input_filename + "`: " + (.result.success_ops_per_sec|tostring) + " ops/s, p99 " + (.result.p99_ms|tostring) + " ms; workload HTTP " + (.object_workload_delta.http_requests|tostring) + ", post-workload HTTP " + (.object_post_workload_delta.http_requests|tostring) + ", committed ordered groups " + (.ordered_group_during_workload.commits|tostring) + "."' "$file"
+            done
+            printf '\nPublished-through-last-receipt is checked using the voter-reported archive tip; direct object readback is not performed. The post-workload request count also includes receipt verification and status polling.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Graph evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graph-group-performance-${{ github.run_id }}
+          path: ${{ runner.temp }}/graph-group-performance
           if-no-files-found: error
           retention-days: 30
 

@@ -343,6 +343,9 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 		graphSnap, err = m.beginGraphSnapshot(lockedCtx)
 	}
 	m.mu.Unlock()
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:checkpoint:after-unlock")
+	}
 	err = (&snapshotRelay{caller: ctx}).mapError(err)
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
 		m.mu.RLock()

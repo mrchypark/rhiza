@@ -41,6 +41,72 @@ func TestCheckpointCanceledAfterGraphBackup(t *testing.T) {
 	}
 }
 
+func TestCheckpointCancelAndCloseStatePriority(t *testing.T) {
+	m, err := Open(filepath.Join(t.TempDir(), "db"), 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := m.graph.db.Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	atSnapshot, afterUnlock, releaseSnapshot, releaseMapping := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var snapshotOnce, mappingOnce, enteredOnce sync.Once
+	t.Cleanup(func() {
+		snapshotOnce.Do(func() { close(releaseSnapshot) })
+		mappingOnce.Do(func() { close(releaseMapping) })
+		_ = writer.Rollback()
+		_ = m.Close()
+	})
+	restore := localtesthooks.Set(func(event string) {
+		switch event {
+		case "materializer:graph:before-snapshot-attempt":
+			enteredOnce.Do(func() { close(atSnapshot); <-releaseSnapshot })
+		case "materializer:checkpoint:after-unlock":
+			close(afterUnlock)
+			<-releaseMapping
+		}
+	})
+	defer restore()
+	checkpoint := make(chan error, 1)
+	go func() {
+		_, _, cleanup, err := m.CheckpointFilesAt(ctx)
+		if cleanup != nil {
+			cleanup()
+		}
+		checkpoint <- err
+	}()
+	select {
+	case <-atSnapshot:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot attempt not reached")
+	}
+	cancel()
+	snapshotOnce.Do(func() { close(releaseSnapshot) })
+	select {
+	case <-afterUnlock:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not release lock")
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mappingOnce.Do(func() { close(releaseMapping) })
+	select {
+	case err := <-checkpoint:
+		if !errors.Is(err, errGraphNotOpen) || errors.Is(err, context.Canceled) {
+			t.Fatalf("expected closed state before mapping, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint did not return")
+	}
+}
+
 func TestCheckpointGraphBackupConcurrentClose(t *testing.T) {
 	m, err := Open(filepath.Join(t.TempDir(), "db"), 1, 1024)
 	if err != nil {

@@ -42,6 +42,7 @@ var graphPendingKey = []byte("rhiza/pending_apply")
 var graphStoragePolicy = []byte("slot-publication-v2-policy-7")
 var graphOriginalStoragePolicy = []byte("slot-publication-v3-policy-10")
 var errGraphOrderedRetry = errors.New("ordered graph group safely rolled back")
+var errGraphNotOpen = errors.New("LatticeDB is not open")
 
 var (
 	ErrGraphResourceLimit  = errors.New("graph resource limit exceeded")
@@ -91,6 +92,9 @@ func (m *Materializer) beginGraphSnapshot(ctx context.Context) (*graphSnapshot, 
 	m.graph.mu.Lock()
 	defer m.graph.mu.Unlock()
 	for {
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("materializer:graph:before-snapshot-attempt")
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1607,7 +1611,7 @@ func (m *Materializer) graphReadableLocked() error {
 	}
 	g := m.graph
 	if g == nil || g.db == nil {
-		return fmt.Errorf("LatticeDB is not open")
+		return errGraphNotOpen
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
