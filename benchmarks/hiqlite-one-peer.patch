@@ -30,7 +30,7 @@ diff --git a/examples/bench/src/main.rs b/examples/bench/src/main.rs
 -        Some(millis) => hiqlite::LogSync::IntervalMillis(millis),
 -        None => hiqlite::LogSync::IntervalMillis(200),
 -    };
-@@ -272,0 +272,3 @@ async fn main() -> Result<(), Error> {
+@@ -273,0 +273,3 @@ async fn main() -> Result<(), Error> {
 +            fail_peer: None,
 +            remote_client: true,
 +            sql_only: false,
