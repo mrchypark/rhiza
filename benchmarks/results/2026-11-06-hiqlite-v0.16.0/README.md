@@ -8,10 +8,10 @@ All five commands and artifact verification completed successfully. The source
 workflow commit was `92354d42de66d44dd4fb999156093867cf900b0c`.
 
 The measured values and checksums are stored in
-[`hiqlite-reference.json`](../../hiqlite-reference.json). Byte-identical
+[`hiqlite-reference.json`](hiqlite-reference.json). Byte-identical
 compressed logs and runner environment from artifact `13441033218` are retained
-in [`evidence/`](evidence/). Run `bash benchmarks/verify-hiqlite-reference.sh`
-to validate pinned provenance, evidence digests, and throughput parsed from logs.
+in [`evidence/`](evidence/). The current reference verifier checks the newer
+v0.17.0 reference; these v0.16.0 files remain unchanged for provenance.
 The UTC measurement timestamp is November 5; the directory date is November 6
 in the project's Asia/Seoul timezone.
 
