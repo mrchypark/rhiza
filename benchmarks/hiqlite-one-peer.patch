@@ -30,10 +30,12 @@ diff --git a/examples/bench/src/main.rs b/examples/bench/src/main.rs
 -        Some(millis) => hiqlite::LogSync::IntervalMillis(millis),
 -        None => hiqlite::LogSync::IntervalMillis(200),
 -    };
-@@ -273,0 +273,3 @@ async fn main() -> Result<(), Error> {
+@@ -272,2 +272,5 @@ async fn main() -> Result<(), Error> {
+         let options = Options {
 +            fail_peer: None,
 +            remote_client: true,
 +            sql_only: false,
+             concurrency: opts.concurrency,
 @@ -292,16 +292,84 @@ async fn main() -> Result<(), Error> {
 -        let (client_1, client_2, _client_3) = start_cluster(full_cluster, &options).await?;
 -
