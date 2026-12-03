@@ -180,22 +180,18 @@ func (o *LocalFilesystemOwner) Close(timeout time.Duration) error {
 	}
 	var err error
 	if o.anchor != nil {
-		err = errorsJoin(err, unlockClose(o.anchor))
+		err = errors.Join(err, unlockClose(o.anchor))
 		o.anchor = nil
 	}
 	// Keep the root-directory inode lock until last. An alias may have a
 	// different path-derived anchor, so dropping root first would let it pass
 	// the root lock while this owner's anchor is still the only fence.
 	if o.root != nil {
-		err = errorsJoin(err, unlockClose(o.root))
+		err = errors.Join(err, unlockClose(o.root))
 		o.root = nil
 	}
 	o.mu.Unlock()
 	return err
-}
-
-func errorsJoin(a, b error) error {
-	return errors.Join(a, b)
 }
 
 type localOwnerBucket struct {

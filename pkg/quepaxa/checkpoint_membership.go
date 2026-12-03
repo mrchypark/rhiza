@@ -38,10 +38,8 @@ func sameMembershipRecord(left, right MembershipRecord) bool {
 		return false
 	}
 	for i := range left.Transitions {
-		for _, pair := range [][2]DecidedValue{{left.Transitions[i].Freeze, right.Transitions[i].Freeze}, {left.Transitions[i].Terminal, right.Transitions[i].Terminal}} {
-			if pair[0].Slot != pair[1].Slot || pair[0].Hash != pair[1].Hash || !slices.Equal(pair[0].Value, pair[1].Value) || !slices.Equal(pair[0].Certificate, pair[1].Certificate) {
-				return false
-			}
+		if !sameMembershipTransition(left.Transitions[i], right.Transitions[i]) {
+			return false
 		}
 	}
 	if left.Abort != nil && !sameMembershipTransition(*left.Abort, *right.Abort) {

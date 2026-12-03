@@ -742,15 +742,24 @@ func isNonBudgetInfrastructureGraphError(err error) bool {
 		return true
 	}
 	var dbErr *latticedb.Error
-	if errors.As(err, &dbErr) && (dbErr.Code == latticedb.ErrorIO || dbErr.Code == latticedb.ErrorCorruption ||
-		dbErr.Code == latticedb.ErrorChecksum || dbErr.Code == latticedb.ErrorVersionMismatch || dbErr.Code == latticedb.ErrorOutOfMemory ||
-		dbErr.Code == latticedb.ErrorDatabaseLocked || (dbErr.Code == latticedb.ErrorFull && !errors.Is(dbErr, latticedb.ErrResourceLimit)) || dbErr.Code == latticedb.ErrorValueTooLarge) {
+	if errors.As(err, &dbErr) && isNonBudgetGraphErrorCode(dbErr.Code, dbErr) {
 		return true
 	}
 	var queryErr *latticedb.QueryError
-	return errors.As(err, &queryErr) && (queryErr.Code == latticedb.ErrorIO || queryErr.Code == latticedb.ErrorCorruption ||
-		queryErr.Code == latticedb.ErrorChecksum || queryErr.Code == latticedb.ErrorVersionMismatch || queryErr.Code == latticedb.ErrorOutOfMemory ||
-		queryErr.Code == latticedb.ErrorDatabaseLocked || (queryErr.Code == latticedb.ErrorFull && !errors.Is(queryErr, latticedb.ErrResourceLimit)) || queryErr.Code == latticedb.ErrorValueTooLarge)
+	return errors.As(err, &queryErr) && isNonBudgetGraphErrorCode(queryErr.Code, queryErr)
+}
+
+func isNonBudgetGraphErrorCode(code latticedb.ErrorCode, err error) bool {
+	switch code {
+	case latticedb.ErrorIO, latticedb.ErrorCorruption, latticedb.ErrorChecksum,
+		latticedb.ErrorVersionMismatch, latticedb.ErrorOutOfMemory,
+		latticedb.ErrorDatabaseLocked, latticedb.ErrorValueTooLarge:
+		return true
+	case latticedb.ErrorFull:
+		return !errors.Is(err, latticedb.ErrResourceLimit)
+	default:
+		return false
+	}
 }
 
 var deterministicGraphBudgetMessages = []string{

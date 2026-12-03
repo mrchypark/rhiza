@@ -3,6 +3,7 @@
 package objstore
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -50,5 +51,5 @@ func unlockClose(file *os.File) error {
 		return nil
 	}
 	unlockErr := unix.Flock(int(file.Fd()), unix.LOCK_UN)
-	return errorsJoin(unlockErr, file.Close())
+	return errors.Join(unlockErr, file.Close())
 }

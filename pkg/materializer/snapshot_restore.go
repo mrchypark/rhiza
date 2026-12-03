@@ -273,7 +273,8 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	if preflightErr != nil {
 		return nil, 0, nil, preflightErr
 	}
-	if err := ctx.Err(); err != nil {
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
 		m.mu.RLock()
 		stateErr := m.graphReadableLocked()
 		m.mu.RUnlock()
@@ -282,26 +283,7 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 		}
 		return nil, 0, nil, err
 	}
-	callerDone := ctx.Done()
-	lockedCtx, cancelLocked := context.WithCancel(context.Background())
-	var relayDone chan struct{}
-	if callerDone != nil {
-		relayDone = make(chan struct{})
-		go func() {
-			defer close(relayDone)
-			select {
-			case <-callerDone:
-				cancelLocked()
-			case <-lockedCtx.Done():
-			}
-		}()
-	}
-	defer func() {
-		cancelLocked()
-		if relayDone != nil {
-			<-relayDone
-		}
-	}()
+	defer relay.close()
 	dir := filepath.Dir(m.dbPath)
 	sqlite, err := os.CreateTemp(dir, ".rhiza-checkpoint-sqlite-*")
 	if err != nil {
@@ -329,7 +311,7 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	err = m.graphReadableLocked()
 	var sqliteSnapshot *sqliteSnapshot
 	if err == nil {
-		sqliteSnapshot, err = m.beginSQLiteSnapshotLocked(lockedCtx)
+		sqliteSnapshot, err = m.beginSQLiteSnapshotLocked(relay.ctx)
 	}
 	index := uint64(0)
 	if err == nil {
@@ -340,13 +322,13 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 	}
 	var graphSnap *graphSnapshot
 	if err == nil {
-		graphSnap, err = m.beginGraphSnapshot(lockedCtx)
+		graphSnap, err = m.beginGraphSnapshot(relay.ctx)
 	}
 	m.mu.Unlock()
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("materializer:checkpoint:after-unlock")
 	}
-	err = (&snapshotRelay{caller: ctx}).mapError(err)
+	err = relay.mapError(err)
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
 		m.mu.RLock()
 		stateErr := m.graphReadableLocked()

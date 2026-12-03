@@ -3,8 +3,6 @@ package operator
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -153,17 +151,8 @@ func cancellationRequest(ctx context.Context, store *V1Alpha2StatusStore, ref V1
 	var created string
 	_ = json.Unmarshal(meta["creationTimestamp"], &created)
 	timestamp, err := time.Parse(time.RFC3339Nano, created)
-	intent := struct {
-		Target             V1Alpha2Target `json:"target"`
-		ExpectedGeneration int64          `json:"expectedGeneration"`
-		Backoff            int32          `json:"backoff"`
-		Deadline           *int64         `json:"deadline"`
-	}{r.Spec.Target, r.Spec.ExpectedGeneration, effectiveBackoff(r.Spec.BackoffLimit), r.Spec.ActiveDeadlineSeconds}
-	encoded, _ := json.Marshal(intent)
-	digest := sha256.Sum256(encoded)
-	hash := hex.EncodeToString(digest[:])
-	op := sha256.Sum256([]byte("rhiza-queue-v1\x00" + ref.UID + "\x00" + claim.RequestUID + "\x00" + hash))
-	if err != nil || !timestamp.Equal(claim.CreatedAt) || r.Spec.Target.Name != ref.Name || r.Spec.Target.UID != ref.UID || r.Spec.ExpectedGeneration != claim.ExpectedGeneration || hash != claim.IntentHash || hex.EncodeToString(op[:]) != claim.OperationID {
+	hash := recoveryIntentHash(r.Spec)
+	if err != nil || !timestamp.Equal(claim.CreatedAt) || r.Spec.Target.Name != ref.Name || r.Spec.Target.UID != ref.UID || r.Spec.ExpectedGeneration != claim.ExpectedGeneration || hash != claim.IntentHash || recoveryQueueOperationID(ref.UID, claim.RequestUID, hash) != claim.OperationID {
 		return nil, fmt.Errorf("request identity or intent changed")
 	}
 	return obj, nil

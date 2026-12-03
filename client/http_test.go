@@ -25,6 +25,40 @@ type observedBody struct {
 
 func (b observedBody) Close() error { b.closed.Add(1); return nil }
 
+func TestAttemptContextIsBoundedAndReleased(t *testing.T) {
+	for _, mutation := range []bool{false, true} {
+		t.Run(map[bool]string{false: "read", true: "mutation"}[mutation], func(t *testing.T) {
+			var attempt context.Context
+			var closed atomic.Int32
+			transport := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempt = req.Context()
+				deadline, ok := attempt.Deadline()
+				if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > time.Second {
+					t.Fatalf("attempt deadline=%v present=%v", deadline, ok)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: observedBody{
+					Reader: strings.NewReader(`{"slot":1,"status":"committed","retry_through_slot":65537}`),
+					closed: &closed,
+				}}, nil
+			})}
+			c, err := New([]string{"http://example.invalid"}, transport, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mutation {
+				_, err = c.Mutate(parent, "/kv/put", nil)
+			} else {
+				_, err = c.Read(parent, "/kv/get", nil)
+			}
+			if err != nil || closed.Load() != 1 || attempt == nil || !errors.Is(attempt.Err(), context.Canceled) || parent.Err() != nil {
+				t.Fatalf("error=%v closed=%d attempt=%v parent=%v", err, closed.Load(), attempt, parent.Err())
+			}
+		})
+	}
+}
+
 func TestReadRetriesSlowAndUnavailableEndpoint(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})

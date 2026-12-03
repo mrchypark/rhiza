@@ -16,13 +16,12 @@ func newV1Alpha2GetCache(kube *Kubernetes) *v1alpha2GetCache {
 }
 
 func (c *v1alpha2GetCache) get(ctx context.Context, path string, out any) error {
-	if raw, ok := c.objects[path]; ok {
-		return json.Unmarshal(raw, out)
+	raw, ok := c.objects[path]
+	if !ok {
+		if err := c.kube.Get(ctx, path, &raw); err != nil {
+			return err
+		}
+		c.objects[path] = bytes.Clone(raw)
 	}
-	var raw json.RawMessage
-	if err := c.kube.Get(ctx, path, &raw); err != nil {
-		return err
-	}
-	c.objects[path] = bytes.Clone(raw)
 	return json.Unmarshal(raw, out)
 }

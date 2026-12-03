@@ -3,8 +3,6 @@ package operator
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -54,16 +52,8 @@ func transitionV1Alpha2ClaimIntent(ctx context.Context, store *V1Alpha2StatusSto
 	_ = json.Unmarshal(r.Metadata["resourceVersion"], &rv)
 	_ = json.Unmarshal(r.Metadata["creationTimestamp"], &created)
 	timestamp, err := time.Parse(time.RFC3339Nano, created)
-	intent := struct {
-		Target             V1Alpha2Target `json:"target"`
-		ExpectedGeneration int64          `json:"expectedGeneration"`
-		Backoff            int32          `json:"backoff"`
-		Deadline           *int64         `json:"deadline"`
-	}{r.Spec.Target, r.Spec.ExpectedGeneration, effectiveBackoff(r.Spec.BackoffLimit), r.Spec.ActiveDeadlineSeconds}
-	intentJSON, _ := json.Marshal(intent)
-	digest := sha256.Sum256(intentJSON)
-	op := sha256.Sum256([]byte("rhiza-queue-v1\x00" + ref.UID + "\x00" + uid + "\x00" + hex.EncodeToString(digest[:])))
-	if err != nil || !timestamp.Equal(claim.CreatedAt) || uid != claim.RequestUID || ns != ref.Namespace || requestName != name || !v1alpha2NonBlank.MatchString(rv) || r.Spec.Target.UID != ref.UID || r.Spec.Target.Name != ref.Name || r.Spec.ExpectedGeneration != claim.ExpectedGeneration || hex.EncodeToString(digest[:]) != claim.IntentHash || hex.EncodeToString(op[:]) != claim.OperationID {
+	hash := recoveryIntentHash(r.Spec)
+	if err != nil || !timestamp.Equal(claim.CreatedAt) || uid != claim.RequestUID || ns != ref.Namespace || requestName != name || !v1alpha2NonBlank.MatchString(rv) || r.Spec.Target.UID != ref.UID || r.Spec.Target.Name != ref.Name || r.Spec.ExpectedGeneration != claim.ExpectedGeneration || hash != claim.IntentHash || recoveryQueueOperationID(ref.UID, uid, hash) != claim.OperationID {
 		return fmt.Errorf("request identity or immutable intent changed")
 	}
 	var finalizers []string

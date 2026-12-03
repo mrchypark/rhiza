@@ -23,6 +23,24 @@ type V1Alpha2QueueClaim struct {
 
 const V1Alpha2RecoveryRecordFinalizer = "rhiza.mrchypark.dev/recovery-record"
 
+func recoveryIntentHash(spec V1Alpha2RecoverySpec) string {
+	// TTL is mutable retention policy, not immutable execution intent.
+	intent := struct {
+		Target             V1Alpha2Target `json:"target"`
+		ExpectedGeneration int64          `json:"expectedGeneration"`
+		Backoff            int32          `json:"backoff"`
+		Deadline           *int64         `json:"deadline"`
+	}{spec.Target, spec.ExpectedGeneration, effectiveBackoff(spec.BackoffLimit), spec.ActiveDeadlineSeconds}
+	encoded, _ := json.Marshal(intent)
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+func recoveryQueueOperationID(clusterUID, requestUID, intentHash string) string {
+	digest := sha256.Sum256([]byte("rhiza-queue-v1\x00" + clusterUID + "\x00" + requestUID + "\x00" + intentHash))
+	return hex.EncodeToString(digest[:])
+}
+
 type V1Alpha2QueueBlock string
 
 const (
@@ -112,16 +130,7 @@ func claimV1Alpha2Recovery(ctx context.Context, store *V1Alpha2StatusStore, ref 
 		if r.Spec.Target.Name != ref.Name {
 			return V1Alpha2QueueClaim{}, queueError(V1Alpha2QueueIncomplete, "target UID and name disagree")
 		}
-		// TTL is mutable retention policy, not immutable execution intent.
-		intent := struct {
-			Target             V1Alpha2Target `json:"target"`
-			ExpectedGeneration int64          `json:"expectedGeneration"`
-			Backoff            int32          `json:"backoff"`
-			Deadline           *int64         `json:"deadline"`
-		}{r.Spec.Target, r.Spec.ExpectedGeneration, effectiveBackoff(r.Spec.BackoffLimit), r.Spec.ActiveDeadlineSeconds}
-		encoded, _ := json.Marshal(intent)
-		digest := sha256.Sum256(encoded)
-		entries = append(entries, v1alpha2QueueEntry{r, uid, name, rv, created, hex.EncodeToString(digest[:])})
+		entries = append(entries, v1alpha2QueueEntry{r, uid, name, rv, created, recoveryIntentHash(r.Spec)})
 	}
 	// Equal server timestamps have a deterministic UID tie-break, not proof of
 	// hidden chronological order or a global wall clock.
@@ -143,8 +152,7 @@ func claimV1Alpha2Recovery(ctx context.Context, store *V1Alpha2StatusStore, ref 
 			return V1Alpha2QueueClaim{}, queueError(V1Alpha2QueueRequestBlocked, "claim requires lifecycle reconciliation")
 		}
 		for _, entry := range entries {
-			op := sha256.Sum256([]byte("rhiza-queue-v1\x00" + ref.UID + "\x00" + entry.uid + "\x00" + entry.hash))
-			if entry.uid == existing.RequestUID && entry.hash == existing.IntentHash && existing.OperationID == hex.EncodeToString(op[:]) && entry.request.Spec.ExpectedGeneration == existing.ExpectedGeneration && entry.created.Equal(existing.CreatedAt) {
+			if entry.uid == existing.RequestUID && entry.hash == existing.IntentHash && existing.OperationID == recoveryQueueOperationID(ref.UID, entry.uid, entry.hash) && entry.request.Spec.ExpectedGeneration == existing.ExpectedGeneration && entry.created.Equal(existing.CreatedAt) {
 				if err := checkQueueRequestMode(ctx, store, ref, entry, cancel); err != nil {
 					return V1Alpha2QueueClaim{}, err
 				}
@@ -169,8 +177,7 @@ func claimV1Alpha2Recovery(ctx context.Context, store *V1Alpha2StatusStore, ref 
 	if err := checkQueueAuthority(snapshot, head.request.Spec.ExpectedGeneration); err != nil {
 		return V1Alpha2QueueClaim{}, err
 	}
-	op := sha256.Sum256([]byte("rhiza-queue-v1\x00" + ref.UID + "\x00" + head.uid + "\x00" + head.hash))
-	claim := V1Alpha2QueueClaim{RequestUID: head.uid, OperationID: hex.EncodeToString(op[:]), IntentHash: head.hash, ExpectedGeneration: head.request.Spec.ExpectedGeneration, CreatedAt: head.created, Phase: "Claimed"}
+	claim := V1Alpha2QueueClaim{RequestUID: head.uid, OperationID: recoveryQueueOperationID(ref.UID, head.uid, head.hash), IntentHash: head.hash, ExpectedGeneration: head.request.Spec.ExpectedGeneration, CreatedAt: head.created, Phase: "Claimed"}
 	if cancel {
 		claim.Phase = "CancelRequested"
 	}
