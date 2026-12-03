@@ -211,7 +211,9 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 	cfg.CheckpointRetainCount = 3
 	cfg.ObjStoreGCInterval = 24 * time.Hour
 	cfg.ObjStoreGCGracePeriod = time.Nanosecond
-	h := newEmbeddedHistoryConfigTimeout(t, false, cfg, 5*time.Minute)
+	// Preparation and empty-disk restore each retain their 5m bound. The total
+	// fixture may take 10m; preparation must not consume the restore's budget.
+	h := newPhasedEmbeddedHistory(t, cfg, 5*time.Minute)
 	// Keep immutable SQLite pages across several checkpoints so protection is
 	// tested for shared content, rather than only disjoint snapshot files.
 	h.execute("gc-shared-schema", "CREATE TABLE gc_shared_payload (payload BLOB)")
@@ -238,6 +240,7 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 	if old == nil {
 		t.Fatal("committed snapshot missing")
 	}
+	pinProtectedUntil := time.Now().Add(5 * time.Minute)
 	pin, err := a.PinRestore(h.ctx, *old, "embedded-gc-old-root", 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -266,6 +269,7 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 	}
 	h.close()
 	if !localFilesystem {
+		pinProtectedUntil = time.Now().Add(5 * time.Minute)
 		if err := pin.Renew(h.ctx, 5*time.Minute); err != nil {
 			t.Fatal(err)
 		}
@@ -275,6 +279,9 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 	// Repeated passes exercise positive 1ns grace without waiting through the
 	// production grace period.
 	for i := 0; i < 3; i++ {
+		if !time.Now().Before(pinProtectedUntil) {
+			t.Fatal("fixture restore pin expired before protected GC validation")
+		}
 		if err := a.GarbageCollect(h.ctx, cfg.CheckpointRetainCount, time.Nanosecond); err != nil {
 			t.Fatal(err)
 		}
@@ -363,6 +370,9 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 	if err != nil || len(files) != 2 {
 		t.Fatalf("pinned old root download files=%d err=%v", len(files), err)
 	}
+	if !time.Now().Before(pinProtectedUntil) {
+		t.Fatal("fixture restore pin expired during protected GC validation")
+	}
 	if localFilesystem {
 		// The old pin's bucket was closed when owner 1 was released. Its durable
 		// lease is intentionally left to expire; Node-internal tests exercise
@@ -399,6 +409,7 @@ func TestEmbeddedObjectStorageGCPinRelease(t *testing.T) {
 			t.Fatalf("pin release did not reclaim objects: %d -> %d", len(protected), len(released))
 		}
 	}
+	h.nextPhase()
 	if err := os.RemoveAll(cfg.DataDir); err != nil {
 		t.Fatal(err)
 	}

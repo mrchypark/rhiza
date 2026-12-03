@@ -56,7 +56,10 @@ type sqlWireControl struct {
 	putReadErrors           chan error
 	putReadFailure          func(*http.Request, error)
 	putReadStarted          func(*http.Request)
-	ownedClose              atomic.Int64
+	etagCalculated          func(*http.Request, int)
+	// Install before requests; one observer re-reads CURRENT after coalesced commits.
+	currentStored chan struct{}
+	ownedClose    atomic.Int64
 	// Evaluated before body reads/object-map lock. The owner must fail its
 	// test on predicate observation errors rather than silently passing them.
 	putGate func(context.Context, string) bool
@@ -145,7 +148,13 @@ func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 	t.Helper()
 	var mu sync.Mutex
-	objects := map[string][]byte{}
+	type storedObject struct {
+		body []byte
+		etag string
+	}
+	objects := map[string]storedObject{}
+	foreign := []byte("unexpected existing object")
+	foreignObject := storedObject{foreign, fmt.Sprintf("\"%x\"", md5.Sum(foreign))}
 	control := &sqlWireControl{}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -219,7 +228,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 		}
 		if r.Method == http.MethodGet && (r.URL.Query().Get("list-type") != "" || r.URL.Query().Has("prefix")) {
 			if control.injectForeignBeforeList.Swap(false) {
-				objects[control.finalPrefix+"/foreign-history.bin"] = []byte("unexpected existing object")
+				objects[control.finalPrefix+"/foreign-history.bin"] = foreignObject
 				control.foreignStored.Store(true)
 			}
 			type item struct {
@@ -234,12 +243,12 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 				IsTruncated bool
 				Contents    []item
 			}{Name: "bucket"}
-			for k, b := range objects {
+			for k, object := range objects {
 				if control.hideArchive.Load() && strings.Contains(r.URL.Query().Get("prefix"), "archive/extents") {
 					continue
 				}
 				if strings.HasPrefix(k, r.URL.Query().Get("prefix")) {
-					v.Contents = append(v.Contents, item{k, len(b), fmt.Sprintf("\"%x\"", md5.Sum(b)), "2026-10-30T00:00:00Z"})
+					v.Contents = append(v.Contents, item{k, len(object.body), object.etag, "2026-10-30T00:00:00Z"})
 				}
 			}
 			w.Header().Set("Content-Type", "application/xml")
@@ -250,8 +259,8 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 			}()
 			return
 		}
-		b, exists := objects[key]
-		etag := fmt.Sprintf("\"%x\"", md5.Sum(b))
+		object, exists := objects[key]
+		b, etag := object.body, object.etag
 		if r.Method == http.MethodPut {
 			control.keysMu.Lock()
 			control.putKeys = append(control.putKeys, key)
@@ -328,15 +337,28 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 				}
 				body = decoded
 			}
-			// Recheck after reading: another request may have changed the object.
-			b, exists = objects[key]
-			etag = fmt.Sprintf("\"%x\"", md5.Sum(b))
+			// Hash immutable bytes outside the shared object-map lock.
+			mu.Unlock()
+			bodyETag := fmt.Sprintf("\"%x\"", md5.Sum(body))
+			if control.etagCalculated != nil {
+				control.etagCalculated(r, len(body))
+			}
+			mu.Lock()
+			// Recheck after reading/hashing: another request may have changed the object.
+			object, exists = objects[key]
+			etag = object.etag
 			if r.Header.Get("If-None-Match") == "*" && exists || r.Header.Get("If-Match") != "" && (!exists || r.Header.Get("If-Match") != etag) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
 				return
 			}
-			objects[key] = body
+			objects[key] = storedObject{body, bodyETag}
+			if key == control.finalPrefix+"/checkpoint/CURRENT" && control.currentStored != nil {
+				select {
+				case control.currentStored <- struct{}{}:
+				default:
+				}
+			}
 			if strings.HasSuffix(key, "voters/managed-sql-initialization.json") && control.dropReceiptResponse.Swap(false) {
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err == nil {
@@ -344,7 +366,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 				}
 				return
 			}
-			w.Header().Set("ETag", fmt.Sprintf("\"%x\"", md5.Sum(body)))
+			w.Header().Set("ETag", bodyETag)
 			return
 		}
 		if !exists {

@@ -285,6 +285,9 @@ func TestManagedAppendOnlyVoterRefreshFromRestoredFloor(t *testing.T) {
 	}
 	for _, name := range []string{"later-current", "floor-equals-H", "overlap-fork", "missing-overlap", "unexpected-base", "core-changed", "missing-floor-root", "wrong-suffix-certificate"} {
 		t.Run(name, func(t *testing.T) {
+			// Each proof case owns its budget; setup and earlier cases cannot cancel it.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
 			positive := name == "later-current" || name == "floor-equals-H"
 			localBase, localDecision, localH, localPrefix := base, baseDecision, h, hPrefix
 			if name == "floor-equals-H" {

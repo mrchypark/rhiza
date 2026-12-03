@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -198,6 +199,25 @@ func TestManagedGraphAppendOnlyAdmissionAdoptsSameSlotApplication(t *testing.T) 
 	}
 }
 
+type managedCheckpointProposalResult struct {
+	slot quepaxa.Slot
+	err  error
+}
+
+func waitManagedCheckpointRecorder(ctx context.Context, entered <-chan struct{}, proposal <-chan managedCheckpointProposalResult) error {
+	select {
+	case <-entered:
+		return nil
+	case result := <-proposal:
+		if result.err != nil {
+			return fmt.Errorf("checkpoint proposal failed before recorder: %w", result.err)
+		}
+		return fmt.Errorf("checkpoint proposal completed before held recorder: slot=%d", result.slot)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestManagedGraphAppendOnlyAdmissionWaitsForRemoteQCKPAndReadBarrier(t *testing.T) {
 	fixture := newManagedGraphAppendOnlyAdmissionFixture(t)
 	defer fixture.transport.releaseAll()
@@ -243,19 +263,13 @@ func TestManagedGraphAppendOnlyAdmissionWaitsForRemoteQCKPAndReadBarrier(t *test
 	if err != nil {
 		t.Fatal("encode actual Graph QCKP", err)
 	}
-	initialQCKP := make(chan struct {
-		slot quepaxa.Slot
-		err  error
-	}, 1)
+	initialQCKP := make(chan managedCheckpointProposalResult, 1)
 	go func() {
 		slot, _, proposeErr := core.Propose(ctx, value)
-		initialQCKP <- struct {
-			slot quepaxa.Slot
-			err  error
-		}{slot: slot, err: proposeErr}
+		initialQCKP <- managedCheckpointProposalResult{slot: slot, err: proposeErr}
 	}()
-	if !fixture.transport.waitEntered(ctx, 9) {
-		t.Fatal("initial actual Graph QCKP did not reach the held slot-9 recorder")
+	if err := waitManagedCheckpointRecorder(ctx, fixture.transport.gates[9].entered, initialQCKP); err != nil {
+		t.Fatal("initial actual Graph QCKP did not reach the held slot-9 recorder", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
