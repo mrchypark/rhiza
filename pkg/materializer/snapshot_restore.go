@@ -63,6 +63,9 @@ func newSnapshotRelay(ctx context.Context) (*snapshotRelay, error) {
 			select {
 			case <-callerDone:
 				cancel()
+				if localtesthooks.Enabled {
+					localtesthooks.Hit("materializer:snapshot-relay:canceled")
+				}
 			case <-internal.Done():
 			}
 		}()

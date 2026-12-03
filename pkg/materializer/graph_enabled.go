@@ -1187,7 +1187,7 @@ func (m *Materializer) GraphQuery(ctx context.Context, cypher string, args map[s
 
 // GraphQueryAt executes a graph query against one read snapshot and optionally
 // requires that snapshot to match an exact applied slot before querying.
-func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map[string]any, requireAppliedSlot *uint64) (types.GraphCommandResult, error) {
+func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map[string]any, requireAppliedSlot *uint64) (_ types.GraphCommandResult, resultErr error) {
 	m.mu.RLock()
 	if len(cypher) == 0 || len(cypher) > MaxSQLBytes || len(args) > MaxSQLArgs {
 		m.mu.RUnlock()
@@ -1204,9 +1204,14 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 		return types.GraphCommandResult{}, err
 	}
 	m.mu.RUnlock()
-	if err := ctx.Err(); err != nil {
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if stateErr := m.graphHealth(); stateErr != nil {
+			return types.GraphCommandResult{}, stateErr
+		}
 		return types.GraphCommandResult{}, err
 	}
+	defer relay.close()
 	m.mu.RLock()
 	if err := m.graphReadableLocked(); err != nil {
 		m.mu.RUnlock()
@@ -1222,7 +1227,18 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 	appliedSlot := m.tip
 	g.queryWG.Add(1)
 	m.mu.RUnlock()
-	defer g.queryWG.Done()
+	defer func() {
+		g.queryWG.Done()
+		resultErr = relay.mapError(resultErr)
+		if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
+			if stateErr := m.graphHealth(); stateErr != nil {
+				resultErr = stateErr
+			}
+		}
+	}()
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:read-open")
+	}
 	if requireAppliedSlot != nil && *requireAppliedSlot != appliedSlot {
 		mismatch := fmt.Errorf("%w: required %d, got %d", ErrReadVersionMismatch, *requireAppliedSlot, appliedSlot)
 		if rollbackErr := tx.Rollback(); rollbackErr != nil {
@@ -1230,7 +1246,7 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 		}
 		return types.GraphCommandResult{AppliedSlot: appliedSlot}, mismatch
 	}
-	result, err := tx.QueryContext(ctx, cypher, converted, graphQueryOptions())
+	result, err := tx.QueryContext(relay.ctx, cypher, converted, graphQueryOptions())
 	rollbackErr := tx.Rollback()
 	if err != nil {
 		if errors.Is(err, latticedb.ErrResourceLimit) {
@@ -1270,7 +1286,7 @@ func ValidateGraphReachableRequest(request types.GraphReachableRequest) error {
 
 // GraphReachable traverses one immutable LatticeDB read transaction. Nodes
 // which fail NodeLabel or NodeFilters are neither returned nor expanded.
-func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphReachableRequest) (types.GraphReachableResult, error) {
+func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphReachableRequest) (_ types.GraphReachableResult, resultErr error) {
 	if err := ValidateGraphReachableRequest(request); err != nil {
 		return types.GraphReachableResult{}, err
 	}
@@ -1289,9 +1305,14 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 		return types.GraphReachableResult{}, err
 	}
 	m.mu.RUnlock()
-	if err := ctx.Err(); err != nil {
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if stateErr := m.graphHealth(); stateErr != nil {
+			return types.GraphReachableResult{}, stateErr
+		}
 		return types.GraphReachableResult{}, err
 	}
+	defer relay.close()
 	m.mu.RLock()
 	if err := m.graphReadableLocked(); err != nil {
 		m.mu.RUnlock()
@@ -1306,8 +1327,19 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 	appliedSlot := m.tip
 	g.queryWG.Add(1)
 	m.mu.RUnlock()
-	defer g.queryWG.Done()
+	defer func() {
+		g.queryWG.Done()
+		resultErr = relay.mapError(resultErr)
+		if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
+			if stateErr := m.graphHealth(); stateErr != nil {
+				resultErr = stateErr
+			}
+		}
+	}()
 	defer tx.Rollback()
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:read-open")
+	}
 	if request.RequireAppliedSlot != nil && *request.RequireAppliedSlot != appliedSlot {
 		return types.GraphReachableResult{AppliedSlot: appliedSlot}, fmt.Errorf("%w: required %d, got %d", ErrReadVersionMismatch, *request.RequireAppliedSlot, appliedSlot)
 	}
@@ -1329,7 +1361,7 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 	for depth := uint32(1); depth <= request.MaxDepth && len(current) != 0; depth++ {
 		nextSet := make(map[uint64]struct{})
 		for _, source := range current {
-			if err := ctx.Err(); err != nil {
+			if err := relay.ctx.Err(); err != nil {
 				return types.GraphReachableResult{}, err
 			}
 			remaining := request.MaxScannedEdges - result.ScannedEdges
@@ -1348,7 +1380,7 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 					return types.GraphReachableResult{}, ErrGraphResourceLimit
 				}
 				if result.ScannedEdges&1023 == 0 {
-					if err := ctx.Err(); err != nil {
+					if err := relay.ctx.Err(); err != nil {
 						return types.GraphReachableResult{}, err
 					}
 				}
@@ -1436,6 +1468,9 @@ func (m *Materializer) GraphReadStream(ctx context.Context, stream string, after
 		}
 		m.mu.RUnlock()
 		if err := ctx.Err(); err != nil {
+			if stateErr := m.graphHealth(); stateErr != nil {
+				return nil, 0, stateErr
+			}
 			return nil, 0, err
 		}
 		m.mu.RLock()
@@ -1465,7 +1500,11 @@ func (m *Materializer) GraphReadStream(ctx context.Context, stream string, after
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, 0, ctx.Err()
+			err := ctx.Err()
+			if stateErr := m.graphHealth(); stateErr != nil {
+				return nil, 0, stateErr
+			}
+			return nil, 0, err
 		case <-timer.C:
 		case <-wake:
 			timer.Stop()
@@ -1498,6 +1537,9 @@ func (m *Materializer) GraphStreamOffset(ctx context.Context, stream, consumer s
 	}
 	m.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
+		if stateErr := m.graphHealth(); stateErr != nil {
+			return 0, false, 0, stateErr
+		}
 		return 0, false, 0, err
 	}
 	m.mu.RLock()

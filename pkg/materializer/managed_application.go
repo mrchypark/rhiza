@@ -18,6 +18,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/ncruces/go-sqlite3"
 )
 
 const managedApplicationPolicy = "application-prune-raw-state/v1"
@@ -135,7 +136,16 @@ func (m *Materializer) managedCheckpointFilesAt(ctx context.Context) ([]Checkpoi
 	}
 	defer relay.close()
 	files, index, cleanup, err := m.managedCheckpointFilesAtInternal(relay.ctx)
-	return files, index, cleanup, relay.mapError(err)
+	err = relay.mapError(err)
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
+		if stateErr := m.snapshotReadHealth(); stateErr != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return nil, 0, nil, stateErr
+		}
+	}
+	return files, index, cleanup, err
 }
 
 func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]CheckpointFile, uint64, func(), error) {
