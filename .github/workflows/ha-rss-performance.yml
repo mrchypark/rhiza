@@ -1,0 +1,147 @@
+name: HA process RSS performance
+
+on:
+  push:
+    branches: [feature/refactor-failure-lifetimes-20261203]
+  workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: Exact baseline commit (40 hex characters)
+        required: true
+        default: 0217ea6a4ca614401d6dedd1a5652e29a0ee919b
+      candidate_sha:
+        description: Exact candidate commit (40 hex characters)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ha-rss-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CGO_ENABLED: "0"
+      GOMAXPROCS: "2"
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate harness without servers or performance execution
+        shell: sh
+        run: |
+          sh benchmarks/sample-voter-rss_test.sh
+          bash benchmarks/run-server-reference_test.sh
+      - name: Compare healthy three-voter service and RSS
+        shell: bash
+        env:
+          BASELINE_SHA: ${{ inputs.baseline_sha || '0217ea6a4ca614401d6dedd1a5652e29a0ee919b' }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          unset RHIZA_RSS_PROC_ROOT
+          out="$RUNNER_TEMP/ha-rss-performance"
+          work=''
+          cleanup() {
+            run_exit=$?
+            trap - EXIT INT TERM
+            set +e
+            cleanup_failed=0
+            printf 'actual_exit=%s\n' "$run_exit" > "$out/run.exit" || cleanup_failed=1
+            if [[ -n $work ]]; then
+              for lane in base candidate; do
+                if [[ -d $work/$lane ]]; then
+                  (cd "$work/$lane" && git ls-files --cached --others --exclude-standard -z | xargs -0 sha256sum) > "$out/$lane-source.after.sha256" || cleanup_failed=1
+                  cmp "$out/$lane-source.before.sha256" "$out/$lane-source.after.sha256" || cleanup_failed=1
+                  git -C "$work/$lane" diff --binary > "$out/$lane-source-final.diff"
+                  git worktree remove --force "$work/$lane" || cleanup_failed=1
+                fi
+              done
+              case "$work" in "$RUNNER_TEMP"/rhiza-ha-rss.*) rm -r -- "$work" || cleanup_failed=1 ;; *) cleanup_failed=1 ;; esac
+              [[ ! -e $work ]] || cleanup_failed=1
+              if [[ ! -e $work ]]; then printf 'cleanup_work_removed=true\n' >> "$out/run.exit" || cleanup_failed=1; fi
+            fi
+            printf 'cleanup_failed=%s\n' "$cleanup_failed" >> "$out/run.exit" || cleanup_failed=1
+            if [[ $run_exit == 0 && $cleanup_failed != 0 ]]; then run_exit=1; fi
+            printf 'final_exit=%s\n' "$run_exit" >> "$out/run.exit" || run_exit=1
+            exit "$run_exit"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir -p "$out"
+          for sha in "$BASELINE_SHA" "$CANDIDATE_SHA"; do [[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 2; done
+          work=$(mktemp -d "$RUNNER_TEMP/rhiza-ha-rss.XXXXXXXX")
+          {
+            printf 'baseline=%s\ncandidate=%s\ndriver=%s\n' "$BASELINE_SHA" "$CANDIDATE_SHA" "$(git rev-parse HEAD)"
+            go version
+            go env GOOS GOARCH CGO_ENABLED GOMAXPROCS
+            printf 'GOMAXPROCS=%s\n' "$GOMAXPROCS"
+            uname -a
+            lscpu
+            free -b
+            df -h "$RUNNER_TEMP"
+            printf 'requests=2000\nconcurrency=4\npairs=3\nsync_interval=100ms\ncheckpoint_interval=0\n'
+            printf 'scope=healthy three-voter HTTP/QUIC; no new fault performance samples; 2000 requests do not exercise the 65536-slot receipt expiry window\n'
+            printf 'rss=Linux process RSS/HWM; sequential three-PID reads then 100ms sleep; timestamps record actual cycles; sampled sums are not instantaneous simultaneous peaks\n'
+            printf 'drain=voter-reported archive tip reaches last successful receipt; direct object readback/restore is not performed\n'
+            printf 'provider=VersityGW sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499; disposable local loopback bucket; not production cloud\n'
+          } > "$out/environment.txt"
+          sha256sum benchmarks/run-server-reference.sh benchmarks/sample-voter-rss.sh > "$out/harness.sha256"
+          for lane in base candidate; do
+            if [[ $lane == base ]]; then sha=$BASELINE_SHA; else sha=$CANDIDATE_SHA; fi
+            git fetch --no-tags origin "$sha"
+            [[ $(git rev-parse FETCH_HEAD) == "$sha" ]]
+            git worktree add --detach "$work/$lane" "$sha"
+            (cd "$work/$lane" && git ls-files --cached --others --exclude-standard -z | xargs -0 sha256sum) > "$out/$lane-source.before.sha256"
+            (cd "$work/$lane" && go list -m -json github.com/mrchypark/latticedb-go) > "$out/$lane-module.json"
+            jq -e '.Replace == null' "$out/$lane-module.json" >/dev/null
+            build_exit=0
+            (cd "$work/$lane" && go build -o "$out/$lane-server" ./cmd/rhiza) > "$out/$lane-build.log" 2>&1 || build_exit=$?
+            printf '%s\n' "$build_exit" > "$out/$lane-build.exit"
+            [[ $build_exit == 0 ]] || exit "$build_exit"
+            go version -m "$out/$lane-server" > "$out/$lane-build-info.txt"
+            sha256sum "$out/$lane-server" > "$out/$lane-binary.sha256"
+          done
+          for profile in sql kv graph; do
+            for mode in before-ack async; do
+              for pair in 1 2 3; do
+                if (( pair % 2 )); then lanes='base candidate'; else lanes='candidate base'; fi
+                for lane in $lanes; do
+                  name="$profile-$mode-$lane-$pair"
+                  printf '%s\t%s\n' "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$out/order.tsv"
+                  sample_exit=0
+                  RHIZA_HA_RESOURCE=1 RHIZA_SERVER_BENCH_PROFILE="$profile" RHIZA_SERVER_BENCH_DURABILITY="$mode" \
+                    RHIZA_SERVER_BENCH_REQUESTS=2000 RHIZA_SERVER_BENCH_CONCURRENCY=4 RHIZA_SERVER_BENCH_SYNC_INTERVAL=100ms \
+                    RHIZA_SERVICE_SERVER_BIN="$out/$lane-server" \
+                    timeout --signal=TERM --kill-after=15s 300s bash benchmarks/run-server-reference.sh "$work/$lane" "$out/$name.json" \
+                    > "$out/$name.log" 2>&1 || sample_exit=$?
+                  printf '%s\n' "$sample_exit" > "$out/$name.exit"
+                  [[ $sample_exit == 0 ]] || exit "$sample_exit"
+                  grep -qx 0 "$out/$name-cleanup.exit"
+                  jq -e '.result.errors == 0 and .result.successes == 2000 and .publication.reported_archive_tip >= .publication.receipt_tip and (.resources.phases|length == 2)' "$out/$name.json" >/dev/null
+                done
+              done
+            done
+          done
+          jq -c 'select(.result != null) | {sample:input_filename,profile,durability_mode,result,resources,publication,object_workload_delta,object_post_workload_delta}' \
+            "$out"/sql-*.json "$out"/kv-*.json "$out"/graph-*.json | jq -s . > "$out/summary.json"
+          jq -e 'length == 36' "$out/summary.json" >/dev/null
+      - name: Preserve raw measurements even on first failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha-rss-performance-${{ github.run_id }}
+          path: ${{ runner.temp }}/ha-rss-performance
+          if-no-files-found: error
+          retention-days: 30
