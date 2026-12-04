@@ -69,7 +69,10 @@ func TestQueryResultAtPreparationPreservesActualInterruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Materializer{readers: []*sql.DB{db}}
+	// A live materializer owns both the primary DB handle and reader handles.
+	// This focused fixture shares one pool while keeping the expensive reader
+	// view needed to trigger a real interruption during snapshot preparation.
+	m := &Materializer{db: db, readers: []*sql.DB{db}}
 	for _, canceled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%t", canceled), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

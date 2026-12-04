@@ -142,6 +142,7 @@ type sqliteSnapshot struct {
 	conn    *sql.Conn
 	index   uint64
 	release func()
+	relay   *snapshotRelay
 }
 
 // Open opens or creates a materializer.
@@ -2020,7 +2021,7 @@ func (m *Materializer) QueryResult(ctx context.Context, query string, args []any
 
 // QueryResultAt executes a bounded read query and returns its applied slot from
 // the same SQLite snapshot.
-func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []any) (types.SQLStatementResult, uint64, error) {
+func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []any) (_ types.SQLStatementResult, _ uint64, resultErr error) {
 	if strings.TrimSpace(query) == "" || len(query) > MaxSQLBytes {
 		return types.SQLStatementResult{}, 0, fmt.Errorf("invalid SQL query")
 	}
@@ -2035,15 +2036,19 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 	if err != nil {
 		return types.SQLStatementResult{}, 0, queryContextCause(ctx, err)
 	}
-	defer snapshot.Close()
-	rows, err := snapshot.conn.QueryContext(ctx, query, normalized...)
+	relay := snapshot.relay
+	defer func() {
+		_ = snapshot.Close()
+		resultErr = relay.mapError(resultErr)
+	}()
+	rows, err := snapshot.conn.QueryContext(relay.ctx, query, normalized...)
 	if err != nil {
-		return types.SQLStatementResult{}, 0, queryContextCause(ctx, err)
+		return types.SQLStatementResult{}, 0, err
 	}
 	defer rows.Close()
 	result, err := collectRows(rows, MaxReturningRows)
 	if err != nil {
-		return types.SQLStatementResult{}, 0, queryContextCause(ctx, err)
+		return types.SQLStatementResult{}, 0, err
 	}
 	encodedBytes, err := encodedJSONSize(result)
 	if err != nil {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/ncruces/go-sqlite3"
 )
 
 const managedApplicationPolicy = "application-prune-raw-state/v1"
@@ -123,6 +124,31 @@ func (m *Materializer) managedKVGetAt(ctx context.Context, key string, now time.
 }
 
 func (m *Materializer) managedCheckpointFilesAt(ctx context.Context) ([]CheckpointFile, uint64, func(), error) {
+	if err := m.snapshotReadHealth(); err != nil {
+		return nil, 0, nil, err
+	}
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if healthErr := m.snapshotReadHealth(); healthErr != nil {
+			return nil, 0, nil, healthErr
+		}
+		return nil, 0, nil, err
+	}
+	defer relay.close()
+	files, index, cleanup, err := m.managedCheckpointFilesAtInternal(relay.ctx)
+	err = relay.mapError(err)
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sqlite3.INTERRUPT)) {
+		if stateErr := m.snapshotReadHealth(); stateErr != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return nil, 0, nil, stateErr
+		}
+	}
+	return files, index, cleanup, err
+}
+
+func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]CheckpointFile, uint64, func(), error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if err := m.sqlReceiptReadLocked(); err != nil {

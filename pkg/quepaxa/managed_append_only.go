@@ -279,10 +279,7 @@ func (c *Core) ValidateManagedCheckpointCandidate(ctx context.Context, candidate
 func cloneManagedCheckpointSeal(seal CheckpointSeal) CheckpointSeal {
 	seal.NextLeaderOrder = append([]NodeID(nil), seal.NextLeaderOrder...)
 	seal.FollowingLeaderOrder = append([]NodeID(nil), seal.FollowingLeaderOrder...)
-	if seal.Membership != nil {
-		membership := cloneMembershipRecord(*seal.Membership)
-		seal.Membership = &membership
-	}
+	seal.Membership = cloneMembershipPointer(seal.Membership)
 	return seal
 }
 

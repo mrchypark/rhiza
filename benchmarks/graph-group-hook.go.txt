@@ -1,0 +1,32 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"sync/atomic"
+
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
+)
+
+func init() {
+	var attempts, commits atomic.Uint64
+	localtesthooks.Set(func(name string) {
+		switch name {
+		case "materializer:graph:ordered-group":
+			attempts.Add(1)
+		case "graph-benchmark:ordered-group-committed":
+			commits.Add(1)
+		}
+	})
+	listener, err := net.Listen("tcp", os.Getenv("RHIZA_GRAPH_METRICS_ADDR"))
+	if err != nil {
+		panic(err)
+	}
+	go func() {
+		_ = http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, "{\"attempts\":%d,\"commits\":%d}", attempts.Load(), commits.Load())
+		}))
+	}()
+}

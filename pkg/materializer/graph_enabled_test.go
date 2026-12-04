@@ -883,7 +883,7 @@ func TestCleanCheckpointCanReplaceDirtyPendingTarget(t *testing.T) {
 	}
 	defer target.Close()
 	commands := []types.GraphCommand{
-		{RequestID: "restore-first", Cypher: `CREATE (:Item {id: 'first'})`},
+		{RequestID: "restore-first", Cypher: `CREATE (:Item {id: 'first'})`, Events: []types.GraphStreamEvent{{Stream: "events", Kind: "created", Payload: "first"}}},
 		{RequestID: "restore-second", Cypher: `CREATE (:Item {id: 'second'})`},
 	}
 	value, err := types.EncodeGraphBatch(commands)

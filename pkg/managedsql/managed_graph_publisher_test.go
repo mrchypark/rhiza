@@ -3,6 +3,8 @@ package managedsql
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +51,8 @@ func waitGraphHostPublicReady(t *testing.T, ctx context.Context, h *Host) {
 
 func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, protocol string) {
 	configs, fixture := sqlClusterForProtocol(t, protocol)
+	currentStored := make(chan struct{}, 1)
+	fixture.source.currentStored = currentStored
 	var holdNewRoots atomic.Bool
 	rootRelease := make(chan struct{})
 	var releaseRoots sync.Once
@@ -63,16 +67,15 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 		fixture.source.putEnabled = &holdNewRoots
 		t.Cleanup(func() { holdNewRoots.Store(false); releaseRoots.Do(func() { close(rootRelease) }) })
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
+	// Four independent 25s phases permit up to 100s of scenario work, plus
+	// Close/cleanup. This is not a whole-scenario 25s performance assertion.
+	ctx, cancelPhase := graphPublisherPhase(t, "startup")
+	defer func() { cancelPhase() }()
 	hosts := make([]*Host, len(configs))
 	for i := range configs {
 		// Existing product controls, shortened only to observe the real worker.
 		configs[i].Runtime.CheckpointInterval = 200 * time.Millisecond
-		h, err := fixture.open(ctx, configs[i])
-		if h != nil {
-			t.Cleanup(func() { _ = h.Close() })
-		}
+		h, err := openGraphPublisherHost(t, ctx, fixture, configs[i])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +100,8 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 	if err != nil || first.Slot == 0 {
 		t.Fatal("actual first Graph ACK", first, err)
 	}
+	cancelPhase()
+	ctx, cancelPhase = graphPublisherPhase(t, "publication")
 	cfg := configs[0].Runtime
 	bucket, err := objectstore.NewBucketForNamespace(ctx, objectstore.Config{Provider: objectstore.ProviderS3, Endpoint: cfg.ObjStoreEndpoint, Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion, Insecure: cfg.ObjStoreInsecure, AccessKey: cfg.ObjStoreAccessKey, SecretKey: cfg.ObjStoreSecretKey}, fixture.source.finalPrefix)
 	if err != nil {
@@ -107,28 +112,16 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 	if err != nil {
 		t.Fatal(err)
 	}
-	var locator checkpoint.ManagedGraphLocator
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		candidate, found, err := cp.LoadManagedGraphLocator(ctx)
-		if err != nil {
-			t.Fatal("actual product locator read failed", err)
-		}
-		if found && candidate.Index >= first.Slot {
-			locator = candidate
-			break
-		}
-		select {
-		case <-tick.C: // Read-only observation, not a publication retry.
-		case <-ctx.Done():
-			t.Fatal("actual product publisher did not create a root", ctx.Err())
-		}
+	locator, err := waitGraphProductLocator(ctx, cp, first.Slot, currentStored)
+	if err != nil {
+		t.Fatal(err)
 	}
 	root, err := cp.OpenRoot(ctx, locator.Index, locator.RootHash)
 	if err != nil || len(root.Files) != 2 || root.Files[0].Role != checkpoint.RoleSQLite || root.Files[1].Role != checkpoint.RoleGraphData {
 		t.Fatal("actual product paired root unavailable", err)
 	}
+	cancelPhase()
+	ctx, cancelPhase = graphPublisherPhase(t, "suffix-and-certificate")
 	if restart {
 		holdNewRoots.Store(true)
 	}
@@ -228,10 +221,9 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 		if err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := fixture.open(ctx, configs[0])
-		if reopened != nil {
-			t.Cleanup(func() { _ = reopened.Close() })
-		}
+		cancelPhase()
+		ctx, cancelPhase = graphPublisherPhase(t, "restart-and-readback")
+		reopened, err := openGraphPublisherHost(t, ctx, fixture, configs[0])
 		if err != nil {
 			t.Fatal("actual public paired reconstruction startup", err)
 		}
@@ -254,5 +246,54 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 			t.Fatal("public installed pair omitted nonempty certified suffix", rows, err)
 		}
 		t.Logf("actual public restart installed fresh sqlite inode at original dbPath; paired C=%d certified suffix ACK=%d applied=%d", locator.Index, later.Slot, rows.AppliedSlot)
+	}
+}
+
+func graphPublisherPhase(t *testing.T, name string) (context.Context, context.CancelFunc) {
+	t.Helper()
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	return ctx, func() {
+		t.Logf("Graph publisher phase=%s elapsed=%s error=%v", name, time.Since(started), ctx.Err())
+		cancel()
+	}
+}
+
+func openGraphPublisherHost(t *testing.T, startup context.Context, fixture *sqlStatusFixture, cfg Config) (*Host, error) {
+	t.Helper()
+	runtime, finishOpen, cancel := graphPublisherOpenContext(startup)
+	h, err := fixture.open(runtime, cfg)
+	err = errors.Join(err, finishOpen())
+	if err != nil {
+		cancel()
+		if h != nil {
+			err = errors.Join(err, fixture.closeHost(h))
+		}
+		return nil, err
+	}
+	t.Cleanup(func() {
+		defer cancel()
+		if err := fixture.closeHost(h); err != nil {
+			t.Error(err)
+		}
+	})
+	return h, nil
+}
+
+// The fixture notification is only a wakeup; the SDK read remains the observation.
+func waitGraphProductLocator(ctx context.Context, cp *checkpoint.Manager, minimum uint64, stored <-chan struct{}) (checkpoint.ManagedGraphLocator, error) {
+	for {
+		candidate, found, err := cp.LoadManagedGraphLocator(ctx)
+		if err != nil {
+			return checkpoint.ManagedGraphLocator{}, fmt.Errorf("actual product locator read failed: %w", err)
+		}
+		if found && candidate.Index >= minimum {
+			return candidate, nil
+		}
+		select {
+		case <-stored:
+		case <-ctx.Done():
+			return checkpoint.ManagedGraphLocator{}, fmt.Errorf("actual product publisher did not create a root: %w", ctx.Err())
+		}
 	}
 }

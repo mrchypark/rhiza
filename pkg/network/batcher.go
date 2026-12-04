@@ -169,6 +169,9 @@ func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encod
 	}
 	select {
 	case b.input <- item:
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("network:mutation-batcher:enqueued")
+		}
 	case <-ctx.Done():
 		b.releaseQueue(item.reserved)
 		item.releaseLease()
@@ -234,6 +237,9 @@ func (b *mutationBatcher[T]) run() {
 		if !ok {
 			b.rejectQueued(ErrNotReady)
 			return
+		}
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("network:mutation-batcher:first-received")
 		}
 		items := []*batchItem{first}
 		encoded := [][]byte{first.encoded}

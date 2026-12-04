@@ -45,6 +45,10 @@ on:
         description: Compare actual Local backup compaction and BeforeAck foreground latency
         type: boolean
         default: false
+      graph_group_evidence:
+        description: Compare Graph group commit on three voters with Versity
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ concurrency:
 
 jobs:
   paired-go-benchmarks:
-    if: ${{ !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction }}
+    if: ${{ !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction && !inputs.graph_group_evidence }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -160,12 +164,12 @@ jobs:
       - name: Reuse pinned Hiqlite reference
         if: ${{ !inputs.network_optimization || inputs.network_optimization == 'none' }}
         env:
-          HIQLITE_COMMIT: fd45e758af9ab2ff976813a6a511772d676562f1
+          HIQLITE_COMMIT: c2dcfb5211abb7fdd499d9a811772f89a83f8281
         run: |
           reference=benchmarks/hiqlite-reference.json
           latest_version=$(git ls-remote --tags --refs https://github.com/sebadob/hiqlite.git 'refs/tags/v*' | awk -F/ '{print $3}' | sort -V | tail -1)
           [[ $latest_version == "$(jq -r '.version' "$reference")" ]]
-          [[ $(git ls-remote --tags --refs https://github.com/sebadob/hiqlite.git refs/tags/v0.16.0 | cut -f1) == "$HIQLITE_COMMIT" ]]
+          [[ $(git ls-remote --tags --refs https://github.com/sebadob/hiqlite.git refs/tags/v0.17.0 | cut -f1) == "$HIQLITE_COMMIT" ]]
           bash benchmarks/verify-hiqlite-reference.sh "$reference"
           cp "$reference" "$RUNNER_TEMP/rhiza-performance/hiqlite-reference.json"
           # shellcheck disable=SC2016
@@ -253,7 +257,7 @@ jobs:
           {
             printf '\nbaseline_mode=%s\n' '${{ steps.revisions.outputs.baseline_mode }}'
             printf '\nrunner_image=%s\n' "$ImageOS-$ImageVersion"
-            printf 'hiqlite_commit=%s\n' fd45e758af9ab2ff976813a6a511772d676562f1
+            printf 'hiqlite_commit=%s\n' c2dcfb5211abb7fdd499d9a811772f89a83f8281
             printf 'hiqlite_result=reused-verified-reference\n'
             printf 'hiqlite_official_log_sync=interval_200\n'
             printf 'hiqlite_durable_log_sync=immediate\n'
@@ -279,6 +283,68 @@ jobs:
         with:
           name: paired-performance-${{ github.run_id }}
           path: ${{ runner.temp }}/rhiza-performance
+          if-no-files-found: error
+          retention-days: 30
+
+  graph-group-evidence:
+    if: ${{ inputs.graph_group_evidence }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Graph baseline and candidate measurements
+        env:
+          BASE_REF: ${{ inputs.base_ref }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          base_sha=$(git rev-parse FETCH_HEAD)
+          git fetch --no-tags origin "$CANDIDATE_REF"
+          candidate_sha=$(git rev-parse FETCH_HEAD)
+          git worktree add --detach "$RUNNER_TEMP/graph-base" "$base_sha"
+          git worktree add --detach "$RUNNER_TEMP/graph-candidate" "$candidate_sha"
+          out="$RUNNER_TEMP/graph-group-performance"
+          mkdir -p "$out"
+          printf 'base=%s\ncandidate=%s\nrunner=%s\ngo=%s\ninstrumentation=testhooks plus one atomic counter per successful group; timings instrumented\n' "$base_sha" "$candidate_sha" "$ImageOS-$ImageVersion" "$(go version)" > "$out/environment.txt"
+          sha256sum benchmarks/graph-group-hook.go.txt benchmarks/run-server-reference.sh >> "$out/environment.txt"
+          export RHIZA_SERVER_BENCH_PROFILE=graph RHIZA_SERVER_BENCH_REQUESTS=1000 RHIZA_SERVER_BENCH_CONCURRENCY=16
+          export RHIZA_SERVER_BENCH_SYNC_INTERVAL=1s RHIZA_GRAPH_WAIT_PUBLICATION=1 RHIZA_GRAPH_GROUP_WITNESS=1
+          for durability in async before-ack; do
+            export RHIZA_SERVER_BENCH_DURABILITY=$durability
+            for sample in 1 2 3; do
+              if (( sample % 2 )); then order=(base candidate); else order=(candidate base); fi
+              for variant in "${order[@]}"; do
+                require_commit=0
+                if [[ $variant == candidate ]]; then require_commit=1; fi
+                RHIZA_GRAPH_GROUP_REQUIRE_COMMIT=$require_commit benchmarks/run-server-reference.sh "$RUNNER_TEMP/graph-$variant" "$out/$durability-$variant-$sample.json"
+              done
+            done
+            # One uninstrumented candidate control provides context for hook overhead;
+            # a single run cannot establish a statistically reliable overhead estimate.
+            RHIZA_GRAPH_GROUP_WITNESS=0 RHIZA_GRAPH_GROUP_REQUIRE_COMMIT=0 benchmarks/run-server-reference.sh \
+              "$RUNNER_TEMP/graph-candidate" "$out/$durability-candidate-uninstrumented-control.json"
+          done
+          {
+            printf '## Graph three-voter Versity measurements\n\n'
+            printf 'Three interleaved instrumented samples per revision and durability mode. Timing includes test-hook and atomic-counter overhead; one uninstrumented candidate control per mode is provided separately.\n\n'
+            for file in "$out"/{async,before-ack}-{base,candidate}-[123].json; do
+              jq -r '"- `" + input_filename + "`: " + (.result.success_ops_per_sec|tostring) + " ops/s, p99 " + (.result.p99_ms|tostring) + " ms; workload HTTP " + (.object_workload_delta.http_requests|tostring) + ", post-workload HTTP " + (.object_post_workload_delta.http_requests|tostring) + ", committed ordered groups " + (.ordered_group_during_workload.commits|tostring) + "."' "$file"
+            done
+            printf '\nPublished-through-last-receipt is checked using the voter-reported archive tip; direct object readback is not performed. The post-workload request count also includes receipt verification and status polling.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Graph evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graph-group-performance-${{ github.run_id }}
+          path: ${{ runner.temp }}/graph-group-performance
           if-no-files-found: error
           retention-days: 30
 
@@ -502,8 +568,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      HIQLITE_VERSION: v0.16.0
-      HIQLITE_COMMIT: fd45e758af9ab2ff976813a6a511772d676562f1
+      HIQLITE_VERSION: v0.17.0
+      HIQLITE_COMMIT: c2dcfb5211abb7fdd499d9a811772f89a83f8281
       HIQLITE_RUST_TOOLCHAIN: 1.97.1
       HIQLITE_REQUESTS: 100000
       HIQLITE_CONCURRENCY: 16

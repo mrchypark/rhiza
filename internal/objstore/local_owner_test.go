@@ -16,6 +16,27 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestUnlockClosePreservesBothErrors(t *testing.T) {
+	if err := unlockClose(nil); err != nil {
+		t.Fatalf("nil file error = %v", err)
+	}
+	file, err := os.CreateTemp(t.TempDir(), "closed-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = unlockClose(file)
+	if !errors.Is(err, unix.EBADF) || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("error = %v, want both unlock and close causes", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "close" {
+		t.Fatalf("error = %v, want typed close error", err)
+	}
+}
+
 func TestLocalFilesystemOwnerSerializesAndReopens(t *testing.T) {
 	base := t.TempDir()
 	root, data := filepath.Join(base, "objects"), filepath.Join(base, "data")

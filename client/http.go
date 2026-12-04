@@ -84,9 +84,7 @@ func (c *Client) Read(ctx context.Context, path string, body []byte) (Response, 
 		if err := ctx.Err(); err != nil {
 			return Response{}, err
 		}
-		attempt, cancel := context.WithTimeout(ctx, c.timeout)
-		response, last = c.call(attempt, c.endpoints[index], path, body)
-		cancel()
+		response, last = c.call(ctx, c.endpoints[index], path, body)
 		if last == nil {
 			if response.StatusCode >= 200 && response.StatusCode < 300 {
 				c.preferred.CompareAndSwap(state, nextPreference(state, uint32(index)))
@@ -116,9 +114,7 @@ func (c *Client) Mutate(ctx context.Context, path string, body []byte) (Response
 	}
 	state := c.preferred.Load()
 	index := uint32(state) % uint32(len(c.endpoints))
-	attempt, cancel := context.WithTimeout(ctx, c.timeout)
-	response, err := c.call(attempt, c.endpoints[index], path, body)
-	cancel()
+	response, err := c.call(ctx, c.endpoints[index], path, body)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.preferred.CompareAndSwap(state, nextPreference(state, (index+1)%uint32(len(c.endpoints))))
@@ -146,6 +142,8 @@ func nextPreference(state uint64, index uint32) uint64 {
 }
 
 func (c *Client) call(ctx context.Context, endpoint, path string, body []byte) (Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return Response{}, err

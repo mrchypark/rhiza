@@ -30,6 +30,7 @@ type embeddedHistory struct {
 	db       *rhiza.DB
 	original rhiza.ExecuteResponse
 	request  rhiza.ExecuteRequest
+	phase    *embeddedHistoryPhase
 }
 
 func newEmbeddedHistory(t *testing.T, adopt bool) *embeddedHistory {
@@ -46,7 +47,13 @@ func newEmbeddedHistoryConfigTimeout(t *testing.T, adopt bool, config rhiza.Conf
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	t.Cleanup(cancel)
-	h := &embeddedHistory{t: t, ctx: ctx, cfg: config, request: rhiza.ExecuteRequest{RequestID: "original", SQL: "INSERT INTO backup_items(name) VALUES (?) RETURNING id, name", Args: []any{"original"}}}
+	return initializeEmbeddedHistory(t, adopt, &embeddedHistory{ctx: ctx, cfg: config})
+}
+
+func initializeEmbeddedHistory(t *testing.T, adopt bool, h *embeddedHistory) *embeddedHistory {
+	t.Helper()
+	h.t = t
+	h.request = rhiza.ExecuteRequest{RequestID: "original", SQL: "INSERT INTO backup_items(name) VALUES (?) RETURNING id, name", Args: []any{"original"}}
 	t.Cleanup(func() {
 		if h.db != nil {
 			if err := h.db.Close(); err != nil {
@@ -61,7 +68,7 @@ func newEmbeddedHistoryConfigTimeout(t *testing.T, adopt bool, config rhiza.Conf
 	h.open(cfg)
 	h.execute("schema", "CREATE TABLE backup_items (id INTEGER PRIMARY KEY, name TEXT)")
 	var err error
-	h.original, err = h.db.ExecuteReturning(ctx, h.request)
+	h.original, err = h.db.ExecuteReturning(h.ctx, h.request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +88,18 @@ func (h *embeddedHistory) open(cfg rhiza.Config) {
 		h.t.Fatal("fixture attempted concurrent ownership")
 	}
 	var err error
-	h.db, err = rhiza.Open(h.ctx, cfg)
+	openCtx := h.ctx
+	finish := func(err error) error { return err }
+	if h.phase != nil {
+		openCtx, finish = h.phase.initialization()
+	}
+	h.db, err = rhiza.Open(openCtx, cfg)
+	err = finish(err)
 	if err != nil {
+		if h.db != nil {
+			_ = h.db.Close()
+			h.db = nil
+		}
 		h.t.Fatalf("open: %v", err)
 	}
 	if !h.db.Ready() {

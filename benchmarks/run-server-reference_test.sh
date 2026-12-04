@@ -20,6 +20,15 @@ for rows in '[[4,3]]' '[[5,4]]' '[[3,3]]' '[[4]]' '[["4",4]]'; do
 	if verify_benchmark_rows 4 <<< "{\"rows\":$rows}"; then printf 'invalid exact set accepted: %s\n' "$rows" >&2; exit 1; fi
 done
 
+verify_graph_benchmark_rows 4 <<< '{"rows":[[2],[0],[3],[1]]}'
+for rows in '[[0],[1],[1],[3]]' '[[1],[2],[3],[4]]' '[[0],[1],[2]]' '[[0],[1],[2],[3],[4]]'; do
+	if verify_graph_benchmark_rows 4 <<< "{\"rows\":$rows}"; then printf 'invalid Graph ID set accepted: %s\n' "$rows" >&2; exit 1; fi
+done
+verify_graph_benchmark_receipt <<< '{"state":"committed","receipt":{"status":"committed","applied":true,"slot":1,"retry_through_slot":2}}'
+for receipt in '{"state":"unknown_or_expired"}' '{"state":"committed","receipt":{"status":"rejected"}}' '{"state":"committed","receipt":{"status":"committed","applied":false,"slot":1,"retry_through_slot":2}}' '{"state":"committed","receipt":{"status":"committed","applied":true,"slot":2,"retry_through_slot":1}}'; do
+	if verify_graph_benchmark_receipt <<< "$receipt"; then printf 'invalid Graph receipt accepted: %s\n' "$receipt" >&2; exit 1; fi
+done
+
 # Normal wait preserves the child's exit and clears the handle before cleanup.
 (exit 0) & bench_pid=$!
 wait_benchmark_child
@@ -28,6 +37,16 @@ wait_benchmark_child
 status=0
 wait_benchmark_child || status=$?
 [[ $status == 19 && -z $bench_pid ]]
+
+# A failed RSS sampler must abort an otherwise still-running owned client.
+sleep 60 & bench_pid=$!
+rss_pid=
+(exit 23) & rss_pid=$!
+status=0
+wait_benchmark_child || status=$?
+[[ $status == 23 && -z $rss_pid && -n $bench_pid ]]
+stop_benchmark_child
+[[ -z $bench_pid ]]
 
 # Exercise the actual shared wait helper, including a real non-child wait
 # error. Bash deliberately cannot distinguish explicit exit 137 from SIGKILL.
@@ -105,11 +124,24 @@ case "$*" in *rev-parse*) printf '%040d\n' 1 ;; *grep*) exit 0 ;; *) exit 92 ;; 
 MOCK
 cat > "$scratch/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
+if [[ $1 == run && " $* " == *' -d '* ]]; then printf '%064d\n' 1; fi
+if [[ $1 == rm && $MOCK_MODE == kv-resource-rm-fail ]]; then exit 41; fi
+if [[ $1 == ps ]]; then
+ if [[ $MOCK_MODE == kv-resource-ps-fail ]]; then exit 42; fi
+ if [[ $MOCK_MODE == kv-resource-still-present ]]; then printf '%064d\n' 1; fi
+fi
 exit 0
 MOCK
 cat > "$scratch/node" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$$" >> "$MOCK_HOME/nodes"
+if [[ $MOCK_MODE == kv-resource-* ]]; then
+ mkdir -p "$MOCK_HOME/proc/$$"
+ printf '%s (fake) S' "$$" > "$MOCK_HOME/proc/$$/stat"
+ for _ in {1..18}; do printf ' 0' >> "$MOCK_HOME/proc/$$/stat"; done
+ printf ' 123\n' >> "$MOCK_HOME/proc/$$/stat"
+ printf 'Pid: %s\nVmRSS: 10 kB\nVmHWM: 20 kB\n' "$$" > "$MOCK_HOME/proc/$$/status"
+fi
 exec sleep 60
 MOCK
 cat > "$scratch/bench" <<'MOCK'
@@ -117,6 +149,7 @@ cat > "$scratch/bench" <<'MOCK'
 set -eu
 printf '%s\n' "$$" > "$MOCK_HOME/bench.pid"
 printf '%s\n' "$*" > "$MOCK_HOME/bench.args"
+if [[ $MOCK_MODE == kv-resource-* ]]; then sleep 0.2; fi
 control=
 pid=
 while [[ $# -gt 0 ]]; do
@@ -168,7 +201,16 @@ cat > "$scratch/bin/curl" <<'MOCK'
 set -eu
 for url in "$@"; do :; done
 case $url in
+*/ready)
+ if [[ $MOCK_MODE == kv-resource-* ]]; then
+  for _ in {1..100}; do
+   if [[ -d $MOCK_HOME/proc && $(find "$MOCK_HOME/proc" -name status | wc -l) -eq 3 ]]; then exit 0; fi
+   sleep 0.01
+  done
+  exit 1
+ fi ;;
 */metrics/object-store) printf '{"puts":0}\n' ;;
+*/recovery/status) printf '{"archive_tip":2}\n' ;;
 */fault)
  case $MOCK_MODE in before-first) exit 22 ;; signal-failure) exit 47 ;; esac
  kill -KILL "$(cat "$MOCK_HOME/fault.pid")"
@@ -176,6 +218,13 @@ case $url in
  printf '{"attempted":true,"signal_succeeded":true}\n' ;;
 */sql/query)
  if [[ $MOCK_MODE == shifted ]]; then printf '{"rows":[[4,3]]}\n'; else printf '{"rows":[[4,4]]}\n'; fi ;;
+*/graph/query)
+ if [[ $MOCK_MODE == graph-duplicate ]]; then printf '{"rows":[[0],[1],[1],[3]]}\n'; else printf '{"rows":[[0],[1],[2],[3]]}\n'; fi ;;
+*/kv/get)
+ if [[ $MOCK_MODE == kv-bad-value ]]; then printf '{"found":true,"value":"eA=="}\n'; else printf '{"found":true,"value":"dg=="}\n'; fi ;;
+*/request/status)
+ if [[ $MOCK_MODE == kv-resource-* ]]; then sleep 0.15; fi
+ if [[ $MOCK_MODE == graph-bad-receipt || $MOCK_MODE == kv-bad-receipt ]]; then printf '{"state":"unknown_or_expired"}\n'; else printf '{"state":"committed","receipt":{"status":"committed","applied":true,"slot":1,"retry_through_slot":2}}\n'; fi ;;
 esac
 MOCK
 cat > "$scratch/bin/cat" <<'MOCK'
@@ -197,7 +246,12 @@ wait() {
 }
 MOCK
 chmod +x "$scratch/bin/"* "$scratch/node" "$scratch/bench"
-for mode in normal bypass bypass-no-correlation ingress-no-bypass client-error shifted before-first after-last no-witness signal-failure wait-normal wait-crash wait-error slow-good slow-extra-receipt slow-extra-http slow-extra-transport; do
+cat > "$scratch/bin/date" <<'MOCK'
+#!/bin/sh
+if [ "${1:-}" = +%s%N ]; then printf '1234567890123456789\n'; else exec /bin/date "$@"; fi
+MOCK
+chmod +x "$scratch/bin/date"
+for mode in kv-resource-good kv-resource-rm-fail kv-resource-ps-fail kv-resource-still-present kv-good kv-bad-value kv-bad-receipt graph-good graph-duplicate graph-bad-receipt normal bypass bypass-no-correlation ingress-no-bypass client-error shifted before-first after-last no-witness signal-failure wait-normal wait-crash wait-error slow-good slow-extra-receipt slow-extra-http slow-extra-transport; do
  mkdir "$scratch/$mode"
  # Each run's stand-ins and process evidence remain in its own scratch scope.
  cp "$scratch/node" "$scratch/bench" "$scratch/$mode/"
@@ -205,15 +259,33 @@ for mode in normal bypass bypass-no-correlation ingress-no-bypass client-error s
  bypass=none
  expect_ingress_failure=0
  slow_ingress=0
+ profile=sql
+ resource=0
+ if [[ $mode == kv-resource-* ]]; then resource=1; fi
+ if [[ $mode == graph-* ]]; then fault=none; profile=graph; fi
+ if [[ $mode == kv-* ]]; then fault=none; profile=kv; fi
  if [[ $mode == bypass || $mode == bypass-no-correlation ]]; then fault=n1; bypass=n2; fi
  if [[ $mode == ingress-no-bypass ]]; then fault=n1; expect_ingress_failure=1; fi
  if [[ $mode == slow-* ]]; then fault=none; slow_ingress=1; expect_ingress_failure=1; fi
  [[ $mode != shifted ]] || fault=none
  status=0
- BASH_ENV="$scratch/wait-env" MOCK_HOME="$scratch/$mode" MOCK_MODE="$mode" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/$mode" \
- RHIZA_SERVER_BENCH_REQUESTS=4 RHIZA_SERVER_BENCH_CONCURRENCY=2 RHIZA_SERVER_BENCH_FAULT_AFTER=0 RHIZA_SERVER_BENCH_FAILED_NODE="$fault" RHIZA_SERVER_BENCH_BYPASS_NODE="$bypass" RHIZA_SERVER_BENCH_EXPECT_INGRESS_FAILURE="$expect_ingress_failure" RHIZA_SERVER_BENCH_SLOW_INGRESS="$slow_ingress" \
+ BASH_ENV="$scratch/wait-env" MOCK_HOME="$scratch/$mode" MOCK_MODE="$mode" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/$mode" RHIZA_HA_RESOURCE="$resource" RHIZA_RSS_PROC_ROOT="$scratch/$mode/proc" \
+ RHIZA_SERVER_BENCH_REQUESTS=4 RHIZA_SERVER_BENCH_CONCURRENCY=2 RHIZA_SERVER_BENCH_PROFILE="$profile" RHIZA_SERVER_BENCH_FAULT_AFTER=0 RHIZA_SERVER_BENCH_FAILED_NODE="$fault" RHIZA_SERVER_BENCH_BYPASS_NODE="$bypass" RHIZA_SERVER_BENCH_EXPECT_INGRESS_FAILURE="$expect_ingress_failure" RHIZA_SERVER_BENCH_SLOW_INGRESS="$slow_ingress" \
  bash "$here/run-server-reference.sh" "$scratch/base-server" "$scratch/$mode/result.json" >"$scratch/$mode/stdout" 2>"$scratch/$mode/stderr" || status=$?
- if [[ $mode == normal || $mode == bypass ]]; then
+ if [[ $mode == graph-good ]]; then
+  [[ $status == 0 ]]
+  jq -e '.profile == "graph" and .receipt_oracle == "graph-all-committed-and-id-set-v1"' "$scratch/$mode/result.json" >/dev/null
+ elif [[ $mode == kv-good || $mode == kv-resource-good ]]; then
+  [[ $status == 0 ]]
+  jq -e '.profile == "kv" and .receipt_oracle == "kv-all-committed-and-value-v1" and .verification.verified_keys == 4' "$scratch/$mode/result.json" >/dev/null
+  if [[ $mode == kv-resource-good ]]; then
+   jq -e '.publication.reported_archive_tip == 2 and (.resources.phases|length == 2) and all(.resources.phases[]; .first_cluster_rss_bytes == 30720 and .last_cluster_rss_bytes == 30720 and .sampled_cluster_rss_peak_bytes == 30720)' "$scratch/$mode/result.json" >/dev/null
+   grep -qx 0 "$scratch/$mode/result-cleanup.exit"
+  fi
+ elif [[ $mode == kv-resource-* ]]; then
+  [[ $status == 1 ]]
+  grep -qx 1 "$scratch/$mode/result-cleanup.exit"
+ elif [[ $mode == normal || $mode == bypass ]]; then
   [[ $status == 0 ]]
   jq -e '.fault_overlap.overlap == true and .fault_exit_status == 137 and .receipt_oracle == "sql-insert-id-v1" and (.client_sha256 | length == 64)' "$scratch/$mode/result.json" >/dev/null
   grep -qx 'fault_exit_status=137' "$scratch/$mode/result-fault-metadata.txt"
@@ -242,16 +314,23 @@ for mode in normal bypass bypass-no-correlation ingress-no-bypass client-error s
   elif [[ $mode == slow-extra-* ]]; then
    [[ $status == 1 ]]
    jq -e 'has("qualification") | not' "$scratch/$mode/result.json" >/dev/null
+  elif [[ $mode == graph-* || $mode == kv-* ]]; then [[ $status == 1 ]];
   elif [[ $mode == signal-failure ]]; then [[ $status == 47 ]];
   elif [[ $mode == bypass-no-correlation ]]; then grep -q 'no successful same-request fault witness' "$scratch/$mode/stderr"
   elif [[ $mode != shifted ]]; then grep -Eq 'fault (coordinator failed|interval not qualified)' "$scratch/$mode/stderr"; fi
  fi
- grep -q -- '-verify-insert-receipt' "$scratch/$mode/bench.args"
- if [[ $mode != shifted && $mode != slow-* ]]; then grep -q -- '-fault-start-time 123' "$scratch/$mode/bench.args"; fi
+ if [[ $mode == graph-* ]]; then
+  grep -q -- '-path /graph/execute' "$scratch/$mode/bench.args"
+ elif [[ $mode == kv-* ]]; then
+  grep -q -- '-path /kv/put' "$scratch/$mode/bench.args"
+ else
+  grep -q -- '-verify-insert-receipt' "$scratch/$mode/bench.args"
+ fi
+ if [[ $mode != shifted && $mode != slow-* && $mode != graph-* && $mode != kv-* ]]; then grep -q -- '-fault-start-time 123' "$scratch/$mode/bench.args"; fi
  grep -Fq "$scratch/base-server|build -o" "$scratch/$mode/builds"
  grep -Fq "$(cd "$here/.." && pwd)|build -o" "$scratch/$mode/builds"
  while IFS= read -r pid; do
   if kill -0 "$pid" 2>/dev/null; then printf 'mock owned process survived: %s\n' "$pid" >&2; exit 1; fi
  done < <(cat "$scratch/$mode/nodes" "$scratch/$mode/bench.pid")
 done
-printf 'server oracle helpers + seventeen complete mocked runner cases PASS\n'
+printf 'server oracle helpers + mocked runner cases PASS\n'

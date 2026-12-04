@@ -1,0 +1,82 @@
+name: Graph prune performance
+
+on:
+  push:
+    branches: [feature/graph-prune-optimization-20261203]
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Baseline ref (resolved and recorded as an exact commit)
+        required: true
+        default: d4815dc419bd2c167fdd39467bb69b5805d07859
+      candidate_ref:
+        description: Candidate ref (empty uses the workflow commit)
+        required: false
+        default: ""
+      sdk_counterfactual:
+        description: Also measure 07da163b with only the public SDK v0.15.0 update
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graph-prune-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+      GOMAXPROCS: "2"
+      GOFLAGS: -mod=readonly
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify invalid ref cleans its owned scratch without network
+        env:
+          BASELINE_REF: --invalid-ref-smoke
+          CANDIDATE_REF: ${{ github.sha }}
+          BENCHSTAT: ${{ runner.temp }}/graph-prune-bin/benchstat
+        shell: sh
+        run: |
+          status=0
+          sh benchmarks/run-graph-prune.sh || status=$?
+          test "$status" = 2
+          grep -qx 'actual_exit=2' "$RUNNER_TEMP/graph-prune-performance/run.exit"
+          grep -qx 'final_exit=2' "$RUNNER_TEMP/graph-prune-performance/run.exit"
+          grep -qx 'cleanup_work_removed=true' "$RUNNER_TEMP/graph-prune-performance/run.exit"
+          grep -qx 'cleanup_failed=0' "$RUNNER_TEMP/graph-prune-performance/run.exit"
+          mv "$RUNNER_TEMP/graph-prune-performance" "$RUNNER_TEMP/graph-prune-invalid-ref-evidence"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install pinned benchstat
+        env:
+          GOBIN: ${{ runner.temp }}/graph-prune-bin
+        shell: sh
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260825160852-19be9d8e6c70
+      - name: Measure only Graph prune
+        env:
+          BASELINE_REF: ${{ inputs.baseline_ref || 'd4815dc419bd2c167fdd39467bb69b5805d07859' }}
+          CANDIDATE_REF: ${{ inputs.candidate_ref || github.sha }}
+          SDK_COUNTERFACTUAL: ${{ github.event_name == 'push' || inputs.sdk_counterfactual }}
+          BENCHSTAT: ${{ runner.temp }}/graph-prune-bin/benchstat
+        shell: sh
+        run: sh benchmarks/run-graph-prune.sh
+      - name: Preserve raw results even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graph-prune-performance-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/graph-prune-performance
+            ${{ runner.temp }}/graph-prune-invalid-ref-evidence
+          if-no-files-found: error
+          retention-days: 30

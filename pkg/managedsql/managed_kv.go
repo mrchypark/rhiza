@@ -73,10 +73,6 @@ func kvRequest(command types.KVCommand) network.KVMutationRequest {
 	return network.KVMutationRequest{RequestID: command.RequestID, Key: command.Key, Value: bytes.Clone(command.Value), Expected: bytes.Clone(command.Expected), ExpectedExists: command.ExpectedExists, TTLMS: command.TTLMS}
 }
 
-func (h *Host) mixed() bool {
-	return h.internalRequests()
-}
-
 func (h *Host) inspectEvidence(ctx context.Context, fresh, localRead bool) (json.RawMessage, error) {
 	evidence, _, err := h.inspectEvidenceSnapshot(ctx, fresh, localRead)
 	return evidence, err
@@ -112,18 +108,18 @@ func (h *Host) inspectEvidenceSnapshot(ctx context.Context, fresh, localRead boo
 }
 
 func (h *Host) ValidateManagedKVWrite(ctx context.Context, i node.ManagedStartupIdentity, _ node.ManagedRuntimeState, operation string, req network.KVMutationRequest) error {
-	return h.validateKVOriginal(ctx, i, operation, req, true)
+	return h.validateKVOriginal(ctx, i, operation, req)
 }
 
 func (h *Host) ValidateManagedKVRecovery(ctx context.Context, i node.ManagedStartupIdentity, operation string, req network.KVMutationRequest) error {
-	return h.validateKVOriginal(ctx, i, operation, req, false)
+	return h.validateKVOriginal(ctx, i, operation, req)
 }
 
-func (h *Host) validateKVOriginal(ctx context.Context, i node.ManagedStartupIdentity, operation string, req network.KVMutationRequest, _ bool) error {
+func (h *Host) validateKVOriginal(ctx context.Context, i node.ManagedStartupIdentity, operation string, req network.KVMutationRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !h.mixed() || i != h.identity {
+	if !h.internalRequests() || i != h.identity {
 		return fmt.Errorf("execution identity or application profile changed")
 	}
 	_, _, err := types.EncodeManagedKVOriginal(types.KVCommand{RequestID: req.RequestID, Operation: operation, Key: req.Key, Value: req.Value, Expected: req.Expected, ExpectedExists: req.ExpectedExists, TTLMS: req.TTLMS})
@@ -134,7 +130,7 @@ func (h *Host) KVMutate(ctx context.Context, operation string, req network.KVMut
 	notSubmitted := func(stage SQLSubmissionStage, recovery bool, cause error) (network.KVMutationResponse, error) {
 		return network.KVMutationResponse{}, &KVNotSubmittedError{Stage: stage, RecoveryRequired: recovery, Cause: cause}
 	}
-	if !h.mixed() {
+	if !h.internalRequests() {
 		return notSubmitted(SQLStageAuthority, false, fmt.Errorf("mixed managed Host required"))
 	}
 	_, original, err := types.EncodeManagedKVOriginal(types.KVCommand{RequestID: req.RequestID, Operation: operation, Key: req.Key, Value: req.Value, Expected: req.Expected, ExpectedExists: req.ExpectedExists, TTLMS: req.TTLMS})
@@ -182,7 +178,7 @@ func (h *Host) kvMutateAttempt(ctx context.Context, original types.KVCommand) (n
 }
 
 func (h *Host) KVGet(ctx context.Context, req network.KVGetRequest) (network.KVGetResponse, error) {
-	if !h.mixed() {
+	if !h.internalRequests() {
 		return network.KVGetResponse{}, fmt.Errorf("mixed managed Host required")
 	}
 	for attempt := 0; ; attempt++ {
@@ -217,7 +213,7 @@ func (h *Host) RequestStatus(ctx context.Context, req network.RequestStatusReque
 	h.mu.Lock()
 	closed, n := h.closed, h.node
 	h.mu.Unlock()
-	if closed || n == nil || !h.mixed() {
+	if closed || n == nil || !h.internalRequests() {
 		return network.RequestStatusResponse{}, fmt.Errorf("mixed managed Host required")
 	}
 	operationCtx, release := h.internalRequestContext(ctx)

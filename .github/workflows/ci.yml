@@ -291,6 +291,12 @@ jobs:
           go test -race -tags rhiza_local_testhooks .
           -run '^(TestLearnerHardKillAtAdoptionWALBoundaries|TestLearnerExpiredPinDuringBuildAllowsSuccessorGCAndRestart|TestLearnerExpiredPinAtManifestAllowsSuccessorGCAndRestart)$'
           -count=1 -timeout=8m
+      - name: Graph cancellation, close, and reentrant context boundaries
+        env:
+          CGO_ENABLED: 1
+        run: |
+          go test -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
+          go test -race -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
       - name: Node foreground certified GC preparation and attribution
         env:
           CGO_ENABLED: 1
