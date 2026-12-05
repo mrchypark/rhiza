@@ -1,5 +1,29 @@
 # Cluster-scoped profiles and multi-namespace managed installation
 
+## Isolated autoscaler functional check
+
+After source review and explicit execution approval, run
+`sh scripts/test-operator-autoscale.sh --local /absolute/new/evidence-directory`
+with `RHIZA_AUTOSCALE_APPROVED=yes`. Supply reviewed official metrics-server
+v0.9.1 and KEDA v2.21.1 installation manifests as `RHIZA_METRICS_MANIFEST` and
+`RHIZA_KEDA_MANIFEST`, with their SHA-256 values in `RHIZA_METRICS_SHA256` and
+`RHIZA_KEDA_SHA256`. Render KEDA's pinned Helm chart with CRDs for namespace
+`keda`; the manifest must contain its three Deployments and no Secret. For
+the disposable Kind node only, configure metrics-server's kubelet address
+selection and `--kubelet-insecure-tls` in that reviewed manifest before hashing.
+The driver creates and removes its own single-node Kind v1.35.8 cluster,
+private kubeconfig, candidate image, actual controllers and pinned VersityGW.
+It never uses the current Kubernetes context.
+
+Both native HPA and KEDA's generated HPA target only RhizaCluster `/scale`,
+each exercising 3→4→5→4→3. The script derives thresholds from actual voter
+memory metrics, changes only the HPA/ScaledObject threshold, and uses min 3,
+max 5, zero down-stabilization and one-Pod-per-minute policies. Raw controller
+status/events, scale-writer audit, exact certified rosters and per-step committed
+SQL/readback are retained. This checks the control path, not realistic load,
+performance, chaos recovery, GCS/Azure adapters or production-cloud parity.
+Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
+
 The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates
 these options; override the operator, profile `InitImage` and workload image

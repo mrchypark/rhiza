@@ -1,0 +1,204 @@
+#!/bin/sh
+# shellcheck disable=SC1091
+# Actual controllers, owned disposable Kind only; no load/performance claim.
+set -eu
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+
+autoscale_hpa_oracle() {
+  jq -e --argjson n "$2" --arg owner "$3" '
+    .spec.scaleTargetRef=={apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"} and
+    .spec.minReplicas==3 and .spec.maxReplicas==5 and
+    .status.currentReplicas==$n and .status.desiredReplicas==$n and
+    any(.status.conditions[]?; .type=="ScalingActive" and .status=="True") and
+    any(.status.currentMetrics[]?; .type=="Resource" and .resource.name=="memory" and .resource.current.averageValue!=null) and
+    (if $owner=="" then (.metadata.ownerReferences//[]|length)==0
+     else any(.metadata.ownerReferences[]?; .uid==$owner and .kind=="ScaledObject" and .controller==true) end)
+  ' "$1" >/dev/null
+}
+cleanup_result() { if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo 1; else echo "$1"; fi; }
+memory_thresholds() {
+  jq --slurpfile pods "$2" '
+    def bytes:
+      capture("^(?<n>[0-9.]+)(?<u>Ki|Mi|Gi|Ti|k|M|G|T)?$") |
+      (.n|tonumber) * ({"":1,Ki:1024,Mi:1048576,Gi:1073741824,Ti:1099511627776,k:1000,M:1000000,G:1000000000,T:1000000000000}[.u//""]);
+    ($pods[0].items|map(.metadata.name)|sort) as $names |
+    [.items[]|select(.metadata.name as $n|$names|index($n))] as $metrics |
+    if ($names|length)<3 or ($metrics|map(.metadata.name)|sort)!=$names then error("missing actual voter metrics") else
+      [$metrics[]|[.containers[].usage.memory|bytes]|add] | (add/length|ceil) as $m |
+      if $m<=10 then error("invalid memory mean") else {meanBytes:$m,lowBytes:($m/10|floor),highBytes:($m*10|ceil),podNames:$names} end
+    end' "$1"
+}
+scale_audit_oracle() {
+  jq -s --arg uid "$2" --arg deployment "$3" --arg actor "$4" '
+    map(select(.stage=="ResponseComplete" and .objectRef.subresource=="scale" and .responseStatus.code>=200 and .responseStatus.code<300)) as $all |
+    [$all[]|select(.objectRef.resource=="rhizaclusters")] as $cr |
+    [$all[]|select(.objectRef.resource=="deployments")] as $dep |
+    [$cr[]|select(.user.username==$actor)] as $hpa |
+    if ($hpa|length)<8 or ($dep|map(.requestObject.spec.replicas))!=[4,5,4,3,4,5,4,3] or
+       (all($all[];.objectRef.namespace=="rhiza")|not) or
+       (all($cr[];.objectRef.name=="sql" and .responseObject.metadata.uid==$uid and
+         ((.user.username==$actor and (.userAgent|startswith("kube-controller-manager/"))) or
+          (.user.username=="system:serviceaccount:keda:keda-operator" and .requestObject.spec.replicas==3 and .responseObject.spec.replicas==3)))|not) or
+       (all($dep[];.user.username=="system:serviceaccount:rhiza:rhiza-operator" and .requestObject.metadata.uid==$deployment and .responseObject.metadata.uid==$deployment and (.requestObject.metadata.resourceVersion|length)>0 and .requestObject.metadata.resourceVersion!=.responseObject.metadata.resourceVersion)|not)
+    then error("scale writer/UID/resourceVersion audit failed")
+    else {nativeHPAActor:$actor,nativeHPAWrites:$hpa,kedaMinimumWrites:[$cr[]|select(.user.username!=$actor)],deploymentScaleWrites:$dep} end
+    ' "$1"
+}
+if [ "${1-}" = --self-test ]; then
+  scratch=$(mktemp -d)
+  trap 'rm -f "$scratch/hpa" "$scratch/bad" "$scratch/pods" "$scratch/metrics" "$scratch/thresholds" "$scratch/audit"; rmdir "$scratch"' EXIT HUP INT TERM
+  jq -n '{spec:{scaleTargetRef:{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"},minReplicas:3,maxReplicas:5},status:{currentReplicas:3,desiredReplicas:3,conditions:[{type:"ScalingActive",status:"True"}],currentMetrics:[{type:"Resource",resource:{name:"memory",current:{averageValue:"30Mi"}}}]}}' > "$scratch/hpa"
+  autoscale_hpa_oracle "$scratch/hpa" 3 ''
+  for filter in '.spec.scaleTargetRef.kind="Deployment"' '.status.currentMetrics=[]' '.status.desiredReplicas=5' '.status.conditions[0].status="False"'; do
+    jq "$filter" "$scratch/hpa" > "$scratch/bad"
+    if autoscale_hpa_oracle "$scratch/bad" 3 ''; then exit 1; fi
+  done
+  jq '.metadata.ownerReferences=[{uid:"scaled",kind:"ScaledObject",controller:true}]' "$scratch/hpa" > "$scratch/bad"
+  autoscale_hpa_oracle "$scratch/bad" 3 scaled
+  if autoscale_hpa_oracle "$scratch/bad" 3 other; then exit 1; fi
+  jq -n '{items:[{metadata:{name:"a"}},{metadata:{name:"b"}},{metadata:{name:"c"}}]}' > "$scratch/pods"
+  jq -n '{items:[{metadata:{name:"a"},containers:[{usage:{memory:"1024Ki"}}]},{metadata:{name:"b"},containers:[{usage:{memory:"1Mi"}}]},{metadata:{name:"c"},containers:[{usage:{memory:"1048576"}}]}]}' > "$scratch/metrics"
+  memory_thresholds "$scratch/metrics" "$scratch/pods" > "$scratch/thresholds"
+  jq -e '.meanBytes==1048576 and .lowBytes==104857 and .highBytes==10485760' "$scratch/thresholds" >/dev/null
+  jq 'del(.items[1])' "$scratch/metrics" > "$scratch/bad"
+  if memory_thresholds "$scratch/bad" "$scratch/pods" >/dev/null 2>&1; then exit 1; fi
+  jq -cn '[4,5,4,3,4,5,4,3][] as $n | {stage:"ResponseComplete",responseStatus:{code:200},objectRef:{namespace:"rhiza",resource:"rhizaclusters",subresource:"scale",name:"sql"},user:{username:"system:kube-controller-manager"},userAgent:"kube-controller-manager/v1.35.8",requestObject:{spec:{replicas:$n}},responseObject:{metadata:{uid:"cr"},spec:{replicas:$n}}}, {stage:"ResponseComplete",responseStatus:{code:200},objectRef:{namespace:"rhiza",resource:"deployments",subresource:"scale"},user:{username:"system:serviceaccount:rhiza:rhiza-operator"},requestObject:{metadata:{uid:"deploy",resourceVersion:"1"},spec:{replicas:$n}},responseObject:{metadata:{uid:"deploy",resourceVersion:"2"}}}' > "$scratch/audit"
+  scale_audit_oracle "$scratch/audit" cr deploy system:kube-controller-manager >/dev/null
+  jq -c 'if .objectRef.resource=="deployments" then .user.username="system:admin" else . end' "$scratch/audit" > "$scratch/bad"
+  if scale_audit_oracle "$scratch/bad" cr deploy system:kube-controller-manager >/dev/null 2>&1; then exit 1; fi
+  [ "$(cleanup_result 42 1)" = 42 ] && [ "$(cleanup_result 0 1)" = 1 ]
+  exit 0
+fi
+. scripts/ha-managed-bootstrap-fixture.sh
+. scripts/ha-managed-scale-qualification.sh
+case "${1-}" in --local) ;; *) echo 'usage: test-operator-autoscale.sh --local NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 1 ;; esac
+logs=${2:?new evidence directory required}
+case "$logs" in /*) ;; *) exit 1 ;; esac
+[ ! -e "$logs" ]
+# Reviewed, pinned official manifests are supplied by the executor; never fetch latest.
+: "${RHIZA_AUTOSCALE_APPROVED:?explicit execution approval required}"
+[ "$RHIZA_AUTOSCALE_APPROVED" = yes ]
+: "${RHIZA_METRICS_MANIFEST:?}" "${RHIZA_METRICS_SHA256:?}" "${RHIZA_KEDA_MANIFEST:?}" "${RHIZA_KEDA_SHA256:?}"
+node_image=kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+for tool in kind kubectl docker jq yq curl shasum; do command -v "$tool" >/dev/null; done
+for controller in METRICS KEDA; do
+  if [ "$controller" = METRICS ]; then manifest=$RHIZA_METRICS_MANIFEST digest=$RHIZA_METRICS_SHA256; else manifest=$RHIZA_KEDA_MANIFEST digest=$RHIZA_KEDA_SHA256; fi
+  [ "$(shasum -a 256 "$manifest" | awk '{print $1}')" = "$digest" ]
+  yq -o=json -I=0 '.' "$manifest" | jq -s -e 'all(.[];.kind!="Secret")' >/dev/null
+done
+yq -o=json -I=0 '.' "$RHIZA_METRICS_MANIFEST" | jq -s -e '[.[]|select(.kind=="Deployment" and .metadata.name=="metrics-server")|.spec.template.spec.containers[].image] == ["registry.k8s.io/metrics-server/metrics-server:v0.9.1"]' >/dev/null
+yq -o=json -I=0 '.' "$RHIZA_KEDA_MANIFEST" | jq -s -e '[.[]|select(.kind=="Deployment")|.spec.template.spec.containers[].image] as $images | ($images|length)==3 and all($images[];test("^ghcr.io/kedacore/(keda|keda-metrics-apiserver|keda-admission-webhooks):2\\.21\\.1$"))' >/dev/null
+[ -z "$(git status --porcelain)" ] || { echo 'committed clean checkout required' >&2; exit 1; }
+head=$(git rev-parse HEAD)
+mkdir "$logs"
+private=$(mktemp -d "${TMPDIR:-/tmp}/rhiza-autoscale-private.XXXXXX")
+chmod 700 "$private"
+nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+cluster="rhiza-autoscale-$nonce" context="kind-rhiza-autoscale-$nonce"
+image="rhiza-autoscale:$head-$nonce"
+namespace=rhiza
+gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
+owned=0 built=0 pids='' phase=initializing
+k() {
+  request_timeout=30s
+  case " $* " in *' --watch '*) request_timeout=0 ;; esac
+  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout="$request_timeout" "$@"
+}
+mark_phase() { phase=$1; printf '%s\t%s\n' "$(date -u +%FT%TZ)" "$phase" >> "$logs/phases.tsv"; }
+cleanup() {
+  original_exit=$? cleanup_failed=0
+  trap - EXIT HUP INT TERM
+  set +e
+  managed_functional_stop_replica_watch
+  for pid in $pids; do
+    if [ "$(ps -o ppid= -p "$pid" | tr -d ' ')" = "$$" ]; then kill "$pid" 2>/dev/null; fi
+    wait "$pid" 2>/dev/null
+    kill -0 "$pid" 2>/dev/null && cleanup_failed=1
+  done
+  if [ "$owned" = 1 ]; then
+    k -n "$namespace" get pods,deployments,rhizaclusters,hpa,scaledobjects -o json > "$logs/final-state.json" 2> "$logs/final-state.stderr"
+    k -n "$namespace" logs deployment/rhiza-operator --tail=400 > "$logs/operator.log" 2>&1
+    k -n keda logs deployment/keda-operator --tail=200 > "$logs/keda.log" 2>&1
+    kind delete cluster --name "$cluster" > "$logs/delete.log" 2>&1 || cleanup_failed=1
+    kind get clusters > "$logs/clusters-after.txt" 2>&1 || cleanup_failed=1
+    if grep -Fx "$cluster" "$logs/clusters-after.txt" >/dev/null; then cleanup_failed=1; fi
+    docker ps -a --filter "label=io.x-k8s.kind.cluster=$cluster" --format '{{.ID}}' > "$logs/containers-after.txt" 2>&1 || cleanup_failed=1
+    [ ! -s "$logs/containers-after.txt" ] || cleanup_failed=1
+  fi
+  if [ "$built" = 1 ]; then
+    docker image rm "$image" > "$logs/image-cleanup.log" 2>&1 || cleanup_failed=1
+    if docker image inspect "$image" >/dev/null 2>&1; then cleanup_failed=1; fi
+  fi
+  case "$private" in "${TMPDIR:-/tmp}"/rhiza-autoscale-private.*) rm -rf "$private" || cleanup_failed=1 ;; *) cleanup_failed=1 ;; esac
+  [ ! -e "$private" ] || cleanup_failed=1
+  result=$(cleanup_result "$original_exit" "$cleanup_failed")
+  printf 'head=%s\nphase=%s\noriginal_exit=%s\ncleanup_failed=%s\nexit=%s\n' "$head" "$phase" "$original_exit" "$cleanup_failed" "$result" > "$logs/result.txt" || { [ "$result" -ne 0 ] || result=1; }
+  find "$logs" -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > "$logs/SHA256SUMS" || { [ "$result" -ne 0 ] || result=1; }
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf 'head=%s\ncluster=%s\nnode=%s\ngateway=%s\nmetrics_sha256=%s\nkeda_sha256=%s\nscope=actual autoscaler scale-path functional test, not performance, chaos or cloud parity\n' "$head" "$cluster" "$node_image" "$gateway" "$RHIZA_METRICS_SHA256" "$RHIZA_KEDA_SHA256" > "$logs/source.txt"
+cp "$RHIZA_METRICS_MANIFEST" "$logs/metrics-install.yaml"
+cp "$RHIZA_KEDA_MANIFEST" "$logs/keda-install.yaml"
+kind get clusters > "$logs/clusters-before.txt"
+if grep -Fx "$cluster" "$logs/clusters-before.txt" >/dev/null; then exit 1; fi
+mark_phase image-build
+built=1
+docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
+mark_phase kind-create
+owned=1
+mkdir "$logs/audit"
+jq -n '{apiVersion:"audit.k8s.io/v1",kind:"Policy",omitStages:["RequestReceived"],rules:[{level:"RequestResponse",verbs:["update","patch"],resources:[{group:"rhiza.mrchypark.dev",resources:["rhizaclusters/scale","rhizaclusters/status"]},{group:"apps",resources:["deployments/scale"]}]},{level:"None"}]}' > "$private/audit-policy.json"
+jq -n --arg policy "$private/audit-policy.json" --arg audit "$logs/audit" '{kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",nodes:[{role:"control-plane",extraMounts:[{hostPath:$policy,containerPath:"/etc/kubernetes/audit-policy.json",readOnly:true},{hostPath:$audit,containerPath:"/var/log/kubernetes"}],kubeadmConfigPatches:["kind: ClusterConfiguration\napiServer:\n  extraArgs:\n    audit-policy-file: /etc/kubernetes/audit-policy.json\n    audit-log-path: /var/log/kubernetes/audit.log\n    audit-log-maxage: \"1\"\n    audit-log-maxbackup: \"1\"\n    audit-log-maxsize: \"100\"\n  extraVolumes:\n    - name: audit-policy\n      hostPath: /etc/kubernetes/audit-policy.json\n      mountPath: /etc/kubernetes/audit-policy.json\n      readOnly: true\n      pathType: File\n    - name: audit-logs\n      hostPath: /var/log/kubernetes\n      mountPath: /var/log/kubernetes\n      readOnly: false\n      pathType: DirectoryOrCreate"]}]}' > "$logs/kind-config.json"
+kind create cluster --name "$cluster" --image "$node_image" --config "$logs/kind-config.json" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1
+kind load docker-image --name "$cluster" "$image" > "$logs/load.log" 2>&1
+mark_phase controllers
+k apply -f "$logs/metrics-install.yaml" > "$logs/metrics-apply.log"
+k create namespace keda > "$logs/keda-namespace.txt"
+k apply --server-side -f "$logs/keda-install.yaml" > "$logs/keda-apply.log"
+k -n kube-system rollout status deployment/metrics-server --timeout=180s
+k -n keda rollout status deployment/keda-operator --timeout=180s
+k -n keda rollout status deployment/keda-operator-metrics-apiserver --timeout=180s
+k -n keda rollout status deployment/keda-admission-webhooks --timeout=180s
+k wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=120s
+k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
+k create namespace "$namespace" > "$logs/namespace.txt"
+kubectl kustomize deploy/operator-managed | yq -o=json -I=0 '.' > "$private/install.jsonl"
+managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false |
+  jq '(.items[]|select(.kind=="Deployment")|.spec.template.spec.containers[]|select(.name=="operator")|.args)=["--namespace=rhiza","--poll-interval=1s"]' > "$logs/operator-install.json"
+k apply --validate=strict -f "$logs/operator-install.json"
+k -n "$namespace" rollout status deployment/rhiza-operator --timeout=120s
+
+forward() {
+  k -n "$namespace" port-forward --address 127.0.0.1 "service/$1" "0:$2" > "$logs/$1-forward.log" 2>&1 &
+  forward_pid=$!; pids="$pids $forward_pid"
+  deadline=$(( $(date +%s) + 60 ))
+  until grep -q '^Forwarding from 127.0.0.1:' "$logs/$1-forward.log"; do
+    kill -0 "$forward_pid"; [ "$(date +%s)" -lt "$deadline" ]; sleep 1
+  done
+  forward_port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) ->.*/\1/p' "$logs/$1-forward.log" | head -n 1)
+}
+mark_phase storage
+access="rhiza-$nonce" secret=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n') admin=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n') bucket="autoscale-$nonce"
+printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$access" "$secret" > "$private/s3.curl"
+printf 'header = "Authorization: Bearer %s"\n' "$admin" > "$private/http.curl"
+k -n "$namespace" create secret generic gateway-auth --from-literal="access=$access" --from-literal="secret=$secret"
+jq -n --arg image "$gateway" '{apiVersion:"v1",kind:"List",items:[{apiVersion:"apps/v1",kind:"Deployment",metadata:{name:"versity"},spec:{replicas:1,selector:{matchLabels:{app:"versity"}},template:{metadata:{labels:{app:"versity"}},spec:{automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532},containers:[{name:"gateway",image:$image,args:["--port",":9000","posix","/data"],env:[{name:"ROOT_ACCESS_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"access"}}},{name:"ROOT_SECRET_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"secret"}}}],volumeMounts:[{name:"data",mountPath:"/data"}]}],volumes:[{name:"data",emptyDir:{}}]}}}},{apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000,targetPort:9000}]}}]}' | k -n "$namespace" apply -f -
+k -n "$namespace" rollout status deployment/versity --timeout=120s
+forward versity 9000
+if curl -q --silent --show-error --noproxy '*' --max-time 15 --config "$private/s3.curl" --request PUT --dump-header "$logs/bucket.headers" --output "$logs/bucket.body" --write-out '%{http_code}' "http://127.0.0.1:$forward_port/$bucket" > "$logs/bucket.http-code" 2> "$logs/bucket.stderr"; then rc=0; else rc=$?; fi
+printf '%s\n' "$rc" > "$logs/bucket.exit"
+[ "$rc" = 0 ] && [ "$(cat "$logs/bucket.http-code")" = 200 ]
+jq -n --arg image "$image" --arg token "$admin" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:"versity.rhiza.svc.cluster.local:9000",objstore_bucket:$bucket,objstore_prefix:"cluster",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
+k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json"
+jq -n --arg image "$image" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"autoscale",genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:"runtime"},voterCount:3,replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}' > "$logs/requested-cluster.json"
+k apply --validate=strict -n "$namespace" -f "$logs/requested-cluster.json"
+uid=$(k -n "$namespace" get rhizacluster sql -o jsonpath='{.metadata.uid}')
+nsuid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')
+selector="rhiza.mrchypark.dev/cluster-uid=$uid"
+jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"bootstrap-client"},spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid},ports:[{port:8080,targetPort:8080}]}}' | k -n "$namespace" apply -f -
+. scripts/ha-operator-autoscale-phases.sh
