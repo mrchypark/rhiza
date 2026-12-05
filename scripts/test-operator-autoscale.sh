@@ -52,6 +52,11 @@ autoscale_intermediate_oracle() {
     else error("autoscale intermediate actual roster/goal/controller mismatch") end' > "$ai_out"
 }
 cleanup_result() { if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo 1; else echo "$1"; fi; }
+autoscale_prepare_audit_log() {
+  mkdir "$logs/audit"
+  # Preserve runner ownership when the container's root audit writer opens the bind-mounted file.
+  (umask 077; : > "$logs/audit/audit.log")
+}
 autoscale_diagnostic_get() {
   diag_key=$1 diag_output=$2 diag_limit=$3
   diag_remaining=$((diag_deadline-$(date +%s)))
@@ -346,7 +351,7 @@ built=1
 docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
 mark_phase kind-create
 owned=1
-mkdir "$logs/audit"
+autoscale_prepare_audit_log
 jq -n '{apiVersion:"audit.k8s.io/v1",kind:"Policy",omitStages:["RequestReceived"],rules:[{level:"RequestResponse",namespaces:["rhiza"],verbs:["create","update","patch","delete"],resources:[{group:"rhiza.mrchypark.dev",resources:["rhizaclusters","rhizaclusters/scale","rhizaclusters/status"]},{group:"apps",resources:["deployments","deployments/scale","deployments/status"]},{group:"autoscaling",resources:["horizontalpodautoscalers","horizontalpodautoscalers/status"]}]},{level:"None"}]}' > "$private/audit-policy.json"
 jq -n --arg policy "$private/audit-policy.json" --arg audit "$logs/audit" '{kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",nodes:[{role:"control-plane",extraMounts:[{hostPath:$policy,containerPath:"/etc/kubernetes/audit-policy.json",readOnly:true},{hostPath:$audit,containerPath:"/var/log/kubernetes"}],kubeadmConfigPatches:["kind: ClusterConfiguration\napiServer:\n  extraArgs:\n    audit-policy-file: /etc/kubernetes/audit-policy.json\n    audit-log-path: /var/log/kubernetes/audit.log\n    audit-log-maxage: \"1\"\n    audit-log-maxbackup: \"1\"\n    audit-log-maxsize: \"100\"\n  extraVolumes:\n    - name: audit-policy\n      hostPath: /etc/kubernetes/audit-policy.json\n      mountPath: /etc/kubernetes/audit-policy.json\n      readOnly: true\n      pathType: File\n    - name: audit-logs\n      hostPath: /var/log/kubernetes\n      mountPath: /var/log/kubernetes\n      readOnly: false\n      pathType: DirectoryOrCreate"]}]}' > "$logs/kind-config.json"
 kind create cluster --name "$cluster" --image "$node_image" --config "$logs/kind-config.json" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1

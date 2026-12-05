@@ -1,6 +1,19 @@
 #!/bin/sh
 # shellcheck disable=SC2154,SC2034,SC2329,SC1091
 # Sourced by the driver in --self-test; no cluster/network execution.
+autoscale_prepare_audit_log
+audit_file="$logs/audit/audit.log"
+[ -f "$audit_file" ] && [ -r "$audit_file" ] && [ -w "$audit_file" ]
+[ "$(find "$logs/audit" -name audit.log -user "$(id -u)")" = "$audit_file" ]
+[ "$(find "$logs/audit" -name audit.log -perm 0600)" = "$audit_file" ]
+# Opening an existing file with a restrictive writer umask must retain runner access.
+(umask 077; printf '%s\n' '{"stage":"ResponseComplete"}' >> "$audit_file")
+[ "$(cat "$audit_file")" = '{"stage":"ResponseComplete"}' ]
+[ "$(find "$logs/audit" -name audit.log -user "$(id -u)")" = "$audit_file" ]
+awk '/^autoscale_prepare_audit_log$/{prepare=NR} /^kind create cluster /{create=NR;exit} END{exit !(prepare>0 && prepare<create)}' scripts/test-operator-autoscale.sh
+rm -f "$audit_file"
+rmdir "$logs/audit"
+
 autoscale_capture_fixture_setup() {
 for flag in true false separated separated-false missing duplicate malformed; do
   jq -n --arg flag "$flag" '{items:[{spec:{containers:[{name:"kube-controller-manager",command:
