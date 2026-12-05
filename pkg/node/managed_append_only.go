@@ -151,14 +151,14 @@ func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate q
 		return fmt.Errorf("managed append-only candidate contents are invalid: %w", err)
 	}
 	if n.core != nil {
-		if err := n.verifyManagedAppendOnlyLocalHistory(candidate.Seal); err == nil {
+		if err := n.verifyManagedAppendOnlyLocalHistory(ctx, candidate.Seal); err == nil {
 			return ctx.Err()
 		}
 	}
 	return n.verifyManagedAppendOnlyArchiveHistory(ctx, candidate.Seal, candidate.DecisionSlot)
 }
 
-func (n *Node) verifyManagedAppendOnlyLocalHistory(seal quepaxa.CheckpointSeal) error {
+func (n *Node) verifyManagedAppendOnlyLocalHistory(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 	core := n.core
 	if core == nil {
 		return fmt.Errorf("local Core history unavailable")
@@ -172,9 +172,12 @@ func (n *Node) verifyManagedAppendOnlyLocalHistory(seal quepaxa.CheckpointSeal) 
 		return fmt.Errorf("local certified cut leader order unavailable/mismatched: %w", err)
 	}
 	if n.config.EnableReconfiguration {
-		history, err := core.CheckpointMembership(seal.Index)
-		if err != nil || seal.Membership == nil || !reflect.DeepEqual(history, *seal.Membership) {
+		_, err := core.CheckpointMembership(seal.Index)
+		if err != nil || seal.Membership == nil {
 			return fmt.Errorf("local certified cut membership unavailable/mismatched: %w", err)
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+			return err
 		}
 	} else if seal.Membership != nil {
 		return fmt.Errorf("fixed-membership candidate carries an unexpected history proof")
@@ -256,7 +259,10 @@ func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal q
 	}
 	if n.config.EnableReconfiguration {
 		history, historyErr := observer.CheckpointMembership(seal.Index)
-		if historyErr != nil || seal.Membership == nil || !reflect.DeepEqual(history, *seal.Membership) {
+		if historyErr == nil && seal.Membership != nil {
+			historyErr = observer.ValidateManagedCheckpointMembership(ctx, seal)
+		}
+		if historyErr != nil || seal.Membership == nil {
 			log.Print(managedAppendOnlyMembershipFailureDiagnostic(seal, decisionSlot, base, observer.ConfigIDForSlot(seal.Index+1), history, historyErr))
 			return errors.Join(fmt.Errorf("managed append-only certified archive membership differs"), historyErr)
 		}
