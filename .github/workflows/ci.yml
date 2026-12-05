@@ -269,6 +269,11 @@ jobs:
         env:
           CGO_ENABLED: 0
         run: go test ./...
+      - name: Graph SDK storage-format contract
+        timeout-minutes: 10
+        env:
+          CGO_ENABLED: 0
+        run: sh scripts/graph-sdk-format-contract.sh
       - name: Bucket fixture retry regression
         run: |
           python3 e2e/chaos/operator_fixture_test.py
