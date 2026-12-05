@@ -54,8 +54,12 @@ map(select(.stage=="ResponseComplete" and .responseStatus.code>=200 and .respons
     then error("HPA identity/status/event evidence failed") else . end |
     [$crscale[]|select((.time|epoch)>=($w.createdAt|epoch) and (.time|epoch)<=($w.deletedAt|epoch))] as $writes |
     [$writes[]|select(.changed)] as $changes |
+    [$changes[]|select(.to>.from)] as $up |
+    [$changes[]|select(.to<.from)] as $down |
     [$depscale[]|select(.changed and (.time|epoch)>=($w.createdAt|epoch) and (.time|epoch)<=($w.deletedAt|epoch))] as $moves |
-    if ($changes|map(.to))!=[4,5,4,3] or ($moves|map(.to))!=[4,5,4,3] or
+    if ($up|length)==0 or ($down|length)==0 or $up[0].from!=3 or $up[-1].to!=5 or $down[0].from!=5 or $down[-1].to!=3 or
+       ($changes|map(.auditID))!=(($up+$down)|map(.auditID)) or
+       ($moves|map(.to))!=[4,5,4,3] or
        (all($changes[];.actor==$actor)|not) or
        (all(($changes+$moves)[];
          if .to>.from then (.time|epoch)>=($w.upAt|epoch) and (.time|epoch)<=($w.downAt|epoch)+1

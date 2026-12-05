@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2154,SC2034,SC2329
+# shellcheck disable=SC2154,SC2034,SC2329,SC1091
 # Sourced by the driver in --self-test; no cluster/network execution.
 for flag in true false separated separated-false missing duplicate malformed; do
   jq -n --arg flag "$flag" '{items:[{spec:{containers:[{name:"kube-controller-manager",command:
@@ -39,13 +39,28 @@ jq -cn --slurpfile windows "$scratch/windows" '$windows[] as $w|["create","delet
   {stage:"ResponseComplete",responseStatus:{code:200},verb:$verb,objectRef:{namespace:"rhiza",resource:"horizontalpodautoscalers",name:$w.hpaName},
    requestReceivedTimestamp:(if $verb=="create" then $w.createdAt else $w.deletedAt end),responseObject:$w.initial}' >> "$scratch/audit"
 scale_audit_oracle "$scratch/audit" cr deploy system:kube-controller-manager workload "$scratch/windows" > "$scratch/report"
+for batch in down both; do
+  jq -c --arg batch "$batch" '
+    if .objectRef.resource=="rhizaclusters" and .objectRef.subresource=="scale" then
+      .responseObject.metadata.resourceVersion as $rv |
+      if $rv=="4" or $rv=="8" or ($batch=="both" and ($rv=="2" or $rv=="6")) then empty
+      elif $rv=="5" then .requestObject.metadata.resourceVersion="3"
+      elif $rv=="9" then .requestObject.metadata.resourceVersion="7"
+      elif $batch=="both" and $rv=="3" then .requestObject.metadata.resourceVersion="1"
+      elif $batch=="both" and $rv=="7" then .requestObject.metadata.resourceVersion="5"
+      else . end
+    else . end' "$scratch/audit" > "$scratch/batch-audit"
+  scale_audit_oracle "$scratch/batch-audit" cr deploy system:kube-controller-manager workload "$scratch/windows" >/dev/null
+done
 jq -c 'if .objectRef.resource=="rhizaclusters" and .objectRef.subresource=="scale" then .user.username="system:serviceaccount:kube-system:horizontal-pod-autoscaler" else . end' "$scratch/audit" > "$scratch/sa-audit"
 scale_audit_oracle "$scratch/sa-audit" cr deploy system:serviceaccount:kube-system:horizontal-pod-autoscaler workload "$scratch/windows" >/dev/null
 jq -sc '. + [(.[0]|.verb="patch"|.auditID="root-metadata"|.requestReceivedTimestamp="2026-12-05T00:04:10Z"|.requestObject=[{op:"add",path:"/metadata/labels/test",value:"ok"}]|.responseObject.metadata.resourceVersion="20")]|.[]' "$scratch/audit" > "$scratch/metadata-audit"
 scale_audit_oracle "$scratch/metadata-audit" cr deploy system:kube-controller-manager workload "$scratch/windows" >/dev/null
-for mutation in manual-cr manual-deployment wrong-actor wrong-rv outside-phase early-down-four; do
+for mutation in manual-cr manual-deployment wrong-actor wrong-rv outside-phase early-down-four missing-four wrong-end-goal; do
   jq -c --arg m "$mutation" '
-    if $m=="early-down-four" and .objectRef.resource=="rhizaclusters" and .responseObject.metadata.resourceVersion=="4" then .requestReceivedTimestamp="2026-12-05T00:01:15Z"
+    if $m=="missing-four" and .objectRef.resource=="deployments" and .objectRef.subresource=="scale" and .responseObject.spec.replicas==4 then empty
+    elif $m=="wrong-end-goal" and .objectRef.resource=="rhizaclusters" and .objectRef.subresource=="scale" and .responseObject.spec.replicas==5 then .requestObject.spec.replicas=4 | .responseObject.spec.replicas=4
+    elif $m=="early-down-four" and .objectRef.resource=="rhizaclusters" and .responseObject.metadata.resourceVersion=="4" then .requestReceivedTimestamp="2026-12-05T00:01:15Z"
     elif .verb=="update" and .responseObject.spec.replicas==5 then
       if ($m=="manual-cr" and .objectRef.resource=="rhizaclusters") or ($m=="manual-deployment" and .objectRef.resource=="deployments") then .objectRef.subresource="" | .verb="patch" | .user.username="admin"
       elif $m=="wrong-actor" then .user.username="admin"
@@ -63,6 +78,29 @@ for mutation in same-uid wrong-owner wrong-goal missing-event; do
     else .events=[] end else . end' "$scratch/windows" > "$scratch/bad"
   if scale_audit_oracle "$scratch/audit" cr deploy system:kube-controller-manager workload "$scratch/bad" >/dev/null 2>&1; then echo "accepted invalid HPA window: $mutation" >&2; exit 1; fi
 done
+load_scale_oracles() { . scripts/ha-managed-scale-qualification.sh; }
+load_scale_oracles
+for observed in 00062 00063; do
+  jq -c --arg source "snapshot-$observed" 'select(.source==$source)' scripts/fixtures/autoscale-intermediate-2061d963.jsonl > "$scratch/observed"
+  prefix="$scratch/intermediate"
+  for resource in cr deployment pods endpoints hpa; do jq ".$resource" "$scratch/observed" > "$prefix-$resource.json"; done
+  fixture_uid=$(jq -r '.cr.metadata.uid' "$scratch/observed")
+  fixture_dep=$(jq -r '.deployment.items[0].metadata.uid' "$scratch/observed")
+  fixture_hpa=$(jq -r '.hpa.items[0].metadata.uid' "$scratch/observed")
+  autoscale_intermediate_oracle "$prefix" 3 leave "$scratch/intermediate-result" "$fixture_uid" "$fixture_dep" "$fixture_hpa" ''
+  jq -e '.finalGoal==3 and .desiredReplicas==3 and .target==4 and .completionConfigID==4 and (.certifiedRoster|length)==4' "$scratch/intermediate-result" >/dev/null
+done
+jq -c 'select(.source=="snapshot-00064")' scripts/fixtures/autoscale-intermediate-2061d963.jsonl > "$scratch/inflight"
+for resource in cr deployment pods endpoints hpa; do jq ".$resource" "$scratch/inflight" > "$prefix-$resource.json"; done
+if autoscale_intermediate_oracle "$prefix" 3 leave "$scratch/intermediate-result" "$fixture_uid" "$fixture_dep" "$fixture_hpa" '' >/dev/null 2>&1; then echo 'accepted in-flight non-four snapshot 64' >&2; exit 1; fi
+for filter in '.cr.status.appliedVoterCount=5' '.cr.status.replicas=3' '.cr.status.repair.completion.configID=9' '.cr.status.repair.completion.finalVoterIDs[0]="wrong-node"' '.cr.spec.replicas=5' '.pods.items[0].metadata.uid="wrong-pod"' '.deployment.items[0].spec.replicas=3' '.endpoints.subsets[0].addresses|=.[1:]' '.hpa.items[0].status.desiredReplicas=4' '.cr.metadata.uid="other-cluster"'; do
+  jq "$filter" "$scratch/observed" > "$scratch/bad-observed"
+  for resource in cr deployment pods endpoints hpa; do jq ".$resource" "$scratch/bad-observed" > "$prefix-$resource.json"; done
+  if autoscale_intermediate_oracle "$prefix" 3 leave "$scratch/intermediate-result" "$fixture_uid" "$fixture_dep" "$fixture_hpa" '' >/dev/null 2>&1; then echo "accepted mismatched intermediate: $filter" >&2; exit 1; fi
+done
+for resource in cr deployment pods endpoints hpa; do jq ".$resource" "$scratch/observed" > "$prefix-$resource.json"; done
+if autoscale_intermediate_oracle "$prefix" 5 leave "$scratch/intermediate-result" "$fixture_uid" "$fixture_dep" "$fixture_hpa" '' >/dev/null 2>&1; then exit 1; fi
+if autoscale_intermediate_oracle "$prefix" 3 add "$scratch/intermediate-result" "$fixture_uid" "$fixture_dep" "$fixture_hpa" '' >/dev/null 2>&1; then exit 1; fi
 sleep 30 &
 test_pid=$!
 register_owned_pid "$test_pid" sleep

@@ -36,8 +36,12 @@ post() {
   [ "$post_rc" = 0 ] && [ "$(cat "$logs/$post_tag.http-code")" = 200 ]
 }
 checkpoint() {
-  point=$1 point_target=$2 point_sequence=$3
-  managed_functional_external_roster_oracle "$prefix-cr.json" "$prefix-pods.json" "$prefix-deployment.json" "$prefix-endpoints.json" "$point_target" "$logs/$point-roster.json" "$point_sequence" || return 1
+  point=$1 point_target=$2 point_sequence=$3 point_goal=${4-$2}
+  if [ "$point_target" = 4 ]; then
+    autoscale_intermediate_oracle "$prefix" "$point_goal" "$point_sequence" "$logs/$point-roster.json" "$uid" "$deployment_uid" "$hpa_uid" "$owner" || return 1
+  else
+    managed_functional_external_roster_oracle "$prefix-cr.json" "$prefix-pods.json" "$prefix-deployment.json" "$prefix-endpoints.json" "$point_target" "$logs/$point-roster.json" "$point_sequence" || return 1
+  fi
   jq -e --argjson target "$point_target" '.status.replicas==$target' "$prefix-cr.json" >/dev/null || return 1
   cp "$prefix-cr.json" "$logs/$point-cr.json"
   cp "$prefix-pods.json" "$logs/$point-pods.json"
@@ -59,7 +63,7 @@ wait_phase() {
     snapshot_state
     applied=$(jq -r '.status.appliedVoterCount // .spec.voterCount' "$prefix-cr.json")
     if [ "$applied" = 4 ] && [ "$intermediate" = 0 ]; then
-      if checkpoint "$wait_tag-intermediate-4" 4 "$wait_sequence"; then
+      if checkpoint "$wait_tag-intermediate-4" 4 "$wait_sequence" "$wait_target"; then
         intermediate=1
         commit_readback "$wait_tag-intermediate-4"
       fi

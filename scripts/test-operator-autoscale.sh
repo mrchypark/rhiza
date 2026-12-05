@@ -15,6 +15,42 @@ autoscale_hpa_oracle() {
      else any(.metadata.ownerReferences[]?; .uid==$owner and .kind=="ScaledObject" and .controller==true) end)
   ' "$1" >/dev/null
 }
+autoscale_intermediate_oracle() {
+  ai_prefix=$1 ai_goal=$2 ai_sequence=$3 ai_out=$4
+  ai_ids=$(jq -er '.items[].metadata.uid' "$ai_prefix-pods.json" | while IFS= read -r ai_uid; do managed_functional_node_id "$ai_uid"; done | jq -Rsc 'split("\n")|map(select(length>0))|sort') || return 1
+  jq -n -e --argjson goal "$ai_goal" --arg sequence "$ai_sequence" --arg uid "$5" --arg deployment "$6" --arg hpa "$7" --arg owner "$8" --argjson ids "$ai_ids" \
+    --slurpfile cr "$ai_prefix-cr.json" --slurpfile dep "$ai_prefix-deployment.json" --slurpfile pods "$ai_prefix-pods.json" --slurpfile eps "$ai_prefix-endpoints.json" --slurpfile hpas "$ai_prefix-hpa.json" '
+    $cr[0] as $c | $c.status.repair as $repair | $pods[0].items as $p | $dep[0].items as $d |
+    [$p[].metadata.uid]|sort as $podUIDs |
+    [$eps[0].subsets[]?.addresses[]?.targetRef.uid]|sort as $endpointUIDs |
+    $hpas[0].items as $h |
+    if $c.metadata.uid==$uid and $c.status.replicas==4 and $c.status.appliedVoterCount==4 and
+      (($sequence=="add" and $goal==5 and $c.spec.replicas>=4 and $c.spec.replicas<=5) or
+       ($sequence=="leave" and $goal==3 and $c.spec.replicas>=3 and $c.spec.replicas<=4)) and
+      $repair.state=="Completed" and $repair.plan.sequence==$sequence and
+      $repair.completion.kind=="Terminal" and $repair.completion.configID==($repair.plan.expectedConfigID+1) and
+      $repair.completion.operationID==$repair.plan.operationID and
+      ($repair.plan.operationID|type)=="string" and ($repair.plan.operationID|length)>0 and
+      $repair.plan.finalVoterIDs==$repair.completion.finalVoterIDs and
+      ($repair.completion.finalVoterIDs|sort)==$ids and ($ids|length)==4 and ($ids|unique|length)==4 and
+      ($d|length)==1 and $d[0].metadata.uid==$deployment and $d[0].spec.replicas==4 and
+      $d[0].status.observedGeneration==$d[0].metadata.generation and
+      $d[0].status.replicas==4 and $d[0].status.readyReplicas==4 and $d[0].status.availableReplicas==4 and $d[0].status.updatedReplicas==4 and
+      ($p|length)==4 and ($podUIDs|unique|length)==4 and
+      all($p[];(.metadata.uid|type)=="string" and (.metadata.uid|length)>0 and .metadata.deletionTimestamp==null and any(.status.conditions[]?;.type=="Ready" and .status=="True")) and
+      $endpointUIDs==$podUIDs and ([$eps[0].subsets[]?.notReadyAddresses[]?]|length)==0 and
+      ($h|length)==1 and $h[0].metadata.uid==$hpa and
+      $h[0].spec.minReplicas==3 and $h[0].spec.maxReplicas==5 and
+      $h[0].spec.scaleTargetRef=={apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"} and
+      $h[0].status.desiredReplicas==$c.spec.replicas and
+      any($h[0].status.conditions[]?;.type=="ScalingActive" and .status=="True") and
+      any($h[0].status.currentMetrics[]?;.type=="Resource" and .resource.name=="memory" and .resource.current.averageValue!=null) and
+      (if $owner=="" then ($h[0].metadata.ownerReferences//[]|length)==0 else any($h[0].metadata.ownerReferences[]?;.uid==$owner and .controller==true) end)
+    then {finalGoal:$goal,desiredReplicas:$c.spec.replicas,target:4,appliedVoterCount:4,sequence:$sequence,
+      certifiedRoster:$ids,readyIDs:$ids,endpointPodUIDs:$endpointUIDs,hpaUID:$hpa,
+      operationID:$repair.plan.operationID,planExpectedConfigID:$repair.plan.expectedConfigID,completionConfigID:$repair.completion.configID}
+    else error("autoscale intermediate actual roster/goal/controller mismatch") end' > "$ai_out"
+}
 cleanup_result() { if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo 1; else echo "$1"; fi; }
 memory_thresholds() {
   jq --slurpfile pods "$2" '
