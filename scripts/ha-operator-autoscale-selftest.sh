@@ -144,7 +144,7 @@ jq -cn '
   event("rhizaclusters";"cr";"sql";"1";null;3;"2026-12-05T00:00:00Z";"";"admin";"create"),
   event("deployments";"deploy";"workload";"2";null;3;"2026-12-05T00:00:00Z";"";"operator";"create"),
   range(0;8) as $i | [4,5,4,3,4,5,4,3][$i] as $n |
-  (if $i<4 then "2026-12-05T00:01:" else "2026-12-05T00:03:" end)+(["10","20","40","50"][$i%4])+"Z" as $time |
+  ((if $i<4 then "2026-12-05T00:01:" else "2026-12-05T00:03:" end)+(["10","20","40","50"][$i%4])+"Z") as $time |
   event("rhizaclusters";"cr";"sql";(($i+2)|tostring);(($i+1)|tostring);$n;$time;"scale";"system:kube-controller-manager";"update"),
   event("deployments";"deploy";"workload";(($i+3)|tostring);(($i+2)|tostring);$n;$time;"scale";"system:serviceaccount:rhiza:rhiza-operator";"update")' > "$scratch/audit"
 jq -cn '["hpa","keda"]|to_entries[]|.key as $i|.value as $c|
