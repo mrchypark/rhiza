@@ -7,6 +7,120 @@ on:
 permissions:
   contents: read
 jobs:
+  actual-operator-autoscale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install pinned Kind
+        run: go install sigs.k8s.io/kind@v0.32.0
+      - name: Prepare pinned controller inputs and tools
+        shell: sh
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          tools="$RUNNER_TEMP/operator-autoscale-tools"
+          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          export TMPDIR="$RUNNER_TEMP/operator-autoscale-tmp"
+          export HELM_CACHE_HOME="$tools/helm-cache" HELM_CONFIG_HOME="$tools/helm-config" HELM_DATA_HOME="$tools/helm-data"
+          mkdir -p "$tools" "$evidence" "$TMPDIR"
+          chmod 700 "$tools" "$TMPDIR"
+          printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
+          exec > "$evidence/preparation.log" 2>&1
+          trap 'status=$?; printf "%s\n" "$status" > "$evidence/preparation.exit"; exit "$status"' EXIT
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          printf 'head=%s\nevent=%s\nrun=%s\nattempt=%s\n' "$EXPECTED_HEAD" "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/source.txt"
+          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz -o "$tools/helm.tgz"
+          printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 "$tools/helm.tgz" | sha256sum --check
+          tar -xzf "$tools/helm.tgz" -C "$tools" linux-amd64/helm
+          mv "$tools/linux-amd64/helm" "$tools/helm"
+          chmod 0755 "$tools/yq" "$tools/helm"
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+          curl --fail --silent --show-error --location --max-time 60 https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml -o "$tools/metrics-original.yaml"
+          printf '%s  %s\n' 3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1 "$tools/metrics-original.yaml" | sha256sum --check
+          # Only this disposable Kind test disables kubelet certificate verification.
+          "$tools/yq" '(select(.kind == "Deployment" and .metadata.name == "metrics-server").spec.template.spec.containers[] | select(.name == "metrics-server").args) += ["--kubelet-insecure-tls"]' "$tools/metrics-original.yaml" > "$tools/metrics.yaml"
+          printf '%s  %s\n' 0d955e966cec8f86d66c8b365bc8f4de646ec1c8fb2983421ba26ec74a37bf76 "$tools/metrics.yaml" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://kedacore.github.io/charts/keda-2.21.1.tgz -o "$tools/keda.tgz"
+          printf '%s  %s\n' 76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e "$tools/keda.tgz" | sha256sum --check
+          "$tools/helm" template keda "$tools/keda.tgz" --namespace keda --kube-version 1.35.8 --include-crds > "$tools/keda.yaml"
+          printf '%s  %s\n' a44f2fd15555384cb5f303a8c4fccf99cfbfacc023b3fdba953fd96f49de94f3 "$tools/keda.yaml" | sha256sum --check
+          {
+            go version
+            kind version
+            "$tools/yq" --version
+            "$tools/helm" version --short
+            kubectl version --client=true -o yaml
+            docker version
+            jq --version
+            timeout --version
+            sha256sum "$tools/yq" "$tools/helm.tgz" "$tools/metrics-original.yaml" "$tools/metrics.yaml" "$tools/keda.tgz" "$tools/keda.yaml"
+            sha256sum scripts/test-operator-autoscale.sh scripts/test-operator-multins.sh scripts/ha-operator-autoscale-phases.sh scripts/ha-operator-autoscale-selftest.sh
+          } > "$evidence/provenance.txt"
+      - name: Verify autoscale and multi-namespace harnesses without a cluster
+        shell: sh
+        run: |
+          set -eu
+          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          failed=0
+          for harness in autoscale multins; do
+            status=0
+            sh "scripts/test-operator-$harness.sh" --self-test > "$evidence/$harness-self-test.log" 2>&1 || status=$?
+            printf '%s\n' "$status" > "$evidence/$harness-self-test.exit"
+            if [ "$status" -ne 0 ]; then failed=1; fi
+          done
+          test "$failed" = 0
+      - name: Actual HPA and KEDA 3 to 5 to 3 and exact final rows
+        timeout-minutes: 25
+        shell: sh
+        env:
+          RHIZA_AUTOSCALE_APPROVED: "yes"
+          RHIZA_METRICS_MANIFEST: ${{ runner.temp }}/operator-autoscale-tools/metrics.yaml
+          RHIZA_METRICS_SHA256: 0d955e966cec8f86d66c8b365bc8f4de646ec1c8fb2983421ba26ec74a37bf76
+          RHIZA_KEDA_MANIFEST: ${{ runner.temp }}/operator-autoscale-tools/keda.yaml
+          RHIZA_KEDA_SHA256: a44f2fd15555384cb5f303a8c4fccf99cfbfacc023b3fdba953fd96f49de94f3
+        run: |
+          set -eu
+          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          status=0
+          timeout --signal=TERM --kill-after=120s 20m sh scripts/test-operator-autoscale.sh --local "$evidence/actual" > "$evidence/actual.log" 2>&1 || status=$?
+          printf '%s\n' "$status" > "$evidence/actual.exit"
+          test "$status" = 0
+          grep -Fx 'original_exit=0' "$evidence/actual/result.txt"
+          grep -Fx 'cleanup_failed=0' "$evidence/actual/result.txt"
+          grep -Fx 'exit=0' "$evidence/actual/result.txt"
+          test -z "$(git status --porcelain)"
+      - name: Remove owned preparation tools and check private cleanup
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          scratch="$RUNNER_TEMP/operator-autoscale-tmp"
+          mkdir -p "$evidence"
+          exec > "$evidence/preparation-cleanup.log" 2>&1
+          trap 'status=$?; printf "%s\n" "$status" > "$evidence/preparation-cleanup.exit"; exit "$status"' EXIT
+          rm -rf "$RUNNER_TEMP/operator-autoscale-tools"
+          test ! -e "$RUNNER_TEMP/operator-autoscale-tools"
+          if [ -d "$scratch" ]; then rmdir "$scratch"; fi
+          test ! -e "$scratch"
+      - name: Preserve non-secret autoscale evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actual-operator-autoscale-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/operator-autoscale-evidence
+          if-no-files-found: error
+          retention-days: 14
+
   bootstrap:
     strategy:
       fail-fast: false
