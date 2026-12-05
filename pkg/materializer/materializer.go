@@ -2143,11 +2143,12 @@ func (m *Materializer) closeConnections() error {
 
 // Health check
 func (m *Materializer) Health(ctx context.Context) error {
+	// Start the SQLite probe budget after waiting for an Apply lock.
 	if m.managedProtocol != "" {
-		ctx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
 		m.mu.RLock()
 		defer m.mu.RUnlock()
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
 		if err := m.sqlReceiptReadLocked(); err != nil {
 			return err
 		}
@@ -2159,9 +2160,9 @@ func (m *Materializer) Health(ctx context.Context) error {
 	if err := m.graphHealth(); err != nil {
 		return err
 	}
+	m.mu.RLock()
 	ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
-	m.mu.RLock()
 	db := m.db
 	if db == nil {
 		m.mu.RUnlock()
