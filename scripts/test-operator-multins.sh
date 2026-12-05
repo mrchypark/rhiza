@@ -7,9 +7,30 @@ ack_oracle() {
   jq -e '.status=="committed" and (.slot|type)=="number" and .slot>0 and .slot==(.slot|floor) and (.retry_through_slot|type)=="number" and .retry_through_slot>=.slot' "$1" >/dev/null
 }
 read_oracle() { jq -e --arg expected "$1" '.rows==[[$expected]]' "$2" >/dev/null; }
+rbac_oracle() {
+  rbac_prefix=$1 rbac_expected=$2
+  shift 2
+  if "$@" > "$rbac_prefix.stdout" 2> "$rbac_prefix.stderr"; then rbac_actual_exit=0; else rbac_actual_exit=$?; fi
+  printf '%s\n' "$rbac_actual_exit" > "$rbac_prefix.exit"
+  [ ! -s "$rbac_prefix.stderr" ] || return 1
+  case "$rbac_expected:$rbac_actual_exit" in yes:0|no:1) ;; *) return 1 ;; esac
+  printf '%s\n' "$rbac_expected" | cmp - "$rbac_prefix.stdout"
+}
+profile_reject_oracle() {
+  case "$1" in
+    bucket) profile_error='runtime profile differs from committed storage or application policy' ;;
+    protocol) profile_error='cluster runtime profile Secret identity or contents mismatch' ;;
+    peer-port) profile_error='runtime peer port differs from committed bootstrap plan' ;;
+    *) return 1 ;;
+  esac
+  sed -n 's/^.*initializer cluster app-b\/database failed: //p' "$2" | grep -Fx "$profile_error" >/dev/null
+}
+cleanup_result() {
+  if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then printf '1\n'; else printf '%s\n' "$1"; fi
+}
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
-  trap 'rm -f "$scratch/receipt" "$scratch/read"; rmdir "$scratch"' EXIT HUP INT TERM
+  trap 'rm -f "$scratch/receipt" "$scratch/read" "$scratch/auth.stdout" "$scratch/auth.stderr" "$scratch/auth.exit"; rmdir "$scratch"' EXIT HUP INT TERM
   printf '%s\n' '{"status":"committed","slot":1,"retry_through_slot":65537}' > "$scratch/receipt"
   ack_oracle "$scratch/receipt"
   for invalid in '{}' '{"status":"unknown","slot":1,"retry_through_slot":9}' '{"status":"committed","slot":0,"retry_through_slot":9}' '{"status":"committed","slot":1.5,"retry_through_slot":9}' '{"status":"committed","slot":3,"retry_through_slot":2}'; do
@@ -19,6 +40,37 @@ if [ "${1-}" = --self-test ]; then
   printf '%s\n' '{"rows":[["tenant-a"]]}' > "$scratch/read"
   read_oracle tenant-a "$scratch/read"
   if read_oracle tenant-b "$scratch/read"; then exit 1; fi
+  auth_fixture() {
+    case "$1" in
+      yes) printf 'yes\n' ;;
+      no) printf 'no\n'; return 1 ;;
+      api-error) printf 'no\n'; printf 'API connection failed\n' >&2; return 1 ;;
+      arbitrary-exit) printf 'no\n'; return 42 ;;
+      empty) return 1 ;;
+    esac
+  }
+  rbac_oracle "$scratch/auth" yes auth_fixture yes
+  rbac_oracle "$scratch/auth" no auth_fixture no
+  for invalid in yes api-error arbitrary-exit empty; do
+    if rbac_oracle "$scratch/auth" no auth_fixture "$invalid" 2>/dev/null; then exit 1; fi
+    case "$invalid" in yes) expected_exit=0 ;; arbitrary-exit) expected_exit=42 ;; *) expected_exit=1 ;; esac
+    [ "$(cat "$scratch/auth.exit")" -eq "$expected_exit" ]
+    if [ "$invalid" = api-error ]; then [ "$(cat "$scratch/auth.stderr")" = 'API connection failed' ]; fi
+  done
+  for pair in 'bucket|runtime profile differs from committed storage or application policy' 'protocol|cluster runtime profile Secret identity or contents mismatch' 'peer-port|runtime peer port differs from committed bootstrap plan'; do
+    change=${pair%%|*} error=${pair#*|}
+    printf '2026/12/05 00:00:00 initializer cluster app-b/database failed: %s\n' "$error" > "$scratch/read"
+    profile_reject_oracle "$change" "$scratch/read"
+    printf 'initializer cluster app-b/database failed: API unavailable\n' > "$scratch/read"
+    if profile_reject_oracle "$change" "$scratch/read"; then exit 1; fi
+    printf 'initializer cluster app-b/database failed: %s: unrelated error\n' "$error" > "$scratch/read"
+    if profile_reject_oracle "$change" "$scratch/read"; then exit 1; fi
+  done
+  if (exit "$(cleanup_result 42 1)"); then cleanup_test_exit=0; else cleanup_test_exit=$?; fi
+  [ "$cleanup_test_exit" -eq 42 ]
+  if (exit "$(cleanup_result 0 1)"); then cleanup_test_exit=0; else cleanup_test_exit=$?; fi
+  [ "$cleanup_test_exit" -eq 1 ]
+  [ "$(cleanup_result 0 0)" -eq 0 ]
   exit 0
 fi
 
@@ -42,7 +94,8 @@ gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19c
 owned=0 built=0 pids=
 k() { kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=30s "$@"; }
 cleanup() {
-  result=$?
+  original_exit=$?
+  cleanup_failed=0
   trap - EXIT HUP INT TERM
   set +e
   for pid in $pids; do
@@ -54,23 +107,28 @@ cleanup() {
       k -n "$ns" get pods,deployments,rhizaclusters -o json > "$logs/$ns-final.json" 2> "$logs/$ns-final.stderr"
     done
     k -n rhiza logs deployment/rhiza-operator --tail=400 > "$logs/operator.log" 2>&1
-    kind delete cluster --name "$cluster" > "$logs/delete.log" 2>&1 || result=1
-    kind get clusters > "$logs/clusters-after.txt" 2>&1 || result=1
-    if grep -Fx "$cluster" "$logs/clusters-after.txt" >/dev/null; then result=1; fi
-    docker ps -a --filter "label=io.x-k8s.kind.cluster=$cluster" --format '{{.ID}}' > "$logs/kind-containers-after.txt" 2>&1 || result=1
-    [ ! -s "$logs/kind-containers-after.txt" ] || result=1
+    kind delete cluster --name "$cluster" > "$logs/delete.log" 2>&1 || cleanup_failed=1
+    kind get clusters > "$logs/clusters-after.txt" 2>&1 || cleanup_failed=1
+    if grep -Fx "$cluster" "$logs/clusters-after.txt" >/dev/null; then cleanup_failed=1; fi
+    docker ps -a --filter "label=io.x-k8s.kind.cluster=$cluster" --format '{{.ID}}' > "$logs/kind-containers-after.txt" 2>&1 || cleanup_failed=1
+    [ ! -s "$logs/kind-containers-after.txt" ] || cleanup_failed=1
   fi
   if [ "$built" = 1 ]; then
-    docker image rm "$image" > "$logs/image-cleanup.log" 2>&1 || result=1
-    if docker image inspect "$image" >/dev/null 2>&1; then result=1; fi
+    docker image rm "$image" > "$logs/image-cleanup.log" 2>&1 || cleanup_failed=1
+    if docker image inspect "$image" >/dev/null 2>&1; then cleanup_failed=1; fi
   fi
   # This private directory was created by this invocation; no user source/data.
   case "$private" in
-    "${TMPDIR:-/tmp}"/rhiza-multins-private.*) rm -rf "$private" || result=1 ;;
-    *) echo 'invalid owned private path; retained' >&2; result=1 ;;
+    "${TMPDIR:-/tmp}"/rhiza-multins-private.*) rm -rf "$private" || cleanup_failed=1 ;;
+    *) echo 'invalid owned private path; retained' >&2; cleanup_failed=1 ;;
   esac
-  [ ! -e "$private" ] || result=1
-  printf 'exit=%s\nhead=%s\ncluster=%s\n' "$result" "$head" "$cluster" > "$logs/result.txt"
+  [ ! -e "$private" ] || cleanup_failed=1
+  result=$(cleanup_result "$original_exit" "$cleanup_failed")
+  if ! printf 'original_exit=%s\ncleanup_failed=%s\nexit=%s\nhead=%s\ncluster=%s\n' "$original_exit" "$cleanup_failed" "$result" "$head" "$cluster" > "$logs/result.txt"; then
+    cleanup_failed=1
+    result=$(cleanup_result "$original_exit" "$cleanup_failed")
+    printf 'FAIL cleanup result recording: original_exit=%s cleanup_failed=%s exit=%s\n' "$original_exit" "$cleanup_failed" "$result" >&2
+  fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -160,6 +218,21 @@ grep -F 'runtimeProfileRef.namespace' "$logs/cross-namespace-reference.stderr" >
 make_cluster database runtime-a runtime.json | k -n app-a apply --validate=strict -f -
 make_cluster database runtime-b profile.json | k -n app-b apply --validate=strict -f -
 make_cluster database missing runtime.json | k -n outside apply --validate=strict -f -
+for mutation in name key remove; do
+  case "$mutation" in
+    name) patch='[{"op":"replace","path":"/spec/runtimeProfileRef/name","value":"different-profile"}]' ;;
+    key) patch='[{"op":"replace","path":"/spec/runtimeProfileRef/key","value":"different.json"}]' ;;
+    remove) patch='[{"op":"remove","path":"/spec/runtimeProfileRef"}]' ;;
+  esac
+  if k -n app-a patch rhizacluster database --dry-run=server --type=json -p "$patch" > "$logs/ref-$mutation.stdout" 2> "$logs/ref-$mutation.stderr"; then ref_exit=0; else ref_exit=$?; fi
+  printf '%s\n' "$ref_exit" > "$logs/ref-$mutation.exit"
+  [ "$ref_exit" -eq 1 ]
+  grep -F 'runtimeProfileRef is creation-only and immutable' "$logs/ref-$mutation.stderr" >/dev/null
+done
+if k -n app-a patch rhizacluster database --dry-run=server --type=json -p '[{"op":"remove","path":"/spec/runtimeProfileRef/key"}]' -o json > "$logs/ref-default-key.json" 2> "$logs/ref-default-key.stderr"; then ref_exit=0; else ref_exit=$?; fi
+printf '%s\n' "$ref_exit" > "$logs/ref-default-key.exit"
+[ "$ref_exit" -eq 0 ] && [ ! -s "$logs/ref-default-key.stderr" ]
+jq -e '.spec.runtimeProfileRef.key=="runtime.json"' "$logs/ref-default-key.json" >/dev/null
 for tenant in a b; do
   ns="app-$tenant"
   uid=$(k -n "$ns" get rhizacluster database -o jsonpath='{.metadata.uid}')
@@ -224,7 +297,7 @@ for change in bucket protocol peer-port; do
   k -n rhiza rollout restart deployment/rhiza-operator
   k -n rhiza rollout status deployment/rhiza-operator --timeout=120s
   n=0
-  until k -n rhiza logs deployment/rhiza-operator > "$logs/reject-$change.log" && grep -F 'initializer cluster app-b/database failed:' "$logs/reject-$change.log" >/dev/null; do
+  until k -n rhiza logs deployment/rhiza-operator > "$logs/reject-$change.log" && profile_reject_oracle "$change" "$logs/reject-$change.log"; do
     n=$((n+1)); [ "$n" -lt 60 ]; sleep 1
   done
   k -n app-b get rhizacluster database -o json > "$logs/profile-binding-after-$change.json"
@@ -241,12 +314,12 @@ jq -e '(.status.genesis//null)==null' "$logs/outside-before-wildcard.json" >/dev
 k -n rhiza logs deployment/rhiza-operator > "$logs/selected-namespace-operator.log"
 if grep -F 'initializer cluster outside/database failed:' "$logs/selected-namespace-operator.log"; then exit 1; fi
 operator_account=system:serviceaccount:rhiza:rhiza-operator
-if k auth can-i get secrets -n outside --as "$operator_account"; then exit 1; fi
+rbac_oracle "$logs/rbac-operator-outside" no k auth can-i get secrets -n outside --as "$operator_account"
 for tenant in a b; do
   host="system:serviceaccount:app-$tenant:rhiza-managed-host"
   other=b; [ "$tenant" != b ] || other=a
-  if k auth can-i get secrets -n "app-$tenant" --as "$host"; then exit 1; fi
-  if k auth can-i update rhizaclusters/status -n "app-$other" --as "$host"; then exit 1; fi
+  rbac_oracle "$logs/rbac-host-$tenant-secret" no k auth can-i get secrets -n "app-$tenant" --as "$host"
+  rbac_oracle "$logs/rbac-host-$tenant-cross-status" no k auth can-i update rhizaclusters/status -n "app-$other" --as "$host"
 done
 
 # The default is the control namespace, not a hidden all-namespace scan.
@@ -260,14 +333,14 @@ until k -n rhiza logs deployment/rhiza-operator > "$logs/default-namespace-opera
 done
 if grep -E 'initializer cluster (app-a/broken|outside/database) failed:' "$logs/default-namespace-operator.log"; then exit 1; fi
 for ns in app-a app-b outside; do
-  if k auth can-i get secrets -n "$ns" --as "$operator_account"; then exit 1; fi
+  rbac_oracle "$logs/rbac-default-$ns" no k auth can-i get secrets -n "$ns" --as "$operator_account"
 done
 
 # All-namespace mode is an explicit broader grant. Missing profiles stay blocked.
 k apply -f deploy/operator-managed/watch-all.example.yaml
 k -n rhiza patch deployment rhiza-operator --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--namespace=rhiza","--watch-namespaces=*","--poll-interval=1s"]}]'
 k -n rhiza rollout status deployment/rhiza-operator --timeout=120s
-k auth can-i list rhizaclusters --all-namespaces --as "$operator_account" > "$logs/all-namespace-list-authorized.txt"
+rbac_oracle "$logs/rbac-all-namespace-list-authorized" yes k auth can-i list rhizaclusters --all-namespaces --as "$operator_account"
 n=0
 until k -n rhiza logs deployment/rhiza-operator > "$logs/all-namespace-operator.log" && grep -F 'initializer cluster outside/database failed:' "$logs/all-namespace-operator.log" >/dev/null; do
   n=$((n+1)); [ "$n" -lt 60 ]; sleep 1
