@@ -1,6 +1,7 @@
 #!/bin/sh
 # shellcheck disable=SC2154,SC2034,SC2329,SC1091
 # Sourced by the driver in --self-test; no cluster/network execution.
+autoscale_capture_fixture_setup() {
 for flag in true false separated separated-false missing duplicate malformed; do
   jq -n --arg flag "$flag" '{items:[{spec:{containers:[{name:"kube-controller-manager",command:
     (if $flag=="true" then ["kube-controller-manager","--use-service-account-credentials=true"]
@@ -22,7 +23,9 @@ printf 'test-only-config\n' > "$private/s3.curl"
 fixture_prefix="cluster/clusters/$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')/generations/0/assignments/aa/rhiza-c-$(printf '%064d' 0)"
 jq -n --arg prefix "$fixture_prefix" '{status:{repair:{preparedHandoff:{sourcePrefix:$prefix}}}}' > "$logs/snapshot-99999-cr.json"
 jq -n '{items:[{metadata:{name:"learner-pod"},status:{containerStatuses:[{name:"sql",ready:false,restartCount:1}]}}]}' > "$logs/snapshot-99999-pods.json"
+}
 kubectl() {
+  [ "$fixture_mode" != delayed-kubectl ] || autoscale_capture_fixture_delay
   [ "$1 $2 $3 $4" = "--kubeconfig $private/kubeconfig --context $context" ] || return 99
   case "$5" in --request-timeout=[123]s) ;; *) return 99 ;; esac
   [ "$6 $7 $8 $9" = "-n $namespace logs learner-pod" ] || return 99
@@ -39,7 +42,7 @@ curl() {
       --dump-header) fixture_headers=$2; shift 2 ;;
       --config) [ "$2" = "$private/s3.curl" ] || return 99; shift 2 ;;
       --max-time) [ "$2" -ge 1 ] && [ "$2" -le 5 ] || return 99; shift 2 ;;
-      --max-filesize) [ "$2" -le 2097152 ] || return 99; shift 2 ;;
+      --max-filesize) fixture_limit=$2; [ "$2" -gt 0 ] && [ "$2" -le 2097152 ] || return 99; shift 2 ;;
       --noproxy|--write-out) shift 2 ;;
       -q|--silent|--show-error) shift ;;
       http://127.0.0.1:12345/autoscale-abcdef012345/*) fixture_url=$1; shift ;;
@@ -59,25 +62,69 @@ curl() {
       for fixture_suffix in checkpoint/CURRENT "checkpoint/roots/00000000000000000023_$(printf '%064d' 0).json" archive/head.bin "archive/blocks/$(printf '%064d' 0)_00000000000000000001.bin"; do
         printf '<Contents><Key>%s/%s</Key><Size>%s</Size><ETag>test</ETag></Contents>' "$fixture_key_prefix" "$fixture_suffix" "$fixture_size" >> "$fixture_output"
       done
+      if [ "$fixture_mode" = budget-overrun ]; then
+        for fixture_n in 2 3 4 5 6 7; do
+          printf '<Contents><Key>%s/archive/blocks/%064d_%020d.bin</Key><Size>10</Size></Contents>' "$fixture_key_prefix" 0 "$fixture_n" >> "$fixture_output"
+        done
+      fi
       printf '</ListBucketResult>' >> "$fixture_output" ;;
-    *) case "$fixture_url" in *"/$fixture_prefix/"*) printf 'test-body\n' > "$fixture_output" ;; *) return 99 ;; esac ;;
+    *)
+      case "$fixture_url" in *"/$fixture_prefix/"*) ;; *) return 99 ;; esac
+      case "$fixture_mode" in
+        body-overrun) dd if=/dev/zero of="$fixture_output" bs=2097153 count=1 2>/dev/null ;;
+        budget-overrun)
+          printf '%s\n' "$fixture_limit" >> "$logs/failure-capture/request-limits"
+          if [ "$fixture_limit" -eq 2097152 ]; then fixture_bytes=2097151; else fixture_bytes=$((fixture_limit+1)); fi
+          dd if=/dev/zero of="$fixture_output" bs="$fixture_bytes" count=1 2>/dev/null ;;
+        *) printf 'test-body\n' > "$fixture_output" ;;
+      esac ;;
   esac
   printf '200'
 }
-for fixture_mode in success fetch-fail http-fail wrong-prefix oversized log-fail; do
+yq() {
+  [ "$fixture_mode" != delayed-xml ] || autoscale_capture_fixture_delay
+  command yq "$@"
+}
+autoscale_capture_fixture_delay() {
+  sleep 30 &
+  fixture_sleep=$!
+  printf '%s\n' "$fixture_sleep" > "$logs/failure-capture/delayed.pid"
+  wait "$fixture_sleep"
+}
+if [ "${1-}" = --failure-capture-self-test ]; then fixture_calls=0; return 0; fi
+autoscale_capture_fixture_setup
+export fixture_mode fixture_prefix
+for fixture_mode in success fetch-fail http-fail wrong-prefix oversized body-overrun budget-overrun log-fail delayed-kubectl delayed-xml; do
   fixture_calls=0
-  if autoscale_failure_capture 7 > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then fixture_exit=0; else fixture_exit=$?; fi
+  fixture_budget=45
+  case "$fixture_mode" in delayed-*) fixture_budget=1 ;; esac
+  fixture_start=$(date +%s)
+  if autoscale_failure_capture 7 --failure-capture-self-test "$fixture_budget" > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then fixture_exit=0; else fixture_exit=$?; fi
   case "$fixture_mode" in
     success) [ "$fixture_exit" = 0 ] && [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 4 ]; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-previous.log" >/dev/null ;;
     fetch-fail) [ "$fixture_exit" = 42 ] ;;
+    delayed-*)
+      [ "$fixture_exit" = 124 ]; [ "$(( $(date +%s)-fixture_start ))" -le 5 ]
+      ! kill -0 "$(cat "$logs/failure-capture/delayed.pid")" 2>/dev/null
+      kill -0 "$storage_forward_pid" ;;
     *) [ "$fixture_exit" = 1 ] ;;
   esac
   case "$fixture_mode" in fetch-fail|http-fail) [ ! -e "$logs/failure-capture/list.body" ] ;; esac
+  case "$fixture_mode" in
+    body-overrun) [ "$(find "$logs/failure-capture" -name '*.body' | wc -l | tr -d ' ')" = 1 ] ;;
+    budget-overrun)
+      [ "$(tail -n 1 "$logs/failure-capture/request-limits")" = 8 ]
+      [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 8 ]
+      [ "$(find "$logs/failure-capture" -name '*.body' ! -name list.body -exec wc -c {} \; | awk '{sum+=$1} END{print sum}')" = 16777208 ] ;;
+  esac
   grep -Fx original_exit=7 "$logs/failure-capture/result.txt" >/dev/null
-  [ "$(cleanup_result 7 1)" = 7 ]
+  grep -Fx "diagnostic_exit=$fixture_exit" "$logs/failure-capture/result.txt" >/dev/null
+  [ "$(cleanup_result 7 "$fixture_exit")" = 7 ]
+  printf 'capture_fixture=%s diagnostic_exit=%s original_exit=7 elapsed_seconds=%s\n' "$fixture_mode" "$fixture_exit" "$(( $(date +%s)-fixture_start ))"
   rm -f "$logs/failure-capture"/*
   rmdir "$logs/failure-capture"
 done
+unset fixture_mode fixture_prefix
 stop_owned_pid "$storage_forward_pid"
 if autoscale_failure_capture 7 > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then exit 1; else [ "$?" = 2 ]; fi
 [ ! -e "$logs/failure-capture/list.time" ]
