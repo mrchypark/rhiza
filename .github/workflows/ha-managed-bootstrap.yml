@@ -38,12 +38,16 @@ jobs:
           printf 'head=%s\nevent=%s\nrun=%s\nattempt=%s\n' "$EXPECTED_HEAD" "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/source.txt"
           curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
           printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
           curl --fail --silent --show-error --location --max-time 60 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz -o "$tools/helm.tgz"
           printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 "$tools/helm.tgz" | sha256sum --check
           tar -xzf "$tools/helm.tgz" -C "$tools" linux-amd64/helm
           mv "$tools/linux-amd64/helm" "$tools/helm"
-          chmod 0755 "$tools/yq" "$tools/helm"
+          chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
           printf '%s\n' "$tools" >> "$GITHUB_PATH"
+          export PATH="$tools:$PATH"
+          test "$(command -v kubectl)" = "$tools/kubectl"
           curl --fail --silent --show-error --location --max-time 60 https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml -o "$tools/metrics-original.yaml"
           printf '%s  %s\n' 3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1 "$tools/metrics-original.yaml" | sha256sum --check
           # Only this disposable Kind test disables kubelet certificate verification.
@@ -58,11 +62,12 @@ jobs:
             kind version
             "$tools/yq" --version
             "$tools/helm" version --short
+            command -v kubectl
             kubectl version --client=true -o yaml
             docker version
             jq --version
             timeout --version
-            sha256sum "$tools/yq" "$tools/helm.tgz" "$tools/metrics-original.yaml" "$tools/metrics.yaml" "$tools/keda.tgz" "$tools/keda.yaml"
+            sha256sum "$tools/kubectl" "$tools/yq" "$tools/helm.tgz" "$tools/metrics-original.yaml" "$tools/metrics.yaml" "$tools/keda.tgz" "$tools/keda.yaml"
             sha256sum scripts/test-operator-autoscale.sh scripts/test-operator-multins.sh scripts/ha-operator-autoscale-phases.sh scripts/ha-operator-autoscale-selftest.sh
           } > "$evidence/provenance.txt"
       - name: Verify autoscale and multi-namespace harnesses without a cluster
@@ -90,6 +95,7 @@ jobs:
         run: |
           set -eu
           evidence="$RUNNER_TEMP/ha-managed-bootstrap"
+          test "$(command -v kubectl)" = "$RUNNER_TEMP/operator-autoscale-tools/kubectl"
           status=0
           timeout --signal=TERM --kill-after=120s 20m sh scripts/test-operator-autoscale.sh --local "$evidence/actual" > "$evidence/actual.log" 2>&1 || status=$?
           printf '%s\n' "$status" > "$evidence/actual.exit"
