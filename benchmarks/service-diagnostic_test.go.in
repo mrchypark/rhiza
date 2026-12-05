@@ -1,0 +1,42 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+// This fixture is identical in both diagnostic worktrees, never production.
+func TestMain(m *testing.M) {
+	mode, dir, node := os.Getenv("RHIZA_DIAGNOSTIC_MODE"), os.Getenv("RHIZA_DIAGNOSTIC_DIR"), os.Getenv("RHIZA_NODE_ID")
+	if len(os.Args) != 1 || filepath.Base(os.Args[0]) != "rhiza" || !filepath.IsAbs(dir) || (node != "n0" && node != "n1" && node != "n2") || (mode != "cpu" && mode != "trace") {
+		fmt.Fprintln(os.Stderr, "invalid diagnostic invocation")
+		os.Exit(2)
+	}
+	profileFlag := "-test.cpuprofile="
+	if mode == "trace" {
+		profileFlag = "-test.trace="
+	}
+	exe, err := os.Executable()
+	if err != nil || os.WriteFile(filepath.Join(dir, node+".identity"), []byte(fmt.Sprintf("pid=%d\nexe=%s\n", os.Getpid(), exe)), 0600) != nil {
+		os.Exit(2)
+	}
+	os.Args = append(os.Args, "-test.run=^TestDiagnosticServer$", "-test.timeout=20m", profileFlag+filepath.Join(dir, node+"."+mode))
+	status := m.Run() // Returns only after testing flushes CPU/trace output.
+	if err := os.WriteFile(filepath.Join(dir, node+".exit"), []byte(fmt.Sprintf("%d\n", status)), 0600); err != nil {
+		status = 1
+	}
+	os.Exit(status)
+}
+
+func TestDiagnosticServer(t *testing.T) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := runCommand(ctx, false); err != nil {
+		t.Error("runCommand failed; see original server log")
+	}
+}

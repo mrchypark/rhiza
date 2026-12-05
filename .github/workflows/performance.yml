@@ -18,6 +18,10 @@ on:
       - .github/workflows/performance.yml
   workflow_dispatch:
     inputs:
+      service_diagnostics:
+        description: Opt-in CPU and trace diagnostics (not strict performance samples; full SHA inputs required)
+        type: boolean
+        default: false
       refresh_hiqlite_reference:
         description: Measure the pinned Hiqlite reference on the CI runner
         type: boolean
@@ -54,12 +58,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: performance-${{ github.event.pull_request.number || github.ref }}-${{ inputs.issue413_local_compaction && 'local-compaction' || 'general' }}
+  group: performance-${{ github.event.pull_request.number || github.ref }}-${{ inputs.service_diagnostics && format('service-diagnostics-{0}', github.run_id) || inputs.issue413_local_compaction && 'local-compaction' || 'general' }}
   cancel-in-progress: true
 
 jobs:
   paired-go-benchmarks:
-    if: ${{ !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction && !inputs.graph_group_evidence }}
+    if: ${{ !inputs.service_diagnostics && !inputs.refresh_hiqlite_reference && !inputs.issue185_cost_evidence && !inputs.issue413_local_compaction && !inputs.graph_group_evidence }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -286,8 +290,35 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  service-diagnostics:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.service_diagnostics }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate and collect diagnostic-only profiles
+        env:
+          BASE_SHA: ${{ inputs.base_ref }}
+          CANDIDATE_SHA: ${{ inputs.candidate_ref }}
+        run: |
+          sh benchmarks/run-service-diagnostics.sh --self-test
+          sh benchmarks/run-service-diagnostics_test.sh
+          sh benchmarks/run-service-diagnostics.sh "$BASE_SHA" "$CANDIDATE_SHA" "$RUNNER_TEMP/service-diagnostics"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: beforeack-service-diagnostics
+          path: ${{ runner.temp }}/service-diagnostics
+          if-no-files-found: error
+
   graph-group-evidence:
-    if: ${{ inputs.graph_group_evidence }}
+    if: ${{ !inputs.service_diagnostics && inputs.graph_group_evidence }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -349,7 +380,7 @@ jobs:
           retention-days: 30
 
   issue413-local-compaction:
-    if: ${{ inputs.issue413_local_compaction }}
+    if: ${{ !inputs.service_diagnostics && inputs.issue413_local_compaction }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -378,7 +409,7 @@ jobs:
           retention-days: 30
 
   issue185-cost-evidence:
-    if: ${{ inputs.issue185_cost_evidence }}
+    if: ${{ !inputs.service_diagnostics && inputs.issue185_cost_evidence }}
     runs-on: macos-15
     timeout-minutes: 80
     steps:
@@ -564,7 +595,7 @@ jobs:
           retention-days: 30
 
   refresh-hiqlite-reference:
-    if: ${{ inputs.refresh_hiqlite_reference }}
+    if: ${{ !inputs.service_diagnostics && inputs.refresh_hiqlite_reference }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
