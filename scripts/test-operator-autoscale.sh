@@ -52,6 +52,12 @@ autoscale_intermediate_oracle() {
     else error("autoscale intermediate actual roster/goal/controller mismatch") end' > "$ai_out"
 }
 cleanup_result() { if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo 1; else echo "$1"; fi; }
+autoscale_expected_rows() {
+  jq -se 'if length==11 and map(.[0])==[range(1;12)] and (map(.[1])|unique|length)==11 then . else error("expected eleven distinct committed phase rows in ID order") end' "$1"
+}
+autoscale_final_rows_oracle() {
+  jq -e --slurpfile expected "$2" '($expected|length)==1 and ($expected[0]|length)==11 and .rows==$expected[0]' "$1" >/dev/null
+}
 memory_thresholds() {
   jq --slurpfile pods "$2" '
     def bytes:

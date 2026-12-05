@@ -132,3 +132,16 @@ if capture_metrics; then exit 1; else [ "$?" = 42 ]; fi
 k() { printf '%s\n' '{"items":null}'; }
 phase=invalid-metrics
 if capture_metrics 2>/dev/null; then exit 1; else [ "$?" = 5 ]; fi
+
+jq -c '.[]' scripts/fixtures/autoscale-final-rows-3cc62385.json > "$scratch/committed-rows"
+autoscale_expected_rows "$scratch/committed-rows" > "$scratch/expected-final"
+jq -n --slurpfile rows scripts/fixtures/autoscale-final-rows-3cc62385.json '{rows:$rows[0]}' > "$scratch/final-response"
+autoscale_final_rows_oracle "$scratch/final-response" "$scratch/expected-final"
+for filter in '.rows|=.[1:]' '.rows[0][1]="tampered"' '.rows += [.rows[0]]' '.rows[4][0]=1' '.rows += [[12,"extra"]]' '.rows|=reverse'; do
+  jq "$filter" "$scratch/final-response" > "$scratch/bad-final"
+  if autoscale_final_rows_oracle "$scratch/bad-final" "$scratch/expected-final"; then echo "accepted wrong final rows: $filter" >&2; exit 1; fi
+done
+for filter in '.[1:]' '.[4][0]=1' '. += [.[0]]' '.[4][1]=.[0][1]'; do
+  jq -c "$filter | .[]" scripts/fixtures/autoscale-final-rows-3cc62385.json > "$scratch/bad-committed-rows"
+  if autoscale_expected_rows "$scratch/bad-committed-rows" >/dev/null 2>&1; then echo "accepted invalid committed-row ledger: $filter" >&2; exit 1; fi
+done

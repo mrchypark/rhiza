@@ -53,7 +53,8 @@ commit_readback() {
   post "$1-write" execute "$(jq -cn --argjson row "$row" --arg value "$1" '{request_id:$value,sql:("INSERT INTO autoscale VALUES ("+($row|tostring)+",\u0027"+$value+"\u0027)")}')"
   managed_initial_ack_oracle "$logs/$1-write.json" insert_ack
   post "$1-read" query "$(jq -cn --argjson row "$row" '{sql:("SELECT id,value FROM autoscale WHERE id="+($row|tostring)),consistency:"linearizable"}')"
-  jq -e --argjson row "$row" --arg value "$1" '.rows==[[$row,$value]]' "$logs/$1-read.json" >/dev/null
+  jq -e --argjson row "$row" --arg value "$1" '.rows==[[$row,$value]]' "$logs/$1-read.json" >/dev/null || return 1
+  jq -cn --argjson row "$row" --arg value "$1" '[$row,$value]' >> "$logs/committed-rows.jsonl"
 }
 wait_phase() {
   wait_target=$1 wait_tag=$2 wait_sequence=$3
@@ -178,6 +179,10 @@ until jq -s -e 'map(select(.stage=="ResponseComplete" and .responseStatus.code>=
 done
 cp "$logs/audit/audit.log" "$logs/audit-final.jsonl"
 scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" "$deployment_name" "$logs/hpa-windows.jsonl" > "$logs/scale-writers.json"
+mark_phase final-readback
+autoscale_expected_rows "$logs/committed-rows.jsonl" > "$logs/final-expected-rows.json"
+post final-all-rows query '{"sql":"SELECT id,value FROM autoscale ORDER BY id","consistency":"linearizable"}'
+autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json"
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete
-printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit. Threshold control-path test only, not load/performance qualification.\n' > "$logs/qualification.txt"
+printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit; final linearizable exact eleven-row preservation. Threshold control-path test only, not load/performance qualification.\n' > "$logs/qualification.txt"
