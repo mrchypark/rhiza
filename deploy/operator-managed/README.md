@@ -14,6 +14,8 @@ selection and `--kubelet-insecure-tls` in that reviewed manifest before hashing.
 The driver creates and removes its own single-node Kind v1.35.8 cluster,
 private kubeconfig, candidate image, actual controllers and pinned VersityGW.
 It never uses the current Kubernetes context.
+GNU-compatible `timeout` or `gtimeout` is required to bound failure evidence
+collection before cleanup.
 
 Both native HPA and KEDA's generated HPA target only RhizaCluster `/scale`,
 each exercising 3→4→5→4→3. The script derives thresholds from actual voter
@@ -22,6 +24,8 @@ max 5, zero down-stabilization and one-Pod-per-minute policies. Raw controller
 status/events, scale-writer audit, exact certified rosters and per-step committed
 SQL/readback are retained. This checks the control path, not realistic load,
 performance, chaos recovery, GCS/Azure adapters or production-cloud parity.
+After both controllers finish, a linearizable query must return every committed
+test row, including the initial bootstrap row, with exact IDs and values.
 Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
 
 The profile-reference and multi-namespace options below require an operator
