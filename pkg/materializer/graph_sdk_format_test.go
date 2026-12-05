@@ -3,6 +3,7 @@ package materializer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -75,6 +76,20 @@ func TestGraphSDKFormatContract(t *testing.T) {
 		if err := m.Apply(ctx, slot, value); err != nil {
 			t.Fatal(err)
 		}
+		receipt, found, err := m.GraphMutationReceipt(ctx, id)
+		if err != nil || !found {
+			t.Fatalf("initial receipt %s: %+v found=%v error=%v", id, receipt, found, err)
+		}
+		if receipt.Status != types.MutationCommitted {
+			t.Fatalf("initial receipt %s status=%s, want committed", id, receipt.Status)
+		}
+		data, err := json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, id+"-receipt.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	check := func(db *Materializer, count int, slot uint64) {
 		t.Helper()
@@ -104,6 +119,20 @@ func TestGraphSDKFormatContract(t *testing.T) {
 			receipt, found, err := db.GraphMutationReceipt(ctx, id)
 			if err != nil || !found || receipt.Slot != uint64(i+1) || !receipt.Applied {
 				t.Fatalf("receipt %s: %+v found=%v error=%v", id, receipt, found, err)
+			}
+			if receipt.Status != types.MutationCommitted {
+				t.Fatalf("receipt %s status=%s, want committed", id, receipt.Status)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, id+"-receipt.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want types.MutationReceipt
+			if err := json.Unmarshal(data, &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(receipt, want) {
+				t.Fatalf("receipt %s changed: before=%+v after=%+v", id, want, receipt)
 			}
 		}
 		if err := db.graph.db.CreateNodePropertyIndex("SDKContract", "id"); !errors.Is(err, latticedb.ErrAlreadyExists) {
