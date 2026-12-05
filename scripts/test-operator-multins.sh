@@ -28,6 +28,7 @@ profile_reject_oracle() {
 cleanup_result() {
   if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then printf '1\n'; else printf '%s\n' "$1"; fi
 }
+http_status_oracle() { [ "$2" -eq 0 ] && [ "$(cat "$3")" = "$1" ]; }
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
   trap 'rm -f "$scratch/receipt" "$scratch/read" "$scratch/auth.stdout" "$scratch/auth.stderr" "$scratch/auth.exit"; rmdir "$scratch"' EXIT HUP INT TERM
@@ -71,6 +72,10 @@ if [ "${1-}" = --self-test ]; then
   if (exit "$(cleanup_result 0 1)"); then cleanup_test_exit=0; else cleanup_test_exit=$?; fi
   [ "$cleanup_test_exit" -eq 1 ]
   [ "$(cleanup_result 0 0)" -eq 0 ]
+  printf '403' > "$scratch/read"
+  http_status_oracle 403 0 "$scratch/read"
+  if http_status_oracle 200 0 "$scratch/read"; then exit 1; fi
+  if http_status_oracle 403 7 "$scratch/read"; then exit 1; fi
   exit 0
 fi
 
@@ -92,6 +97,8 @@ control=rhiza
 image="rhiza-multins:$head-$nonce"
 gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
 owned=0 built=0 pids=
+mark_phase() { phase=$1; printf '%s\n' "$phase" > "$logs/phase.txt"; }
+phase=initializing
 k() { kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=30s "$@"; }
 cleanup() {
   original_exit=$?
@@ -105,6 +112,7 @@ cleanup() {
   if [ "$owned" = 1 ]; then
     for ns in rhiza app-a app-b outside; do
       k -n "$ns" get pods,deployments,rhizaclusters -o json > "$logs/$ns-final.json" 2> "$logs/$ns-final.stderr"
+      case "$ns" in app-a|app-b) k -n "$ns" logs deployment/versity --all-containers=true --tail=200 > "$logs/$ns-gateway.log" 2> "$logs/$ns-gateway.stderr" ;; esac
     done
     k -n rhiza logs deployment/rhiza-operator --tail=400 > "$logs/operator.log" 2>&1
     kind delete cluster --name "$cluster" > "$logs/delete.log" 2>&1 || cleanup_failed=1
@@ -124,7 +132,7 @@ cleanup() {
   esac
   [ ! -e "$private" ] || cleanup_failed=1
   result=$(cleanup_result "$original_exit" "$cleanup_failed")
-  if ! printf 'original_exit=%s\ncleanup_failed=%s\nexit=%s\nhead=%s\ncluster=%s\n' "$original_exit" "$cleanup_failed" "$result" "$head" "$cluster" > "$logs/result.txt"; then
+  if ! printf 'original_exit=%s\ncleanup_failed=%s\nexit=%s\nhead=%s\ncluster=%s\nphase=%s\n' "$original_exit" "$cleanup_failed" "$result" "$head" "$cluster" "$phase" > "$logs/result.txt"; then
     cleanup_failed=1
     result=$(cleanup_result "$original_exit" "$cleanup_failed")
     printf 'FAIL cleanup result recording: original_exit=%s cleanup_failed=%s exit=%s\n' "$original_exit" "$cleanup_failed" "$result" >&2
@@ -139,10 +147,13 @@ kind get clusters > "$logs/clusters-before.txt"
 if grep -Fx "$cluster" "$logs/clusters-before.txt" >/dev/null; then exit 1; fi
 printf 'head=%s\ngateway=%s\nscope=single-node Kind functional qualification; not chaos, physical-node resilience, performance or cloud parity\n' "$head" "$gateway" > "$logs/source.txt"
 built=1
+mark_phase image-build
 docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
 owned=1
+mark_phase kind-create
 kind create cluster --name "$cluster" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1
 kind load docker-image --name "$cluster" "$image" > "$logs/load.log" 2>&1
+mark_phase install
 k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
 k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
 for ns in rhiza app-a app-b outside; do k create namespace "$ns"; done
@@ -177,6 +188,7 @@ forward() {
 }
 
 for tenant in a b; do
+  mark_phase "profile-$tenant"
   ns="app-$tenant" bucket="rhiza-multins-$tenant-$nonce"
   access="rhiza-$tenant-$nonce" secret="rhiza-$tenant-secret-$nonce"
   admin=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
@@ -190,26 +202,33 @@ for tenant in a b; do
   k -n "$ns" rollout status deployment/versity --timeout=120s
   forward "$ns" versity 9000 "$logs/$tenant-gateway-forward.log"
   printf '%s' "$forward_port" > "$private/$tenant-gateway-port"
-  curl --silent --show-error --fail --noproxy '*' --max-time 15 --config "$private/$tenant-s3.curl" --request PUT "http://127.0.0.1:$forward_port/$bucket" > "$private/$tenant-bucket-response"
+  curl -q --silent --show-error --fail --noproxy '*' --max-time 15 --config "$private/$tenant-s3.curl" --request PUT "http://127.0.0.1:$forward_port/$bucket" > "$private/$tenant-bucket-response"
   jq -n --arg image "$image" --arg token "$admin" --arg ns "$ns" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" --arg tenant "$tenant" --arg nonce "$nonce" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:("versity."+$ns+".svc.cluster.local:9000"),objstore_bucket:$bucket,objstore_prefix:("cluster-"+$nonce),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/$tenant-runtime.json"
   key=runtime.json
   [ "$tenant" != b ] || key=profile.json
   k -n "$ns" create secret generic "runtime-$tenant" --from-file="$key=$private/$tenant-runtime.json"
 done
 
-# Different storage credentials really fail authentication against the other gateway.
+# Preserve the actual response before asserting it, including a successful own-credential control.
 for tenant in a b; do
   other=b; [ "$tenant" != b ] || other=a
   port=$(cat "$private/$tenant-gateway-port")
-  code=$(curl --silent --show-error --noproxy '*' --max-time 15 --output "$private/cross-auth-body" --write-out '%{http_code}' --config "$private/$other-s3.curl" --head "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce")
-  [ "$code" = 403 ]
-  printf '%s %s\n' "$tenant" "$code" >> "$logs/cross-storage-auth.txt"
+  for auth_case in own cross; do
+    mark_phase "storage-auth-$tenant-$auth_case"
+    case "$auth_case" in own) auth_tenant=$tenant expected_code=200 ;; cross) auth_tenant=$other expected_code=403 ;; esac
+    probe="$logs/storage-auth-$tenant-$auth_case"
+    if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe.headers" --output "$private/auth-body" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" --head "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce" > "$probe.http-code" 2> "$probe.stderr"; then probe_exit=0; else probe_exit=$?; fi
+    printf '%s\n' "$probe_exit" > "$probe.exit"
+    printf '%s %s expected=%s actual=%s curl_exit=%s\n' "$tenant" "$auth_case" "$expected_code" "$(cat "$probe.http-code")" "$probe_exit" >> "$logs/cross-storage-auth.txt"
+    http_status_oracle "$expected_code" "$probe_exit" "$probe.http-code"
+  done
 done
 
 make_cluster() {
   jq -n --arg image "$image" --arg name "$1" --arg profile "$2" --arg key "$3" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},spec:{logicalID:("multins-"+$name),genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:$profile,key:$key},voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}'
 }
 # A bad cluster precedes the healthy same-name clusters and must not block them.
+mark_phase clusters
 make_cluster broken missing runtime.json | k -n app-a apply --validate=strict -f -
 make_cluster cross-profile runtime-b profile.json | k -n app-a apply --validate=strict -f -
 make_cluster cross-field runtime-a runtime.json | jq '.spec.runtimeProfileRef.namespace="app-b"' > "$logs/cross-namespace-reference.json"
@@ -219,6 +238,7 @@ make_cluster database runtime-a runtime.json | k -n app-a apply --validate=stric
 make_cluster database runtime-b profile.json | k -n app-b apply --validate=strict -f -
 make_cluster database missing runtime.json | k -n outside apply --validate=strict -f -
 for mutation in name key remove; do
+  mark_phase "admission-$mutation"
   case "$mutation" in
     name) patch='[{"op":"replace","path":"/spec/runtimeProfileRef/name","value":"different-profile"}]' ;;
     key) patch='[{"op":"replace","path":"/spec/runtimeProfileRef/key","value":"different.json"}]' ;;
@@ -234,6 +254,7 @@ printf '%s\n' "$ref_exit" > "$logs/ref-default-key.exit"
 [ "$ref_exit" -eq 0 ] && [ ! -s "$logs/ref-default-key.stderr" ]
 jq -e '.spec.runtimeProfileRef.key=="runtime.json"' "$logs/ref-default-key.json" >/dev/null
 for tenant in a b; do
+  mark_phase "ready-$tenant"
   ns="app-$tenant"
   uid=$(k -n "$ns" get rhizacluster database -o jsonpath='{.metadata.uid}')
   selector="rhiza.mrchypark.dev/cluster-uid=$uid"
@@ -258,7 +279,7 @@ post() {
   tenant=$1 route=$2 payload=$3 output=$4
   port=$(cat "$private/$tenant-client-port")
   printf '%s\n' "$payload" > "$private/$tenant-request"
-  curl --silent --show-error --fail-with-body --noproxy '*' --max-time 30 --config "$private/$tenant-http.curl" --header 'Content-Type: application/json' --data-binary "@$private/$tenant-request" "http://127.0.0.1:$port/$route" > "$output"
+  curl -q --silent --show-error --fail-with-body --noproxy '*' --max-time 30 --config "$private/$tenant-http.curl" --header 'Content-Type: application/json' --data-binary "@$private/$tenant-request" "http://127.0.0.1:$port/$route" > "$output"
 }
 tenant_workload() (
   tenant=$1
@@ -275,6 +296,7 @@ tenant_workload() (
   post "$tenant" query '{"sql":"SELECT count(*) FROM isolation","consistency":"linearizable"}' "$logs/$tenant-count.json"
   jq -e '.rows==[[10]]' "$logs/$tenant-count.json" >/dev/null
 )
+mark_phase workloads
 tenant_workload a & work_a=$!
 tenant_workload b & work_b=$!
 pids="$pids $work_a $work_b"
@@ -286,6 +308,7 @@ binding_view() { jq -S '{genesis:.status.genesis,binding:.status.authority.bindi
 k -n app-b get rhizacluster database -o json > "$logs/profile-binding-before.json"
 binding_view "$logs/profile-binding-before.json" > "$logs/profile-binding-before.view"
 for change in bucket protocol peer-port; do
+  mark_phase "profile-drift-$change"
   case "$change" in
     bucket) filter='.Storage.objstore_bucket="unrelated-test-bucket"' ;;
     protocol) filter='.ApplicationProtocol="rhiza-managed-request-graph-append-only/v1" | .EvidenceFormat=.ApplicationProtocol' ;;
@@ -314,6 +337,7 @@ jq -e '(.status.genesis//null)==null' "$logs/outside-before-wildcard.json" >/dev
 k -n rhiza logs deployment/rhiza-operator > "$logs/selected-namespace-operator.log"
 if grep -F 'initializer cluster outside/database failed:' "$logs/selected-namespace-operator.log"; then exit 1; fi
 operator_account=system:serviceaccount:rhiza:rhiza-operator
+mark_phase rbac
 rbac_oracle "$logs/rbac-operator-outside" no k auth can-i get secrets -n outside --as "$operator_account"
 for tenant in a b; do
   host="system:serviceaccount:app-$tenant:rhiza-managed-host"
@@ -323,6 +347,7 @@ for tenant in a b; do
 done
 
 # The default is the control namespace, not a hidden all-namespace scan.
+mark_phase watch-default
 for ns in app-a app-b; do k -n "$ns" delete rolebinding rhiza-operator; done
 make_cluster default-blocked missing runtime.json | k -n rhiza apply --validate=strict -f -
 k -n rhiza patch deployment rhiza-operator --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--namespace=rhiza","--poll-interval=1s"]}]'
@@ -337,6 +362,7 @@ for ns in app-a app-b outside; do
 done
 
 # All-namespace mode is an explicit broader grant. Missing profiles stay blocked.
+mark_phase watch-all
 k apply -f deploy/operator-managed/watch-all.example.yaml
 k -n rhiza patch deployment rhiza-operator --type=json -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--namespace=rhiza","--watch-namespaces=*","--poll-interval=1s"]}]'
 k -n rhiza rollout status deployment/rhiza-operator --timeout=120s
@@ -355,5 +381,6 @@ for ns in app-a app-b; do
   k -n "$ns" get leases -o json > "$logs/$ns-leases.json"
   jq -e '.items==[]' "$logs/$ns-leases.json" >/dev/null
 done
+mark_phase source-recheck
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 printf 'PASS: one operator; two namespaces and same CR name; independent bucket/auth/profile key; six Ready voters; parallel committed writes and exact linearizable reads; bad profile isolation; initialized bucket/protocol/peer-port drift rejected; scoped RBAC; wildcard reconciliation; control-namespace Lease\n' > "$logs/qualification.txt"
