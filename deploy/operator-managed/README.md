@@ -4,6 +4,28 @@ The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates
 these options; override the operator, profile `InitImage` and workload image
 with the same tested candidate until a release containing this change exists.
+This is an unreleased candidate feature, not a claim that the public v0.28.0
+image supports these flags or CR fields.
+
+For example, create a private Kustomize overlay next to the checkout (`rhiza`
+and `rhiza-candidate` are sibling directories):
+
+```yaml
+resources:
+  - ../rhiza/deploy/operator-managed
+images:
+  - name: ghcr.io/mrchypark/rhiza-operator
+    newName: registry.example/rhiza-operator
+    newTag: reviewed-source-sha
+```
+
+Build and publish that candidate from the reviewed source using your existing
+image workflow, then render and apply the private overlay with `kubectl
+kustomize /path/to/private-overlay` and `kubectl apply -k
+/path/to/private-overlay`. Set the private runtime profile's `InitImage` and
+the CR workload image to that same candidate separately; the Kustomize override
+does not rewrite Secret contents. Do not apply the unmodified stable-image
+overlay for this feature.
 
 This overlay selects the existing generation-zero managed initialization path.
 Each managed CR selects its own same-namespace profile Secret; the

@@ -29,9 +29,15 @@ cleanup_result() {
   if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then printf '1\n'; else printf '%s\n' "$1"; fi
 }
 http_status_oracle() { [ "$2" -eq 0 ] && [ "$(cat "$3")" = "$1" ]; }
+versity_denial_oracle() {
+  http_status_oracle 404 "$(cat "$1.exit")" "$1.http-code" &&
+    http_status_oracle 404 "$(cat "$1-diagnostic-get.exit")" "$1-diagnostic-get.http-code" &&
+    yq -p=xml -o=json '.' "$1-diagnostic-get.body" |
+    jq -e 'del(."+p_xml") | keys==["Error"] and .Error.Code=="XAdminUserNotFound"' >/dev/null
+}
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
-  trap 'rm -f "$scratch/receipt" "$scratch/read" "$scratch/auth.stdout" "$scratch/auth.stderr" "$scratch/auth.exit"; rmdir "$scratch"' EXIT HUP INT TERM
+  trap 'rm -f "$scratch/receipt" "$scratch/read" "$scratch/auth.stdout" "$scratch/auth.stderr" "$scratch/auth.exit" "$scratch/probe.exit" "$scratch/probe.http-code" "$scratch/probe-diagnostic-get.exit" "$scratch/probe-diagnostic-get.http-code" "$scratch/probe-diagnostic-get.body"; rmdir "$scratch"' EXIT HUP INT TERM
   printf '%s\n' '{"status":"committed","slot":1,"retry_through_slot":65537}' > "$scratch/receipt"
   ack_oracle "$scratch/receipt"
   for invalid in '{}' '{"status":"unknown","slot":1,"retry_through_slot":9}' '{"status":"committed","slot":0,"retry_through_slot":9}' '{"status":"committed","slot":1.5,"retry_through_slot":9}' '{"status":"committed","slot":3,"retry_through_slot":2}'; do
@@ -76,6 +82,31 @@ if [ "${1-}" = --self-test ]; then
   http_status_oracle 403 0 "$scratch/read"
   if http_status_oracle 200 0 "$scratch/read"; then exit 1; fi
   if http_status_oracle 403 7 "$scratch/read"; then exit 1; fi
+  printf '200' > "$scratch/read"
+  http_status_oracle 200 0 "$scratch/read"
+  if http_status_oracle 404 0 "$scratch/read"; then exit 1; fi
+  printf '0' > "$scratch/probe.exit"
+  printf '404' > "$scratch/probe.http-code"
+  printf '0' > "$scratch/probe-diagnostic-get.exit"
+  printf '404' > "$scratch/probe-diagnostic-get.http-code"
+  printf '<Error><Code>XAdminUserNotFound</Code></Error>' > "$scratch/probe-diagnostic-get.body"
+  versity_denial_oracle "$scratch/probe"
+  printf '<Error><Code>NoSuchBucket</Code></Error>' > "$scratch/probe-diagnostic-get.body"
+  if versity_denial_oracle "$scratch/probe"; then exit 1; fi
+  printf '<Error><Code>XAdminUserNotFound</Code></Error>' > "$scratch/probe-diagnostic-get.body"
+  printf '403' > "$scratch/probe.http-code"
+  if versity_denial_oracle "$scratch/probe"; then exit 1; fi
+  printf '404' > "$scratch/probe.http-code"
+  printf '7' > "$scratch/probe-diagnostic-get.exit"
+  if versity_denial_oracle "$scratch/probe"; then exit 1; fi
+  printf '0' > "$scratch/probe-diagnostic-get.exit"
+  printf '500' > "$scratch/probe-diagnostic-get.http-code"
+  if versity_denial_oracle "$scratch/probe"; then exit 1; fi
+  printf '404' > "$scratch/probe-diagnostic-get.http-code"
+  : > "$scratch/probe-diagnostic-get.body"
+  if versity_denial_oracle "$scratch/probe" 2>/dev/null; then exit 1; fi
+  printf '<Envelope><Error><Code>XAdminUserNotFound</Code></Error></Envelope>' > "$scratch/probe-diagnostic-get.body"
+  if versity_denial_oracle "$scratch/probe"; then exit 1; fi
   exit 0
 fi
 
@@ -220,19 +251,22 @@ for auth_case in own cross; do
     other=b; [ "$tenant" != b ] || other=a
     port=$(cat "$private/$tenant-gateway-port")
     mark_phase "storage-auth-$tenant-$auth_case"
-    case "$auth_case" in own) auth_tenant=$tenant expected_code=200 ;; cross) auth_tenant=$other expected_code=403 ;; esac
+    case "$auth_case" in own) auth_tenant=$tenant expected_code=200 ;; cross) auth_tenant=$other expected_code=404 ;; esac
     probe="$logs/storage-auth-$tenant-$auth_case"
     if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe.headers" --output "$probe.response" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" --head "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce" > "$probe.http-code" 2> "$probe.stderr"; then probe_exit=0; else probe_exit=$?; fi
     printf '%s\n' "$probe_exit" > "$probe.exit"
     printf '%s %s expected=%s actual=%s curl_exit=%s\n' "$tenant" "$auth_case" "$expected_code" "$(cat "$probe.http-code")" "$probe_exit" >> "$logs/cross-storage-auth.txt"
-    if ! http_status_oracle "$expected_code" "$probe_exit" "$probe.http-code"; then
-      # HEAD has no error body. One read-only GET preserves the S3 error code;
-      # it is diagnostic only and never replaces or retries the failed HEAD.
+    head_ok=0
+    if http_status_oracle "$expected_code" "$probe_exit" "$probe.http-code"; then head_ok=1; fi
+    if [ "$auth_case" = cross ] || [ "$head_ok" -eq 0 ]; then
+      # The pinned gateway reports unknown credentials as 404/XAdminUserNotFound.
+      # Corroborate HEAD with one read-only GET; a plain missing bucket cannot pass.
       if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe-diagnostic-get.headers" --output "$probe-diagnostic-get.body" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce?list-type=2" > "$probe-diagnostic-get.http-code" 2> "$probe-diagnostic-get.stderr"; then diagnostic_exit=0; else diagnostic_exit=$?; fi
       printf '%s\n' "$diagnostic_exit" > "$probe-diagnostic-get.exit"
-      [ "$probe_exit" -eq 0 ] || exit "$probe_exit"
-      exit 1
     fi
+    [ "$probe_exit" -eq 0 ] || exit "$probe_exit"
+    [ "$head_ok" -eq 1 ]
+    if [ "$auth_case" = cross ]; then versity_denial_oracle "$probe"; fi
   done
 done
 
