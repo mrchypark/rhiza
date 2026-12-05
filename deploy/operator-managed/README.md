@@ -32,6 +32,13 @@ After both controllers finish, a linearizable query must return every committed
 test row, including the initial bootstrap row, with exact IDs and values.
 Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
 
+The test client records its Ready Pod's name, UID and container identity, and
+recreates its port-forward only after a certified membership leave excludes that
+Pod. A remaining Pod's restart, lost readiness or dead forward fails the test;
+failed HTTP writes are never retried because their commit outcome may be unknown.
+The storage forward remains separate. These per-step canary writes and readbacks
+do not prove uninterrupted traffic through a Service during scaling.
+
 The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates
 these options; override the operator, profile `InitImage` and workload image

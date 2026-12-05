@@ -278,3 +278,104 @@ for filter in '.[1:]' '.[4][0]=1' '. += [.[0]]' '.[4][1]=.[0][1]'; do
   jq -c "$filter | .[]" scripts/fixtures/autoscale-final-rows-3cc62385.json > "$scratch/bad-committed-rows"
   if autoscale_expected_rows "$scratch/bad-committed-rows" >/dev/null 2>&1; then echo "accepted invalid committed-row ledger: $filter" >&2; exit 1; fi
 done
+
+autoscale_transport_selftest() (
+  set -eu
+  . scripts/ha-operator-autoscale-phases.sh
+  private=$scratch namespace=test selector=test context=test prefix="$scratch/transport-certificate" uid=test-cluster
+  fixture_new_node=$(managed_functional_node_id new)
+  jq -n --arg node "$fixture_new_node" --arg uid "$uid" '{metadata:{uid:$uid},status:{repair:{state:"Completed",plan:{sequence:"leave"},completion:{kind:"Terminal",finalVoterIDs:[$node,"survivor-2","survivor-3"]}}}}' > "$prefix-cr.json"
+  # A failed forward startup must not be mistaken for a listening transport.
+  (
+    kubectl() { return 1; }
+    register_owned_pid() { wait "$1"; }
+    # Use the driver's real helper before installing the fixture-only stub below.
+    # shellcheck disable=SC2218
+    if forward startup-failed 8080 pod/ready 2>/dev/null; then exit 1; fi
+    kubectl() { printf '%s\n' 'Forwarding from 127.0.0.1:23456 -> 8080'; }
+    # A stale listening announcement is not proof that the process is still alive.
+    # shellcheck disable=SC2218
+    if forward startup-died 8080 pod/ready 2>/dev/null; then exit 1; fi
+  )
+  client_port=12345 client_forward_pid=client-old client_uid=old pids='storage-owned client-old'
+  client_target='{"name":"retiring","uid":"old","containers":[{"name":"sql","containerID":"old-container","restartCount":0}]}'
+  fixture_mode=ready fixture_forwards=0 fixture_requests=0 fixture_stops=''
+  k() {
+    case " $* " in
+      *' get pods '*)
+        # The intermediate-four observation can already overlap the next scale step.
+        jq -n --arg mode "$fixture_mode" '{items:[{metadata:{name:"retiring",uid:"old",deletionTimestamp:"now"},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:"old-container",restartCount:0}]}},{metadata:{name:"ready",uid:"new"},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:(if $mode=="app-restarted" then "restarted-container" else "new-container" end),restartCount:(if $mode=="app-restarted" then 1 else 0 end)}]}}]}' ;;
+      *' get endpoints '*)
+        if [ "$fixture_mode" = no-ready ]; then
+          printf '%s\n' '{"subsets":[{"addresses":[{"targetRef":{"kind":"Pod","name":"ready","uid":"stale"}}]}]}'
+        else
+          printf '%s\n' '{"subsets":[{"addresses":[{"targetRef":{"kind":"Pod","name":"retiring","uid":"old"}},{"targetRef":{"kind":"Pod","name":"ready","uid":"new"}}]}]}'
+        fi ;;
+      *' get rhizacluster '*) jq '.status.repair.state="Prepared" | .status.repair.completion=null' "$prefix-cr.json" ;;
+      *) return 1 ;;
+    esac
+  }
+  stop_owned_pid() {
+    [ "$1" != storage-owned ] || return 1
+    [ "$fixture_mode" != stop-failed ] || return 1
+    fixture_stops="$fixture_stops $1"
+  }
+  kill() { [ "$1" = -0 ] && [ "$fixture_mode" != live-forward-died ]; }
+  forward() {
+    fixture_forwards=$((fixture_forwards+1))
+    [ "$2" = 8080 ] && [ "$3" = pod/ready ] || return 1
+    printf '%s\n' "$3" > "$logs/$1-forward.log"
+    [ "$fixture_mode" != dead-forward ] || return 1
+    forward_pid=client-$fixture_forwards forward_port=23456
+    pids="$pids $forward_pid"
+  }
+  curl() {
+    fixture_requests=$((fixture_requests+1))
+    case " $* " in
+      *' http://127.0.0.1:23456/execute '*)
+        [ "$fixture_mode" = request-failed ] || { printf 200; return 0; } ;;
+    esac
+    printf 000
+    printf '%s\n' 'curl: (52) Empty reply from server' >&2
+    return 52
+  }
+  # The same request fails on the stale bootstrap port, without resubmission.
+  if curl http://127.0.0.1:12345/execute > "$logs/transport-baseline.http-code" 2> "$logs/transport-baseline.stderr"; then exit 1; else [ "$?" = 52 ]; fi
+  [ "$fixture_requests" = 1 ]
+  fixture_requests=0
+  post transport-intermediate execute '{"request_id":"intermediate"}'
+  [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ]
+  [ "$fixture_stops" = ' client-old' ]
+  [ "$(printf '%s\n' "$pids" | wc -w | tr -d ' ')" = 2 ]
+  post transport-final execute '{"request_id":"final"}'
+  [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ]
+  [ "$fixture_stops" = ' client-old' ]
+  [ "$(cat "$logs/transport-intermediate-forward-action.txt")" = certified-retirement ]
+  [ "$(cat "$logs/transport-final-forward-action.txt")" = reuse ]
+  cmp "$logs/transport-intermediate-forward-target.json" "$logs/transport-final-forward-target.json"
+  fixture_live_target=$client_target
+  for fixture_mode in live-forward-died app-restarted; do
+    fixture_requests=0 fixture_forwards=0
+    if post "transport-$fixture_mode" execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
+    [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+  done
+  for fixture_mode in stop-failed no-ready dead-forward request-failed; do
+    client_forward_pid=client-old client_uid=old client_target='{"name":"retiring","uid":"old","containers":[]}'
+    fixture_requests=0 fixture_forwards=0
+    if post "transport-$fixture_mode" execute '{"request_id":"unknown-outcome"}' 2>/dev/null; then exit 1; fi
+    if [ "$fixture_mode" = request-failed ]; then
+      [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ]
+      [ "$(cat "$logs/transport-$fixture_mode.exit")" = 52 ]
+      [ "$(cat "$logs/transport-$fixture_mode.http-code")" = 000 ]
+    else
+      [ "$fixture_requests" = 0 ]
+      [ ! -f "$logs/transport-$fixture_mode.exit" ]
+    fi
+  done
+  # A remaining member's lost Ready endpoint is not a retirement certificate.
+  fixture_mode=no-ready client_forward_pid=client-current client_uid=new client_target=$fixture_live_target
+  fixture_requests=0 fixture_forwards=0
+  if post transport-member-unready execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
+  [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+)
+autoscale_transport_selftest --self-test

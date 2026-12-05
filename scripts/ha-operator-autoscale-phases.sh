@@ -28,8 +28,66 @@ snapshot_state() {
 scaledobject_ready() {
   [ -z "$owner" ] || jq -e --arg uid "$owner" --arg hpa "$hpa_name" '(.items|length)==1 and .items[0].metadata.uid==$uid and .items[0].status.hpaName==$hpa and any(.items[0].status.conditions[]?;.type=="Ready" and .status=="True")' "$prefix-scaledobjects.json" >/dev/null
 }
+client_forward() {
+  client_membership="$prefix-cr.json"
+  k -n "$namespace" get pods -l "$selector" -o json > "$logs/$1-forward-pods.json" || return 1
+  k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/$1-forward-endpoints.json" || return 1
+  jq -e --slurpfile endpoints "$logs/$1-forward-endpoints.json" '
+    [$endpoints[0].subsets[]?.addresses[]?.targetRef | select(.kind=="Pod")] as $ready |
+    [.items[] | select(.metadata.deletionTimestamp==null and .status.phase=="Running" and
+      any(.status.conditions[]?; .type=="Ready" and .status=="True")) |
+      select(.metadata as $pod | any($ready[]; .name==$pod.name and .uid==$pod.uid)) |
+      {name:.metadata.name,uid:.metadata.uid,containers:(.status.containerStatuses | map({name,containerID,restartCount}))}] |
+    sort_by(.name)' "$logs/$1-forward-pods.json" > "$logs/$1-forward-ready.json" || return 1
+  if [ -n "${client_forward_pid-}" ]; then
+    printf '%s\n' "$client_target" > "$logs/$1-forward-previous.json" || return 1
+    if jq -e --arg uid "$client_uid" 'any(.[];.uid==$uid)' "$logs/$1-forward-ready.json" >/dev/null; then
+      jq -e --argjson previous "$client_target" 'any(.[];.==$previous)' "$logs/$1-forward-ready.json" >/dev/null || return 1
+      kill -0 "$client_forward_pid" || return 1
+      printf '%s\n' "$client_target" > "$logs/$1-forward-target.json" || return 1
+      printf '%s\n' reuse > "$logs/$1-forward-action.txt"
+      return $?
+    fi
+    k -n "$namespace" get rhizacluster sql -o json > "$logs/$1-forward-cr.json" || return 1
+    client_node=$(managed_functional_node_id "$client_uid") || return 1
+    # Only a certified leave may replace a lost transport; app/forward failures stay failures.
+    client_retired=0
+    for client_cr in "$prefix-cr.json" "$logs/$1-forward-cr.json"; do
+      if jq -e --arg uid "$uid" --arg node "$client_node" '
+        .metadata.uid==$uid and .status.repair.state=="Completed" and
+        .status.repair.plan.sequence=="leave" and .status.repair.completion.kind=="Terminal" and
+        (.status.repair.completion.finalVoterIDs|length)>=3 and
+        (.status.repair.completion.finalVoterIDs|index($node)|not)' "$client_cr" >/dev/null; then
+        client_retired=1 client_membership=$client_cr
+      fi
+    done
+    [ "$client_retired" = 1 ] || return 1
+    stop_owned_pid "$client_forward_pid" || return 1
+    pids=$(printf '%s\n' "$pids" | awk -v stopped="$client_forward_pid" '{for(i=1;i<=NF;i++) if($i!=stopped) print $i}')
+    client_forward_pid=''
+    printf '%s\n' certified-retirement > "$logs/$1-forward-action.txt" || return 1
+  else
+    printf '%s\n' initial > "$logs/$1-forward-action.txt" || return 1
+  fi
+  cp "$client_membership" "$logs/$1-forward-membership.json" || return 1
+  client_target=''
+  for client_candidate in $(jq -r '.[].uid' "$logs/$1-forward-ready.json"); do
+    client_node=$(managed_functional_node_id "$client_candidate") || return 1
+    if jq -e --arg node "$client_node" '(.status.repair.completion.finalVoterIDs // [.status.bootstrapPlan.members[].member.node_id]) | index($node)!=null' "$client_membership" >/dev/null; then
+      client_target=$(jq -ec --arg uid "$client_candidate" 'first(.[]|select(.uid==$uid))' "$logs/$1-forward-ready.json") || return 1
+      break
+    fi
+  done
+  [ -n "$client_target" ] || return 1
+  printf '%s\n' "$client_target" > "$logs/$1-forward-target.json" || return 1
+  client_pod=$(printf '%s\n' "$client_target" | jq -er '.name') || return 1
+  client_uid=$(printf '%s\n' "$client_target" | jq -er '.uid') || return 1
+  forward "$1" 8080 "pod/$client_pod" || return 1
+  client_forward_pid=$forward_pid client_port=$forward_port
+}
 post() {
   post_tag=$1 post_route=$2
+  client_forward "$post_tag" || return 1
   printf '%s\n' "$3" > "$private/request.json"
   if curl -q --silent --show-error --noproxy '*' --max-time 30 --config "$private/http.curl" --header 'Content-Type: application/json' --data-binary "@$private/request.json" --dump-header "$logs/$post_tag.headers" --output "$logs/$post_tag.json" --write-out '%{http_code}' "http://127.0.0.1:$client_port/$post_route" > "$logs/$post_tag.http-code" 2> "$logs/$post_tag.stderr"; then post_rc=0; else post_rc=$?; fi
   printf '%s\n' "$post_rc" > "$logs/$post_tag.exit"
@@ -92,6 +150,7 @@ threshold_patch() {
   jq -n --arg uid "$patch_uid" --arg rv "$patch_rv" --arg path "$patch_path" --arg value "$patch_value" '[{op:"test",path:"/metadata/uid",value:$uid},{op:"test",path:"/metadata/resourceVersion",value:$rv},{op:"replace",path:$path,value:$value}]' > "$logs/$phase-patch.json"
   k -n "$namespace" patch "$patch_kind" "$patch_name" --type=json --patch-file "$logs/$phase-patch.json" -o json > "$logs/$phase-patched.json"
 }
+if [ "${1-}" = --self-test ]; then return 0; fi
 operator_pod_uid='' operator_deployment_uid='' operator_containers=''
 k -n kube-system get pods -l component=kube-controller-manager -o json > "$logs/kube-controller-manager.json"
 hpa_actor=$(kcm_hpa_actor "$logs/kube-controller-manager.json")
@@ -108,8 +167,7 @@ operator_containers=$(managed_functional_operator_container_identity "$logs/func
 deployment_uid=$(jq -r '.items[0].metadata.uid' "$prefix-deployment.json")
 deployment_name=$(jq -r '.items[0].metadata.name' "$prefix-deployment.json")
 managed_functional_operator_running current "$operator_pod_uid" "$operator_deployment_uid" "$operator_containers"
-forward bootstrap-client 8080
-client_port=$forward_port row=0
+row=0
 post create execute '{"request_id":"autoscale-create","sql":"CREATE TABLE autoscale (id INTEGER PRIMARY KEY,value TEXT)"}'
 managed_initial_ack_oracle "$logs/create.json" create_ack
 commit_readback bootstrap

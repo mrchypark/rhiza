@@ -240,6 +240,21 @@ autoscale_stop_watch() {
   stop_owned_pid "$functional_replica_watch_pid" || return 1
   functional_replica_watch_pid=''
 }
+forward() {
+  forward_target=${3-service/$1}
+  printf '%s\n' "$forward_target" > "$logs/$1-forward-target.txt" || return 1
+  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=0 -n "$namespace" port-forward --address 127.0.0.1 "$forward_target" "0:$2" > "$logs/$1-forward.log" 2>&1 &
+  forward_pid=$!
+  register_owned_pid "$forward_pid" || return 1
+  forward_deadline=$(( $(date +%s) + 60 ))
+  until grep -q '^Forwarding from 127.0.0.1:' "$logs/$1-forward.log"; do
+    kill -0 "$forward_pid" || return 1
+    [ "$(date +%s)" -lt "$forward_deadline" ] || return 1
+    sleep 1
+  done
+  forward_port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) ->.*/\1/p' "$logs/$1-forward.log" | head -n 1)
+  [ -n "$forward_port" ] && kill -0 "$forward_pid"
+}
 case "${1-}" in
   --failure-capture) autoscale_failure_capture_body; exit $? ;;
   --failure-capture-self-test) . scripts/ha-operator-autoscale-selftest.sh; autoscale_failure_capture_body; exit $? ;;
@@ -376,16 +391,6 @@ managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" fa
 k apply --validate=strict -f "$logs/operator-install.json"
 k -n "$namespace" rollout status deployment/rhiza-operator --timeout=120s
 
-forward() {
-  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=0 -n "$namespace" port-forward --address 127.0.0.1 "service/$1" "0:$2" > "$logs/$1-forward.log" 2>&1 &
-  forward_pid=$!
-  register_owned_pid "$forward_pid"
-  deadline=$(( $(date +%s) + 60 ))
-  until grep -q '^Forwarding from 127.0.0.1:' "$logs/$1-forward.log"; do
-    kill -0 "$forward_pid"; [ "$(date +%s)" -lt "$deadline" ]; sleep 1
-  done
-  forward_port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) ->.*/\1/p' "$logs/$1-forward.log" | head -n 1)
-}
 mark_phase storage
 access="rhiza-$nonce" secret=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n') admin=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n') bucket="autoscale-$nonce"
 printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$access" "$secret" > "$private/s3.curl"
@@ -394,7 +399,10 @@ k -n "$namespace" create secret generic gateway-auth --from-literal="access=$acc
 jq -n --arg image "$gateway" '{apiVersion:"v1",kind:"List",items:[{apiVersion:"apps/v1",kind:"Deployment",metadata:{name:"versity"},spec:{replicas:1,selector:{matchLabels:{app:"versity"}},template:{metadata:{labels:{app:"versity"}},spec:{automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532},containers:[{name:"gateway",image:$image,args:["--port",":9000","posix","/data"],env:[{name:"ROOT_ACCESS_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"access"}}},{name:"ROOT_SECRET_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"secret"}}}],volumeMounts:[{name:"data",mountPath:"/data"}]}],volumes:[{name:"data",emptyDir:{}}]}}}},{apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000,targetPort:9000}]}}]}' | k -n "$namespace" apply -f -
 k -n "$namespace" rollout status deployment/versity --timeout=120s
 forward versity 9000
+# The self-test's subshell-only forward stub cannot reach this branch.
+# shellcheck disable=SC2031
 storage_port=$forward_port storage_forward_pid=$forward_pid
+# shellcheck disable=SC2031
 if curl -q --silent --show-error --noproxy '*' --max-time 15 --config "$private/s3.curl" --request PUT --dump-header "$logs/bucket.headers" --output "$logs/bucket.body" --write-out '%{http_code}' "http://127.0.0.1:$forward_port/$bucket" > "$logs/bucket.http-code" 2> "$logs/bucket.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$logs/bucket.exit"
 [ "$rc" = 0 ] && [ "$(cat "$logs/bucket.http-code")" = 200 ]
