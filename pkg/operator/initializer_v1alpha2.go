@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,6 +141,9 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("installed application protocol differs from cluster")
 	}
+	if c.Spec.RuntimeProfileRef != nil && c.Spec.RuntimeProfileRef.Name != profile.ProfileSecretName {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("runtime profile Secret reference differs from selected profile")
+	}
 	var meta v1alpha2BootstrapMetadata
 	b, _ := json.Marshal(c.Metadata)
 	if json.Unmarshal(b, &meta) != nil || meta.Name != ref.Name || meta.Namespace != ref.Namespace || meta.UID != ref.UID || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil {
@@ -157,8 +161,26 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		if e != nil {
 			return s, e
 		}
-		_, e = s.BootstrapPlan()
-		return s, e
+		bootstrap, e := s.BootstrapPlan()
+		if e != nil {
+			return s, e
+		}
+		for _, member := range bootstrap.Members {
+			endpoint, err := url.Parse(member.Member.PeerURL)
+			if err != nil || endpoint.Port() != strconv.Itoa(profile.PeerPort) {
+				return s, fmt.Errorf("runtime peer port differs from committed bootstrap plan")
+			}
+		}
+		var installed V1Alpha2ApplicationInitAssignment
+		committedStatus, e := jsonObject(s.object["status"])
+		if e != nil || decodeV1Alpha2(committedStatus["applicationInit"], &installed) != nil {
+			return s, fmt.Errorf("invalid committed application profile")
+		}
+		assignment, expected, e := BuildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, installed.Plan.DeploymentUID, profile, bootstrap.Members)
+		if e != nil || assignment != installed.Plan || !reflect.DeepEqual(expected, bootstrap) {
+			return s, fmt.Errorf("runtime profile differs from committed storage or application policy")
+		}
+		return s, nil
 	}
 	if _, ok := status["genesis"]; ok {
 		return committed()
@@ -178,7 +200,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if _, _, err = BuildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, "validation", profile, nil); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, c.Spec.Workload.PodTemplate.Spec.Containers)
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, c.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(c.Spec.RuntimeProfileRef))
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
@@ -189,7 +211,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err := kube.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/secrets/"+profile.ProfileSecretName, &secret); err != nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret unavailable")
 	}
-	secretProfile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[V1Alpha2ManagedRuntimeProfileKey]))
+	secretProfile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[runtimeProfileKey(c.Spec.RuntimeProfileRef)]))
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret differs from installed profile")
 	}
@@ -629,25 +651,29 @@ func RunV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 	return runV1Alpha2Initialization(ctx, kube, interval, func() error { return initializeV1Alpha2List(ctx, kube, providers...) })
 }
 
-// RunV1Alpha2ManagedInitialization explicitly selects the SQL reference profile.
+// RunV1Alpha2ManagedInitialization explicitly selects one installed profile.
 func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, interval time.Duration, profile V1Alpha2RuntimeProfile) error {
 	if _, _, err := BuildV1Alpha2RuntimePlan(V1Alpha2ClusterRef{UID: "profile-validation"}, "profile-validation", "profile-validation", profile, nil); err != nil {
 		return fmt.Errorf("invalid managed runtime profile")
 	}
 	return runV1Alpha2Initialization(ctx, kube, interval, func() error {
 		return initializeV1Alpha2ListWith(ctx, kube, func(ref V1Alpha2ClusterRef) error {
-			if _, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile); err != nil {
-				return err
-			}
-			if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
-				return err
-			}
-			if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
-				return err
-			}
-			return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
+			return reconcileV1Alpha2ManagedCluster(ctx, kube, ref, profile)
 		})
 	})
+}
+
+func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
+	if _, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile); err != nil {
+		return err
+	}
+	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
+		return err
+	}
+	if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+		return err
+	}
+	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 }
 
 func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval time.Duration, scan func() error) error {
@@ -680,6 +706,9 @@ func initializeV1Alpha2List(ctx context.Context, kube *Kubernetes, providers ...
 
 func initializeV1Alpha2ListWith(ctx context.Context, kube *Kubernetes, reconcile func(V1Alpha2ClusterRef) error) error {
 	base := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + kube.Namespace + "/rhizaclusters"
+	if kube.Namespace == "" {
+		base = "/apis/rhiza.mrchypark.dev/v1alpha2/rhizaclusters"
+	}
 	var refs []V1Alpha2ClusterRef
 	seen := map[string]bool{}
 	seenUID := map[string]bool{}
@@ -717,10 +746,15 @@ func initializeV1Alpha2ListWith(ctx context.Context, kube *Kubernetes, reconcile
 			_ = json.Unmarshal(c.Metadata["namespace"], &ref.Namespace)
 			_ = json.Unmarshal(c.Metadata["uid"], &ref.UID)
 			_ = json.Unmarshal(c.Metadata["resourceVersion"], &rv)
-			if _, err := (&V1Alpha2StatusStore{Kube: kube}).path(ref); err != nil || !v1alpha2NonBlank.MatchString(rv) || seen[ref.Name] || seenUID[ref.UID] {
+			identityKube := *kube
+			if kube.Namespace == "" {
+				identityKube.Namespace = ref.Namespace
+			}
+			key := ref.Namespace + "/" + ref.Name
+			if _, err := (&V1Alpha2StatusStore{Kube: &identityKube}).path(ref); err != nil || !v1alpha2NonBlank.MatchString(rv) || seen[key] || seenUID[ref.UID] {
 				return fmt.Errorf("invalid list identity")
 			}
-			seen[ref.Name] = true
+			seen[key] = true
 			seenUID[ref.UID] = true
 			if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
 				refs = append(refs, ref)
@@ -740,7 +774,7 @@ func initializeV1Alpha2ListWith(ctx context.Context, kube *Kubernetes, reconcile
 			return ctx.Err()
 		}
 		if err := reconcile(ref); err != nil {
-			log.Printf("initializer cluster %s failed: %v", ref.Name, err)
+			log.Printf("initializer cluster %s/%s failed: %v", ref.Namespace, ref.Name, err)
 		}
 	}
 	return nil

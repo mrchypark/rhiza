@@ -71,7 +71,17 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 
 // V1Alpha2ManagedSQLPodSpec is the first managed reference profile, not an
 // arbitrary image adapter. A missing reference-host executable fails closed.
-func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, containers []V1Alpha2Container) (map[string]any, error) {
+func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, containers []V1Alpha2Container, profileKeys ...string) (map[string]any, error) {
+	key := V1Alpha2ManagedRuntimeProfileKey
+	if len(profileKeys) > 1 {
+		return nil, fmt.Errorf("multiple runtime profile Secret keys")
+	}
+	if len(profileKeys) == 1 {
+		key = profileKeys[0]
+	}
+	if !validRuntimeProfileKey(key) {
+		return nil, fmt.Errorf("invalid runtime profile Secret key")
+	}
 	if len(containers) != 1 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
 		return nil, fmt.Errorf("managed SQL requires one container and a valid profile Secret name")
 	}
@@ -89,7 +99,7 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
-	pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "secret": map[string]any{"secretName": profile.ProfileSecretName, "defaultMode": 0440, "items": []any{map[string]any{"key": V1Alpha2ManagedRuntimeProfileKey, "path": V1Alpha2ManagedRuntimeProfileKey}}}})
+	pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "secret": map[string]any{"secretName": profile.ProfileSecretName, "defaultMode": 0440, "items": []any{map[string]any{"key": key, "path": V1Alpha2ManagedRuntimeProfileKey}}}})
 	return pod, nil
 }
 
@@ -241,7 +251,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	var expectedMain map[string]any
 	var expectedProfileVolume json.RawMessage
 	if len(profiles) == 1 {
-		pod, err := V1Alpha2ManagedSQLPodSpec(ref, profiles[0], cluster.Spec.Workload.PodTemplate.Spec.Containers)
+		pod, err := V1Alpha2ManagedSQLPodSpec(ref, profiles[0], cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 		if err != nil {
 			return nil, err
 		}
