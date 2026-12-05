@@ -203,7 +203,11 @@ for tenant in a b; do
   k -n "$ns" rollout status deployment/versity --timeout=120s
   forward "$ns" versity 9000 "$logs/$tenant-gateway-forward.log"
   printf '%s' "$forward_port" > "$private/$tenant-gateway-port"
-  curl -q --silent --show-error --fail --noproxy '*' --max-time 15 --config "$private/$tenant-s3.curl" --request PUT "http://127.0.0.1:$forward_port/$bucket" > "$private/$tenant-bucket-response"
+  bucket_probe="$logs/storage-create-$tenant"
+  if curl -q --silent --show-error --fail-with-body --noproxy '*' --max-time 15 --config "$private/$tenant-s3.curl" --request PUT --dump-header "$bucket_probe.headers" --output "$bucket_probe.body" --write-out '%{http_code}' "http://127.0.0.1:$forward_port/$bucket" > "$bucket_probe.http-code" 2> "$bucket_probe.stderr"; then bucket_exit=0; else bucket_exit=$?; fi
+  printf '%s\n' "$bucket_exit" > "$bucket_probe.exit"
+  [ "$bucket_exit" -eq 0 ] || exit "$bucket_exit"
+  http_status_oracle 200 "$bucket_exit" "$bucket_probe.http-code"
   jq -n --arg image "$image" --arg token "$admin" --arg ns "$ns" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" --arg tenant "$tenant" --arg nonce "$nonce" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:("versity."+$ns+".svc.cluster.local:9000"),objstore_bucket:$bucket,objstore_prefix:("cluster-"+$nonce),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/$tenant-runtime.json"
   key=runtime.json
   [ "$tenant" != b ] || key=profile.json
@@ -218,10 +222,17 @@ for tenant in a b; do
     mark_phase "storage-auth-$tenant-$auth_case"
     case "$auth_case" in own) auth_tenant=$tenant expected_code=200 ;; cross) auth_tenant=$other expected_code=403 ;; esac
     probe="$logs/storage-auth-$tenant-$auth_case"
-    if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe.headers" --output "$private/auth-body" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" --head "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce" > "$probe.http-code" 2> "$probe.stderr"; then probe_exit=0; else probe_exit=$?; fi
+    if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe.headers" --output "$probe.response" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" --head "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce" > "$probe.http-code" 2> "$probe.stderr"; then probe_exit=0; else probe_exit=$?; fi
     printf '%s\n' "$probe_exit" > "$probe.exit"
     printf '%s %s expected=%s actual=%s curl_exit=%s\n' "$tenant" "$auth_case" "$expected_code" "$(cat "$probe.http-code")" "$probe_exit" >> "$logs/cross-storage-auth.txt"
-    http_status_oracle "$expected_code" "$probe_exit" "$probe.http-code"
+    if ! http_status_oracle "$expected_code" "$probe_exit" "$probe.http-code"; then
+      # HEAD has no error body. One read-only GET preserves the S3 error code;
+      # it is diagnostic only and never replaces or retries the failed HEAD.
+      if curl -q --silent --show-error --noproxy '*' --max-time 15 --dump-header "$probe-diagnostic-get.headers" --output "$probe-diagnostic-get.body" --write-out '%{http_code}' --config "$private/$auth_tenant-s3.curl" "http://127.0.0.1:$port/rhiza-multins-$tenant-$nonce?list-type=2" > "$probe-diagnostic-get.http-code" 2> "$probe-diagnostic-get.stderr"; then diagnostic_exit=0; else diagnostic_exit=$?; fi
+      printf '%s\n' "$diagnostic_exit" > "$probe-diagnostic-get.exit"
+      [ "$probe_exit" -eq 0 ] || exit "$probe_exit"
+      exit 1
+    fi
   done
 done
 
@@ -280,7 +291,10 @@ post() {
   tenant=$1 route=$2 payload=$3 output=$4
   port=$(cat "$private/$tenant-client-port")
   printf '%s\n' "$payload" > "$private/$tenant-request"
-  curl -q --silent --show-error --fail-with-body --noproxy '*' --max-time 30 --config "$private/$tenant-http.curl" --header 'Content-Type: application/json' --data-binary "@$private/$tenant-request" "http://127.0.0.1:$port/$route" > "$output"
+  if curl -q --silent --show-error --fail-with-body --noproxy '*' --max-time 30 --config "$private/$tenant-http.curl" --header 'Content-Type: application/json' --data-binary "@$private/$tenant-request" --dump-header "$output.headers" --output "$output" --write-out '%{http_code}' "http://127.0.0.1:$port/$route" > "$output.http-code" 2> "$output.stderr"; then post_exit=0; else post_exit=$?; fi
+  printf '%s\n' "$post_exit" > "$output.exit"
+  [ "$post_exit" -eq 0 ] || return "$post_exit"
+  http_status_oracle 200 "$post_exit" "$output.http-code"
 }
 tenant_workload() (
   tenant=$1
