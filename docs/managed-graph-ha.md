@@ -36,6 +36,16 @@ remains unchanged.
 
 ## Go, Rust, and C ABI
 
+### LatticeDB v0.17.0 storage upgrade
+
+LatticeDB v0.17.0 opens v0.16.1 Graph data, but writes a new native catalog
+format. Binary rollback to v0.16.1 after those writes is not supported. New
+snapshots must not be restored with the older SDK. Keep a pre-upgrade backup;
+the Rhiza storage-policy marker alone does not establish native-file compatibility.
+Run `sh scripts/graph-sdk-format-contract.sh` to verify old-file adoption,
+receipts and indexes, new snapshots, and byte-preserving rejection by the exact
+old SDK. This functional check does not establish production-cloud or HA coverage.
+
 The existing Go `managedsql.Host` owns execution. Its Graph surface includes:
 
 - Mutations: `GraphExecute`, `SetGraphStreamOffset`, `TrimGraphStream`.
