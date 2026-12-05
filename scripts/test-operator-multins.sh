@@ -215,10 +215,10 @@ for tenant in a b; do
 done
 
 # Preserve the actual response before asserting it, including a successful own-credential control.
-for tenant in a b; do
-  other=b; [ "$tenant" != b ] || other=a
-  port=$(cat "$private/$tenant-gateway-port")
-  for auth_case in own cross; do
+for auth_case in own cross; do
+  for tenant in a b; do
+    other=b; [ "$tenant" != b ] || other=a
+    port=$(cat "$private/$tenant-gateway-port")
     mark_phase "storage-auth-$tenant-$auth_case"
     case "$auth_case" in own) auth_tenant=$tenant expected_code=200 ;; cross) auth_tenant=$other expected_code=403 ;; esac
     probe="$logs/storage-auth-$tenant-$auth_case"
