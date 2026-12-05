@@ -38,6 +38,11 @@ Pod. A remaining Pod's restart, lost readiness or dead forward fails the test;
 failed HTTP writes are never retried because their commit outcome may be unknown.
 The storage forward remains separate. These per-step canary writes and readbacks
 do not prove uninterrupted traffic through a Service during scaling.
+Before every submission, the latest CR must retain the certified cluster UID,
+authority generation and full binding, including when reusing a live backend.
+Cached completion may authorize only the same operation or its next contiguous
+scale operation; a changed replica target's metadata generation is not authority
+generation.
 
 The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates

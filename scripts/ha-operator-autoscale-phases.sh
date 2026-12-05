@@ -28,8 +28,59 @@ snapshot_state() {
 scaledobject_ready() {
   [ -z "$owner" ] || jq -e --arg uid "$owner" --arg hpa "$hpa_name" '(.items|length)==1 and .items[0].metadata.uid==$uid and .items[0].status.hpaName==$hpa and any(.items[0].status.conditions[]?;.type=="Ready" and .status=="True")' "$prefix-scaledobjects.json" >/dev/null
 }
+client_transport_identity() {
+  jq -n -ec --arg uid "$uid" --argjson previous "$3" --slurpfile cached "$1" --slurpfile live "$2" '
+    def identity: {uid:.metadata.uid,owner:.status.authority.owner,generation:.status.authority.generation,binding:.status.authority.binding};
+    def bound:
+      identity as $i | (.status.repair.plan // .status.applicationInit.plan) as $p |
+      $i.uid==$uid and $i.owner.uid==$uid and ($i.generation|type)=="number" and $i.generation>=0 and
+      ($i.binding.deploymentUID|type)=="string" and ($i.binding.deploymentUID|length)>0 and
+      ($i.binding.storageID|type)=="string" and ($i.binding.storageID|length)>0 and
+      .status.authority.transition==null and
+      $p.clusterUID==$uid and $p.generation==$i.generation and
+      $p.deploymentUID==$i.binding.deploymentUID and $p.storageID==$i.binding.storageID and
+      (if .status.repair==null then true else
+        .status.repair as $r | ($r.plan.operationID|type)=="string" and ($r.plan.operationID|length)>0 and
+        ($r.plan.expectedConfigID|type)=="number" and $r.plan.expectedConfigID>=1 and
+        (if $r.state=="Completed" then $r.completion.kind=="Terminal" and
+          $r.completion.operationID==$r.plan.operationID and $r.completion.expectedConfigID==$r.plan.expectedConfigID and
+          $r.completion.expectedAbortSlot==$r.plan.expectedAbortSlot and $r.completion.configID==($r.plan.expectedConfigID+1) and
+          $r.completion.finalVoterIDs==$r.plan.finalVoterIDs
+         else $r.state=="Closed" end) end) and
+      (if .status.replicaStep==null then true else .status.replicaStep as $s | .status.repair as $r |
+        $s.generation==$i.generation and $s.deploymentUID==$i.binding.deploymentUID and
+        $s.configID==(if $r.state=="Completed" then $r.completion.configID else $r.plan.expectedConfigID end) and
+        ($s.to-$s.from|fabs)==1 and
+        (if $r.state=="Completed" then $s.from==($r.completion.finalVoterIDs|length)
+         else $s.to==($r.plan.finalVoterIDs|length) end) end);
+    def continuous($a;$b):
+      $a.status.repair as $old | $b.status.repair as $new |
+      if $old==null then $new==null and $a.status.applicationInit.plan==$b.status.applicationInit.plan
+      elif $old.plan.operationID==$new.plan.operationID then $old==$new
+      else $old.state=="Completed" and ($new.state=="Closed" or $new.state=="Completed") and
+        $new.plan.expectedConfigID==$old.completion.configID and
+        $new.plan.expectedAbortSlot==$old.completion.expectedAbortSlot and
+        (if $new.plan.sequence=="add" then
+          ($new.plan.finalVoterIDs|length)==(($old.completion.finalVoterIDs|length)+1) and
+          ($old.completion.finalVoterIDs-$new.plan.finalVoterIDs|length)==0
+         elif $new.plan.sequence=="leave" then
+          ($new.plan.finalVoterIDs|length)==(($old.completion.finalVoterIDs|length)-1) and
+          ($new.plan.finalVoterIDs-$old.completion.finalVoterIDs|length)==0
+         else false end) and ($new.state!="Closed" or
+           ($b.status.replicaStep!=null and $b.status.replicaStep.from==($old.completion.finalVoterIDs|length)))
+      end;
+    $cached[0] as $a | $live[0] as $b |
+    if ($a|bound) and ($b|bound) and ($a|identity)==($b|identity) and
+      ($previous==null or $previous==($b|identity)) and continuous($a;$b)
+    then $b|identity else error("transport authority/config identity changed") end'
+}
 client_forward() {
   client_membership="$prefix-cr.json"
+  k -n "$namespace" get rhizacluster sql -o json > "$logs/$1-forward-cr.json" || return 1
+  # Even a live backend cannot reuse authorization from a different observed authority.
+  client_observed_identity=$(client_transport_identity "$prefix-cr.json" "$logs/$1-forward-cr.json" "${client_identity-null}") || return 1
+  client_identity=$client_observed_identity
+  printf '%s\n' "$client_identity" > "$logs/$1-forward-identity.json" || return 1
   k -n "$namespace" get pods -l "$selector" -o json > "$logs/$1-forward-pods.json" || return 1
   k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/$1-forward-endpoints.json" || return 1
   jq -e --slurpfile endpoints "$logs/$1-forward-endpoints.json" '
@@ -48,7 +99,6 @@ client_forward() {
       printf '%s\n' reuse > "$logs/$1-forward-action.txt"
       return $?
     fi
-    k -n "$namespace" get rhizacluster sql -o json > "$logs/$1-forward-cr.json" || return 1
     client_node=$(managed_functional_node_id "$client_uid") || return 1
     # Only a certified leave may replace a lost transport; app/forward failures stay failures.
     client_retired=0
