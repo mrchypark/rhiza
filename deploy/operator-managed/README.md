@@ -32,20 +32,15 @@ After both controllers finish, a linearizable query must return every committed
 test row, including the initial bootstrap row, with exact IDs and values.
 Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
 
-The test client records its Ready Pod's name, UID and container identity, and
-recreates its port-forward only after a certified membership leave excludes that
-Pod. A remaining Pod's restart, lost readiness or dead forward fails the test;
-failed HTTP writes are never retried because their commit outcome may be unknown.
-The storage forward remains separate. These per-step canary writes and readbacks
-do not prove uninterrupted traffic through a Service during scaling.
-Before every submission, the latest CR must retain the certified cluster UID,
-authority generation and full binding, including when reusing a live backend.
-Cached completion may authorize only the same operation or its next contiguous
-scale operation; a changed replica target's metadata generation is not authority
-generation.
-The exact finishing replicaStep may remain after its Terminal completion until
-the separate step-clear CAS; its config must precede completion by one and its
-direction and target must match that repair, not an unrelated operation.
+Each create, write/readback pair and final query opens a fresh forward to a
+Ready Pod within the initial qualified cluster UID, authority generation and
+full binding. The pair keeps that same Pod and forward throughout; lost readiness,
+PID/HTTP failures or observed scope drift fail without reconnecting or retrying.
+Successful units close and verify their owned client forward. Pod UID/container
+identities and restart counts remain checked across units and roster snapshots;
+a new unit cannot hide a retained Pod's restart. The storage forward stays separate.
+These per-step canaries do not prove uninterrupted Service traffic, and do not
+wait for extra repair stabilization or reuse past repair completion certificates.
 
 The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates

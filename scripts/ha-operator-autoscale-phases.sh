@@ -8,8 +8,10 @@ snapshot_state() {
   prefix="$logs/snapshot-$(printf '%05d' "$snapshot")"
   date -u +%FT%TZ > "$prefix.time"
   k -n "$namespace" get rhizacluster sql --show-managed-fields -o json > "$prefix-cr.json"
+  if [ -n "${client_scope-}" ]; then client_check_scope "$prefix-cr.json" || return 1; fi
   k -n "$namespace" get deployments -l "$selector" -o json > "$prefix-deployment.json"
   k -n "$namespace" get pods -l "$selector" -o json > "$prefix-pods.json"
+  client_check_containers "$prefix-pods.json" "$prefix-containers.json" || return 1
   k -n "$namespace" get endpoints bootstrap-client -o json > "$prefix-endpoints.json"
   k -n "$namespace" get hpa -o json > "$prefix-hpa.json"
   k -n "$namespace" get scaledobjects -o json > "$prefix-scaledobjects.json"
@@ -28,120 +30,64 @@ snapshot_state() {
 scaledobject_ready() {
   [ -z "$owner" ] || jq -e --arg uid "$owner" --arg hpa "$hpa_name" '(.items|length)==1 and .items[0].metadata.uid==$uid and .items[0].status.hpaName==$hpa and any(.items[0].status.conditions[]?;.type=="Ready" and .status=="True")' "$prefix-scaledobjects.json" >/dev/null
 }
-client_transport_identity() {
-  jq -n -ec --arg uid "$uid" --argjson previous "$3" --slurpfile cached "$1" --slurpfile live "$2" '
-    def identity: {uid:.metadata.uid,owner:.status.authority.owner,generation:.status.authority.generation,binding:.status.authority.binding};
-    def bound:
-      identity as $i | (.status.repair.plan // .status.applicationInit.plan) as $p |
-      $i.uid==$uid and $i.owner.uid==$uid and ($i.generation|type)=="number" and $i.generation>=0 and
-      ($i.binding.deploymentUID|type)=="string" and ($i.binding.deploymentUID|length)>0 and
-      ($i.binding.storageID|type)=="string" and ($i.binding.storageID|length)>0 and
-      .status.authority.transition==null and
-      $p.clusterUID==$uid and $p.generation==$i.generation and
-      $p.deploymentUID==$i.binding.deploymentUID and $p.storageID==$i.binding.storageID and
-      (if .status.repair==null then true else
-        .status.repair as $r | ($r.plan.operationID|type)=="string" and ($r.plan.operationID|length)>0 and
-        ($r.plan.expectedConfigID|type)=="number" and $r.plan.expectedConfigID>=1 and
-        (if $r.state=="Completed" then $r.completion.kind=="Terminal" and
-          $r.completion.operationID==$r.plan.operationID and $r.completion.expectedConfigID==$r.plan.expectedConfigID and
-          $r.completion.expectedAbortSlot==$r.plan.expectedAbortSlot and $r.completion.configID==($r.plan.expectedConfigID+1) and
-          $r.completion.finalVoterIDs==$r.plan.finalVoterIDs
-         else $r.state=="Closed" end) end) and
-      (if .status.replicaStep==null then true else .status.replicaStep as $s | .status.repair as $r |
-        $s.generation==$i.generation and $s.deploymentUID==$i.binding.deploymentUID and
-        ($s.to-$s.from|fabs)==1 and
-        (if $r.state=="Completed" then
-          ($s.configID==$r.completion.configID and $s.from==($r.completion.finalVoterIDs|length)) or
-          ($s.configID==$r.plan.expectedConfigID and $r.completion.configID==($s.configID+1) and
-           $s.to==($r.completion.finalVoterIDs|length) and
-           (($r.plan.sequence=="add" and $s.to==($s.from+1)) or
-            ($r.plan.sequence=="leave" and $s.to==($s.from-1))))
-         else $s.configID==$r.plan.expectedConfigID and $s.to==($r.plan.finalVoterIDs|length) end) end);
-    def continuous($a;$b):
-      $a.status.repair as $old | $b.status.repair as $new |
-      if $old==null then $new==null and $a.status.applicationInit.plan==$b.status.applicationInit.plan
-      elif $old.plan.operationID==$new.plan.operationID then $old==$new
-      else $old.state=="Completed" and ($new.state=="Closed" or $new.state=="Completed") and
-        $new.plan.expectedConfigID==$old.completion.configID and
-        $new.plan.expectedAbortSlot==$old.completion.expectedAbortSlot and
-        (if $new.plan.sequence=="add" then
-          ($new.plan.finalVoterIDs|length)==(($old.completion.finalVoterIDs|length)+1) and
-          ($old.completion.finalVoterIDs-$new.plan.finalVoterIDs|length)==0
-         elif $new.plan.sequence=="leave" then
-          ($new.plan.finalVoterIDs|length)==(($old.completion.finalVoterIDs|length)-1) and
-          ($new.plan.finalVoterIDs-$old.completion.finalVoterIDs|length)==0
-         else false end) and ($new.state!="Closed" or
-           ($b.status.replicaStep!=null and $b.status.replicaStep.from==($old.completion.finalVoterIDs|length)))
-      end;
-    $cached[0] as $a | $live[0] as $b |
-    if ($a|bound) and ($b|bound) and ($a|identity)==($b|identity) and
-      ($previous==null or $previous==($b|identity)) and continuous($a;$b)
-    then $b|identity else error("transport authority/config identity changed") end'
+client_scope_identity() {
+  jq -Sce --arg uid "$uid" --arg deployment "$deployment_uid" '
+    {uid:.metadata.uid,owner:.status.authority.owner,generation:.status.authority.generation,binding:.status.authority.binding} |
+    if .uid==$uid and .owner.uid==$uid and (.generation|type)=="number" and .generation>=0 and
+      .binding.deploymentUID==$deployment and (.binding.storageID|type)=="string" and (.binding.storageID|length)>0
+    then . else error("transport scope is not qualified") end' "$1"
 }
-client_forward() {
-  client_membership="$prefix-cr.json"
+client_check_scope() {
+  client_observed_scope=$(client_scope_identity "$1") || return 1
+  [ "$client_observed_scope" = "$client_scope" ]
+}
+client_check_containers() {
+  client_observed_containers=$(jq -ec --argjson seen "${client_containers-null}" '
+    reduce (.items[] | select(.metadata.deletionTimestamp==null)) as $pod (($seen // {});
+      ($pod.status.containerStatuses // [] | map({name,containerID,restartCount}) | sort_by(.name)) as $containers |
+      if any($containers[]; .restartCount!=0) or
+        (has($pod.metadata.uid) and .[$pod.metadata.uid]!=$containers)
+      then error("observed Pod container identity changed")
+      elif ($containers|length)>0 and all($containers[]; (.containerID|type)=="string" and (.containerID|length)>0)
+      then .[$pod.metadata.uid]=$containers else . end)' "$1") || return 1
+  client_containers=$client_observed_containers
+  printf '%s\n' "$client_containers" > "$2"
+}
+client_observe() {
   k -n "$namespace" get rhizacluster sql -o json > "$logs/$1-forward-cr.json" || return 1
-  # Even a live backend cannot reuse authorization from a different observed authority.
-  client_observed_identity=$(client_transport_identity "$prefix-cr.json" "$logs/$1-forward-cr.json" "${client_identity-null}") || return 1
-  client_identity=$client_observed_identity
-  printf '%s\n' "$client_identity" > "$logs/$1-forward-identity.json" || return 1
+  client_check_scope "$logs/$1-forward-cr.json" || return 1
   k -n "$namespace" get pods -l "$selector" -o json > "$logs/$1-forward-pods.json" || return 1
+  client_check_containers "$logs/$1-forward-pods.json" "$logs/$1-forward-containers.json" || return 1
   k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/$1-forward-endpoints.json" || return 1
-  jq -e --slurpfile endpoints "$logs/$1-forward-endpoints.json" '
+  jq -ec --slurpfile endpoints "$logs/$1-forward-endpoints.json" '
     [$endpoints[0].subsets[]?.addresses[]?.targetRef | select(.kind=="Pod")] as $ready |
     [.items[] | select(.metadata.deletionTimestamp==null and .status.phase=="Running" and
-      any(.status.conditions[]?; .type=="Ready" and .status=="True")) |
+      any(.status.conditions[]?; .type=="Ready" and .status=="True") and
+      (.status.containerStatuses|length)>0 and all(.status.containerStatuses[]; (.containerID|type)=="string" and (.containerID|length)>0)) |
       select(.metadata as $pod | any($ready[]; .name==$pod.name and .uid==$pod.uid)) |
-      {name:.metadata.name,uid:.metadata.uid,containers:(.status.containerStatuses | map({name,containerID,restartCount}))}] |
-    sort_by(.name)' "$logs/$1-forward-pods.json" > "$logs/$1-forward-ready.json" || return 1
-  if [ -n "${client_forward_pid-}" ]; then
-    printf '%s\n' "$client_target" > "$logs/$1-forward-previous.json" || return 1
-    if jq -e --arg uid "$client_uid" 'any(.[];.uid==$uid)' "$logs/$1-forward-ready.json" >/dev/null; then
-      jq -e --argjson previous "$client_target" 'any(.[];.==$previous)' "$logs/$1-forward-ready.json" >/dev/null || return 1
-      kill -0 "$client_forward_pid" || return 1
-      printf '%s\n' "$client_target" > "$logs/$1-forward-target.json" || return 1
-      printf '%s\n' reuse > "$logs/$1-forward-action.txt"
-      return $?
-    fi
-    client_node=$(managed_functional_node_id "$client_uid") || return 1
-    # Only a certified leave may replace a lost transport; app/forward failures stay failures.
-    client_retired=0
-    for client_cr in "$prefix-cr.json" "$logs/$1-forward-cr.json"; do
-      if jq -e --arg uid "$uid" --arg node "$client_node" '
-        .metadata.uid==$uid and .status.repair.state=="Completed" and
-        .status.repair.plan.sequence=="leave" and .status.repair.completion.kind=="Terminal" and
-        (.status.repair.completion.finalVoterIDs|length)>=3 and
-        (.status.repair.completion.finalVoterIDs|index($node)|not)' "$client_cr" >/dev/null; then
-        client_retired=1 client_membership=$client_cr
-      fi
-    done
-    [ "$client_retired" = 1 ] || return 1
-    stop_owned_pid "$client_forward_pid" || return 1
-    pids=$(printf '%s\n' "$pids" | awk -v stopped="$client_forward_pid" '{for(i=1;i<=NF;i++) if($i!=stopped) print $i}')
-    client_forward_pid=''
-    printf '%s\n' certified-retirement > "$logs/$1-forward-action.txt" || return 1
-  else
-    printf '%s\n' initial > "$logs/$1-forward-action.txt" || return 1
-  fi
-  cp "$client_membership" "$logs/$1-forward-membership.json" || return 1
-  client_target=''
-  for client_candidate in $(jq -r '.[].uid' "$logs/$1-forward-ready.json"); do
-    client_node=$(managed_functional_node_id "$client_candidate") || return 1
-    if jq -e --arg node "$client_node" '(.status.repair.completion.finalVoterIDs // [.status.bootstrapPlan.members[].member.node_id]) | index($node)!=null' "$client_membership" >/dev/null; then
-      client_target=$(jq -ec --arg uid "$client_candidate" 'first(.[]|select(.uid==$uid))' "$logs/$1-forward-ready.json") || return 1
-      break
-    fi
-  done
-  [ -n "$client_target" ] || return 1
+      {name:.metadata.name,uid:.metadata.uid}] | sort_by(.name)' "$logs/$1-forward-pods.json" > "$logs/$1-forward-ready.json"
+}
+client_begin() {
+  [ -z "${client_forward_pid-}" ] || return 1
+  client_observe "$1-start" || return 1
+  client_target=$(jq -ec 'first(.[])' "$logs/$1-start-forward-ready.json") || return 1
   printf '%s\n' "$client_target" > "$logs/$1-forward-target.json" || return 1
   client_pod=$(printf '%s\n' "$client_target" | jq -er '.name') || return 1
-  client_uid=$(printf '%s\n' "$client_target" | jq -er '.uid') || return 1
   forward "$1" 8080 "pod/$client_pod" || return 1
   client_forward_pid=$forward_pid client_port=$forward_port
+  printf '%s\n' "$client_forward_pid" > "$logs/$1-forward.pid"
+}
+client_end() {
+  kill -0 "$client_forward_pid" || return 1
+  stop_owned_pid "$client_forward_pid" || return 1
+  pids=$(printf '%s\n' "$pids" | awk -v stopped="$client_forward_pid" '{for(i=1;i<=NF;i++) if($i!=stopped) print $i}')
+  client_forward_pid='' client_port='' client_target=''
 }
 post() {
   post_tag=$1 post_route=$2
-  client_forward "$post_tag" || return 1
+  [ -n "${client_forward_pid-}" ] && kill -0 "$client_forward_pid" || return 1
+  client_observe "$post_tag" || return 1
+  jq -e --argjson target "$client_target" 'any(.[];.==$target)' "$logs/$post_tag-forward-ready.json" >/dev/null || return 1
   printf '%s\n' "$3" > "$private/request.json"
   if curl -q --silent --show-error --noproxy '*' --max-time 30 --config "$private/http.curl" --header 'Content-Type: application/json' --data-binary "@$private/request.json" --dump-header "$logs/$post_tag.headers" --output "$logs/$post_tag.json" --write-out '%{http_code}' "http://127.0.0.1:$client_port/$post_route" > "$logs/$post_tag.http-code" 2> "$logs/$post_tag.stderr"; then post_rc=0; else post_rc=$?; fi
   printf '%s\n' "$post_rc" > "$logs/$post_tag.exit"
@@ -161,12 +107,14 @@ checkpoint() {
   cp "$prefix-endpoints.json" "$logs/$point-endpoints.json"
 }
 commit_readback() {
+  client_begin "$1" || return 1
   row=$((row+1))
-  post "$1-write" execute "$(jq -cn --argjson row "$row" --arg value "$1" '{request_id:$value,sql:("INSERT INTO autoscale VALUES ("+($row|tostring)+",\u0027"+$value+"\u0027)")}')"
-  managed_initial_ack_oracle "$logs/$1-write.json" insert_ack
-  post "$1-read" query "$(jq -cn --argjson row "$row" '{sql:("SELECT id,value FROM autoscale WHERE id="+($row|tostring)),consistency:"linearizable"}')"
+  post "$1-write" execute "$(jq -cn --argjson row "$row" --arg value "$1" '{request_id:$value,sql:("INSERT INTO autoscale VALUES ("+($row|tostring)+",\u0027"+$value+"\u0027)")}')" || return 1
+  managed_initial_ack_oracle "$logs/$1-write.json" insert_ack || return 1
+  post "$1-read" query "$(jq -cn --argjson row "$row" '{sql:("SELECT id,value FROM autoscale WHERE id="+($row|tostring)),consistency:"linearizable"}')" || return 1
   jq -e --argjson row "$row" --arg value "$1" '.rows==[[$row,$value]]' "$logs/$1-read.json" >/dev/null || return 1
-  jq -cn --argjson row "$row" --arg value "$1" '[$row,$value]' >> "$logs/committed-rows.jsonl"
+  jq -cn --argjson row "$row" --arg value "$1" '[$row,$value]' >> "$logs/committed-rows.jsonl" || return 1
+  client_end
 }
 wait_phase() {
   wait_target=$1 wait_tag=$2 wait_sequence=$3
@@ -221,9 +169,13 @@ operator_containers=$(managed_functional_operator_container_identity "$logs/func
 deployment_uid=$(jq -r '.items[0].metadata.uid' "$prefix-deployment.json")
 deployment_name=$(jq -r '.items[0].metadata.name' "$prefix-deployment.json")
 managed_functional_operator_running current "$operator_pod_uid" "$operator_deployment_uid" "$operator_containers"
+client_scope=$(client_scope_identity "$prefix-cr.json")
+printf '%s\n' "$client_scope" > "$logs/client-qualified-scope.json"
 row=0
+client_begin create
 post create execute '{"request_id":"autoscale-create","sql":"CREATE TABLE autoscale (id INTEGER PRIMARY KEY,value TEXT)"}'
 managed_initial_ack_oracle "$logs/create.json" create_ack
+client_end
 commit_readback bootstrap
 autoscale_start_watch
 # One-step HPA rate limiting keeps each intermediate roster observable; Rhiza still certifies every step.
@@ -293,8 +245,10 @@ cp "$logs/audit/audit.log" "$logs/audit-final.jsonl"
 scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" "$deployment_name" "$logs/hpa-windows.jsonl" > "$logs/scale-writers.json"
 mark_phase final-readback
 autoscale_expected_rows "$logs/committed-rows.jsonl" > "$logs/final-expected-rows.json"
+client_begin final-all-rows
 post final-all-rows query '{"sql":"SELECT id,value FROM autoscale ORDER BY id","consistency":"linearizable"}'
 autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json"
+client_end
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete
 printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit; final linearizable exact eleven-row preservation. Threshold control-path test only, not load/performance qualification.\n' > "$logs/qualification.txt"

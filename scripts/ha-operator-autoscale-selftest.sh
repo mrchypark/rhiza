@@ -282,202 +282,138 @@ done
 autoscale_transport_selftest() (
   set -eu
   . scripts/ha-operator-autoscale-phases.sh
-  private=$scratch namespace=test selector=test context=test prefix="$scratch/transport-certificate" uid=test-cluster
-  fixture_new_node=$(managed_functional_node_id new)
-  jq -n --arg node "$fixture_new_node" --arg uid "$uid" '
-    ("a"*64) as $digest | [$node,"survivor-2","survivor-3"] as $members |
-    {metadata:{uid:$uid,generation:8},status:{authority:{owner:{namespace:"test",name:"sql",uid:$uid,logicalID:"autoscale"},generation:0,binding:{deploymentUID:"deployment",storageID:"storage"},pendingWrite:false,everApplicationReserved:true},
-      repair:{state:"Completed",plan:{operationID:"leave-4",sequence:"leave",clusterUID:$uid,generation:0,deploymentUID:"deployment",storageID:"storage",expectedConfigID:3,expectedAbortSlot:0,oldNodeID:"retired",oldWALIdentity:"wal",replacement:{podName:"retired",podUID:"retired",nodeID:"retired",publicKey:("a"*44),peerURL:"quic://retired:9090"},bootstrapPlanDigest:$digest,finalVoterIDs:$members},
-      completion:{operationID:"leave-4",planDigest:$digest,expectedConfigID:3,expectedAbortSlot:0,kind:"Terminal",configID:4,slot:60,hash:$digest,finalVoterIDs:$members}}}}' > "$prefix-cr.json"
-  # A failed forward startup must not be mistaken for a listening transport.
+  private=$scratch namespace=test selector=test context=test uid=test-cluster deployment_uid=deployment row=0
+  jq -n --arg uid "$uid" '{metadata:{uid:$uid,generation:8},status:{authority:{owner:{uid:$uid},generation:0,binding:{deploymentUID:"deployment",storageID:"storage"}}}}' > "$scratch/unit-qualified-cr.json"
+  client_scope=$(client_scope_identity "$scratch/unit-qualified-cr.json")
   (
     kubectl() { return 1; }
     register_owned_pid() { wait "$1"; }
-    # Use the driver's real helper before installing the fixture-only stub below.
+    # Use the driver's helper before the subshell-only stub below.
     # shellcheck disable=SC2218
-    if forward startup-failed 8080 pod/ready 2>/dev/null; then exit 1; fi
+    if forward startup-failed 8080 pod/a 2>/dev/null; then exit 1; fi
     kubectl() { printf '%s\n' 'Forwarding from 127.0.0.1:23456 -> 8080'; }
-    # A stale listening announcement is not proof that the process is still alive.
     # shellcheck disable=SC2218
-    if forward startup-died 8080 pod/ready 2>/dev/null; then exit 1; fi
+    if forward startup-died 8080 pod/a 2>/dev/null; then exit 1; fi
   )
-  client_port=12345 client_forward_pid=client-old client_uid=old pids='storage-owned client-old'
-  client_target='{"name":"retiring","uid":"old","containers":[{"name":"sql","containerID":"old-container","restartCount":0}]}'
-  fixture_mode=ready fixture_forwards=0 fixture_requests=0 fixture_stops=''
+  fixture_mode=ready fixture_forwards=0 fixture_requests=0 fixture_closes=0 fixture_alive=1 pids=storage-owned
   k() {
     case " $* " in
-      *' get pods '*)
-        # The intermediate-four observation can already overlap the next scale step.
-        jq -n --arg mode "$fixture_mode" '{items:[{metadata:{name:"retiring",uid:"old",deletionTimestamp:"now"},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:"old-container",restartCount:0}]}},{metadata:{name:"ready",uid:"new"},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:(if $mode=="app-restarted" then "restarted-container" else "new-container" end),restartCount:(if $mode=="app-restarted" then 1 else 0 end)}]}}]}' ;;
-      *' get endpoints '*)
-        if [ "$fixture_mode" = no-ready ]; then
-          printf '%s\n' '{"subsets":[{"addresses":[{"targetRef":{"kind":"Pod","name":"ready","uid":"stale"}}]}]}'
-        else
-          printf '%s\n' '{"subsets":[{"addresses":[{"targetRef":{"kind":"Pod","name":"retiring","uid":"old"}},{"targetRef":{"kind":"Pod","name":"ready","uid":"new"}}]}]}'
-        fi ;;
       *' get rhizacluster '*)
         jq --arg mode "$fixture_mode" '
           .metadata.generation+=1 |
-          .status.replicaStep={generation:0,deploymentUID:"deployment",configID:4,from:3,to:4} |
-          if $mode=="uid-drift" then .metadata.uid="other-cluster"
+          if $mode=="uid-drift" then .metadata.uid="other"
           elif $mode=="authority-generation" then .status.authority.generation=1
-          elif $mode=="deployment-binding" then .status.authority.binding.deploymentUID="other-deployment"
-          elif $mode=="storage-binding" then .status.authority.binding.storageID="other-storage"
-          elif $mode=="extra-binding" then .status.authority.binding.extra="other-binding"
-          elif $mode=="config-gap" then .status.repair.plan.expectedConfigID=99
-          elif $mode=="step-config-gap" then .status.replicaStep.configID=99
-          elif $mode=="operation-drift" then .status.repair.plan.operationID="unrelated"
-          elif ($mode|startswith("terminal-")) then
-            .status.replicaStep={generation:0,deploymentUID:"deployment",configID:4,from:4,to:3} |
-            .status.repair.plan.operationID="leave-5" | .status.repair.plan.expectedConfigID=4 |
-            .status.repair.plan.oldNodeID="survivor-4" |
-            .status.repair.plan.replacement={podName:"survivor-4",podUID:"survivor-4",nodeID:"survivor-4",publicKey:("a"*44),peerURL:"quic://survivor-4:9090"} |
-            .status.repair.plan.finalVoterIDs -= ["survivor-4"] |
-            .status.repair.completion.operationID="leave-5" | .status.repair.completion.expectedConfigID=4 |
-            .status.repair.completion.configID=5 | .status.repair.completion.slot=70 |
-            .status.repair.completion.finalVoterIDs=.status.repair.plan.finalVoterIDs |
-            if $mode=="terminal-cleared" then del(.status.replicaStep)
-            elif $mode=="terminal-step-config" then .status.replicaStep.configID=5
-            elif $mode=="terminal-step-direction" then .status.replicaStep.from=2
-            elif $mode=="terminal-step-roster" then .status.replicaStep.from=5 | .status.replicaStep.to=4
-            elif $mode=="terminal-operation" then .status.repair.completion.operationID="unrelated"
-            elif $mode=="terminal-plan-config" then .status.repair.plan.expectedConfigID=9
-            elif $mode=="terminal-generation" then .status.replicaStep.generation=1
-            elif $mode=="terminal-deployment" then .status.replicaStep.deploymentUID="unrelated"
-            else . end
-          elif ($mode=="closed" or $mode=="closed-config-gap" or $mode=="closed-operation-reuse" or $mode=="closed-step-gap") then
-            .status.repair.state="Closed" | .status.repair.completion=null |
-            .status.repair.plan.operationID="add-5" | .status.repair.plan.sequence="add" |
-            .status.repair.plan.expectedConfigID=4 | .status.repair.plan.oldNodeID=.status.repair.plan.finalVoterIDs[0] |
-            .status.repair.plan.replacement={podName:"next-voter",podUID:"next-voter",nodeID:"next-voter",publicKey:("a"*44),peerURL:"quic://next:9090"} |
-            .status.repair.plan.finalVoterIDs += ["next-voter"] |
-            if $mode=="closed-config-gap" then .status.repair.plan.expectedConfigID=99 | .status.replicaStep.configID=99
-            elif $mode=="closed-operation-reuse" then .status.repair.plan.operationID="leave-4"
-            elif $mode=="closed-step-gap" then .status.replicaStep.from=5
-            else . end
-          else . end' "$prefix-cr.json" ;;
+          elif $mode=="deployment-binding" then .status.authority.binding.deploymentUID="other"
+          elif $mode=="storage-binding" then .status.authority.binding.storageID="other"
+          elif $mode=="extra-binding" then .status.authority.binding.extra="other"
+          else . end |
+          .status.repair={state:$mode}' "$scratch/unit-qualified-cr.json" ;;
+      *' get pods '*)
+        jq -n --arg mode "$fixture_mode" '
+          def pod($name;$uid): {metadata:{name:$name,uid:$uid},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:("container-"+$uid),restartCount:0}]}};
+          {items:[(if $mode=="rotated" then pod("c";"replacement") else pod("a";"retained") end),pod("z";"other")]} |
+          if $mode=="restart" then .items[0].status.containerStatuses[0].restartCount=1
+          elif $mode=="container-change" then .items[0].status.containerStatuses[0].containerID="changed"
+          elif $mode=="nonselected-restart" then .items[1].status.containerStatuses[0].restartCount=1
+          else . end' ;;
+      *' get endpoints '*)
+        jq -n --arg mode "$fixture_mode" '{subsets:[{addresses:[
+          {targetRef:{kind:"Pod",name:(if $mode=="rotated" then "c" else "a" end),uid:(if $mode=="no-ready" then "stale" elif $mode=="rotated" then "replacement" else "retained" end)}},
+          {targetRef:{kind:"Pod",name:"z",uid:(if $mode=="no-ready" then "stale" else "other" end)}}]}]}' ;;
       *) return 1 ;;
     esac
   }
-  stop_owned_pid() {
-    [ "$1" != storage-owned ] || return 1
-    [ "$fixture_mode" != stop-failed ] || return 1
-    fixture_stops="$fixture_stops $1"
-  }
-  kill() { [ "$1" = -0 ] && [ "$fixture_mode" != live-forward-died ]; }
   forward() {
     fixture_forwards=$((fixture_forwards+1))
-    [ "$2" = 8080 ] && [ "$3" = pod/ready ] || return 1
-    printf '%s\n' "$3" > "$logs/$1-forward.log"
-    [ "$fixture_mode" != dead-forward ] || return 1
-    forward_pid=client-$fixture_forwards forward_port=23456
+    [ "$2" = 8080 ] || return 1
+    case "$3" in pod/a|pod/c) ;; *) return 1 ;; esac
+    forward_pid=client-$fixture_forwards forward_port=23456 fixture_alive=1
     pids="$pids $forward_pid"
+    printf '%s\n' "$3" > "$logs/$1-forward.log"
+    [ "$fixture_mode" != startup-failed ]
   }
+  kill() { [ "$1" = -0 ] && [ "$fixture_alive" = 1 ]; }
+  stop_owned_pid() {
+    [ "$1" != storage-owned ] && [ "$fixture_mode" != stop-failed ] || return 1
+    fixture_closes=$((fixture_closes+1))
+    fixture_alive=0
+  }
+  managed_initial_ack_oracle() { return 0; }
   curl() {
     fixture_requests=$((fixture_requests+1))
-    case " $* " in
-      *' http://127.0.0.1:23456/execute '*)
-        [ "$fixture_mode" = request-failed ] || { printf 200; return 0; } ;;
-    esac
-    printf 000
-    printf '%s\n' 'curl: (52) Empty reply from server' >&2
-    return 52
-  }
-  # The same request fails on the stale bootstrap port, without resubmission.
-  if curl http://127.0.0.1:12345/execute > "$logs/transport-baseline.http-code" 2> "$logs/transport-baseline.stderr"; then exit 1; else [ "$?" = 52 ]; fi
-  [ "$fixture_requests" = 1 ]
-  for fixture_mode in uid-drift authority-generation deployment-binding storage-binding extra-binding config-gap step-config-gap operation-drift closed-config-gap closed-operation-reuse closed-step-gap; do
-    fixture_requests=0 fixture_forwards=0
-    if post "transport-$fixture_mode" execute '{"request_id":"must-not-send"}' 2>/dev/null; then
-      printf 'accepted transport identity/config drift: %s HTTP_calls=%s\n' "$fixture_mode" "$fixture_requests" >&2
-      exit 1
-    fi
-    [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-    printf 'transport_identity_reject=%s branch=retired HTTP_calls=0 forward_calls=0\n' "$fixture_mode"
-  done
-  fixture_mode=ready
-  fixture_requests=0
-  post transport-intermediate execute '{"request_id":"intermediate"}'
-  [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ]
-  [ "$fixture_stops" = ' client-old' ]
-  printf '%s\n' 'transport_neighbor=completed-to-next-prepared HTTP_calls=1 forward_calls=1'
-  [ "$(printf '%s\n' "$pids" | wc -w | tr -d ' ')" = 2 ]
-  post transport-final execute '{"request_id":"final"}'
-  [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ]
-  [ "$fixture_stops" = ' client-old' ]
-  [ "$(cat "$logs/transport-intermediate-forward-action.txt")" = certified-retirement ]
-  [ "$(cat "$logs/transport-final-forward-action.txt")" = reuse ]
-  cmp "$logs/transport-intermediate-forward-target.json" "$logs/transport-final-forward-target.json"
-  fixture_live_target=$client_target
-  for fixture_mode in uid-drift authority-generation deployment-binding storage-binding extra-binding config-gap step-config-gap operation-drift closed-config-gap closed-operation-reuse closed-step-gap; do
-    fixture_requests=0 fixture_forwards=0
-    if post "transport-live-$fixture_mode" execute '{"request_id":"must-not-send"}' 2>/dev/null; then
-      printf 'accepted live-backend identity/config drift: %s HTTP_calls=%s\n' "$fixture_mode" "$fixture_requests" >&2
-      exit 1
-    fi
-    [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-    printf 'transport_identity_reject=%s branch=live HTTP_calls=0 forward_calls=0\n' "$fixture_mode"
-  done
-  fixture_mode=closed fixture_requests=0 fixture_forwards=0
-  post transport-next-closed execute '{"request_id":"next-closed"}'
-  [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 0 ]
-  printf '%s\n' 'transport_neighbor=completed-to-next-closed branch=live HTTP_calls=1 forward_calls=0'
-  client_forward_pid=client-old client_uid=old client_target='{"name":"retiring","uid":"old","containers":[]}'
-  fixture_requests=0 fixture_forwards=0
-  post transport-retired-closed execute '{"request_id":"retired-closed"}'
-  [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ]
-  printf '%s\n' 'transport_neighbor=completed-to-next-closed branch=retired HTTP_calls=1 forward_calls=1'
-  cp "$prefix-cr.json" "$scratch/transport-original-cr.json"
-  jq '.status.authority.binding.storageID="moved" | .status.repair.plan.storageID="moved"' "$scratch/transport-original-cr.json" > "$prefix-cr.json"
-  fixture_mode=ready fixture_requests=0 fixture_forwards=0
-  if post transport-cached-and-live-binding-drift execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
-  [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-  printf '%s\n' 'transport_identity_reject=cached-and-live-binding-drift branch=live HTTP_calls=0 forward_calls=0'
-  cp "$scratch/transport-original-cr.json" "$prefix-cr.json"
-  for fixture_mode in live-forward-died app-restarted; do
-    fixture_requests=0 fixture_forwards=0
-    if post "transport-$fixture_mode" execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
-    [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-  done
-  for fixture_mode in stop-failed no-ready dead-forward request-failed; do
-    client_forward_pid=client-old client_uid=old client_target='{"name":"retiring","uid":"old","containers":[]}'
-    fixture_requests=0 fixture_forwards=0
-    if post "transport-$fixture_mode" execute '{"request_id":"unknown-outcome"}' 2>/dev/null; then exit 1; fi
-    if [ "$fixture_mode" = request-failed ]; then
-      [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ]
-      [ "$(cat "$logs/transport-$fixture_mode.exit")" = 52 ]
-      [ "$(cat "$logs/transport-$fixture_mode.http-code")" = 000 ]
-    else
-      [ "$fixture_requests" = 0 ]
-      [ ! -f "$logs/transport-$fixture_mode.exit" ]
-    fi
-  done
-  # A remaining member's lost Ready endpoint is not a retirement certificate.
-  fixture_mode=no-ready client_forward_pid=client-current client_uid=new client_target=$fixture_live_target
-  fixture_requests=0 fixture_forwards=0
-  if post transport-member-unready execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
-  [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-  # FinishRepair and clearing the completed replicaStep are separate status CASes.
-  jq '.status.repair.plan.finalVoterIDs += ["survivor-4"] | .status.repair.completion.finalVoterIDs += ["survivor-4"]' "$scratch/transport-original-cr.json" > "$prefix-cr.json"
-  for fixture_branch in live retired; do
-    for fixture_mode in terminal-window terminal-cleared terminal-step-config terminal-step-direction terminal-step-roster terminal-operation terminal-plan-config terminal-generation terminal-deployment; do
-      client_uid=new client_target=$fixture_live_target client_forward_pid=client-current
-      if [ "$fixture_branch" = retired ]; then
-        client_uid=old client_target='{"name":"retiring","uid":"old","containers":[]}' client_forward_pid=client-old
-      fi
-      fixture_requests=0 fixture_forwards=0
-      if post "transport-$fixture_branch-$fixture_mode" execute '{"request_id":"terminal-window-canary"}' 2>/dev/null; then fixture_exit=0; else fixture_exit=$?; fi
-      case "$fixture_mode" in
-        terminal-window|terminal-cleared)
-          if [ "$fixture_exit" != 0 ]; then printf 'rejected normal split-CAS state: %s branch=%s HTTP_calls=%s\n' "$fixture_mode" "$fixture_branch" "$fixture_requests" >&2; exit 1; fi
-          [ "$fixture_requests" = 1 ]
-          if [ "$fixture_branch" = live ]; then [ "$fixture_forwards" = 0 ]; else [ "$fixture_forwards" = 1 ]; fi
-          printf 'transport_terminal_neighbor=%s branch=%s HTTP_calls=1 forward_calls=%s\n' "$fixture_mode" "$fixture_branch" "$fixture_forwards" ;;
-        *)
-          [ "$fixture_exit" != 0 ] && [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
-          printf 'transport_terminal_reject=%s branch=%s HTTP_calls=0 forward_calls=0\n' "$fixture_mode" "$fixture_branch" ;;
+    fixture_output='' fixture_url=''
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --output) fixture_output=$2; shift 2 ;;
+        http://*) fixture_url=$1; shift ;;
+        *) shift ;;
       esac
     done
+    printf '%s %s\n' "$client_forward_pid" "$fixture_url" >> "$logs/$fixture_unit-requests.txt"
+    if [ "$fixture_mode" = http-failed ]; then printf 000; return 52; fi
+    case "$fixture_url" in
+      */execute) printf '{}\n' > "$fixture_output" ;;
+      */query) jq -cn --argjson row "$row" --arg value "$fixture_unit" '{rows:[[$row,$value]]}' > "$fixture_output" ;;
+      *) return 1 ;;
+    esac
+    [ "$fixture_mode" != die-after-write ] || fixture_alive=0
+    [ "$fixture_mode" != drift-after-write ] || fixture_mode=storage-binding
+    [ "$fixture_mode" != no-ready-after-write ] || fixture_mode=no-ready
+    printf 200
+  }
+  fixture_unit=unit-first
+  commit_readback "$fixture_unit"
+  [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ]
+  [ "$pids" = storage-owned ] && [ -z "$client_forward_pid" ]
+  [ "$(awk '{print $1}' "$logs/$fixture_unit-requests.txt" | sort -u)" = client-1 ]
+  # A new unit never reuses the old session, even while the same Pod remains Ready.
+  fixture_unit=unit-second
+  commit_readback "$fixture_unit"
+  [ "$fixture_requests" = 4 ] && [ "$fixture_forwards" = 2 ] && [ "$fixture_closes" = 2 ]
+  [ "$(awk '{print $1}' "$logs/$fixture_unit-requests.txt" | sort -u)" = client-2 ]
+  printf '%s\n' 'unit_pair_same_PID=1 next_unit_fresh_PID=1 storage_forward_preserved=1'
+  for fixture_single in create final; do
+    (
+      fixture_unit=unit-$fixture_single fixture_forwards=0 fixture_requests=0 fixture_closes=0
+      client_begin "$fixture_unit"
+      post "$fixture_unit" "$([ "$fixture_single" = create ] && printf execute || printf query)" '{}'
+      client_end
+      [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ] && [ "$pids" = storage-owned ]
+      printf 'single_unit=%s HTTP_calls=1 forwards=1 closes=1\n' "$fixture_single"
+    )
   done
+  for fixture_mode in startup-failed no-ready uid-drift authority-generation deployment-binding storage-binding extra-binding restart container-change nonselected-restart http-failed die-after-write drift-after-write no-ready-after-write stop-failed rotated Closed Completed; do
+    (
+      fixture_unit=unit-$fixture_mode fixture_forwards=0 fixture_requests=0 fixture_closes=0 fixture_alive=1
+      pids=storage-owned client_forward_pid=''
+      if commit_readback "$fixture_unit" 2>/dev/null; then fixture_exit=0; else fixture_exit=$?; fi
+      case "$fixture_unit" in
+        unit-rotated|unit-Closed|unit-Completed)
+          [ "$fixture_exit" = 0 ] && [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ]
+          [ "$pids" = storage-owned ] && [ -z "$client_forward_pid" ] ;;
+        unit-http-failed|unit-die-after-write|unit-drift-after-write|unit-no-ready-after-write)
+          [ "$fixture_exit" != 0 ] && [ "$fixture_requests" = 1 ] && [ "$fixture_forwards" = 1 ] ;;
+        unit-stop-failed) [ "$fixture_exit" != 0 ] && [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] ;;
+        *) [ "$fixture_exit" != 0 ] && [ "$fixture_requests" = 0 ] ;;
+      esac
+      if [ "$fixture_unit" = unit-http-failed ]; then
+        [ "$(cat "$logs/$fixture_unit-write.exit")" = 52 ] && [ "$(cat "$logs/$fixture_unit-write.http-code")" = 000 ]
+      fi
+      printf 'unit_case=%s exit=%s HTTP_calls=%s forwards=%s closes=%s\n' "$fixture_unit" "$fixture_exit" "$fixture_requests" "$fixture_forwards" "$fixture_closes"
+      # Failure cleanup owns only the client; keep the independent storage transport.
+      fixture_mode=cleanup
+      for fixture_pid in $pids; do [ "$fixture_pid" = storage-owned ] || stop_owned_pid "$fixture_pid"; done
+      [ "$fixture_closes" = "$fixture_forwards" ]
+    )
+  done
+  fixture_mode=restart fixture_requests=0 fixture_forwards=0
+  k -n "$namespace" get pods -o json > "$scratch/unit-snapshot-pods.json"
+  if client_check_containers "$scratch/unit-snapshot-pods.json" "$scratch/unit-snapshot-containers.json" 2>/dev/null; then exit 1; fi
+  [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+  fixture_mode=ready
+  k -n "$namespace" get pods -o json | jq '.items[0].metadata.deletionTimestamp="now" | .items[0].status.containerStatuses=[]' > "$scratch/unit-retired-pods.json"
+  client_check_containers "$scratch/unit-retired-pods.json" "$scratch/unit-retired-containers.json"
+  printf '%s\n' "$client_containers" | jq -e 'has("retained") and has("other")' >/dev/null
+  printf '%s\n' 'snapshot_restart_HTTP_calls=0 retirement_keeps_container_history=1 failure_cleanup_verified=1'
 )
 autoscale_transport_selftest --self-test
