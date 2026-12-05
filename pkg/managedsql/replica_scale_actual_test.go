@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
@@ -267,4 +270,105 @@ func TestManagedExternalClosedLeaveResumeRequiresActualRecordedVictim(t *testing
 	if err != nil || current.Current.ConfigID != snapshot.Current.ConfigID {
 		t.Fatalf("wrong-victim resume changed membership: %+v err=%v", current.Current, err)
 	}
+}
+
+func TestManagedExternalClosedLeaveResumesFrozenRemoval(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux loopback aliases for authenticated common-port Pod endpoints")
+	}
+	for _, scenario := range []string{"resume", "without-old-quorum", "without-journal"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			configs, fixture, hosts, original := frozenExternalLeaveFixture(t, ctx)
+			if scenario == "resume" {
+				if stage, err := hosts[0].ReconcileExternalReplicas(ctx); err != nil || stage != "completed" {
+					t.Fatalf("resume exact frozen leave: stage=%s err=%v", stage, err)
+				}
+				return
+			}
+			if scenario == "without-old-quorum" {
+				for _, i := range []int{1, 2} {
+					if err := fixture.closeHost(hosts[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				fixture.source.hideMembership.Store(true)
+			}
+			attempt, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			if stage, err := hosts[0].ReconcileExternalReplicas(attempt); err == nil {
+				t.Fatalf("incomplete proof completed frozen leave: stage=%s", stage)
+			}
+			latest, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, ok := latest.Repair()
+			if !ok || record.State != "Closed" || record.Completion != nil || record.Plan.OperationID != original.Plan.OperationID {
+				t.Fatalf("failed continuation changed the closed repair: %+v", record)
+			}
+			snapshot, err := hosts[0].node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+			if err != nil || snapshot.Current.ConfigID != 1 || !snapshot.PendingOK {
+				t.Fatalf("failed continuation changed certified membership: config=%d pending=%t err=%v", snapshot.Current.ConfigID, snapshot.PendingOK, err)
+			}
+		})
+	}
+}
+
+func frozenExternalLeaveFixture(t *testing.T, ctx context.Context) ([]Config, *sqlStatusFixture, []*Host, operator.V1Alpha2RepairRecord) {
+	t.Helper()
+	port := "0"
+	configs, fixture := sqlClusterWithPeerReservation(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 4, true, func(f *sqlStatusFixture, id types.NodeID, i int) string {
+		addr := f.reservePeerAt(t, id, net.JoinHostPort(fmt.Sprintf("127.0.0.%d", i+1), port))
+		_, port, _ = net.SplitHostPort(addr)
+		return addr
+	})
+	hosts := openManagedLeaveHosts(t, configs, fixture)
+	setManagedReplicas(t, fixture, 3)
+	store := configs[0].Store
+	a, err := operator.LoadV1Alpha2Admission(ctx, store, configs[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "host-test-rv", ConfigID: 1, From: 4, To: 3, ExpiresAt: time.Now().Add(time.Minute)}
+	if _, _, err := operator.CommitV1Alpha2ReplicaStep(ctx, store, a, a.Authority(), step); err != nil {
+		t.Fatal(err)
+	}
+	a, err = operator.LoadV1Alpha2Admission(ctx, store, configs[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := hosts[0].beginLeave(ctx, a, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.closeHost(hosts[3]); err != nil {
+		t.Fatal(err)
+	}
+	installReplicaObservation(t, store, configs[0].Ref, replicaObservedPods(configs[:3], configs[0].Runtime.Members), 3)
+	interrupted, interrupt := context.WithCancel(ctx)
+	defer interrupt()
+	kube := *store.Kube
+	client := *kube.Client
+	base := client.Transport
+	client.Transport = repairGateTransport(func(r *http.Request) (*http.Response, error) {
+		if interrupted.Err() == nil {
+			snapshot, err := hosts[0].node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+			if err == nil && snapshot.PendingOK {
+				interrupt()
+			}
+		}
+		return base.RoundTrip(r)
+	})
+	kube.Client, store.Kube = &client, &kube
+	if err := hosts[0].RemoveRepairVoter(interrupted, record.Plan.OperationID); err == nil || interrupted.Err() == nil {
+		t.Fatalf("removal was not interrupted after freeze: %v", err)
+	}
+	snapshot, err := hosts[0].node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+	if err != nil || !snapshot.PendingOK || snapshot.Current.ConfigID != 1 {
+		t.Fatalf("expected retained frozen source: config=%d pending=%t err=%v", snapshot.Current.ConfigID, snapshot.PendingOK, err)
+	}
+	return configs, fixture, hosts, record
 }
