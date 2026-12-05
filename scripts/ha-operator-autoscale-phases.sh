@@ -87,11 +87,6 @@ threshold_patch() {
   jq -n --arg uid "$patch_uid" --arg rv "$patch_rv" --arg path "$patch_path" --arg value "$patch_value" '[{op:"test",path:"/metadata/uid",value:$uid},{op:"test",path:"/metadata/resourceVersion",value:$rv},{op:"replace",path:$path,value:$value}]' > "$logs/$phase-patch.json"
   k -n "$namespace" patch "$patch_kind" "$patch_name" --type=json --patch-file "$logs/$phase-patch.json" -o json > "$logs/$phase-patched.json"
 }
-capture_metrics() {
-  k get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/$namespace/pods" > "$logs/$phase-metrics.json"
-  memory_thresholds "$logs/$phase-metrics.json" "$prefix-pods.json" > "$logs/$phase-thresholds.json"
-  low=$(jq -r '.lowBytes|tostring' "$logs/$phase-thresholds.json") high=$(jq -r '.highBytes|tostring' "$logs/$phase-thresholds.json")
-}
 operator_pod_uid='' operator_deployment_uid='' operator_containers=''
 k -n kube-system get pods -l component=kube-controller-manager -o json > "$logs/kube-controller-manager.json"
 hpa_actor=$(kcm_hpa_actor "$logs/kube-controller-manager.json")

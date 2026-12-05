@@ -28,6 +28,36 @@ memory_thresholds() {
       if $m<=10 then error("invalid memory mean") else {meanBytes:$m,lowBytes:($m/10|floor),highBytes:($m*10|ceil),podNames:$names} end
     end' "$1"
 }
+memory_metrics_ready() {
+  jq -e --slurpfile pods "$2" '
+    if (.items|type)!="array" then error("invalid PodMetrics response") else
+      ($pods[0].items|map(.metadata.name)|sort) as $names |
+      [.items[]|select(.metadata.name as $name|$names|index($name))|.metadata.name]|sort|.==$names
+    end' "$1" >/dev/null
+}
+capture_metrics() {
+  # APIService readiness precedes new Pods' first scrape; allow four default 15s scrape intervals.
+  metrics_deadline=$(( $(date +%s) + 60 )) metrics_attempt=0
+  while :; do
+    metrics_attempt=$((metrics_attempt+1))
+    metrics_raw="$logs/$phase-metrics-$metrics_attempt.json"
+    if k get --raw "/apis/metrics.k8s.io/v1beta1/namespaces/$namespace/pods" > "$metrics_raw" 2> "$metrics_raw.stderr"; then metrics_rc=0; else metrics_rc=$?; fi
+    printf '%s\n' "$metrics_rc" > "$metrics_raw.exit"
+    [ "$metrics_rc" = 0 ] || return "$metrics_rc"
+    if memory_metrics_ready "$metrics_raw" "$prefix-pods.json"; then
+      memory_thresholds "$metrics_raw" "$prefix-pods.json" > "$logs/$phase-thresholds.json" || return $?
+      cp "$metrics_raw" "$logs/$phase-metrics.json" || return $?
+      low=$(jq -r '.lowBytes|tostring' "$logs/$phase-thresholds.json")
+      high=$(jq -r '.highBytes|tostring' "$logs/$phase-thresholds.json")
+      return 0
+    else
+      readiness_rc=$?
+      [ "$readiness_rc" = 1 ] || return "$readiness_rc"
+    fi
+    [ "$(date +%s)" -lt "$metrics_deadline" ] || { echo 'actual voter PodMetrics did not become available' >&2; return 1; }
+    sleep 2
+  done
+}
 scale_audit_oracle() {
   jq -s --arg uid "$2" --arg deployment "$3" --arg actor "$4" --arg deploymentName "$5" --slurpfile windows "$6" -f scripts/ha-operator-autoscale-audit.jq "$1"
 }

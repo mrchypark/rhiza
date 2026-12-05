@@ -1,5 +1,5 @@
 #!/bin/sh
-# shellcheck disable=SC2154
+# shellcheck disable=SC2154,SC2034,SC2329
 # Sourced by the driver in --self-test; no cluster/network execution.
 for flag in true false separated separated-false missing duplicate malformed; do
   jq -n --arg flag "$flag" '{items:[{spec:{containers:[{name:"kube-controller-manager",command:
@@ -73,3 +73,24 @@ kill -0 "$test_pid"
 cp "$scratch/saved-identity" "$logs/process-$test_pid.identity"
 stop_owned_pid "$test_pid"
 if kill -0 "$test_pid" 2>/dev/null; then exit 1; fi
+
+phase=scrape-gate prefix="$scratch/scrape" namespace=test
+cp "$scratch/pods" "$prefix-pods.json"
+cp scripts/fixtures/autoscale-first-scrape.json "$scratch/missing-metrics"
+metrics_test_calls=0
+k() {
+  metrics_test_calls=$((metrics_test_calls+1))
+  if [ "$metrics_test_calls" = 1 ]; then cat "$scratch/missing-metrics"; else cat "$scratch/metrics"; fi
+}
+capture_metrics
+[ "$metrics_test_calls" = 2 ]
+cmp "$scratch/missing-metrics" "$logs/$phase-metrics-1.json"
+cmp "$scratch/metrics" "$logs/$phase-metrics.json"
+[ "$low" = 104857 ] && [ "$high" = 10485760 ]
+k() { return 42; }
+phase=api-error
+if capture_metrics; then exit 1; else [ "$?" = 42 ]; fi
+[ "$(cat "$logs/$phase-metrics-1.json.exit")" = 42 ]
+k() { printf '%s\n' '{"items":null}'; }
+phase=invalid-metrics
+if capture_metrics 2>/dev/null; then exit 1; else [ "$?" = 5 ]; fi
