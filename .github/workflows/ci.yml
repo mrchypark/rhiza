@@ -376,6 +376,8 @@ jobs:
         run: |
           go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
           go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval)$' -count=1 -timeout=60s
       - name: Managed checkpoint durability and retained reopen
         env:
           CGO_ENABLED: 1
