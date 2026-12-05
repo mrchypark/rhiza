@@ -2,6 +2,9 @@
 
 ## Isolated autoscaler functional check
 
+See the [revision-specific validation summary](../../docs/reviews/operator-autoscale-validation.md)
+for checkpoint safety boundaries, actual HPA/KEDA results and remaining gaps.
+
 After source review and explicit execution approval, run
 `sh scripts/test-operator-autoscale.sh --local /absolute/new/evidence-directory`
 with `RHIZA_AUTOSCALE_APPROVED=yes`. Supply reviewed official metrics-server
