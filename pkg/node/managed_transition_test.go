@@ -22,6 +22,7 @@ import (
 
 type managedTransitionTransport struct {
 	mu               sync.RWMutex
+	walMu            sync.Mutex // Keep the fixture's capacity snapshot/set boundary free of late recorder writes.
 	cores            map[quepaxa.NodeID]*quepaxa.Core
 	wals             map[quepaxa.NodeID]*qlog.WAL
 	dropTerminalFrom quepaxa.Slot
@@ -33,6 +34,8 @@ type managedTransitionTransport struct {
 }
 
 func (t *managedTransitionTransport) SendRecord(ctx context.Context, to quepaxa.NodeID, request quepaxa.RecordRequest) (quepaxa.Summary, error) {
+	t.walMu.Lock()
+	defer t.walMu.Unlock()
 	t.mu.Lock()
 	t.records++
 	t.mu.Unlock()
@@ -40,6 +43,8 @@ func (t *managedTransitionTransport) SendRecord(ctx context.Context, to quepaxa.
 }
 
 func (t *managedTransitionTransport) SendDecision(_ context.Context, decision quepaxa.Decision) error {
+	t.walMu.Lock()
+	defer t.walMu.Unlock()
 	for id, core := range t.cores {
 		if id == t.dropTerminalTo && decision.Slot == t.dropTerminalFrom {
 			continue
@@ -53,7 +58,7 @@ func (t *managedTransitionTransport) SendDecision(_ context.Context, decision qu
 				return err
 			}
 			if err := core.AcceptDecision(decision); !errors.Is(err, qlog.ErrCapacity) {
-				return err
+				return fmt.Errorf("terminal capacity fixture expected WAL capacity rejection, got %v", err)
 			}
 			continue
 		}
@@ -69,6 +74,8 @@ func (t *managedTransitionTransport) ReadTip(_ context.Context, to quepaxa.NodeI
 }
 
 func (t *managedTransitionTransport) StageValue(_ context.Context, to quepaxa.NodeID, hash quepaxa.ValueHash, value []byte) error {
+	t.walMu.Lock()
+	defer t.walMu.Unlock()
 	return t.core(to).StageValue(hash, value)
 }
 
@@ -270,6 +277,12 @@ func TestManagedLocalReadVoterWaitsForRetainedTerminalDurability(t *testing.T) {
 	}
 	if a.IsVoter() {
 		t.Fatal("fixture unexpectedly retained local terminal durability")
+	}
+	if err := n.CheckManagedLocalRead(ctx); !errors.Is(err, qlog.ErrCapacity) {
+		t.Fatalf("local read without terminal durability=%v, want WAL capacity rejection", err)
+	}
+	if a.IsVoter() {
+		t.Fatal("failed local read activated the undurable voter")
 	}
 	transport.mu.RLock()
 	recordsBefore := transport.records
