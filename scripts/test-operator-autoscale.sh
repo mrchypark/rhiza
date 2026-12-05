@@ -63,14 +63,21 @@ autoscale_diagnostic_get() {
   if [ "$diag_curl_exit" != 0 ]; then rm -f "$diag_output.body"; return "$diag_curl_exit"; fi
   if [ "$(cat "$diag_output.http-code")" != 200 ]; then rm -f "$diag_output.body"; return 1; fi
   [ -f "$diag_output.body" ] || return 1
-  [ "$(wc -c < "$diag_output.body")" -le "$diag_limit" ]
+  if [ "$(wc -c < "$diag_output.body")" -gt "$diag_limit" ]; then rm -f "$diag_output.body"; return 1; fi
 }
-autoscale_failure_capture() (
+autoscale_failure_capture() {
+  diag_dir="$logs/failure-capture"
+  (umask 077; mkdir "$diag_dir") || return 1
+  if timeout --signal=KILL "${3-45}" env logs="$logs" private="$private" nonce="$nonce" bucket="${bucket-}" storage_forward_pid="${storage_forward_pid-}" storage_port="${storage_port-}" uid="$uid" namespace="$namespace" context="$context" sh "$0" "${2---failure-capture}"; then diag_exit=0; else diag_exit=$?; fi
+  # GNU timeout reports SIGKILL as 137; keep the diagnostic timeout distinct from the test failure.
+  [ "$diag_exit" != 137 ] || diag_exit=124
+  printf 'original_exit=%s\ndiagnostic_exit=%s\nbudget_seconds=%s\n' "$1" "$diag_exit" "${3-45}" > "$diag_dir/result.txt"
+  return "$diag_exit"
+}
+autoscale_failure_capture_body() (
   umask 077
   diag_dir="$logs/failure-capture"
-  mkdir "$diag_dir" || exit 1
-  diag_original=$1 diag_deadline=$(( $(date +%s) + 45 )) diag_exit=1
-  trap 'diag_exit=$?; trap - EXIT; printf "original_exit=%s\ndiagnostic_exit=%s\nbudget_seconds=45\n" "$diag_original" "$diag_exit" > "$diag_dir/result.txt"; exit "$diag_exit"' EXIT
+  diag_deadline=$(( $(date +%s) + 45 ))
   [ -s "$private/s3.curl" ] && [ "${bucket-}" = "autoscale-$nonce" ] || exit 2
   [ -n "${storage_forward_pid-}" ] && kill -0 "$storage_forward_pid" 2>/dev/null || exit 2
   ps -p "$storage_forward_pid" -o pid=,ppid=,lstart=,comm= > "$diag_dir/forward.identity" || exit 2
@@ -100,7 +107,10 @@ autoscale_failure_capture() (
   diag_bytes=0
   while IFS= read -r diag_object; do
     diag_digest=$(printf '%s' "$diag_object" | shasum -a 256 | awk '{print $1}')
-    autoscale_diagnostic_get "$diag_object" "$diag_dir/$diag_digest" 2097152 || exit $?
+    diag_limit=$((16777216-diag_bytes))
+    [ "$diag_limit" -gt 0 ] || exit 1
+    [ "$diag_limit" -le 2097152 ] || diag_limit=2097152
+    autoscale_diagnostic_get "$diag_object" "$diag_dir/$diag_digest" "$diag_limit" || exit $?
     diag_bytes=$((diag_bytes+$(wc -c < "$diag_dir/$diag_digest.body")))
     [ "$diag_bytes" -le 16777216 ] || exit 1
     printf '%s\t%s\n' "$diag_digest" "$diag_object" >> "$diag_dir/index.tsv"
@@ -225,6 +235,10 @@ autoscale_stop_watch() {
   stop_owned_pid "$functional_replica_watch_pid" || return 1
   functional_replica_watch_pid=''
 }
+case "${1-}" in
+  --failure-capture) autoscale_failure_capture_body; exit $? ;;
+  --failure-capture-self-test) . scripts/ha-operator-autoscale-selftest.sh; autoscale_failure_capture_body; exit $? ;;
+esac
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
   logs=$scratch pids=''
@@ -259,7 +273,7 @@ case "$logs" in /*) ;; *) exit 1 ;; esac
 [ "$RHIZA_AUTOSCALE_APPROVED" = yes ]
 : "${RHIZA_METRICS_MANIFEST:?}" "${RHIZA_METRICS_SHA256:?}" "${RHIZA_KEDA_MANIFEST:?}" "${RHIZA_KEDA_SHA256:?}"
 node_image=kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
-for tool in kind kubectl docker jq yq curl shasum; do command -v "$tool" >/dev/null; done
+for tool in kind kubectl docker jq yq curl shasum timeout; do command -v "$tool" >/dev/null; done
 for controller in METRICS KEDA; do
   if [ "$controller" = METRICS ]; then manifest=$RHIZA_METRICS_MANIFEST digest=$RHIZA_METRICS_SHA256; else manifest=$RHIZA_KEDA_MANIFEST digest=$RHIZA_KEDA_SHA256; fi
   [ "$(shasum -a 256 "$manifest" | awk '{print $1}')" = "$digest" ]
