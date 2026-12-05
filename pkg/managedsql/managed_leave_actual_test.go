@@ -135,6 +135,29 @@ func TestManagedExplicitLeaveUsesSurvivingOldAndNewQuorum(t *testing.T) {
 	}
 }
 
+func TestManagedTenVoterLeaveCompletesWithUnavailableRetiree(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	configs, fixture := sqlClusterForProtocolVoters(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 10, true)
+	hosts := openManagedLeaveHosts(t, configs, fixture)
+	setManagedTarget(t, fixture, 9)
+	if err := fixture.closeHost(hosts[9]); err != nil {
+		t.Fatal(err)
+	}
+	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[9].Runtime.NodeID}); err != nil {
+		snapshot, snapshotErr := hosts[0].node.ManagedRepairSnapshot(context.Background(), "", quepaxa.PublicKey{})
+		t.Fatalf("10-to-9 leave: %v; config=%d voters=%d pending=%t snapshot_error=%v", err, snapshot.Current.ConfigID, len(snapshot.Current.Members), snapshot.PendingOK, snapshotErr)
+	}
+	latest, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, ok := latest.Repair()
+	if !ok || record.State != "Completed" || record.Completion == nil || record.Completion.Kind != "Terminal" || len(record.Completion.FinalVoterIDs) != 9 {
+		t.Fatalf("10-to-9 leave did not publish exact completion: %+v", record)
+	}
+}
+
 func TestManagedExplicitLeaveRequiresOldQuorum(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -40,6 +40,7 @@ import (
 // Provider contract qualification remains in the emulator/CI suites.
 type sqlWireControl struct {
 	hideArchive             atomic.Bool
+	hideMembership          atomic.Bool
 	hideBirth               atomic.Bool
 	hideApplicationStart    atomic.Bool
 	injectForeignBeforeList atomic.Bool
@@ -260,6 +261,9 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 			return
 		}
 		object, exists := objects[key]
+		if r.Method == http.MethodGet && control.hideMembership.Load() && strings.Contains(key, "/membership/") {
+			exists = false
+		}
 		b, etag := object.body, object.etag
 		if r.Method == http.MethodPut {
 			control.keysMu.Lock()
@@ -460,7 +464,12 @@ func (f *sqlStatusFixture) observeRecoveryPeer(t *testing.T, phase string, h *Ho
 
 func (f *sqlStatusFixture) reservePeer(t *testing.T, id types.NodeID) string {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return f.reservePeerAt(t, id, "127.0.0.1:0")
+}
+
+func (f *sqlStatusFixture) reservePeerAt(t *testing.T, id types.NodeID, addr string) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,6 +586,13 @@ func sqlClusterForProtocolVoters(t *testing.T, protocol string, voterCount int, 
 		t.Fatal("one reconfiguration selection required")
 	}
 	enableReconfiguration := len(reconfiguration) == 1 && reconfiguration[0]
+	return sqlClusterWithPeerReservation(t, protocol, voterCount, enableReconfiguration, func(f *sqlStatusFixture, id types.NodeID, _ int) string {
+		return f.reservePeer(t, id)
+	})
+}
+
+func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string) ([]Config, *sqlStatusFixture) {
+	t.Helper()
 	format := EvidenceFormat
 	if protocol != "" {
 		format = protocol
@@ -602,7 +618,7 @@ func sqlClusterForProtocolVoters(t *testing.T, protocol string, voterCount int, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		addr := f.reservePeer(t, id)
+		addr := reserve(f, id, i)
 		token := fmt.Sprintf("peer-%d", i)
 		members[i] = quepaxa.Member{ID: id, PeerURL: "quic://" + addr, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(clusterID, id, token))}
 		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck, EnableReconfiguration: enableReconfiguration}

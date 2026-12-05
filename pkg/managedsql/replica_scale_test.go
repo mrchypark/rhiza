@@ -4,9 +4,79 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/node"
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestFrozenReplicaLeaveRequiresExactRetainedTarget(t *testing.T) {
+	fresh := func() (node.ManagedRepairSnapshot, operator.V1Alpha2RepairRecord) {
+		members := []quepaxa.Member{replicaTestMember("a"), replicaTestMember("b"), replicaTestMember("c"), replicaTestMember("d")}
+		members[3].WALIdentity = "old-wal"
+		return node.ManagedRepairSnapshot{Current: quepaxa.Cluster{ConfigID: 8, Members: members}, Pending: quepaxa.Cluster{ConfigID: 9, Members: append([]quepaxa.Member(nil), members[:3]...)}, PendingOK: true, AbortSlot: 7}, operator.V1Alpha2RepairRecord{State: "Closed", Plan: operator.V1Alpha2RepairPlan{Sequence: operator.V1Alpha2RepairLeave, ExpectedConfigID: 8, ExpectedAbortSlot: 7, OldNodeID: "d", OldWALIdentity: "old-wal", FinalVoterIDs: []types.NodeID{"a", "b", "c"}}}
+	}
+	snapshot, record := fresh()
+	if !frozenReplicaLeaveMatches(snapshot, record) {
+		t.Fatal("exact frozen REMOVE was rejected")
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*node.ManagedRepairSnapshot, *operator.V1Alpha2RepairRecord)
+	}{
+		{"not-frozen", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) { s.PendingOK = false }},
+		{"missing-pending-evidence", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) { s.Pending = quepaxa.Cluster{} }},
+		{"not-closed", func(_ *node.ManagedRepairSnapshot, r *operator.V1Alpha2RepairRecord) { r.State = "Completed" }},
+		{"different-sequence", func(_ *node.ManagedRepairSnapshot, r *operator.V1Alpha2RepairRecord) {
+			r.Plan.Sequence = operator.V1Alpha2RepairAdd
+		}},
+		{"source-config", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) { s.Current.ConfigID++ }},
+		{"abort-round", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) { s.AbortSlot++ }},
+		{"wrong-victim", func(_ *node.ManagedRepairSnapshot, r *operator.V1Alpha2RepairRecord) { r.Plan.OldNodeID = "c" }},
+		{"old-wal", func(_ *node.ManagedRepairSnapshot, r *operator.V1Alpha2RepairRecord) { r.Plan.OldWALIdentity = "other" }},
+		{"final-ids", func(_ *node.ManagedRepairSnapshot, r *operator.V1Alpha2RepairRecord) {
+			r.Plan.FinalVoterIDs[0] = "other"
+		}},
+		{"pending-config", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) { s.Pending.ConfigID++ }},
+		{"pending-key", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) {
+			s.Pending.Members[0].PublicKey[0]++
+		}},
+		{"pending-endpoint", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) {
+			s.Pending.Members[0].PeerURL = "other"
+		}},
+		{"pending-wal", func(s *node.ManagedRepairSnapshot, _ *operator.V1Alpha2RepairRecord) {
+			s.Pending.Members[0].WALIdentity = "other"
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot, record := fresh()
+			test.edit(&snapshot, &record)
+			if frozenReplicaLeaveMatches(snapshot, record) {
+				t.Fatal("different or unowned freeze was accepted")
+			}
+		})
+	}
+}
+
+func TestFrozenReplicaLeaveRequiresStepBinding(t *testing.T) {
+	step := operator.V1Alpha2ReplicaStep{Generation: 2, DeploymentUID: "deployment", ConfigID: 8, From: 4, To: 3}
+	plan := operator.V1Alpha2RepairPlan{Generation: 2, DeploymentUID: "deployment", ExpectedConfigID: 8, Sequence: operator.V1Alpha2RepairLeave, FinalVoterIDs: []types.NodeID{"a", "b", "c"}}
+	if !replicaStepPlanMatches(step, plan) {
+		t.Fatal("exact leave step rejected")
+	}
+	for _, change := range []func(*operator.V1Alpha2RepairPlan){
+		func(p *operator.V1Alpha2RepairPlan) { p.Generation++ },
+		func(p *operator.V1Alpha2RepairPlan) { p.DeploymentUID = "other" },
+		func(p *operator.V1Alpha2RepairPlan) { p.ExpectedConfigID++ },
+		func(p *operator.V1Alpha2RepairPlan) { p.Sequence = operator.V1Alpha2RepairAdd },
+	} {
+		other := plan
+		change(&other)
+		if replicaStepPlanMatches(step, other) {
+			t.Fatal("unrelated leave plan accepted")
+		}
+	}
+}
 
 func replicaTestMember(id quepaxa.NodeID) quepaxa.Member {
 	return quepaxa.Member{ID: id, PublicKey: quepaxa.PublicKey{byte(id[0])}, PeerURL: "quic://127.0.0.1:" + string(id)}
