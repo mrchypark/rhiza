@@ -29,24 +29,62 @@ memory_thresholds() {
     end' "$1"
 }
 scale_audit_oracle() {
-  jq -s --arg uid "$2" --arg deployment "$3" --arg actor "$4" '
-    map(select(.stage=="ResponseComplete" and .objectRef.subresource=="scale" and .responseStatus.code>=200 and .responseStatus.code<300)) as $all |
-    [$all[]|select(.objectRef.resource=="rhizaclusters")] as $cr |
-    [$all[]|select(.objectRef.resource=="deployments")] as $dep |
-    [$cr[]|select(.user.username==$actor)] as $hpa |
-    if ($hpa|length)<8 or ($dep|map(.requestObject.spec.replicas))!=[4,5,4,3,4,5,4,3] or
-       (all($all[];.objectRef.namespace=="rhiza")|not) or
-       (all($cr[];.objectRef.name=="sql" and .responseObject.metadata.uid==$uid and
-         ((.user.username==$actor and (.userAgent|startswith("kube-controller-manager/"))) or
-          (.user.username=="system:serviceaccount:keda:keda-operator" and .requestObject.spec.replicas==3 and .responseObject.spec.replicas==3)))|not) or
-       (all($dep[];.user.username=="system:serviceaccount:rhiza:rhiza-operator" and .requestObject.metadata.uid==$deployment and .responseObject.metadata.uid==$deployment and (.requestObject.metadata.resourceVersion|length)>0 and .requestObject.metadata.resourceVersion!=.responseObject.metadata.resourceVersion)|not)
-    then error("scale writer/UID/resourceVersion audit failed")
-    else {nativeHPAActor:$actor,nativeHPAWrites:$hpa,kedaMinimumWrites:[$cr[]|select(.user.username!=$actor)],deploymentScaleWrites:$dep} end
-    ' "$1"
+  jq -s --arg uid "$2" --arg deployment "$3" --arg actor "$4" --arg deploymentName "$5" --slurpfile windows "$6" -f scripts/ha-operator-autoscale-audit.jq "$1"
+}
+kcm_hpa_actor() {
+  jq -er '
+    if (.items|length)!=1 then error("expected one KCM") else
+      [.items[0].spec.containers[]|select(.name=="kube-controller-manager")|(.command[]?,.args[]?)] as $args |
+      [$args[]|select(startswith("--use-service-account-credentials"))] as $flags |
+      if $flags==["--use-service-account-credentials=true"] then
+        "system:serviceaccount:kube-system:horizontal-pod-autoscaler"
+      else error("KCM must explicitly specify exactly one --use-service-account-credentials=true") end
+    end' "$1"
+}
+register_owned_pid() {
+  registered_pid=$1
+  pids="$pids $registered_pid"
+  ps -p "$registered_pid" -o pid=,ppid=,lstart=,comm= > "$logs/process-$registered_pid.identity" || return 1
+  [ "$(ps -p "$registered_pid" -o ppid= | tr -d ' ')" = "$$" ] || return 1
+  [ "$(ps -p "$registered_pid" -o comm= | awk '{sub(/^.*\//,"");print $1}')" = "${2-kubectl}" ] || return 1
+}
+stop_owned_pid() {
+  stopped_pid=$1
+  if ! kill -0 "$stopped_pid" 2>/dev/null; then wait "$stopped_pid" 2>/dev/null || :; return 0; fi
+  ps -p "$stopped_pid" -o pid=,ppid=,lstart=,comm= > "$logs/process-$stopped_pid.before-stop" || return 1
+  cmp "$logs/process-$stopped_pid.identity" "$logs/process-$stopped_pid.before-stop" >/dev/null || return 1
+  [ "$(ps -p "$stopped_pid" -o ppid= | tr -d ' ')" = "$$" ] || return 1
+  # These exec'd kubectl clients use Kind client certificates, never auth-plugin subprocesses.
+  ps -axo pid=,ppid= | awk -v parent="$stopped_pid" '$2==parent{print $1}' > "$logs/process-$stopped_pid.children" || return 1
+  [ ! -s "$logs/process-$stopped_pid.children" ] || { echo "unexpected client children; retained process $stopped_pid" >&2; return 1; }
+  kill "$stopped_pid" 2>/dev/null || :
+  stop_deadline=$(( $(date +%s) + 5 ))
+  while kill -0 "$stopped_pid" 2>/dev/null; do
+    [ "$(date +%s)" -lt "$stop_deadline" ] || { echo "client did not terminate: $stopped_pid" >&2; return 1; }
+    sleep 1
+  done
+  wait "$stopped_pid" 2>/dev/null || :
+  ! kill -0 "$stopped_pid" 2>/dev/null
+}
+autoscale_start_watch() {
+  functional_replica_watch_log="$logs/functional-external-replicas-watch.jsonl"
+  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=0 -n "$namespace" get rhizacluster sql --watch -o json > "$functional_replica_watch_log" 2> "$logs/functional-external-replicas-watch.stderr" &
+  functional_replica_watch_pid=$!
+  register_owned_pid "$functional_replica_watch_pid"
+  watch_deadline=$(( $(date +%s) + 30 ))
+  until jq -s -e 'any(.[];(.status.appliedVoterCount//.spec.voterCount)==3)' "$functional_replica_watch_log" >/dev/null 2>&1; do
+    kill -0 "$functional_replica_watch_pid"; [ "$(date +%s)" -lt "$watch_deadline" ]; sleep 1
+  done
+}
+autoscale_stop_watch() {
+  [ -n "$functional_replica_watch_pid" ] || return 0
+  stop_owned_pid "$functional_replica_watch_pid" || return 1
+  functional_replica_watch_pid=''
 }
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
-  trap 'rm -f "$scratch/hpa" "$scratch/bad" "$scratch/pods" "$scratch/metrics" "$scratch/thresholds" "$scratch/audit"; rmdir "$scratch"' EXIT HUP INT TERM
+  logs=$scratch pids=''
+  trap 'for pid in $pids; do stop_owned_pid "$pid" || :; done; rm -f "$scratch"/*; rmdir "$scratch"' EXIT HUP INT TERM
   jq -n '{spec:{scaleTargetRef:{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"},minReplicas:3,maxReplicas:5},status:{currentReplicas:3,desiredReplicas:3,conditions:[{type:"ScalingActive",status:"True"}],currentMetrics:[{type:"Resource",resource:{name:"memory",current:{averageValue:"30Mi"}}}]}}' > "$scratch/hpa"
   autoscale_hpa_oracle "$scratch/hpa" 3 ''
   for filter in '.spec.scaleTargetRef.kind="Deployment"' '.status.currentMetrics=[]' '.status.desiredReplicas=5' '.status.conditions[0].status="False"'; do
@@ -62,10 +100,7 @@ if [ "${1-}" = --self-test ]; then
   jq -e '.meanBytes==1048576 and .lowBytes==104857 and .highBytes==10485760' "$scratch/thresholds" >/dev/null
   jq 'del(.items[1])' "$scratch/metrics" > "$scratch/bad"
   if memory_thresholds "$scratch/bad" "$scratch/pods" >/dev/null 2>&1; then exit 1; fi
-  jq -cn '[4,5,4,3,4,5,4,3][] as $n | {stage:"ResponseComplete",responseStatus:{code:200},objectRef:{namespace:"rhiza",resource:"rhizaclusters",subresource:"scale",name:"sql"},user:{username:"system:kube-controller-manager"},userAgent:"kube-controller-manager/v1.35.8",requestObject:{spec:{replicas:$n}},responseObject:{metadata:{uid:"cr"},spec:{replicas:$n}}}, {stage:"ResponseComplete",responseStatus:{code:200},objectRef:{namespace:"rhiza",resource:"deployments",subresource:"scale"},user:{username:"system:serviceaccount:rhiza:rhiza-operator"},requestObject:{metadata:{uid:"deploy",resourceVersion:"1"},spec:{replicas:$n}},responseObject:{metadata:{uid:"deploy",resourceVersion:"2"}}}' > "$scratch/audit"
-  scale_audit_oracle "$scratch/audit" cr deploy system:kube-controller-manager >/dev/null
-  jq -c 'if .objectRef.resource=="deployments" then .user.username="system:admin" else . end' "$scratch/audit" > "$scratch/bad"
-  if scale_audit_oracle "$scratch/bad" cr deploy system:kube-controller-manager >/dev/null 2>&1; then exit 1; fi
+  . scripts/ha-operator-autoscale-selftest.sh
   [ "$(cleanup_result 42 1)" = 42 ] && [ "$(cleanup_result 0 1)" = 1 ]
   exit 0
 fi
@@ -109,11 +144,9 @@ cleanup() {
   original_exit=$? cleanup_failed=0
   trap - EXIT HUP INT TERM
   set +e
-  managed_functional_stop_replica_watch
+  autoscale_stop_watch || cleanup_failed=1
   for pid in $pids; do
-    if [ "$(ps -o ppid= -p "$pid" | tr -d ' ')" = "$$" ]; then kill "$pid" 2>/dev/null; fi
-    wait "$pid" 2>/dev/null
-    kill -0 "$pid" 2>/dev/null && cleanup_failed=1
+    stop_owned_pid "$pid" || cleanup_failed=1
   done
   if [ "$owned" = 1 ]; then
     k -n "$namespace" get pods,deployments,rhizaclusters,hpa,scaledobjects -o json > "$logs/final-state.json" 2> "$logs/final-state.stderr"
@@ -151,19 +184,21 @@ docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
 mark_phase kind-create
 owned=1
 mkdir "$logs/audit"
-jq -n '{apiVersion:"audit.k8s.io/v1",kind:"Policy",omitStages:["RequestReceived"],rules:[{level:"RequestResponse",verbs:["update","patch"],resources:[{group:"rhiza.mrchypark.dev",resources:["rhizaclusters/scale","rhizaclusters/status"]},{group:"apps",resources:["deployments/scale"]}]},{level:"None"}]}' > "$private/audit-policy.json"
+jq -n '{apiVersion:"audit.k8s.io/v1",kind:"Policy",omitStages:["RequestReceived"],rules:[{level:"RequestResponse",namespaces:["rhiza"],verbs:["create","update","patch","delete"],resources:[{group:"rhiza.mrchypark.dev",resources:["rhizaclusters","rhizaclusters/scale","rhizaclusters/status"]},{group:"apps",resources:["deployments","deployments/scale","deployments/status"]},{group:"autoscaling",resources:["horizontalpodautoscalers","horizontalpodautoscalers/status"]}]},{level:"None"}]}' > "$private/audit-policy.json"
 jq -n --arg policy "$private/audit-policy.json" --arg audit "$logs/audit" '{kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",nodes:[{role:"control-plane",extraMounts:[{hostPath:$policy,containerPath:"/etc/kubernetes/audit-policy.json",readOnly:true},{hostPath:$audit,containerPath:"/var/log/kubernetes"}],kubeadmConfigPatches:["kind: ClusterConfiguration\napiServer:\n  extraArgs:\n    audit-policy-file: /etc/kubernetes/audit-policy.json\n    audit-log-path: /var/log/kubernetes/audit.log\n    audit-log-maxage: \"1\"\n    audit-log-maxbackup: \"1\"\n    audit-log-maxsize: \"100\"\n  extraVolumes:\n    - name: audit-policy\n      hostPath: /etc/kubernetes/audit-policy.json\n      mountPath: /etc/kubernetes/audit-policy.json\n      readOnly: true\n      pathType: File\n    - name: audit-logs\n      hostPath: /var/log/kubernetes\n      mountPath: /var/log/kubernetes\n      readOnly: false\n      pathType: DirectoryOrCreate"]}]}' > "$logs/kind-config.json"
 kind create cluster --name "$cluster" --image "$node_image" --config "$logs/kind-config.json" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1
 kind load docker-image --name "$cluster" "$image" > "$logs/load.log" 2>&1
 mark_phase controllers
 k apply -f "$logs/metrics-install.yaml" > "$logs/metrics-apply.log"
 k create namespace keda > "$logs/keda-namespace.txt"
-k apply --server-side -f "$logs/keda-install.yaml" > "$logs/keda-apply.log"
+k apply --server-side --field-manager=rhiza-autoscale-qualification -f "$logs/keda-install.yaml" > "$logs/keda-apply.log"
 k -n kube-system rollout status deployment/metrics-server --timeout=180s
 k -n keda rollout status deployment/keda-operator --timeout=180s
 k -n keda rollout status deployment/keda-operator-metrics-apiserver --timeout=180s
 k -n keda rollout status deployment/keda-admission-webhooks --timeout=180s
 k wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=120s
+k wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s
+k wait --for=condition=Established --timeout=90s crd/scaledobjects.keda.sh > "$logs/keda-crd-established.txt"
 k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
 k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
 k create namespace "$namespace" > "$logs/namespace.txt"
@@ -174,8 +209,9 @@ k apply --validate=strict -f "$logs/operator-install.json"
 k -n "$namespace" rollout status deployment/rhiza-operator --timeout=120s
 
 forward() {
-  k -n "$namespace" port-forward --address 127.0.0.1 "service/$1" "0:$2" > "$logs/$1-forward.log" 2>&1 &
-  forward_pid=$!; pids="$pids $forward_pid"
+  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout=0 -n "$namespace" port-forward --address 127.0.0.1 "service/$1" "0:$2" > "$logs/$1-forward.log" 2>&1 &
+  forward_pid=$!
+  register_owned_pid "$forward_pid"
   deadline=$(( $(date +%s) + 60 ))
   until grep -q '^Forwarding from 127.0.0.1:' "$logs/$1-forward.log"; do
     kill -0 "$forward_pid"; [ "$(date +%s)" -lt "$deadline" ]; sleep 1

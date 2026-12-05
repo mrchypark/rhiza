@@ -70,6 +70,8 @@ wait_phase() {
     [ "$current_uid" = "$hpa_uid" ]
     if checkpoint "$wait_tag" "$wait_target" "$wait_sequence" && autoscale_hpa_oracle "$prefix-controller.json" "$wait_target" "$owner" && scaledobject_ready; then
       [ "$intermediate" = 1 ] || { echo "missing exact intermediate four-voter evidence: $wait_tag" >&2; return 1; }
+      cp "$prefix-controller.json" "$logs/$wait_tag-hpa.json"
+      cp "$prefix-events.json" "$logs/$wait_tag-events.json"
       commit_readback "$wait_tag"
       return 0
     fi
@@ -92,9 +94,7 @@ capture_metrics() {
 }
 operator_pod_uid='' operator_deployment_uid='' operator_containers=''
 k -n kube-system get pods -l component=kube-controller-manager -o json > "$logs/kube-controller-manager.json"
-hpa_actor=$(jq -er 'if (.items|length)!=1 then error("expected one KCM") else
-  [.items[0].spec.containers[].command[]?,.items[0].spec.containers[].args[]?] as $args |
-  if ($args|index("--use-service-account-credentials=true"))!=null then "system:serviceaccount:kube-system:horizontal-pod-autoscaler" else "system:kube-controller-manager" end end' "$logs/kube-controller-manager.json")
+hpa_actor=$(kcm_hpa_actor "$logs/kube-controller-manager.json")
 mark_phase bootstrap
 deadline=$(( $(date +%s) + 300 ))
 while :; do
@@ -106,13 +106,14 @@ operator_pod_uid=$(jq -r '.items[0].metadata.uid' "$logs/functional-operator-cur
 operator_deployment_uid=$(jq -r '.metadata.uid' "$logs/functional-operator-current-deployment.json")
 operator_containers=$(managed_functional_operator_container_identity "$logs/functional-operator-current-pods.json")
 deployment_uid=$(jq -r '.items[0].metadata.uid' "$prefix-deployment.json")
+deployment_name=$(jq -r '.items[0].metadata.name' "$prefix-deployment.json")
 managed_functional_operator_running current "$operator_pod_uid" "$operator_deployment_uid" "$operator_containers"
 forward bootstrap-client 8080
 client_port=$forward_port row=0
 post create execute '{"request_id":"autoscale-create","sql":"CREATE TABLE autoscale (id INTEGER PRIMARY KEY,value TEXT)"}'
 managed_initial_ack_oracle "$logs/create.json" create_ack
 commit_readback bootstrap
-managed_functional_start_replica_watch
+autoscale_start_watch
 # One-step HPA rate limiting keeps each intermediate roster observable; Rhiza still certifies every step.
 jq -n '{scaleUp:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]},scaleDown:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]}}' > "$logs/behavior.json"
 for controller in hpa keda; do
@@ -124,6 +125,7 @@ for controller in hpa keda; do
     jq -n --arg high "$high" --slurpfile behavior "$logs/behavior.json" '{apiVersion:"autoscaling/v2",kind:"HorizontalPodAutoscaler",metadata:{name:"direct-memory"},spec:{scaleTargetRef:{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"},minReplicas:3,maxReplicas:5,behavior:$behavior[0],metrics:[{type:"Resource",resource:{name:"memory",target:{type:"AverageValue",averageValue:$high}}}]}}' > "$logs/hpa-request.json"
     k -n "$namespace" create -f "$logs/hpa-request.json" -o json > "$logs/hpa-created.json"
     hpa_uid=$(jq -r '.metadata.uid' "$logs/hpa-created.json")
+    created_at=$(jq -r '.metadata.creationTimestamp' "$logs/hpa-created.json")
   else
     jq -n --arg high "$high" --slurpfile behavior "$logs/behavior.json" '{apiVersion:"keda.sh/v1alpha1",kind:"ScaledObject",metadata:{name:"keda-memory"},spec:{scaleTargetRef:{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"},minReplicaCount:3,maxReplicaCount:5,pollingInterval:5,advanced:{horizontalPodAutoscalerConfig:{name:"keda-memory",behavior:$behavior[0]}},triggers:[{type:"memory",metricType:"AverageValue",metadata:{value:$high}}]}}' > "$logs/keda-request.json"
     k -n "$namespace" create -f "$logs/keda-request.json" -o json > "$logs/keda-created.json"
@@ -133,6 +135,7 @@ for controller in hpa keda; do
       [ "$(date +%s)" -lt "$deadline" ]; sleep 2
     done
     hpa_uid=$(jq -r '.metadata.uid' "$logs/keda-hpa-created.json")
+    created_at=$(jq -r '.metadata.creationTimestamp' "$logs/keda-hpa-created.json")
     [ "$hpa_uid" != "$direct_hpa_uid" ]
   fi
   mark_phase "$controller-initial-3"
@@ -145,9 +148,11 @@ for controller in hpa keda; do
   done
   commit_readback "$phase"
   mark_phase "$controller-up-5"
+  up_at=$(date -u +%FT%TZ)
   if [ "$controller" = hpa ]; then threshold_patch hpa "$hpa_name" /spec/metrics/0/resource/target/averageValue "$low"; else threshold_patch scaledobject keda-memory /spec/triggers/0/metadata/value "$low"; fi
   wait_phase 5 "$controller-up-5" add
   mark_phase "$controller-down-3"
+  down_at=$(date -u +%FT%TZ)
   if [ "$controller" = hpa ]; then threshold_patch hpa "$hpa_name" /spec/metrics/0/resource/target/averageValue "$high"; else threshold_patch scaledobject keda-memory /spec/triggers/0/metadata/value "$high"; fi
   wait_phase 3 "$controller-down-3" leave
   mark_phase "$controller-remove"
@@ -160,17 +165,20 @@ for controller in hpa keda; do
   fi
   k -n "$namespace" get hpa -o json > "$logs/$controller-hpas-after-delete.json"
   jq -e '.items==[]' "$logs/$controller-hpas-after-delete.json" >/dev/null
+  jq -cn --arg controller "$controller" --arg uid "$hpa_uid" --arg name "$hpa_name" --arg owner "$owner" --arg created "$created_at" --arg deleted "$(date -u +%FT%TZ)" --arg upAt "$up_at" --arg downAt "$down_at" \
+    --slurpfile initial "$logs/$controller-initial-3-hpa.json" --slurpfile up "$logs/$controller-up-5-hpa.json" --slurpfile down "$logs/$controller-down-3-hpa.json" --slurpfile events "$logs/$controller-down-3-events.json" \
+    '{controller:$controller,hpaUID:$uid,hpaName:$name,ownerUID:$owner,createdAt:$created,deletedAt:$deleted,upAt:$upAt,downAt:$downAt,initial:$initial[0],up:$up[0],down:$down[0],events:$events[0].items}' >> "$logs/hpa-windows.jsonl"
 done
-managed_functional_stop_replica_watch
+autoscale_stop_watch
 managed_functional_replica_progress_oracle "$functional_replica_watch_log" "$logs/progress.json" '3 4 5 4 3 4 5 4 3'
 mark_phase audit
 # The API audit backend batches appends; wait for its final successful scale write, not another scenario attempt.
 deadline=$(( $(date +%s) + 15 ))
-until jq -s -e '[.[]|select(.stage=="ResponseComplete" and .objectRef.resource=="deployments" and .objectRef.subresource=="scale" and .responseStatus.code>=200 and .responseStatus.code<300)]|length>=8' "$logs/audit/audit.log" >/dev/null; do
+until jq -s -e 'map(select(.stage=="ResponseComplete" and .responseStatus.code>=200 and .responseStatus.code<300)) | ([.[]|select(.objectRef.resource=="deployments" and .objectRef.subresource=="scale")]|length>=8) and ([.[]|select(.objectRef.resource=="horizontalpodautoscalers" and .verb=="delete")]|length==2)' "$logs/audit/audit.log" >/dev/null; do
   [ "$(date +%s)" -lt "$deadline" ]; sleep 1
 done
 cp "$logs/audit/audit.log" "$logs/audit-final.jsonl"
-scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" > "$logs/scale-writers.json"
+scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" "$deployment_name" "$logs/hpa-windows.jsonl" > "$logs/scale-writers.json"
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete
 printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit. Threshold control-path test only, not load/performance qualification.\n' > "$logs/qualification.txt"
