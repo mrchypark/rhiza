@@ -49,10 +49,14 @@ client_transport_identity() {
          else $r.state=="Closed" end) end) and
       (if .status.replicaStep==null then true else .status.replicaStep as $s | .status.repair as $r |
         $s.generation==$i.generation and $s.deploymentUID==$i.binding.deploymentUID and
-        $s.configID==(if $r.state=="Completed" then $r.completion.configID else $r.plan.expectedConfigID end) and
         ($s.to-$s.from|fabs)==1 and
-        (if $r.state=="Completed" then $s.from==($r.completion.finalVoterIDs|length)
-         else $s.to==($r.plan.finalVoterIDs|length) end) end);
+        (if $r.state=="Completed" then
+          ($s.configID==$r.completion.configID and $s.from==($r.completion.finalVoterIDs|length)) or
+          ($s.configID==$r.plan.expectedConfigID and $r.completion.configID==($s.configID+1) and
+           $s.to==($r.completion.finalVoterIDs|length) and
+           (($r.plan.sequence=="add" and $s.to==($s.from+1)) or
+            ($r.plan.sequence=="leave" and $s.to==($s.from-1))))
+         else $s.configID==$r.plan.expectedConfigID and $s.to==($r.plan.finalVoterIDs|length) end) end);
     def continuous($a;$b):
       $a.status.repair as $old | $b.status.repair as $new |
       if $old==null then $new==null and $a.status.applicationInit.plan==$b.status.applicationInit.plan

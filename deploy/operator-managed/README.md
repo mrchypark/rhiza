@@ -43,6 +43,9 @@ authority generation and full binding, including when reusing a live backend.
 Cached completion may authorize only the same operation or its next contiguous
 scale operation; a changed replica target's metadata generation is not authority
 generation.
+The exact finishing replicaStep may remain after its Terminal completion until
+the separate step-clear CAS; its config must precede completion by one and its
+direction and target must match that repair, not an unrelated operation.
 
 The profile-reference and multi-namespace options below require an operator
 image built from this change. The previously published v0.28.0 image predates

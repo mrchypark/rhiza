@@ -327,6 +327,24 @@ autoscale_transport_selftest() (
           elif $mode=="config-gap" then .status.repair.plan.expectedConfigID=99
           elif $mode=="step-config-gap" then .status.replicaStep.configID=99
           elif $mode=="operation-drift" then .status.repair.plan.operationID="unrelated"
+          elif ($mode|startswith("terminal-")) then
+            .status.replicaStep={generation:0,deploymentUID:"deployment",configID:4,from:4,to:3} |
+            .status.repair.plan.operationID="leave-5" | .status.repair.plan.expectedConfigID=4 |
+            .status.repair.plan.oldNodeID="survivor-4" |
+            .status.repair.plan.replacement={podName:"survivor-4",podUID:"survivor-4",nodeID:"survivor-4",publicKey:("a"*44),peerURL:"quic://survivor-4:9090"} |
+            .status.repair.plan.finalVoterIDs -= ["survivor-4"] |
+            .status.repair.completion.operationID="leave-5" | .status.repair.completion.expectedConfigID=4 |
+            .status.repair.completion.configID=5 | .status.repair.completion.slot=70 |
+            .status.repair.completion.finalVoterIDs=.status.repair.plan.finalVoterIDs |
+            if $mode=="terminal-cleared" then del(.status.replicaStep)
+            elif $mode=="terminal-step-config" then .status.replicaStep.configID=5
+            elif $mode=="terminal-step-direction" then .status.replicaStep.from=2
+            elif $mode=="terminal-step-roster" then .status.replicaStep.from=5 | .status.replicaStep.to=4
+            elif $mode=="terminal-operation" then .status.repair.completion.operationID="unrelated"
+            elif $mode=="terminal-plan-config" then .status.repair.plan.expectedConfigID=9
+            elif $mode=="terminal-generation" then .status.replicaStep.generation=1
+            elif $mode=="terminal-deployment" then .status.replicaStep.deploymentUID="unrelated"
+            else . end
           elif ($mode=="closed" or $mode=="closed-config-gap" or $mode=="closed-operation-reuse" or $mode=="closed-step-gap") then
             .status.repair.state="Closed" | .status.repair.completion=null |
             .status.repair.plan.operationID="add-5" | .status.repair.plan.sequence="add" |
@@ -439,5 +457,27 @@ autoscale_transport_selftest() (
   fixture_requests=0 fixture_forwards=0
   if post transport-member-unready execute '{"request_id":"must-not-send"}' 2>/dev/null; then exit 1; fi
   [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+  # FinishRepair and clearing the completed replicaStep are separate status CASes.
+  jq '.status.repair.plan.finalVoterIDs += ["survivor-4"] | .status.repair.completion.finalVoterIDs += ["survivor-4"]' "$scratch/transport-original-cr.json" > "$prefix-cr.json"
+  for fixture_branch in live retired; do
+    for fixture_mode in terminal-window terminal-cleared terminal-step-config terminal-step-direction terminal-step-roster terminal-operation terminal-plan-config terminal-generation terminal-deployment; do
+      client_uid=new client_target=$fixture_live_target client_forward_pid=client-current
+      if [ "$fixture_branch" = retired ]; then
+        client_uid=old client_target='{"name":"retiring","uid":"old","containers":[]}' client_forward_pid=client-old
+      fi
+      fixture_requests=0 fixture_forwards=0
+      if post "transport-$fixture_branch-$fixture_mode" execute '{"request_id":"terminal-window-canary"}' 2>/dev/null; then fixture_exit=0; else fixture_exit=$?; fi
+      case "$fixture_mode" in
+        terminal-window|terminal-cleared)
+          if [ "$fixture_exit" != 0 ]; then printf 'rejected normal split-CAS state: %s branch=%s HTTP_calls=%s\n' "$fixture_mode" "$fixture_branch" "$fixture_requests" >&2; exit 1; fi
+          [ "$fixture_requests" = 1 ]
+          if [ "$fixture_branch" = live ]; then [ "$fixture_forwards" = 0 ]; else [ "$fixture_forwards" = 1 ]; fi
+          printf 'transport_terminal_neighbor=%s branch=%s HTTP_calls=1 forward_calls=%s\n' "$fixture_mode" "$fixture_branch" "$fixture_forwards" ;;
+        *)
+          [ "$fixture_exit" != 0 ] && [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+          printf 'transport_terminal_reject=%s branch=%s HTTP_calls=0 forward_calls=0\n' "$fixture_mode" "$fixture_branch" ;;
+      esac
+    done
+  done
 )
 autoscale_transport_selftest --self-test
