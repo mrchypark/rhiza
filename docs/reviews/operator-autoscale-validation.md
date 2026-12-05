@@ -141,5 +141,7 @@ remain failures/interruption, not passes.
 Full GitHub Actions, performance, Chaos Mesh/recovery, prolonged reliability
 and production-cloud parity were not established by these local runs. Fresh
 CI checks of the main-integrated candidate must be reported separately.
+An actual HPA/KEDA CI job and both self-test entry points are being integrated;
+no result from that new CI path is available in this evidence summary.
 Successful execution also does not qualify failure-time diagnostic capture
 under a real fault. No merge or release is authorized by this evidence summary.

@@ -17,8 +17,9 @@ selection and `--kubelet-insecure-tls` in that reviewed manifest before hashing.
 The driver creates and removes its own single-node Kind v1.35.8 cluster,
 private kubeconfig, candidate image, actual controllers and pinned VersityGW.
 It never uses the current Kubernetes context.
-GNU-compatible `timeout` or `gtimeout` is required to bound failure evidence
-collection before cleanup.
+The GNU `timeout` command must be on `PATH` to bound failure evidence collection
+before cleanup. On macOS with Homebrew coreutils, prepend its `libexec/gnubin`
+directory to `PATH` (for example, `$(brew --prefix coreutils)/libexec/gnubin`).
 
 Both native HPA and KEDA's generated HPA target only RhizaCluster `/scale`,
 each exercising 3→4→5→4→3. The script derives thresholds from actual voter
