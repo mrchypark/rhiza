@@ -20,9 +20,9 @@ See the [operator entry point](../../cmd/rhiza-operator/main.go),
 [Pod/init contract](../../pkg/operator/bootstrap_members_v1alpha2.go),
 [reference-host replacement loop](../../cmd/rhiza-ha-init/serve.go), and
 [Host replacement coordinator](../../pkg/managedsql/replacement.go).
-Without the installed managed profile, the operator CLI polls but refuses new
-genesis before creating a Deployment because it supplies no common-plan
-provider. The library initializer can create a zero-replica candidate when
+The managed CLI loads each CR's same-namespace runtime profile Secret.
+An unavailable profile blocks that cluster before deployment, without stopping
+other managed clusters. The library initializer can create a zero-replica candidate when
 given an explicit provider; that is not the managed database startup path.
 The base manifest still references `rhiza-config` and `rhiza-object-store`;
 the managed overlay replaces those dependencies with the profile Secret.
@@ -43,15 +43,19 @@ alone is not the managed installation procedure. Use the public sibling
    `/usr/local/bin/rhiza-ha-init`; the operator Deployment image must provide
    `rhiza-operator`. The workload image must implement the reference host
    contract, not merely expose an application executable.
-3. Install the profile as Secret `runtime`, key `runtime.json`, in that namespace.
-   It is mounted at `/etc/rhiza/managed/runtime.json` and selected with
-   `--managed-runtime-profile`. The installed file and the profile Secret read
-   by the reconciler must agree exactly, including `ProfileSecretName`.
+3. Install the profile as a Secret in that cluster's namespace and
+   reference its name/key with `spec.runtimeProfileRef`. `ProfileSecretName`
+   must match that name. The Host mounts the selected key at
+   `/etc/rhiza/managed/runtime.json`; the operator reads it through Kubernetes
+   without a shared profile-file mount. The initialized storage binding remains
+   authoritative; changing profile data is not a storage migration.
 4. Render and review `kubectl kustomize deploy/operator-managed` with your
    namespace and operator image overrides, then apply that reviewed output with
    strict server-side validation. This installs the operator/host ServiceAccounts
    and RBAC; it does not supply your private runtime profile or storage.
-   Keep the Namespace, RoleBindings, Secret and CR in the same namespace.
+   Keep each cluster's Host RoleBindings, Secret and CR in its own namespace.
+   The operator may live in a separate control namespace; see the managed
+   overlay's explicit multi-namespace and all-namespace RBAC instructions.
 5. Create a status-free `RhizaCluster` from the
    [managed example](automatic-example.yaml), with `genesisIntent: Create`,
    matching application protocol and reference-host image. Do not pre-create

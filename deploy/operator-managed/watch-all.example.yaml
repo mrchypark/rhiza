@@ -1,0 +1,13 @@
+# Explicit opt-in: this grants access to Secrets and managed resources in ALL namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-operator-managed-all
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-operator-managed-target

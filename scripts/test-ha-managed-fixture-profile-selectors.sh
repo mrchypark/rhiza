@@ -64,3 +64,14 @@ awk '
 ' "$matrix" || { echo 'bootstrap matrix lost or duplicated a final-profile/provider pair' >&2; exit 1; }
 
 printf '%s\n' 'PASS: internal and Graph fixture selectors share policy-specific gates with their append-only profiles'
+
+render_scratch=$(mktemp -d)
+trap 'rm -f "$render_scratch/install.yaml" "$render_scratch/install.jsonl" "$render_scratch/candidate.json" "$render_scratch/published.json"; rmdir "$render_scratch"' EXIT HUP INT TERM
+kubectl kustomize deploy/operator-managed > "$render_scratch/install.yaml"
+yq -o=json -I=0 '.' "$render_scratch/install.yaml" > "$render_scratch/install.jsonl"
+managed_fixture_render_install "$render_scratch/install.jsonl" test-namespace candidate:local false > "$render_scratch/candidate.json"
+jq -e '.items[]|select(.kind=="Deployment")|.spec.template.spec.containers[]|select(.name=="operator")|.image=="candidate:local" and (.args|index("--watch-namespaces=$(POD_NAMESPACE)"))!=null and all(.args[]; startswith("--managed-runtime-profile=")|not)' "$render_scratch/candidate.json" >/dev/null
+managed_fixture_render_install "$render_scratch/install.jsonl" test-namespace published:pinned true > "$render_scratch/published.json"
+jq -e '.items[]|select(.kind=="Deployment")|any(.spec.template.spec.volumes[]; .name=="managed-runtime" and .secret.secretName=="runtime") and any(.spec.template.spec.containers[]; .image=="published:pinned" and (.args|index("--managed-runtime-profile=/etc/rhiza/managed/runtime.json"))!=null)' "$render_scratch/published.json" >/dev/null
+if managed_fixture_render_install "$render_scratch/install.jsonl" test-namespace candidate:local invalid; then exit 1; fi
+printf '%s\n' 'PASS: candidate per-cluster Secret selection and pinned published CLI installation remain separate'

@@ -11,6 +11,9 @@ spec:
   logicalID: rhiza-production
   genesisIntent: Create
   applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: runtime
+    key: runtime.json
   voterCount: 3
   automaticRecovery: "OFF"
   provisionalRetentionSeconds: 172800

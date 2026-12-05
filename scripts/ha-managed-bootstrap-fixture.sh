@@ -1,5 +1,21 @@
 #!/bin/sh
 # Shared actual managed bootstrap/replacement checks. Drivers own API, image and cleanup.
+managed_fixture_render_install() {
+  case "$4" in true|false) ;; *) return 1 ;; esac
+  # The published-image lane qualifies its pinned older CLI, not new watch flags.
+  jq -s --arg namespace "$2" --arg image "$3" --arg published "$4" '
+    map(select(.kind!="CustomResourceDefinition" and .kind!="Namespace") |
+      .metadata.namespace=$namespace |
+      if .kind=="RoleBinding" then .subjects |= map(if .kind=="ServiceAccount" then .namespace=$namespace else . end) else . end |
+      if .kind=="Deployment" and .metadata.name=="rhiza-operator" then
+        .spec.template.spec.containers |= map(if .name=="operator" then .image=$image else . end) |
+        if $published=="true" then
+          .spec.template.spec.containers |= map(if .name=="operator" then .args=["--namespace=$(POD_NAMESPACE)","--managed-runtime-profile=/etc/rhiza/managed/runtime.json"] | .volumeMounts += [{name:"managed-runtime",mountPath:"/etc/rhiza/managed",readOnly:true}] else . end) |
+          .spec.template.spec.volumes += [{name:"managed-runtime",secret:{secretName:"runtime",defaultMode:288,items:[{key:"runtime.json",path:"runtime.json"}]}}]
+        else . end
+      else . end) | {apiVersion:"v1",kind:"List",items:.}' "$1"
+}
+
 managed_bootstrap_check() {
   if jq -e "$4" "$3" >/dev/null 2>&1; then return 0; fi
   printf 'MANAGED_BOOTSTRAP_ORACLE_FAILURE phase=%s check=%s artifact=%s\n' "$1" "$2" "${3##*/}" >&2
@@ -445,13 +461,7 @@ k -n "$namespace" create secret generic runtime --from-file="runtime.json=$priva
 # CRDs and the isolated namespace were already installed by the driver.
 kubectl kustomize deploy/operator-managed > "$logs/managed-install.yaml"
 yq -o=json -I=0 '.' "$logs/managed-install.yaml" > "$private/managed-install.jsonl"
-jq -s --arg namespace "$namespace" --arg image "$image" '
-  map(select(.kind!="CustomResourceDefinition" and .kind!="Namespace") |
-    .metadata.namespace=$namespace |
-    if .kind=="RoleBinding" then .subjects |= map(if .kind=="ServiceAccount" then .namespace=$namespace else . end) else . end |
-    if .kind=="Deployment" and .metadata.name=="rhiza-operator" then
-      .spec.template.spec.containers |= map(if .name=="operator" then .image=$image else . end)
-    else . end) | {apiVersion:"v1",kind:"List",items:.}' "$private/managed-install.jsonl" > "$logs/managed-install.json"
+managed_fixture_render_install "$private/managed-install.jsonl" "$namespace" "$image" "${published_install_only-false}" > "$logs/managed-install.json"
 if [ "${managed_manual_proof-}" = direct-host ]; then
   project_direct_overlay "$logs/managed-install.json" > "$private/managed-install-direct.json"
   cp "$private/managed-install-direct.json" "$logs/managed-install.json"
@@ -468,7 +478,7 @@ else
 fi
 k -n "$namespace" get deployments -o json > "$logs/before-cr-deployments.json"
 jq -e 'all(.items[]; .metadata.name!="" and .metadata.name!="sql" and (.metadata.labels["rhiza.mrchypark.dev/cluster-uid"] // "")=="")' "$logs/before-cr-deployments.json" >/dev/null
-jq -n --arg image "$image" --arg protocol "$fixture_protocol" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"managed-ci",genesisIntent:"Create",voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}} | if $protocol=="" then . else .spec.applicationProtocol=$protocol end' > "$logs/requested-cluster.json"
+jq -n --arg image "$image" --arg protocol "$fixture_protocol" --arg published "${published_install_only-false}" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"managed-ci",genesisIntent:"Create",voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}} | if $protocol=="" then . else .spec.applicationProtocol=$protocol end | if $published=="true" then . else .spec.runtimeProfileRef={name:"runtime",key:"runtime.json"} end' > "$logs/requested-cluster.json"
 jq -e 'has("status")|not' "$logs/requested-cluster.json" >/dev/null
 if [ "${managed_manual_proof-}" = direct-host ]; then
   create_direct_cluster "$logs/requested-cluster.json"
