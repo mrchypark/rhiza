@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -23,6 +24,49 @@ import (
 )
 
 const managedGraphInitialRootRetry = 3 * time.Second
+
+// Core quorum callbacks can outlive their caller, including failed startup.
+// Borrow before touching Node resources; shutdown cancels and drains borrowers.
+type checkpointValidationLifetime struct {
+	mu      sync.Mutex
+	closing bool
+	active  sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+func newCheckpointValidationLifetime() *checkpointValidationLifetime {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &checkpointValidationLifetime{ctx: ctx, cancel: cancel}
+}
+
+func (b *checkpointValidationLifetime) stop() {
+	if b != nil {
+		b.mu.Lock()
+		b.closing = true
+		b.cancel()
+		b.mu.Unlock()
+	}
+}
+
+func (b *checkpointValidationLifetime) borrow(ctx context.Context) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	if b == nil {
+		return ctx, nil, fmt.Errorf("checkpoint validation lifetime unavailable")
+	}
+	b.mu.Lock()
+	if b.closing {
+		b.mu.Unlock()
+		return ctx, nil, fmt.Errorf("checkpoint validation is closing: %w", context.Canceled)
+	}
+	b.active.Add(1)
+	b.mu.Unlock()
+	op, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(b.ctx, cancel)
+	return op, func() { stop(); cancel(); b.active.Done() }, nil
+}
 
 func (n *Node) managedCheckpointPublisherDelay(interval time.Duration) time.Duration {
 	delay := min(interval, time.Minute)
@@ -89,6 +133,7 @@ func (n *Node) managedAppendOnlyCoreConfig() (*quepaxa.ManagedAppendOnlyConfig, 
 	}
 	var walIdentity [32]byte
 	copy(walIdentity[:], identity)
+	lifetime := n.checkpointValidation.Load()
 	return &quepaxa.ManagedAppendOnlyConfig{
 		Binding: quepaxa.ManagedAppendOnlyBinding{
 			ApplicationProtocol: profile.ApplicationProtocol,
@@ -97,7 +142,9 @@ func (n *Node) managedAppendOnlyCoreConfig() (*quepaxa.ManagedAppendOnlyConfig, 
 			Generation:          profile.Generation,
 			WALIdentity:         walIdentity,
 		},
-		Verify: n.verifyManagedAppendOnlyCandidate,
+		Verify: func(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate) error {
+			return n.verifyManagedAppendOnlyCandidateWithLifetime(ctx, candidate, lifetime)
+		},
 	}, nil
 }
 
@@ -110,6 +157,19 @@ func (n *Node) managedStartupWALIdentity() string {
 }
 
 func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate) error {
+	if n == nil {
+		return fmt.Errorf("managed append-only candidate verifier unavailable")
+	}
+	return n.verifyManagedAppendOnlyCandidateWithLifetime(ctx, candidate, n.checkpointValidation.Load())
+}
+
+func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate, lifetime *checkpointValidationLifetime) (resultErr error) {
+	ctx, release, err := lifetime.borrow(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer func() { resultErr = errors.Join(resultErr, ctx.Err(), lifetime.ctx.Err()) }()
 	if n == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
 		return fmt.Errorf("managed append-only candidate verifier unavailable")
 	}
