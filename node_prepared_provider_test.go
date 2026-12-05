@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -20,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -185,6 +187,70 @@ func TestPreparedNodeRegistrationRequestScope(t *testing.T) {
 	}
 }
 
+func TestPreparedNodeProviderPeerReservation(t *testing.T) {
+	for _, reserved := range []bool{false, true} {
+		var address string
+		t.Run(fmt.Sprintf("reserved=%t", reserved), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			const cluster, id, token = "prepared-reservation", "v1", "voter-token"
+			if reserved {
+				ctx, address = mixedProviderPeer(t, ctx, cluster, id)
+			} else {
+				address = freeUDPAddr(t)
+			}
+			// Force the bind window instead of relying on random port reuse.
+			competitor, bindErr := net.ListenPacket("udp", address)
+			if competitor != nil {
+				t.Cleanup(func() { _ = competitor.Close() })
+			}
+			if reserved && !errors.Is(bindErr, syscall.EADDRINUSE) {
+				t.Fatalf("reserved endpoint was not held: %v", bindErr)
+			}
+			if !reserved && bindErr != nil {
+				t.Fatal(bindErr)
+			}
+			cfg := rhiza.Config{
+				ClusterID: cluster, NodeID: id, PeerToken: token, PeerAddr: address,
+				Members: []rhiza.Member{{ID: id, PeerURL: "quic://" + address, PublicKey: rhiza.PeerPublicKey(cluster, id, token)}},
+				DataDir: t.TempDir(), ObjStoreProvider: "filesystem", ObjStoreDir: t.TempDir(),
+			}
+			for range 2 {
+				db, err := rhiza.Open(ctx, cfg)
+				if db != nil {
+					if closeErr := db.Close(); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+				}
+				if !reserved {
+					if db != nil || !errors.Is(err, syscall.EADDRINUSE) {
+						t.Fatalf("unreserved negative control: db=%v err=%v", db != nil, err)
+					}
+					t.Logf("forced unreserved collision: %v", err)
+					return
+				}
+				if db == nil || err != nil {
+					t.Fatalf("open reserved peer: db=%v err=%v", db != nil, err)
+				}
+				other, err := net.ListenPacket("udp", address)
+				if other != nil {
+					_ = other.Close()
+				}
+				if !errors.Is(err, syscall.EADDRINUSE) {
+					t.Fatalf("peer close released fixture endpoint: %v", err)
+				}
+			}
+		})
+		conn, err := net.ListenPacket("udp", address)
+		if err != nil {
+			t.Fatalf("fixture cleanup did not release endpoint: %v", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // This uses actual source Nodes and SDK adapters, but an administrative HTTP
 // authority fixture. It does not exercise Kubernetes or application admission.
 func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
@@ -235,10 +301,13 @@ func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
 	base.EnableReconfiguration = true
 	base.AdminToken = "provider-admin"
 	members := make([]rhiza.Member, 3)
+	peerContexts := make([]context.Context, len(members))
 	tokens := []string{"provider-token-1", "provider-token-2", "provider-token-3"}
 	for i := range members {
 		id := fmt.Sprintf("v%d", i+1)
-		members[i] = rhiza.Member{ID: quepaxa.NodeID(id), PeerURL: "quic://" + freeUDPAddr(t), PublicKey: rhiza.PeerPublicKey(base.ClusterID, id, tokens[i])}
+		var endpoint string
+		peerContexts[i], endpoint = mixedProviderPeer(t, ctx, types.ClusterID(base.ClusterID), types.NodeID(id))
+		members[i] = rhiza.Member{ID: quepaxa.NodeID(id), PeerURL: "quic://" + endpoint, PublicKey: rhiza.PeerPublicKey(base.ClusterID, id, tokens[i])}
 	}
 	base.Members = members
 	var voters []*rhiza.DB
@@ -257,7 +326,7 @@ func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
 			cfg.CheckpointInterval = time.Second
 		}
 		cfg.NodeID, cfg.PeerToken, cfg.PeerAddr, cfg.DataDir = string(members[i].ID), tokens[i], strings.TrimPrefix(members[i].PeerURL, "quic://"), t.TempDir()
-		db, err := rhiza.Open(ctx, cfg)
+		db, err := rhiza.Open(peerContexts[i], cfg)
 		if err != nil {
 			t.Fatalf("open source voter: %v", err)
 		}
@@ -372,7 +441,9 @@ func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
 		voters[i] = nil
 	}
 	learner := base
-	learner.NodeID, learner.PeerToken, learner.PeerAddr = "learner", "provider-learner-token", freeUDPAddr(t)
+	learner.NodeID, learner.PeerToken = "learner", "provider-learner-token"
+	learnerContext, endpoint := mixedProviderPeer(t, ctx, types.ClusterID(base.ClusterID), types.NodeID(learner.NodeID))
+	learner.PeerAddr = endpoint
 	learnerKey := sha256.Sum256([]byte(learner.NodeID))
 	learnerObject = path.Join(prefix, "voters", fmt.Sprintf("%x.json", learnerKey))
 	learner.Learner = &rhiza.Member{ID: "learner", PublicKey: rhiza.PeerPublicKey(base.ClusterID, "learner", learner.PeerToken)}
@@ -408,7 +479,7 @@ func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
 	authority := operator.V1Alpha2AuthorityView{Owner: operator.V1Alpha2AuthorityOwner{Namespace: "ns", Name: "fixture", UID: "fixture-uid", LogicalID: "logical"}, Generation: 2, Binding: operator.V1Alpha2AuthorityBinding{DeploymentUID: "fixture-deployment", StorageID: "storage"}}
 	learner.PreparedStartup = &node.PreparedStartupConfig{Prepared: prepared, Checker: &operator.V1Alpha2PreparedStartupChecker{Store: store, Ref: ref, Authority: authority, Identity: identity}}
 	inspect.Store(true)
-	db, err := rhiza.Open(ctx, learner)
+	db, err := rhiza.Open(learnerContext, learner)
 	if db != nil || !errors.Is(err, node.ErrPreparedWriteAdmissionUnavailable) {
 		t.Fatalf("prepared open: db=%v err=%v", db != nil, err)
 	}
@@ -417,7 +488,7 @@ func TestEmbeddedObjectStorageNodePreparedRestore(t *testing.T) {
 	}
 	learner.PreparedStartup.Prepared = nil
 	learner.PreparedStartup.Identity = identity
-	db, err = rhiza.Open(ctx, learner)
+	db, err = rhiza.Open(learnerContext, learner)
 	if db != nil || !errors.Is(err, node.ErrPreparedWriteAdmissionUnavailable) {
 		t.Fatalf("adopted WAL restart: db=%v err=%v", db != nil, err)
 	}
