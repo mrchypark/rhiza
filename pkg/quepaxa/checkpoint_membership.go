@@ -3,6 +3,7 @@ package quepaxa
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -55,6 +56,86 @@ func sameMembershipTransition(left, right ConfigTransition) bool {
 		}
 	}
 	return true
+}
+
+// ValidateManagedCheckpointMembership compares independently authenticated cut
+// histories, not the interchangeable quorum encodings inside those histories.
+func (c *Core) ValidateManagedCheckpointMembership(ctx context.Context, seal CheckpointSeal) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seal = cloneManagedCheckpointSeal(seal)
+	snapshot := func() (MembershipRecord, error) {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		record, err := c.checkpointMembershipAtLocked(seal.Index)
+		// The retained suffix needs the already-installed trusted base anchor.
+		if err == nil && c.baseMembership != nil && c.baseMembership.Anchor != nil {
+			record.Anchor = cloneMembershipRecord(*c.baseMembership).Anchor
+		}
+		return record, err
+	}
+	local, historyErr := snapshot()
+	if historyErr != nil {
+		return historyErr
+	}
+	if seal.Membership == nil {
+		return fmt.Errorf("managed checkpoint lacks historical membership proof")
+	}
+	if err := c.verifyMembershipAnchorContext(ctx, seal); err != nil {
+		return err
+	}
+	localSeal := cloneManagedCheckpointSeal(seal)
+	localSeal.Membership = &local
+	if err := c.verifyMembershipAnchorContext(ctx, localSeal); err != nil {
+		return err
+	}
+	var verified [2]*Core
+	for i, candidate := range []CheckpointSeal{localSeal, seal} {
+		record := candidate.Membership
+		if record.Anchor != nil && record.Anchor.Through > seal.Index || record.Abort != nil && record.Abort.Terminal.Slot > seal.Index {
+			return fmt.Errorf("managed checkpoint membership exceeds cut")
+		}
+		verifier, err := c.checkpointMembershipForSeal(candidate)
+		if err != nil {
+			return err
+		}
+		verified[i] = verifier
+	}
+	if verified[0] == nil || verified[1] == nil || !sameCluster(verified[0].clusterForSlot(seal.Index+1), verified[1].clusterForSlot(seal.Index+1)) || !maps.Equal(verified[0].retiredIDs, verified[1].retiredIDs) {
+		return fmt.Errorf("managed checkpoint membership state differs")
+	}
+	// Only validated proofs may lose certificate-byte identity. Anchors and
+	// pre-anchor aborts retain their existing exact identity requirements.
+	left, right := cloneMembershipRecord(local), cloneMembershipRecord(*seal.Membership)
+	if left.Anchor != nil && right.Anchor != nil && !sameMembershipRecord(MembershipRecord{Anchor: left.Anchor}, MembershipRecord{Anchor: right.Anchor}) {
+		return fmt.Errorf("managed checkpoint membership anchors differ")
+	}
+	preAnchorAbort := left.Abort != nil && left.Anchor != nil && left.Abort.Terminal.Slot <= left.Anchor.Through || right.Abort != nil && right.Anchor != nil && right.Abort.Terminal.Slot <= right.Anchor.Through
+	for _, record := range []*MembershipRecord{&left, &right} {
+		for i := range record.Transitions {
+			record.Transitions[i].Freeze.Certificate = nil
+			record.Transitions[i].Terminal.Certificate = nil
+		}
+		if record.Abort != nil && !preAnchorAbort {
+			record.Abort.Freeze.Certificate = nil
+			record.Abort.Terminal.Certificate = nil
+		}
+	}
+	if !sameMembershipRecord(MembershipRecord{Abort: left.Abort}, MembershipRecord{Abort: right.Abort}) || !sameMembershipRecord(left, right) && !membershipRecordMatches(local, *seal.Membership) {
+		return fmt.Errorf("managed checkpoint membership differs from available local history")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := snapshot()
+	if err != nil {
+		return err
+	}
+	if !sameMembershipRecord(local, current) {
+		return fmt.Errorf("managed checkpoint membership changed during verification")
+	}
+	return nil
 }
 
 // checkpointMembershipForSeal verifies supplied history against immutable

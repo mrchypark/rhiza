@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,6 +80,486 @@ func checkpointMembershipSource(t *testing.T) (*Core, string, Cluster, Checkpoin
 		t.Fatal("missing checkpoint decision")
 	}
 	return core, filepath.Join(dir, "a"), initial, seal, decision
+}
+
+type alternateTerminalReplyGate struct {
+	*clusterTransport
+	held     NodeID
+	done     chan struct{}
+	doneOnce sync.Once
+}
+
+func (gate *alternateTerminalReplyGate) SendRecord(ctx context.Context, to NodeID, request RecordRequest) (Summary, error) {
+	if to == gate.held {
+		defer gate.doneOnce.Do(func() { close(gate.done) })
+		<-ctx.Done()
+		return Summary{}, ctx.Err()
+	}
+	return gate.clusterTransport.SendRecord(ctx, to, request)
+}
+
+func TestManagedCheckpointRootWithAlternateValidTerminalProof(t *testing.T) {
+	for _, mode := range []string{"order", "normal-quorum"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			source, _, initial, seal, rootDecision := checkpointMembershipSource(t)
+			for _, peer := range source.transport.(*clusterTransport).cores {
+				t.Cleanup(func() { _ = peer.wal.Close() })
+			}
+			last := len(seal.Membership.Transitions) - 1
+			if mode == "normal-quorum" {
+				last = 0
+			}
+			terminal := seal.Membership.Transitions[last].Terminal
+			configID, proof, err := decodeCertificate(terminal.Certificate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonical, err := encodeCertificate(configID, proof)
+			if err != nil || !bytes.Equal(canonical, terminal.Certificate) {
+				t.Fatal("recorded proof is not the existing typed encoding:", err)
+			}
+			if len(proof.Summaries) < 2 {
+				t.Fatal("real Terminal quorum has fewer than two recorders")
+			}
+			for i, j := 0, len(proof.Summaries)-1; i < j; i, j = i+1, j-1 {
+				proof.Summaries[i], proof.Summaries[j] = proof.Summaries[j], proof.Summaries[i]
+			}
+			alternate := cloneDecidedValue(terminal)
+			alternate.Certificate, err = encodeCertificate(configID, proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "normal-quorum" {
+				transport := source.transport.(*clusterTransport)
+				transport.mu.Lock()
+				transport.down["c"] = false
+				transport.mu.Unlock()
+				prefix, _, err := source.DecisionsFrom(1, 128)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var held []NodeID
+				for _, member := range initial.Members {
+					if member.ID != proof.Proposal.ProposerID {
+						held = append(held, member.ID)
+					}
+				}
+				if len(held) != 2 {
+					t.Fatal("expected two remote recorders")
+				}
+				var generated []DecidedValue
+				var recorderSets [][]NodeID
+				for _, delayed := range held {
+					wal, err := qlog.Open(t.TempDir())
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = wal.Close() })
+					gate := &alternateTerminalReplyGate{clusterTransport: transport, held: delayed, done: make(chan struct{})}
+					proposer, err := New(Config{NodeID: proof.Proposal.ProposerID, Cluster: initial, WAL: wal, Transport: gate, EnableReconfiguration: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := proposer.AcceptCertifiedValues(prefix[:int(terminal.Slot)-1]); err != nil {
+						t.Fatal(err)
+					}
+					decided, err := proposer.runSlot(ctx, terminal.Slot, terminal.Value, true)
+					if err != nil {
+						t.Fatal("normal runSlot:", err)
+					}
+					select {
+					case <-gate.done:
+					case <-ctx.Done():
+						t.Fatal("late reply did not stop:", ctx.Err())
+					}
+					certificate, err := encodeCertificate(configID, decided)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if decided.Slot != terminal.Slot || decided.Proposal.Hash != terminal.Hash || !bytes.Equal(decided.Proposal.Value, terminal.Value) {
+						t.Fatal("normal generator changed the decision")
+					}
+					if err := proposer.AcceptDecision(decided); err != nil {
+						t.Fatal(err)
+					}
+					stored, ok := proposer.CertifiedValue(terminal.Slot)
+					if !ok || !bytes.Equal(stored.Certificate, certificate) {
+						t.Fatal("generator did not preserve its own certificate")
+					}
+					generated = append(generated, stored)
+					var recorders []NodeID
+					for _, summary := range decided.Summaries {
+						recorders = append(recorders, summary.RecorderID)
+					}
+					recorderSets = append(recorderSets, recorders)
+					t.Logf("normal_generator=true delayed=%s terminal=%d recorders=%v step=%d", delayed, stored.Slot, recorders, decided.Step)
+				}
+				if reflect.DeepEqual(recorderSets[0], recorderSets[1]) {
+					t.Fatal("normal response gates did not change the quorum set")
+				}
+				terminal, alternate = generated[0], generated[1]
+				// Certify a QCKP that binds the first normally generated history. The
+				// second receiver below keeps the other valid proof of the same slot.
+				wal, err := qlog.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = wal.Close() })
+				publisher, err := New(Config{NodeID: "a", Cluster: initial, WAL: wal, Transport: transport, EnableReconfiguration: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				publisher.SetCheckpointValidator(source.checkpointValidator)
+				for i := range prefix {
+					if prefix[i].Slot == terminal.Slot {
+						prefix[i] = terminal
+					}
+				}
+				if err := publisher.AcceptCertifiedValues(prefix[:int(seal.Index)]); err != nil {
+					t.Fatal(err)
+				}
+				history, err := publisher.CheckpointMembership(seal.Index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seal.Membership = &history
+				if err := publisher.PrepareCheckpoint(ctx, seal); err != nil {
+					t.Fatal(err)
+				}
+				value, err := EncodeCheckpointSeal(seal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				slot, _, err := publisher.Propose(ctx, value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rootDecision, _ = publisher.CertifiedValue(slot)
+				source = publisher
+			}
+			if bytes.Equal(terminal.Certificate, alternate.Certificate) || terminal.Slot != alternate.Slot || terminal.Hash != alternate.Hash || !bytes.Equal(terminal.Value, alternate.Value) {
+				t.Fatal("typed permutation changed the decision or preserved proof bytes")
+			}
+			for _, decision := range []DecidedValue{terminal, alternate} {
+				if err := source.ValidateCertifiedValue(ctx, decision); err != nil {
+					t.Fatal("independent Terminal validation:", err)
+				}
+			}
+			alternateHistory := cloneMembershipRecord(*seal.Membership)
+			alternateHistory.Transitions[last].Terminal = alternate
+			originalVerifier, err := validateMembershipHistory(initial, *seal.Membership)
+			if err != nil {
+				t.Fatal("original history:", err)
+			}
+			alternateVerifier, err := validateMembershipHistory(initial, alternateHistory)
+			if err != nil {
+				t.Fatal("alternate history:", err)
+			}
+			if !sameCluster(originalVerifier.clusterForSlot(seal.Index+1), alternateVerifier.clusterForSlot(seal.Index+1)) || !reflect.DeepEqual(originalVerifier.retiredIDs, alternateVerifier.retiredIDs) {
+				t.Fatal("independently valid histories changed cluster or retired IDs")
+			}
+			check := cloneMembershipRecord(alternateHistory)
+			check.Transitions[last].Terminal.Certificate = terminal.Certificate
+			if !reflect.DeepEqual(check, *seal.Membership) {
+				t.Fatal("history changed beyond Terminal certificate")
+			}
+			if sameMembershipRecord(*seal.Membership, alternateHistory) {
+				t.Fatal("byte-strict history comparator unexpectedly equated proofs")
+			}
+			page, _, err := source.DecisionsFrom(1, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, useAlternate := range []bool{false, true} {
+				verifierCalls := 0
+				config, wal := managedAppendOnlyTestConfig(t, managedRequestAppendOnlyApplicationProtocol, func(ctx context.Context, candidate ManagedCheckpointCandidate) error {
+					verifierCalls++
+					return source.ValidateCheckpointBase(ctx, candidate.Seal, rootDecision)
+				})
+				t.Cleanup(func() { _ = wal.Close() })
+				config.NodeID, config.Cluster, config.Transport, config.EnableReconfiguration = "proof-reader", initial, source.transport, true
+				receiver, err := NewLearner(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				receiver.SetCheckpointValidator(func(ctx context.Context, candidate CheckpointSeal) error {
+					return source.ValidateCheckpointBase(ctx, candidate, rootDecision)
+				})
+				replayed := make([]DecidedValue, len(page))
+				copy(replayed, page)
+				if useAlternate {
+					found := false
+					for i := range replayed {
+						if replayed[i].Slot == alternate.Slot {
+							replayed[i] = alternate
+							found = true
+						}
+					}
+					if !found {
+						t.Fatal("actual Terminal missing from replay page")
+					}
+				}
+				if err := receiver.AcceptCertifiedValues(replayed); err != nil {
+					t.Fatalf("receiver replay alternate=%t: %v", useAlternate, err)
+				}
+				if receiver.IsVoter() {
+					t.Fatal("receiver unexpectedly became a voter")
+				}
+				prefix, ok := receiver.PrefixHash(seal.Index)
+				if !ok || prefix != seal.PrefixHash || receiver.ConfigIDForSlot(seal.Index+1) != seal.ConfigID {
+					t.Fatal("replay changed cut prefix/config")
+				}
+				if err := receiver.ValidateCertifiedValue(ctx, rootDecision); err != nil {
+					t.Fatal("unchanged QCKP certificate:", err)
+				}
+				if err := receiver.ValidateCheckpointBase(ctx, seal, rootDecision); err != nil {
+					t.Fatal("independently valid original seal:", err)
+				}
+				verifierCalls = 0
+				candidate := ManagedCheckpointCandidate{Value: rootDecision.Value, Hash: rootDecision.Hash, Seal: seal, DecisionSlot: rootDecision.Slot, ConfigID: receiver.ConfigIDForSlot(rootDecision.Slot)}
+				rootErr := receiver.ValidateManagedCheckpointRoot(ctx, candidate)
+				if rootErr != nil || verifierCalls != 1 {
+					t.Fatalf("valid root alternate=%t: calls=%d err=%v", useAlternate, verifierCalls, rootErr)
+				}
+				t.Logf("alternate=%t terminal_slot=%d cut=%d root_decision=%d cut_config=%d certificate_config=%d same_decision=true both_histories_valid=true root_error=%v external_verifier_calls=%d", useAlternate, terminal.Slot, seal.Index, rootDecision.Slot, seal.ConfigID, candidate.ConfigID, rootErr, verifierCalls)
+				if useAlternate {
+					receiver.managedAppendOnly.Verify = func(ctx context.Context, candidate ManagedCheckpointCandidate) error {
+						if err := source.ValidateCheckpointBase(ctx, candidate.Seal, rootDecision); err != nil {
+							return err
+						}
+						receiver.mu.Lock()
+						receiver.decided[terminal.Slot] = cloneDecidedValue(terminal)
+						receiver.mu.Unlock()
+						return nil
+					}
+					if err := receiver.ValidateManagedCheckpointRoot(ctx, candidate); err == nil || err.Error() != "managed checkpoint membership changed during root verification" {
+						t.Fatalf("root accepted history changed during external verification: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestManagedCheckpointMembershipRejectsInvalidHistory(t *testing.T) {
+	core, _, _, seal, _ := checkpointMembershipSource(t)
+	for _, peer := range core.transport.(*clusterTransport).cores {
+		t.Cleanup(func() { _ = peer.wal.Close() })
+	}
+	ctx := context.Background()
+	if err := core.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+		t.Fatal("valid neighboring history:", err)
+	}
+	t.Run("canceled-context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation identity lost: %v", err)
+		}
+	})
+	for _, test := range []struct {
+		name string
+		edit func(*CheckpointSeal)
+	}{
+		{"missing", func(s *CheckpointSeal) { s.Membership = nil }},
+		{"bootstrap", func(s *CheckpointSeal) { s.Membership.Genesis.Members[0].ID = "other" }},
+		{"config", func(s *CheckpointSeal) { s.ConfigID++ }},
+		{"cut", func(s *CheckpointSeal) { s.Index = s.Membership.Transitions[1].Terminal.Slot }},
+		{"order", func(s *CheckpointSeal) {
+			s.Membership.Transitions[0], s.Membership.Transitions[1] = s.Membership.Transitions[1], s.Membership.Transitions[0]
+		}},
+		{"leader-order", func(s *CheckpointSeal) { s.NextLeaderOrder[0] = "other" }},
+		{"freeze-certificate", func(s *CheckpointSeal) { s.Membership.Transitions[0].Freeze.Certificate = nil }},
+		{"terminal-certificate", func(s *CheckpointSeal) { s.Membership.Transitions[1].Terminal.Certificate = nil }},
+		{"hash", func(s *CheckpointSeal) { s.Membership.Transitions[0].Terminal.Hash[0] ^= 1 }},
+		{"value", func(s *CheckpointSeal) { s.Membership.Transitions[0].Terminal.Value[0] ^= 1 }},
+		{"slot", func(s *CheckpointSeal) { s.Membership.Transitions[0].Terminal.Slot++ }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := cloneManagedCheckpointSeal(seal)
+			test.edit(&candidate)
+			if err := core.ValidateManagedCheckpointMembership(ctx, candidate); err == nil {
+				t.Fatal("accepted invalid history")
+			}
+		})
+	}
+	t.Run("invalid-local-proof", func(t *testing.T) {
+		slot := seal.Membership.Transitions[0].Freeze.Slot
+		core.mu.Lock()
+		original := core.decided[slot]
+		invalid := cloneDecidedValue(original)
+		invalid.Certificate = nil
+		core.decided[slot] = invalid
+		core.mu.Unlock()
+		defer func() { core.mu.Lock(); core.decided[slot] = original; core.mu.Unlock() }()
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); err == nil {
+			t.Fatal("accepted invalid local proof")
+		}
+	})
+	t.Run("abort", func(t *testing.T) {
+		target := core.CurrentCluster()
+		target.ConfigID++
+		target.Members = append(target.Members, Member{ID: "lost", WALIdentity: "0000000000000000000000000000000000000000000000000000000000000000"})
+		if _, err := core.BeginReconfiguration(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := core.AbortReconfiguration(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cut := core.Tip()
+		history, err := core.CheckpointMembership(cut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate := cloneManagedCheckpointSeal(seal)
+		candidate.Index, candidate.Membership = cut, &history
+		candidate.NextLeaderOrder, candidate.FollowingLeaderOrder, err = core.CheckpointLeaderOrders(cut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, candidate); err != nil {
+			t.Fatal("real abort at exact cut:", err)
+		}
+		missing := cloneManagedCheckpointSeal(candidate)
+		missing.Membership.Abort = nil
+		if err := core.ValidateManagedCheckpointMembership(ctx, missing); err == nil {
+			t.Fatal("accepted missing abort state")
+		}
+		anchor := &MembershipAnchor{Through: cut, Digest: membershipRecordDigest(history), Cluster: core.CurrentCluster()}
+		for id := range core.retiredIDs {
+			anchor.RetiredIDs = append(anchor.RetiredIDs, id)
+		}
+		base := MembershipRecord{Genesis: history.Genesis, Anchor: anchor, Abort: history.Abort}
+		core.baseMembership = &base
+		candidate.Membership = &base
+		core.verifyMembershipAnchor = func(ctx context.Context, initial Cluster, anchor MembershipAnchor) error {
+			return VerifyMembershipAnchorProof(ctx, initial, anchor, func(context.Context, [32]byte) (MembershipRecord, error) {
+				return cloneMembershipRecord(history), nil
+			})
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, candidate); err != nil {
+			t.Fatal("real pre-anchor abort:", err)
+		}
+		altered := cloneManagedCheckpointSeal(candidate)
+		altered.Membership.Abort.Terminal.Certificate = nil
+		if err := core.ValidateManagedCheckpointMembership(ctx, altered); err == nil {
+			t.Fatal("accepted altered pre-anchor abort certificate")
+		}
+	})
+}
+
+func TestManagedCheckpointMembershipAnchoredBoundary(t *testing.T) {
+	core, _, initial, seal, _ := checkpointMembershipSource(t)
+	for _, peer := range core.transport.(*clusterTransport).cores {
+		t.Cleanup(func() { _ = peer.wal.Close() })
+	}
+	proof := cloneMembershipRecord(*seal.Membership)
+	proof.Transitions = proof.Transitions[:1]
+	verifier, err := validateMembershipHistory(initial, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	through := proof.Transitions[0].Terminal.Slot
+	anchor := MembershipAnchor{Through: through, Digest: membershipRecordDigest(proof), Cluster: verifier.clusterForSlot(through + 1)}
+	for id := range verifier.retiredIDs {
+		anchor.RetiredIDs = append(anchor.RetiredIDs, id)
+	}
+	anchored := cloneMembershipRecord(*seal.Membership)
+	anchored.Anchor = &anchor
+	anchored.Transitions = anchored.Transitions[1:]
+	core.baseMembership = &MembershipRecord{Genesis: initial, Anchor: &anchor}
+	seal.Membership = &anchored
+	load := func(_ context.Context, digest [32]byte) (MembershipRecord, error) {
+		if digest != membershipRecordDigest(proof) {
+			return MembershipRecord{}, fmt.Errorf("missing existing proof")
+		}
+		return cloneMembershipRecord(proof), nil
+	}
+	verify := func(ctx context.Context, initial Cluster, anchor MembershipAnchor) error {
+		return VerifyMembershipAnchorProof(ctx, initial, anchor, load)
+	}
+	ctx := context.Background()
+	if err := core.ValidateManagedCheckpointMembership(ctx, seal); err == nil {
+		t.Fatal("accepted common anchor without evidence verifier")
+	}
+	core.verifyMembershipAnchor = verify
+	if err := core.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+		t.Fatal("existing verified common anchor:", err)
+	}
+	// Reuse the recorded proof with a different, independently valid ordering.
+	last := &seal.Membership.Transitions[0].Terminal
+	id, decision, err := decodeCertificate(last.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, j := 0, len(decision.Summaries)-1; i < j; i, j = i+1, j-1 {
+		decision.Summaries[i], decision.Summaries[j] = decision.Summaries[j], decision.Summaries[i]
+	}
+	last.Certificate, err = encodeCertificate(id, decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+		t.Fatal("valid common-anchor alternate proof:", err)
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*MembershipAnchor)
+	}{
+		{"through", func(a *MembershipAnchor) { a.Through-- }},
+		{"digest", func(a *MembershipAnchor) { a.Digest[0] ^= 1 }},
+		{"cluster", func(a *MembershipAnchor) { a.Cluster.Members[0].ID = "other" }},
+		{"retired", func(a *MembershipAnchor) { a.RetiredIDs = append(a.RetiredIDs, "other") }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := cloneManagedCheckpointSeal(seal)
+			test.edit(candidate.Membership.Anchor)
+			if err := core.ValidateManagedCheckpointMembership(ctx, candidate); err == nil {
+				t.Fatal("accepted different anchor identity")
+			}
+		})
+	}
+	t.Run("tampered-proof", func(t *testing.T) {
+		original := cloneMembershipRecord(proof)
+		proof.Transitions[0].Terminal.Certificate = nil
+		defer func() { proof = original }()
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); err == nil {
+			t.Fatal("accepted altered anchor evidence")
+		}
+	})
+	t.Run("anchor-callback-cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer func() { core.verifyMembershipAnchor = verify }()
+		core.verifyMembershipAnchor = func(context.Context, Cluster, MembershipAnchor) error {
+			core.mu.Lock()
+			core.mu.Unlock()
+			cancel()
+			return ctx.Err()
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); !errors.Is(err, context.Canceled) {
+			t.Fatalf("anchor callback cancellation identity lost: %v", err)
+		}
+	})
+	t.Run("snapshot-change", func(t *testing.T) {
+		slot := last.Slot
+		original := cloneDecidedValue(core.decided[slot])
+		defer func() { core.mu.Lock(); core.decided[slot] = original; core.mu.Unlock() }()
+		core.verifyMembershipAnchor = func(ctx context.Context, initial Cluster, anchor MembershipAnchor) error {
+			if err := verify(ctx, initial, anchor); err != nil {
+				return err
+			}
+			core.mu.Lock()
+			core.decided[slot] = cloneDecidedValue(*last)
+			core.mu.Unlock()
+			return nil
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); err == nil || err.Error() != "managed checkpoint membership changed during verification" {
+			t.Fatalf("snapshot mutation result: %v", err)
+		}
+	})
 }
 
 func TestCheckpointMembershipCompactionRestartsAfterTransitions(t *testing.T) {
