@@ -52,6 +52,78 @@ autoscale_intermediate_oracle() {
     else error("autoscale intermediate actual roster/goal/controller mismatch") end' > "$ai_out"
 }
 cleanup_result() { if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then echo 1; else echo "$1"; fi; }
+autoscale_diagnostic_get() {
+  diag_key=$1 diag_output=$2 diag_limit=$3
+  diag_remaining=$((diag_deadline-$(date +%s)))
+  [ "$diag_remaining" -gt 0 ] || return 124
+  [ "$diag_remaining" -le 5 ] || diag_remaining=5
+  date -u +%FT%TZ > "$diag_output.time"
+  if curl -q --silent --show-error --noproxy '*' --max-time "$diag_remaining" --max-filesize "$diag_limit" --config "$private/s3.curl" --dump-header "$diag_output.headers" --output "$diag_output.body" --write-out '%{http_code}' "http://127.0.0.1:$storage_port/$bucket/$diag_key" > "$diag_output.http-code" 2> "$diag_output.stderr"; then diag_curl_exit=0; else diag_curl_exit=$?; fi
+  printf '%s\n' "$diag_curl_exit" > "$diag_output.exit"
+  if [ "$diag_curl_exit" != 0 ]; then rm -f "$diag_output.body"; return "$diag_curl_exit"; fi
+  if [ "$(cat "$diag_output.http-code")" != 200 ]; then rm -f "$diag_output.body"; return 1; fi
+  [ -f "$diag_output.body" ] || return 1
+  [ "$(wc -c < "$diag_output.body")" -le "$diag_limit" ]
+}
+autoscale_failure_capture() (
+  umask 077
+  diag_dir="$logs/failure-capture"
+  mkdir "$diag_dir" || exit 1
+  diag_original=$1 diag_deadline=$(( $(date +%s) + 45 )) diag_exit=1
+  trap 'diag_exit=$?; trap - EXIT; printf "original_exit=%s\ndiagnostic_exit=%s\nbudget_seconds=45\n" "$diag_original" "$diag_exit" > "$diag_dir/result.txt"; exit "$diag_exit"' EXIT
+  [ -s "$private/s3.curl" ] && [ "${bucket-}" = "autoscale-$nonce" ] || exit 2
+  [ -n "${storage_forward_pid-}" ] && kill -0 "$storage_forward_pid" 2>/dev/null || exit 2
+  ps -p "$storage_forward_pid" -o pid=,ppid=,lstart=,comm= > "$diag_dir/forward.identity" || exit 2
+  cmp "$logs/process-$storage_forward_pid.identity" "$diag_dir/forward.identity" >/dev/null || exit 2
+  case "${storage_port-}" in ''|*[!0-9]*) exit 2 ;; esac
+  [ "$storage_port" -ge 1 ] && [ "$storage_port" -le 65535 ] || exit 2
+  diag_source=''
+  for diag_cr in "$logs"/snapshot-*-cr.json; do [ ! -f "$diag_cr" ] || diag_source=$diag_cr; done
+  [ -n "$diag_source" ] || exit 2
+  diag_prefix=$(jq -er '.status.repair.preparedHandoff.sourcePrefix' "$diag_source") || exit 2
+  diag_uid_hex=$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')
+  printf '%s\n' "$diag_prefix" | grep -Eq "^cluster/clusters/$diag_uid_hex/generations/0/assignments/[a-f0-9]+/rhiza-c-[a-f0-9]{64}$" || exit 2
+  printf '%s\n' "$diag_prefix" > "$diag_dir/source-prefix.txt"
+  diag_query=$(printf '%s/' "$diag_prefix" | jq -sRr @uri)
+  autoscale_diagnostic_get "?list-type=2&max-keys=128&prefix=$diag_query" "$diag_dir/list" 262144 || exit $?
+  yq -p=xml -o=json '.' "$diag_dir/list.body" > "$diag_dir/list.json" || exit 1
+  jq -e --arg prefix "$diag_prefix/" '
+    .ListBucketResult as $b | ($b.Contents//[]|if type=="array" then . else [.] end) as $objects |
+    if ($b.IsTruncated|tostring)!="false" or (all($objects[];.Key|startswith($prefix))|not) then error("incomplete or out-of-scope diagnostic list") else
+      $objects|map({Key,Size:(.Size|tonumber),ETag,LastModified})|
+      map(select(.Key|ltrimstr($prefix)|test("^(checkpoint/(CURRENT|roots/[0-9]{20}_[a-f0-9]{64}[.]json)|archive/(head[.]bin|blocks/[a-f0-9]{64}_[0-9]{20}[.]bin))$")))|
+      if length>64 or (map(.Key)|unique|length)!=length or any(.[];.Size<0 or .Size>2097152) or (map(.Size)|add//0)>16777216 or
+         ([.[]|select(.Key|endswith("/checkpoint/CURRENT"))]|length)!=1 or ([.[]|select(.Key|contains("/checkpoint/roots/"))]|length)==0 or ([.[]|select(.Key|endswith("/archive/head.bin"))]|length)!=1
+      then error("missing or oversized diagnostic object set") else sort_by([(if .Key|contains("/checkpoint/") then 0 else 1 end),.Key]) end
+    end' "$diag_dir/list.json" > "$diag_dir/objects.json" || exit 1
+  jq -r '.[].Key' "$diag_dir/objects.json" > "$diag_dir/keys.txt" || exit 1
+  diag_bytes=0
+  while IFS= read -r diag_object; do
+    diag_digest=$(printf '%s' "$diag_object" | shasum -a 256 | awk '{print $1}')
+    autoscale_diagnostic_get "$diag_object" "$diag_dir/$diag_digest" 2097152 || exit $?
+    diag_bytes=$((diag_bytes+$(wc -c < "$diag_dir/$diag_digest.body")))
+    [ "$diag_bytes" -le 16777216 ] || exit 1
+    printf '%s\t%s\n' "$diag_digest" "$diag_object" >> "$diag_dir/index.tsv"
+  done < "$diag_dir/keys.txt"
+  diag_pods=${diag_source%-cr.json}-pods.json
+  if [ -f "$diag_pods" ]; then
+    diag_pod=$(jq -r '[.items[]|select(any(.status.containerStatuses[]?;.name=="sql" and (.ready==false or .restartCount>0)))|.metadata.name]|sort|first//empty' "$diag_pods") || exit 1
+    if [ -n "$diag_pod" ]; then
+      printf '%s\n' "$diag_pod" | grep -Eq '^[a-z0-9][a-z0-9.-]*$' || exit 1
+      diag_log_failure=0
+      for diag_version in current previous; do
+        diag_remaining=$((diag_deadline-$(date +%s)))
+        [ "$diag_remaining" -gt 0 ] || exit 124
+        [ "$diag_remaining" -le 3 ] || diag_remaining=3
+        set --
+        [ "$diag_version" != previous ] || set -- --previous
+        if kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout="${diag_remaining}s" -n "$namespace" logs "$diag_pod" -c sql --tail=200 --limit-bytes=65536 "$@" > "$diag_dir/sql-$diag_version.log" 2> "$diag_dir/sql-$diag_version.stderr"; then diag_log_exit=0; else diag_log_exit=$?; diag_log_failure=1; fi
+        printf '%s\n' "$diag_log_exit" > "$diag_dir/sql-$diag_version.exit"
+      done
+      [ "$diag_log_failure" = 0 ] || exit 1
+    fi
+  fi
+)
 autoscale_expected_rows() {
   jq -se 'if length==11 and map(.[0])==[range(1;12)] and (map(.[1])|unique|length)==11 then . else error("expected eleven distinct committed phase rows in ID order") end' "$1"
 }
@@ -156,7 +228,7 @@ autoscale_stop_watch() {
 if [ "${1-}" = --self-test ]; then
   scratch=$(mktemp -d)
   logs=$scratch pids=''
-  trap 'for pid in $pids; do stop_owned_pid "$pid" || :; done; rm -f "$scratch"/*; rmdir "$scratch"' EXIT HUP INT TERM
+  trap 'for pid in $pids; do stop_owned_pid "$pid" || :; done; if [ -d "$scratch/failure-capture" ]; then rm -f "$scratch/failure-capture"/*; rmdir "$scratch/failure-capture"; fi; rm -f "$scratch"/*; rmdir "$scratch"' EXIT HUP INT TERM
   jq -n '{spec:{scaleTargetRef:{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",name:"sql"},minReplicas:3,maxReplicas:5},status:{currentReplicas:3,desiredReplicas:3,conditions:[{type:"ScalingActive",status:"True"}],currentMetrics:[{type:"Resource",resource:{name:"memory",current:{averageValue:"30Mi"}}}]}}' > "$scratch/hpa"
   autoscale_hpa_oracle "$scratch/hpa" 3 ''
   for filter in '.spec.scaleTargetRef.kind="Deployment"' '.status.currentMetrics=[]' '.status.desiredReplicas=5' '.status.conditions[0].status="False"'; do
@@ -216,6 +288,11 @@ cleanup() {
   original_exit=$? cleanup_failed=0
   trap - EXIT HUP INT TERM
   set +e
+  diagnostic_exit=not-run
+  # Preserve the test prefix while its owned forward and private authentication still exist.
+  if [ "$original_exit" -ne 0 ] && [ "$owned" = 1 ]; then
+    if autoscale_failure_capture "$original_exit" > "$logs/failure-capture.stdout" 2> "$logs/failure-capture.stderr"; then diagnostic_exit=0; else diagnostic_exit=$?; fi
+  fi
   autoscale_stop_watch || cleanup_failed=1
   for pid in $pids; do
     stop_owned_pid "$pid" || cleanup_failed=1
@@ -237,7 +314,7 @@ cleanup() {
   case "$private" in "${TMPDIR:-/tmp}"/rhiza-autoscale-private.*) rm -rf "$private" || cleanup_failed=1 ;; *) cleanup_failed=1 ;; esac
   [ ! -e "$private" ] || cleanup_failed=1
   result=$(cleanup_result "$original_exit" "$cleanup_failed")
-  printf 'head=%s\nphase=%s\noriginal_exit=%s\ncleanup_failed=%s\nexit=%s\n' "$head" "$phase" "$original_exit" "$cleanup_failed" "$result" > "$logs/result.txt" || { [ "$result" -ne 0 ] || result=1; }
+  printf 'head=%s\nphase=%s\noriginal_exit=%s\ndiagnostic_exit=%s\ncleanup_failed=%s\nexit=%s\n' "$head" "$phase" "$original_exit" "$diagnostic_exit" "$cleanup_failed" "$result" > "$logs/result.txt" || { [ "$result" -ne 0 ] || result=1; }
   find "$logs" -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > "$logs/SHA256SUMS" || { [ "$result" -ne 0 ] || result=1; }
   exit "$result"
 }
@@ -298,6 +375,7 @@ k -n "$namespace" create secret generic gateway-auth --from-literal="access=$acc
 jq -n --arg image "$gateway" '{apiVersion:"v1",kind:"List",items:[{apiVersion:"apps/v1",kind:"Deployment",metadata:{name:"versity"},spec:{replicas:1,selector:{matchLabels:{app:"versity"}},template:{metadata:{labels:{app:"versity"}},spec:{automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532},containers:[{name:"gateway",image:$image,args:["--port",":9000","posix","/data"],env:[{name:"ROOT_ACCESS_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"access"}}},{name:"ROOT_SECRET_KEY",valueFrom:{secretKeyRef:{name:"gateway-auth",key:"secret"}}}],volumeMounts:[{name:"data",mountPath:"/data"}]}],volumes:[{name:"data",emptyDir:{}}]}}}},{apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000,targetPort:9000}]}}]}' | k -n "$namespace" apply -f -
 k -n "$namespace" rollout status deployment/versity --timeout=120s
 forward versity 9000
+storage_port=$forward_port storage_forward_pid=$forward_pid
 if curl -q --silent --show-error --noproxy '*' --max-time 15 --config "$private/s3.curl" --request PUT --dump-header "$logs/bucket.headers" --output "$logs/bucket.body" --write-out '%{http_code}' "http://127.0.0.1:$forward_port/$bucket" > "$logs/bucket.http-code" 2> "$logs/bucket.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$logs/bucket.exit"
 [ "$rc" = 0 ] && [ "$(cat "$logs/bucket.http-code")" = 200 ]

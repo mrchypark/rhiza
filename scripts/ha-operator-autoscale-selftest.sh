@@ -14,6 +14,79 @@ for flag in true false separated separated-false missing duplicate malformed; do
     [ "$flag" = true ] && [ "$(cat "$scratch/actor")" = system:serviceaccount:kube-system:horizontal-pod-autoscaler ]
   else [ "$flag" != true ]; fi
 done
+private=$scratch nonce=abcdef012345 bucket=autoscale-abcdef012345 storage_port=12345 uid=test-cluster namespace=rhiza context=kind-rhiza-autoscale-fixture
+sleep 30 &
+storage_forward_pid=$!
+register_owned_pid "$storage_forward_pid" sleep
+printf 'test-only-config\n' > "$private/s3.curl"
+fixture_prefix="cluster/clusters/$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')/generations/0/assignments/aa/rhiza-c-$(printf '%064d' 0)"
+jq -n --arg prefix "$fixture_prefix" '{status:{repair:{preparedHandoff:{sourcePrefix:$prefix}}}}' > "$logs/snapshot-99999-cr.json"
+jq -n '{items:[{metadata:{name:"learner-pod"},status:{containerStatuses:[{name:"sql",ready:false,restartCount:1}]}}]}' > "$logs/snapshot-99999-pods.json"
+kubectl() {
+  [ "$1 $2 $3 $4" = "--kubeconfig $private/kubeconfig --context $context" ] || return 99
+  case "$5" in --request-timeout=[123]s) ;; *) return 99 ;; esac
+  [ "$6 $7 $8 $9" = "-n $namespace logs learner-pod" ] || return 99
+  [ "${10} ${11} ${12} ${13}" = '-c sql --tail=200 --limit-bytes=65536' ] || return 99
+  case "$#:${14-}" in 13:|14:--previous) ;; *) return 99 ;; esac
+  [ "$fixture_mode" != log-fail ] || return 42
+  printf 'bounded SQL diagnostic\n'
+}
+curl() {
+  fixture_output='' fixture_url='' fixture_headers=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --output) fixture_output=$2; shift 2 ;;
+      --dump-header) fixture_headers=$2; shift 2 ;;
+      --config) [ "$2" = "$private/s3.curl" ] || return 99; shift 2 ;;
+      --max-time) [ "$2" -ge 1 ] && [ "$2" -le 5 ] || return 99; shift 2 ;;
+      --max-filesize) [ "$2" -le 2097152 ] || return 99; shift 2 ;;
+      --noproxy|--write-out) shift 2 ;;
+      -q|--silent|--show-error) shift ;;
+      http://127.0.0.1:12345/autoscale-abcdef012345/*) fixture_url=$1; shift ;;
+      *) return 99 ;;
+    esac
+  done
+  fixture_calls=$((fixture_calls+1))
+  if [ "$fixture_mode" = fetch-fail ]; then printf 'omit-error-body\n' > "$fixture_output"; return 42; fi
+  printf 'HTTP/1.1 200 OK\n' > "$fixture_headers"
+  if [ "$fixture_mode" = http-fail ]; then printf 'omit-error-body\n' > "$fixture_output"; printf '403'; return 0; fi
+  case "$fixture_url" in
+    *'?list-type=2&max-keys=128&prefix='*)
+      fixture_key_prefix=$fixture_prefix fixture_size=10
+      [ "$fixture_mode" != wrong-prefix ] || fixture_key_prefix=outside
+      [ "$fixture_mode" != oversized ] || fixture_size=2097153
+      printf '<ListBucketResult><IsTruncated>false</IsTruncated>' > "$fixture_output"
+      for fixture_suffix in checkpoint/CURRENT "checkpoint/roots/00000000000000000023_$(printf '%064d' 0).json" archive/head.bin "archive/blocks/$(printf '%064d' 0)_00000000000000000001.bin"; do
+        printf '<Contents><Key>%s/%s</Key><Size>%s</Size><ETag>test</ETag></Contents>' "$fixture_key_prefix" "$fixture_suffix" "$fixture_size" >> "$fixture_output"
+      done
+      printf '</ListBucketResult>' >> "$fixture_output" ;;
+    *) case "$fixture_url" in *"/$fixture_prefix/"*) printf 'test-body\n' > "$fixture_output" ;; *) return 99 ;; esac ;;
+  esac
+  printf '200'
+}
+for fixture_mode in success fetch-fail http-fail wrong-prefix oversized log-fail; do
+  fixture_calls=0
+  if autoscale_failure_capture 7 > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then fixture_exit=0; else fixture_exit=$?; fi
+  case "$fixture_mode" in
+    success) [ "$fixture_exit" = 0 ] && [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 4 ]; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-previous.log" >/dev/null ;;
+    fetch-fail) [ "$fixture_exit" = 42 ] ;;
+    *) [ "$fixture_exit" = 1 ] ;;
+  esac
+  case "$fixture_mode" in fetch-fail|http-fail) [ ! -e "$logs/failure-capture/list.body" ] ;; esac
+  grep -Fx original_exit=7 "$logs/failure-capture/result.txt" >/dev/null
+  [ "$(cleanup_result 7 1)" = 7 ]
+  rm -f "$logs/failure-capture"/*
+  rmdir "$logs/failure-capture"
+done
+stop_owned_pid "$storage_forward_pid"
+if autoscale_failure_capture 7 > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then exit 1; else [ "$?" = 2 ]; fi
+[ ! -e "$logs/failure-capture/list.time" ]
+rm -f "$logs/failure-capture"/*
+rmdir "$logs/failure-capture"
+diag_deadline=0 fixture_calls=0
+if autoscale_diagnostic_get scope "$scratch/expired-diagnostic" 1024; then exit 1; else [ "$?" = 124 ]; fi
+[ "$fixture_calls" = 0 ]
+awk '/^cleanup\(\)/{active=1} active&&/if autoscale_failure_capture/{capture=NR} active&&/autoscale_stop_watch/{stop=NR;exit} END{exit !(capture>0 && capture<stop)}' scripts/test-operator-autoscale.sh
 jq -cn '
   def event($r;$uid;$name;$rv;$previous;$n;$time;$sub;$actor;$verb):
     {auditID:($r+$rv),stage:"ResponseComplete",requestReceivedTimestamp:$time,responseStatus:{code:200},
