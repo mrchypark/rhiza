@@ -26,7 +26,7 @@ jobs:
         run: |
           set -eu
           tools="$RUNNER_TEMP/operator-autoscale-tools"
-          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          evidence="$RUNNER_TEMP/ha-managed-bootstrap"
           export TMPDIR="$RUNNER_TEMP/operator-autoscale-tmp"
           export HELM_CACHE_HOME="$tools/helm-cache" HELM_CONFIG_HOME="$tools/helm-config" HELM_DATA_HOME="$tools/helm-data"
           mkdir -p "$tools" "$evidence" "$TMPDIR"
@@ -69,7 +69,7 @@ jobs:
         shell: sh
         run: |
           set -eu
-          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          evidence="$RUNNER_TEMP/ha-managed-bootstrap"
           failed=0
           for harness in autoscale multins; do
             status=0
@@ -89,7 +89,7 @@ jobs:
           RHIZA_KEDA_SHA256: a44f2fd15555384cb5f303a8c4fccf99cfbfacc023b3fdba953fd96f49de94f3
         run: |
           set -eu
-          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          evidence="$RUNNER_TEMP/ha-managed-bootstrap"
           status=0
           timeout --signal=TERM --kill-after=120s 20m sh scripts/test-operator-autoscale.sh --local "$evidence/actual" > "$evidence/actual.log" 2>&1 || status=$?
           printf '%s\n' "$status" > "$evidence/actual.exit"
@@ -103,7 +103,7 @@ jobs:
         shell: sh
         run: |
           set -eu
-          evidence="$RUNNER_TEMP/operator-autoscale-evidence"
+          evidence="$RUNNER_TEMP/ha-managed-bootstrap"
           scratch="$RUNNER_TEMP/operator-autoscale-tmp"
           mkdir -p "$evidence"
           exec > "$evidence/preparation-cleanup.log" 2>&1
@@ -117,7 +117,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: actual-operator-autoscale-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/operator-autoscale-evidence
+          path: ${{ runner.temp }}/ha-managed-bootstrap
           if-no-files-found: error
           retention-days: 14
 
