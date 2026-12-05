@@ -145,7 +145,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 kind get clusters > "$logs/clusters-before.txt"
 if grep -Fx "$cluster" "$logs/clusters-before.txt" >/dev/null; then exit 1; fi
-printf 'head=%s\ngateway=%s\nscope=single-node Kind functional qualification; not chaos, physical-node resilience, performance or cloud parity\n' "$head" "$gateway" > "$logs/source.txt"
+printf 'head=%s\ngateway=%s\ndriver_pid=%s\ncluster=%s\nimage=%s\nscope=single-node Kind functional qualification; not chaos, physical-node resilience, performance or cloud parity\n' "$head" "$gateway" "$$" "$cluster" "$image" > "$logs/source.txt"
 built=1
 mark_phase image-build
 docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
@@ -178,6 +178,7 @@ forward() {
   kubectl --kubeconfig "$private/kubeconfig" --context "$context" -n "$forward_ns" port-forward --address 127.0.0.1 "service/$forward_service" "0:$forward_remote" > "$forward_log" 2>&1 &
   forward_pid=$!
   pids="$pids $forward_pid"
+  printf '%s\t%s\t%s\n' "$forward_pid" "$forward_ns" "$forward_service" >> "$logs/port-forwards.tsv"
   n=0
   until grep -q '^Forwarding from 127.0.0.1:' "$forward_log"; do
     kill -0 "$forward_pid"
