@@ -1,5 +1,5 @@
 #!/bin/sh
-# CI-only SQL/BeforeAck qualification; clients use ClusterIP, never port-forward.
+# CI-only SQL durability qualification; clients use ClusterIP, never port-forward.
 set -eu
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 . scripts/ha-shared-prefix-oracles.sh
@@ -25,7 +25,8 @@ if [ "$#" -eq 7 ]; then
       ;;
   esac
 fi
-[ "$#" = 2 ] && [ "$1" = --ci ] || { echo 'usage: test-shared-prefix-ha.sh --ci NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 2; }
+{ [ "$#" = 2 ] || { [ "$#" = 4 ] && [ "$3" = --durability ]; }; } && [ "$1" = --ci ] || { echo 'usage: test-shared-prefix-ha.sh --ci NEW_ABSOLUTE_EVIDENCE_DIR [--durability before-ack|async]' >&2; exit 2; }
+durability=$(prefix_durability_mode "${4-before-ack}") || { echo 'invalid durability; expected before-ack or async' >&2; exit 2; }
 [ "$GITHUB_ACTIONS" = true ] || { echo 'actual qualification is GitHub Actions only' >&2; exit 2; }
 logs=$2
 case "$logs" in /*) ;; *) exit 2 ;; esac
@@ -148,7 +149,8 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'head=%s\ncluster=%s\nnode=%s\nfloci=%s\ndriver_pid=%s\nbuild_tags=rhiza_local_testhooks\nimage_scope=test-only instrumented candidate, NOT published v0.29 image\nprotocol=SQL managed append-only BeforeAck\nload=4 workers per cluster, admission ceiling64 logical ops/s per cluster, seed42, 50percent writes, 5s request timeout, 180s each phase\nmeasurement=fixed offered-load latency/success observation, NOT maximum throughput benchmark\nobserver=max3 A Pods per cycle, minimum1s pause, all phases, actual start/end/errors retained\nobserver_difference=fault additionally brackets two survivor GETs with AllInjected evidence; observational overhead is not zero\n' "$head" "$cluster" "$node_image" "$floci_image" "$$" > "$logs/source.txt"
+printf 'head=%s\ncluster=%s\nnode=%s\nfloci=%s\ndriver_pid=%s\nbuild_tags=rhiza_local_testhooks\nimage_scope=test-only instrumented candidate, NOT published v0.29 image\nprotocol=SQL managed append-only\ndurability_mode=%s\nload=4 workers per cluster, admission ceiling64 logical ops/s per cluster, seed42, 50percent writes, 5s request timeout, 180s each phase\nmeasurement=fixed offered-load latency/success observation, NOT maximum throughput benchmark\nobserver=max3 A Pods per cycle, minimum1s pause, all phases, actual start/end/errors retained\nobserver_difference=fault additionally brackets two survivor GETs with AllInjected evidence; observational overhead is not zero\n' "$head" "$cluster" "$node_image" "$floci_image" "$$" "$durability" > "$logs/source.txt"
+jq -n --arg mode "$durability" --arg sha "$head" '{durability_mode:$mode,source_sha:$sha,application_protocol:"rhiza-managed-request-append-only/v1"}' > "$logs/mode.json"
 go version >> "$logs/source.txt"
 printf 'scenario_names=single faults targeted at pre-apply fast/non-fast preference\nrole_limit=pre-apply snapshots are not atomic injection-time roles or per-write executor proof; post-injection preference may rotate\nprobe_difference=bounded parallel3-GET pre-apply and2-GET post-injection samples are additional to uniform periodic observer; canaries are separate from helper latency samples\nsuccess_scope=baseline and B errors zero; A fault/scale errors observed; workflow0 does NOT establish uninterrupted Service\n' >> "$logs/source.txt"
 kind get clusters > "$logs/clusters-before.txt"
@@ -216,7 +218,7 @@ bucket="prefix-$nonce"
 printf 'bucket=%s\ncluster_names=sql-a,sql-b\nprefix_roots=tenant-a,tenant-b\n' "$bucket" >> "$logs/source.txt"
 curl -q -fsS --noproxy '*' --max-time 20 --config "$private/s3.curl" --request PUT "http://127.0.0.1:$storage_port/$bucket" > "$logs/create-bucket.response" 2> "$logs/create-bucket.stderr"
 for tenant in a b; do
-  jq -n --arg image "$image" --arg admin "$admin" --arg bucket "$bucket" --arg tenant "$tenant" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"floci.rhiza.svc.cluster.local:4566",objstore_bucket:$bucket,objstore_prefix:("tenant-"+$tenant),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:"rhiza-local-test",objstore_secret_key:"rhiza-local-test",objstore_durability:"before-ack"}}' > "$private/$tenant-runtime.json"
+  jq -n --arg image "$image" --arg admin "$admin" --arg bucket "$bucket" --arg tenant "$tenant" --arg mode "$durability" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"floci.rhiza.svc.cluster.local:4566",objstore_bucket:$bucket,objstore_prefix:("tenant-"+$tenant),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:"rhiza-local-test",objstore_secret_key:"rhiza-local-test",objstore_durability:$mode}}' > "$private/$tenant-runtime.json"
   k -n "$namespace" create secret generic "runtime-$tenant" --from-file="runtime.json=$private/$tenant-runtime.json"
   jq -n --arg image "$image" --arg t "$tenant" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:("sql-"+$t)},spec:{logicalID:("prefix-"+$t),genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:("runtime-"+$t)},voterCount:3,replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}' > "$logs/$tenant-request.json"
   k -n "$namespace" create --validate=strict -f "$logs/$tenant-request.json"
@@ -235,7 +237,10 @@ observe() {
   k -n "$namespace" get endpoints "client-$obs_t" -o json > "$logs/$obs_tag-endpoints.json" || return 1
   [ "$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')" = "$nsuid" ] || return 1
   jq -e --arg uid "$obs_uid" '.metadata.uid==$uid' "$logs/$obs_tag-cr.json" >/dev/null || return 1
-  prefix_binding "$logs/$obs_tag-cr.json" > "$logs/$obs_tag-binding.json" || return 1
+  k -n "$namespace" get secret "runtime-$obs_t" -o json > "$private/$obs_t-observed-profile.json" || return 1
+  prefix_profile_mode "$private/$obs_t-observed-profile.json" > "$logs/$obs_tag-profile-mode.json" || return 1
+  prefix_mode_oracle "$logs/$obs_tag-cr.json" "$logs/$obs_tag-profile-mode.json" "$logs/mode.json" "$durability" || return 1
+  prefix_binding "$logs/$obs_tag-cr.json" "$durability" > "$logs/$obs_tag-binding.json" || return 1
   if [ -f "$logs/$obs_t-qualified-binding.json" ]; then cmp "$logs/$obs_t-qualified-binding.json" "$logs/$obs_tag-binding.json" || return 1; fi
   managed_functional_external_roster_oracle "$logs/$obs_tag-cr.json" "$logs/$obs_tag-pods.json" "$logs/$obs_tag-deployments.json" "$logs/$obs_tag-endpoints.json" "$obs_count" "$logs/$obs_tag-roster.json" "$obs_sequence" || return 1
   date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/$obs_tag-observe-qualified.time"
@@ -256,7 +261,7 @@ wait_roster() {
 mark bootstrap
 for tenant in a b; do
   wait_roster "$tenant" "$tenant-bootstrap" 3 bootstrap
-  prefix_binding "$logs/$tenant-bootstrap-cr.json" > "$logs/$tenant-qualified-binding.json"
+  prefix_binding "$logs/$tenant-bootstrap-cr.json" "$durability" > "$logs/$tenant-qualified-binding.json"
 done
 cmp "$logs/a-qualified-binding.json" "$logs/b-qualified-binding.json" && exit 1
 
@@ -529,8 +534,8 @@ while :; do
   case "$truncated" in false) break ;; true) token=$(jq -er '.ListBucketResult.NextContinuationToken|select(length>0)' "$logs/provider-page-$page.json") ;; *) exit 1 ;; esac
 done
 jq -s . "$logs/keys.jsonl" > "$logs/provider-keys.json"
-a_path=$(prefix_final_path "$logs/a-bootstrap-cr.json" "$logs/a-key-binding.json" tenant-a)
-b_path=$(prefix_final_path "$logs/b-bootstrap-cr.json" "$logs/b-key-binding.json" tenant-b)
+a_path=$(prefix_final_path "$logs/a-bootstrap-cr.json" "$logs/a-key-binding.json" tenant-a "$durability")
+b_path=$(prefix_final_path "$logs/b-bootstrap-cr.json" "$logs/b-key-binding.json" tenant-b "$durability")
 prefix_keys_oracle "$logs/provider-keys.json" "$a_path" "$b_path"
 printf '%s\n%s\n' "$a_path" "$b_path" > "$logs/provider-expected-paths.txt"
 mark complete

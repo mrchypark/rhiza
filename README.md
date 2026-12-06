@@ -134,7 +134,8 @@ Deployment. The count is bounded to 3-64. See the
 [operator replica-control guide](deploy/operator/README.md#replica-control).
 
 Managed HA uses two init containers and shared `emptyDir`, explicit append-only
-profiles 9/10, before-ack durability, and a voter count of 3–64. In external mode,
+profiles 9/10, before-ack durability by default (or explicit Async), and a voter
+count of 3–64. In external mode,
 keep the operator loop running: it applies CR replica targets one step at a time
 while the Rhiza Host certifies membership through QuePaxa. Manual mode changes
 `voterCount` and the Deployment together. Pod loss alone never removes
@@ -466,7 +467,16 @@ object-store durability modes are:
   background.
 - `before-ack`: wait for durable object-store publication before acknowledging.
 
-Managed HA accepts only `before-ack`; explicit `async` is rejected.
+Managed HA defaults to `before-ack` and also accepts explicit `async` at cluster
+creation in the **unreleased feature candidate only**. Published v0.29.0
+images/native SDK still reject managed Async; their pinned examples remain
+BeforeAck examples. Candidate operator, init/runtime images and native SDK code
+must match; no next release version is assigned here. The installed mode is
+immutable. Async still requires quorum WAL
+durability and ACK preservation during surviving-quorum failover and membership
+changes. After authoritative WAL loss, object-store-only recovery can lose the
+unpublished tail; its publication interval is not a maximum loss guarantee.
+See the [managed Async boundary](docs/managed-async-recovery.md).
 S3 endpoints use `host[:port]` without a URL scheme. TLS is used unless
 the insecure option is explicitly enabled for a local-compatible store.
 GCS uses service-account JSON. Azure supports its standard credentials and

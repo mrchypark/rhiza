@@ -590,7 +590,6 @@ func TestManagedInitializationRejectsProfileBeforePost(t *testing.T) {
 		{"implicit provider", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreProvider = "" }},
 		{"filesystem provider", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreProvider = "filesystem" }},
 		{"local directory", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDir = "/tmp/not-shared" }},
-		{"async durability", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync }},
 		{"unknown durability", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = "invalid" }},
 		{"no profile", func(p *V1Alpha2RuntimeProfile) { *p = V1Alpha2RuntimeProfile{} }},
 		{"no admin token", func(p *V1Alpha2RuntimeProfile) { p.Storage.AdminToken = "" }},
@@ -644,14 +643,21 @@ func TestManagedRuntimeProfileSupportedStorage(t *testing.T) {
 		{ObjStoreProvider: "gcs", ObjStoreBucket: "bucket"},
 		{ObjStoreProvider: "azure", ObjStoreBucket: "container", ObjStoreAzureStorageAccount: "account"},
 	} {
-		t.Run(storage.ObjStoreProvider, func(t *testing.T) {
-			storage.AdminToken = "private-admin"
-			profile := V1Alpha2RuntimeProfile{ProfileSecretName: "rhiza-runtime", InitImage: "example/init:v1", PeerPort: 9090, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, Storage: storage}
-			_, plan, err := BuildV1Alpha2RuntimePlan(phase2Ref, "logical", "deployment", profile, nil)
-			if err != nil || plan.Durability != types.ObjectStoreDurabilityBeforeAck {
-				t.Fatalf("supported installed profile: %v durability=%s", err, plan.Durability)
-			}
-		})
+		for _, durability := range []types.ObjectStoreDurability{"", types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityAsync} {
+			storage.ObjStoreDurability = durability
+			t.Run(storage.ObjStoreProvider+"/"+string(durability), func(t *testing.T) {
+				storage.AdminToken = "private-admin"
+				profile := V1Alpha2RuntimeProfile{ProfileSecretName: "rhiza-runtime", InitImage: "example/init:v1", PeerPort: 9090, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, Storage: storage}
+				_, plan, err := BuildV1Alpha2RuntimePlan(phase2Ref, "logical", "deployment", profile, nil)
+				want := durability
+				if want == "" {
+					want = types.ObjectStoreDurabilityBeforeAck
+				}
+				if err != nil || plan.Durability != want {
+					t.Fatalf("supported installed profile: %v durability=%s", err, plan.Durability)
+				}
+			})
+		}
 	}
 }
 

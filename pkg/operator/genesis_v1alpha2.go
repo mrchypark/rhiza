@@ -84,7 +84,7 @@ func InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx context.Context, s *V1
 
 func validateV1Alpha2BootstrapPlan(ref V1Alpha2ClusterRef, assignment V1Alpha2ApplicationInitPlan, p V1Alpha2BootstrapPlan, count int) error {
 	cluster, err := types.ManagedClusterID(ref.UID, 0)
-	if err != nil || p.ClusterID != cluster || len(p.Members) < 3 || len(p.Members) > 64 || count != len(p.Members) || p.PhysicalBinding != assignment.PhysicalBinding || p.EvidenceFormat != assignment.EvidenceFormat || p.Durability != types.ObjectStoreDurabilityBeforeAck {
+	if err != nil || p.ClusterID != cluster || len(p.Members) < 3 || len(p.Members) > 64 || count != len(p.Members) || p.PhysicalBinding != assignment.PhysicalBinding || p.EvidenceFormat != assignment.EvidenceFormat || (p.Durability != types.ObjectStoreDurabilityBeforeAck && p.Durability != types.ObjectStoreDurabilityAsync) {
 		return fmt.Errorf("invalid bootstrap plan binding")
 	}
 	members := make([]quepaxa.Member, 0, len(p.Members))

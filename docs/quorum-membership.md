@@ -4,7 +4,13 @@ v0.23.1 includes quorum-controlled membership across QuePaxa and Go/Rust
 management. The experimental API label remains: release availability does not
 make this automatic disaster recovery or infrastructure fencing. The current
 managed profiles are explicit append-only 9/10, generation 0, with `before-ack`
-durability. Historical local results below are not current release qualification.
+durability by default. Only the **unreleased feature candidate** also accepts
+explicit Async; published v0.29.0 images/native SDK retain the BeforeAck-only
+guard. No next release version is assigned. Async does not weaken quorum,
+durable learner admission, terminal publication or ACK preservation during
+membership changes. Its unpublished-tail loss boundary applies to object-store-only
+recovery after authoritative WAL loss, not normal scale. Historical local results
+below are not current release qualification.
 
 ## Protocol boundary
 

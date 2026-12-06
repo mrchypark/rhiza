@@ -295,7 +295,14 @@ through the same exact-recovery helper.
 `ManagedDb` deliberately has no generic operation escape hatch, local mode,
 or legacy operator listener or membership methods. It exposes typed SQL, KV,
 and Graph methods. The released managed HA profiles are explicit append-only 9/10,
-generation 0, with `before-ack` durability; see the
+generation 0, with `before-ack` durability. The **unreleased feature candidate**
+also accepts explicit `async` in the existing runtime profile; BeforeAck remains
+the default and installed durability is immutable. Published v0.29.0 images/native
+SDK still reject managed Async: matching candidate runtime/native SDK code is
+required, with no new Rust option/API or next release version implied. Async
+preserves quorum-WAL ACKs during surviving-quorum failover and membership changes,
+but object-store-only recovery after authoritative WAL loss can omit the
+unpublished tail. This is not KV/Graph performance qualification. See the
 [managed request contract](../../docs/managed-internal-request-api.md) and
 [managed Graph HA boundary](../../docs/managed-graph-ha.md).
 `ready()` checks managed admission; `recover_pending()` resolves the retained

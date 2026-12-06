@@ -10,6 +10,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   isolated-kind:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        durability: [before-ack, async]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -26,7 +31,12 @@ jobs:
           set -eu
           go test -C scripts/ha-managed-load-src -race -mod=readonly ./...
           go vet -C scripts/ha-managed-load-src -mod=readonly ./...
-          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ha-init ./pkg/quepaxa ./pkg/managedsql -run '^Test(HARole|ManagedOperationDiagnostic)' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks ./pkg/managedsql -list '^TestManagedSQLDurabilityACKBeforePublication$' > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt"
+          cat "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt"
+          . scripts/ha-shared-prefix-oracles.sh
+          prefix_async_test_selection "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt"
+          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedSQLDurabilityACKBeforePublication$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ha-init ./pkg/quepaxa ./pkg/managedsql -run '^Test(HARole|ManagedOperationDiagnostic|ManagedSQLDurabilityACKBeforePublication)' -count=1 -timeout=60s
       - uses: azure/setup-helm@v4
         timeout-minutes: 1
         with:
@@ -56,26 +66,27 @@ jobs:
           # Step caps: preparation11m + execution25m + upload2m + tools1m =39m < job40m.
           # Inside execution: payload19m + cleanup grace5m + bookkeeping1m =25m.
           # Individual phase180s/RPS64/request5s gates are unchanged; this is NOT a 503 fix.
-          if timeout --signal=TERM --kill-after=300s 19m sh scripts/test-shared-prefix-ha.sh --ci "$RUNNER_TEMP/shared-prefix-ha" > "$RUNNER_TEMP/shared-prefix-runner.log" 2>&1; then result=0; else result=$?; fi
-          printf '%s\n' "$result" > "$RUNNER_TEMP/shared-prefix-runner.exit"
-          if [ -f "$RUNNER_TEMP/shared-prefix-ha/cleanup-end.time" ]; then
-            printf 'cleanup_finished=true; check cleanup_failed in result.txt before claiming resource absence\n' > "$RUNNER_TEMP/shared-prefix-cleanup-status.txt"
+          if timeout --signal=TERM --kill-after=300s 19m sh scripts/test-shared-prefix-ha.sh --ci "$RUNNER_TEMP/shared-prefix-ha-${{ matrix.durability }}" --durability "${{ matrix.durability }}" > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-runner.log" 2>&1; then result=0; else result=$?; fi
+          printf '%s\n' "$result" > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-runner.exit"
+          if [ -f "$RUNNER_TEMP/shared-prefix-ha-${{ matrix.durability }}/cleanup-end.time" ]; then
+            printf 'cleanup_finished=true; check cleanup_failed in result.txt before claiming resource absence\n' > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-cleanup-status.txt"
           else
-            printf 'cleanup_finished=false; inspect original.exit and partial evidence, never infer cleanup success\n' > "$RUNNER_TEMP/shared-prefix-cleanup-status.txt"
+            printf 'cleanup_finished=false; inspect original.exit and partial evidence, never infer cleanup success\n' > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-cleanup-status.txt"
           fi
-          tail -n 40 "$RUNNER_TEMP/shared-prefix-runner.log"
+          tail -n 40 "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-runner.log"
           exit "$result"
       - name: Preserve original evidence including failures
         timeout-minutes: 2
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shared-prefix-ha-${{ github.run_id }}-${{ github.run_attempt }}
+          name: shared-prefix-ha-${{ matrix.durability }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/shared-prefix-ha
-            ${{ runner.temp }}/shared-prefix-runner.log
-            ${{ runner.temp }}/shared-prefix-runner.exit
-            ${{ runner.temp }}/shared-prefix-cleanup-status.txt
+            ${{ runner.temp }}/shared-prefix-ha-${{ matrix.durability }}
+            ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-runner.log
+            ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-runner.exit
+            ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-cleanup-status.txt
+            ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt
           if-no-files-found: warn
           retention-days: 14
       - name: Remove only owned downloaded tools

@@ -308,36 +308,57 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 	if progress.RecorderTip > progress.CertifiedTip {
 		target = progress.RecorderTip
 	}
-	n.managedGraphControlMu.Lock()
-	if op := n.managedGraphControl; op != nil {
-		select {
-		case <-op.done:
-			n.managedGraphControl = nil
-		default:
-			if op.binding != binding || !managedGraphControlOwnBarrierMatches(op, op.hash) {
-				n.managedGraphControlMu.Unlock()
-				return 0, logManagedControlWaitFailure("binding", network.ErrNotReady)
-			}
-			n.managedGraphControlMu.Unlock()
-			return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
+	return n.waitManagedAppendOnlyControlThrough(ctx, binding, target)
+}
+
+func (n *Node) waitManagedAppendOnlyControlThrough(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot) (quepaxa.Slot, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
-	}
-	if target == 0 {
+		if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() {
+			return 0, network.ErrNotReady
+		}
+		n.managedGraphControlMu.Lock()
+		if op := n.managedGraphControl; op != nil {
+			select {
+			case <-op.done:
+				n.managedGraphControl = nil
+			default:
+				if op.binding != binding || !managedGraphControlOwnBarrierMatches(op, op.hash) {
+					n.managedGraphControlMu.Unlock()
+					return 0, logManagedControlWaitFailure("binding", network.ErrNotReady)
+				}
+				n.managedGraphControlMu.Unlock()
+				// An older owner can still be completing durability after a new
+				// recorder slot appears. Validate and drain it, but do not let its
+				// earlier certificate stand in for this caller's captured target.
+				slot, err := n.waitManagedAppendOnlyBarrierProof(ctx, 0, op, op.done)
+				if err != nil || slot >= target {
+					return slot, err
+				}
+				// Only successful older controls are superseded. Worker failures
+				// remain terminal; the recorder target never moves with new traffic.
+				continue
+			}
+		}
+		if target == 0 {
+			n.managedGraphControlMu.Unlock()
+			return 0, nil
+		}
+		var nonce [types.ReadBarrierNonceSize]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			n.managedGraphControlMu.Unlock()
+			return 0, err
+		}
+		value := types.EncodeReadBarrier(nonce)
+		op := &managedGraphControlOperation{value: value, hash: sha256.Sum256(value), binding: binding, done: make(chan struct{})}
+		n.managedGraphControl = op
+		n.wg.Add(1) // Shutdown drains the caller binding borrower before Wait.
 		n.managedGraphControlMu.Unlock()
-		return 0, nil
+		go n.runManagedAppendOnlyBarrier(binding, op)
+		return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
 	}
-	var nonce [types.ReadBarrierNonceSize]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		n.managedGraphControlMu.Unlock()
-		return 0, err
-	}
-	value := types.EncodeReadBarrier(nonce)
-	op := &managedGraphControlOperation{value: value, hash: sha256.Sum256(value), binding: binding, done: make(chan struct{})}
-	n.managedGraphControl = op
-	n.wg.Add(1) // Shutdown drains the caller binding borrower before Wait.
-	n.managedGraphControlMu.Unlock()
-	go n.runManagedAppendOnlyBarrier(binding, op)
-	return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
 }
 
 func managedGraphControlOwnBarrierMatches(op *managedGraphControlOperation, hash quepaxa.ValueHash) bool {
@@ -441,10 +462,12 @@ func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target que
 		return 0, network.ErrNotReady
 	}
 	if op.slot == 0 || op.slot < target {
+		log.Print("MANAGED_CONTROL_WAIT_DETAIL leaf=waiter_slot reason=short_target")
 		return 0, logManagedControlWaitFailure("waiter_slot", n.refuseManagedGraphAdmissionAtReason("observed_control_barrier_failed_or_short", target, n.core.RuntimeProgressSnapshot()))
 	}
 	decision, ok := n.core.CertifiedValue(op.slot)
 	if !ok || !managedGraphControlCertificateMatches(n.core, op, decision) {
+		log.Print("MANAGED_CONTROL_WAIT_DETAIL leaf=waiter_slot reason=certificate_mismatch")
 		return 0, logManagedControlWaitFailure("waiter_slot", n.refuseManagedGraphAdmissionAtReason("observed_control_certificate_mismatch", target, n.core.RuntimeProgressSnapshot()))
 	}
 	return op.slot, nil

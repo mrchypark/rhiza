@@ -1,18 +1,43 @@
 # Rehearse a read-only restore from a published archive
 
+Version scope: managed Async below belongs to the **unreleased feature
+candidate**, not published v0.29.0. The v0.29.0 images and native SDK still reject
+explicit managed Async. Do not use their pinned examples as Async deployments;
+all operator, init/runtime binaries and native SDK code must include the candidate
+implementation. No next release version is assigned by this document.
+
 The existing Go recovery API reconstructs a verified published cut into a new
 local directory for offline inspection. It does not create a consensus WAL,
 start a Host, grant write authority, or activate a new generation. There is no
 operator or CLI procedure for doing those things from this rehearsal output.
 
-Managed `before-ack` remains the default. The
-[initializer](../pkg/operator/initializer_v1alpha2.go) and
-[managed Host](../pkg/managedsql/host.go) reject explicit `async`. A proposed
-Async ACK after certification and quorum WAL durability would not prove
-object-store publication. The accepted loss boundary for that proposal is
-only the unpublished tail beyond the verified cut after loss of the old WALs;
-it is not permission to activate a writer without independent fencing and
-live authority. This rehearsal neither enables Async nor tests that ACK path.
+Managed `before-ack` remains the default. Set the existing profile's
+`Storage.objstore_durability` to `async` explicitly before cluster creation to
+select Async; unknown values are rejected. Durability is bound into the installed
+bootstrap digest and cannot be retargeted in place. Go Hosts and Rust `ManagedDb`
+consume the same profile; no new SDK option or operation is needed.
+
+Async acknowledges after quorum WAL certification and application, without
+waiting for remote archive publication. A single voter outage or a certified
+membership change must still preserve acknowledged history through the surviving
+quorum. Membership repair source synchronization and checkpoint verification
+remain mandatory; Async is not permission to delete WALs or bypass those gates.
+
+Permanent loss of the authoritative WALs can lose the unpublished tail beyond
+the last verified object-store cut, including acknowledged operations. The
+publication interval is not a guaranteed maximum loss window. A restored cut
+does not authorize a writer without independent fencing and live authority.
+`before-ack` additionally waits for remote publication before success.
+
+The tagged `TestManagedSQLDurabilityACKBeforePublication` exercises actual
+managed Hosts and QUIC with background publication paused and archive PUTs held:
+Async succeeds without changing remote HEAD, BeforeAck cannot succeed, one
+voter outage preserves ACK data, and quorum loss cannot produce a success ACK.
+`TestEmbeddedObjectStorageManagedAsyncACKAndRestart` is selected by the existing
+Floci S3/GCS/Azure lane and checks the actual managed Host/SDK path, retained
+receipt and same-WAL restart. These are distinct from the read-only fixtures
+below. A compile or local wire-fixture pass is not a three-provider result,
+Kubernetes/Chaos qualification, or SQL/KV/Graph performance result.
 
 ## Inputs and execution
 

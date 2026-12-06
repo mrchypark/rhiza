@@ -397,8 +397,8 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	if config.ObjStoreDir != "" || (provider != objectstore.ProviderS3 && provider != objectstore.ProviderGCS && provider != objectstore.ProviderAzure) {
 		return assignment, plan, fmt.Errorf("managed HA requires explicit shared S3, GCS, or Azure storage")
 	}
-	if config.ObjStoreDurability != "" && config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck {
-		return assignment, plan, fmt.Errorf("managed HA requires before-ack durability")
+	if config.ObjStoreDurability != "" && config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck && config.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
+		return assignment, plan, fmt.Errorf("managed HA requires before-ack or explicit async durability")
 	}
 	// This is the runtime's side-effect-free provider validation, not a bucket
 	// constructor: pre-genesis checks must not contact or provision storage.

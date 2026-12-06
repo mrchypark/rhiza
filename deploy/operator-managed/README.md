@@ -84,8 +84,17 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    schema illustration, not usable credentials or an automatically provisioned
    endpoint. For S3, use `host[:port]`, not a URL; TLS is the default
    (`objstore_insecure: false`). Use the supported provider-specific fields for
-   GCS/Azure instead of the S3 fields when appropriate. Managed HA requires
-   `before-ack` and rejects explicit `async`.
+   GCS/Azure instead of the S3 fields when appropriate. Managed HA defaults to
+   `before-ack`. In the **unreleased feature candidate only**, explicit
+   `Storage.objstore_durability: "async"` is also supported at creation, but loses
+   the remote-publication-before-ACK guarantee. Published v0.29.0 images/SDK still
+   reject managed Async: keep the pinned v0.29.0 examples in BeforeAck mode, and
+   do not merely change this field without matching candidate operator,
+   init/runtime images and native SDK code. No next version is specified. Normal
+   surviving-quorum failover and membership changes must still preserve ACK data;
+   only object-store-only recovery after authoritative WAL loss can omit the
+   unpublished tail. The mode is immutable after installation. See the
+   [Async and read-only restore boundary](../../docs/managed-async-recovery.md).
 2. Create namespace `rhiza` if absent, then install the required Secret:
 
    ```sh

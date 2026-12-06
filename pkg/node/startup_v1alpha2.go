@@ -442,6 +442,17 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		through := quepaxa.Slot(state.CertifiedTip)
 		if verifiedBarrier != 0 {
 			through = target
+		} else {
+			// This replay extends the previously observed ReadIndex cut. Own
+			// a certified boundary through the captured prefix before a later
+			// recorder can appear; do not turn that new pending value into
+			// authority or keep chasing a moving recorder tip.
+			verifiedBarrier, err = n.waitManagedAppendOnlyControlThrough(ctx, binding, through)
+			if err != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
+			}
+			target = max(target, verifiedBarrier)
+			through = target
 		}
 		if err := n.replayLocalDecisionsThrough(ctx, through); err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {

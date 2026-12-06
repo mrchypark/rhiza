@@ -54,6 +54,50 @@ func TestPhase8BootstrapPlanValidation(t *testing.T) {
 	}
 }
 
+func TestManagedAsyncBootstrapDurabilityBinding(t *testing.T) {
+	for _, mode := range []types.ObjectStoreDurability{types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityAsync} {
+		t.Run(string(mode), func(t *testing.T) {
+			plan, _, err := testBootstrapPlan(phase2Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan.Durability = mode
+			members := make([]quepaxa.Member, len(plan.Members))
+			for i := range plan.Members {
+				members[i] = plan.Members[i].Member
+			}
+			digest, err := types.ManagedBootstrapPlanDigestForProtocol(string(plan.ClusterID), members, plan.PhysicalBinding, plan.EvidenceFormat, mode, plan.Reconfiguration, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assignment := V1Alpha2ApplicationInitPlan{ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, PhysicalBinding: plan.PhysicalBinding, EvidenceFormat: plan.EvidenceFormat, BootstrapPlanDigest: digest}
+			if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, plan, 3); err != nil {
+				t.Fatal(err)
+			}
+			for _, invalid := range []types.ObjectStoreDurability{"", "invalid", "Async"} {
+				changed := plan
+				changed.Durability = invalid
+				if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, changed, 3); err == nil {
+					t.Fatal("invalid bootstrap durability accepted", invalid)
+				}
+			}
+			changed := plan
+			changed.Durability = types.ObjectStoreDurabilityAsync
+			if mode == types.ObjectStoreDurabilityAsync {
+				changed.Durability = types.ObjectStoreDurabilityBeforeAck
+			}
+			if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, changed, 3); err == nil {
+				t.Fatal("changed durability kept the old bootstrap digest")
+			}
+			changed = plan
+			changed.PhysicalBinding = "changed"
+			if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, changed, 3); err == nil {
+				t.Fatal("changed physical binding accepted")
+			}
+		})
+	}
+}
+
 const phase8Cluster = `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"47","labels":{"keep":"yes"}},"spec":{"logicalID":"logical","genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{"unrelated":{"keep":true}}}`
 
 func phase8Deployment(name string) string {

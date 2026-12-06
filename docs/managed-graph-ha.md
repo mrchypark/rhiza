@@ -97,10 +97,16 @@ proof of no effect. Recovery itself adds zero application proposals and does
 not refresh retention or clear poison. A duplicate submission may be assigned
 a later slot than the canonical first receipt.
 
-The public managed Host requires `before-ack` object-store durability. An
-asynchronous success ACK beyond the remote archive head is outside this
-contract; a certified-only or uncertain result must not be reported as a
-durable ACK.
+The public managed Host defaults to `before-ack` object-store durability.
+Published v0.29.0 images/native SDK still require that mode. The **unreleased
+feature candidate** also accepts explicit `async` in the existing profile;
+matching candidate binaries are required and no next release version is implied.
+Async success still requires quorum-WAL certification and application, but can
+precede remote publication. Normal surviving-quorum failover and membership
+changes must preserve ACK history; only object-store-only recovery after
+authoritative WAL loss can omit the unpublished tail. Uncertain results remain
+non-ACKs. The installed mode is immutable. See [the Async boundary](managed-async-recovery.md).
+This support description is not actual KV/Graph performance qualification.
 
 ## NoPVC and recovery boundary
 

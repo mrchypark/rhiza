@@ -104,13 +104,22 @@ quorum nor recovers a lost voter's outstanding recorder state. In runtime
 paths that support `async`, permanent loss of the authoritative voter disks
 can lose acknowledged changes newer than the last published prefix. The
 publication interval is not a guaranteed maximum loss window. The managed
-initializer and Host do not accept `async`.
+initializer and Host default to `before-ack` and accept explicit `async` at
+creation; the installed durability binding cannot be changed in place. Async
+does not permit ACK loss during normal surviving-quorum failover or membership
+changes. See [the Async boundary](managed-async-recovery.md).
+
+That managed Async support is an **unreleased feature-candidate** contract.
+Published v0.29.0 images and native SDK still reject explicit managed Async;
+their BeforeAck examples are not Async deployment instructions. This document
+does not select a next release version.
 
 ## Managed No-PVC HA and manual disaster recovery
 
 The namespace-scoped [managed operator](../deploy/operator/README.md) uses
 v1alpha2 Deployment Pods and init-container identity handoff. The public managed
-Host requires before-ack durability. Healthy-quorum replacement uses the
+Host defaults to before-ack durability and also accepts explicit Async.
+Healthy-quorum replacement still synchronizes its certified source and uses the
 certified ADD-first path above, not a separate fencing Deployment.
 The operator validates the installed profile and reconciles initialization,
 genesis and bootstrap plans. Once that bootstrap authority is committed, a

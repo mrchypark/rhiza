@@ -560,7 +560,7 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 			select {
 			case c.pipeline <- struct{}{}:
 			case <-ctx.Done():
-				return 0, nil, ctx.Err()
+				return 0, nil, fmt.Errorf("proposal pipeline reserved_slot=0 target_slot=0: %w", ctx.Err())
 			}
 			c.mu.RLock()
 			frozen := c.reconfiguration != nil
@@ -577,7 +577,7 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 		select {
 		case c.pipeline <- struct{}{}:
 		case <-ctx.Done():
-			return 0, nil, ctx.Err()
+			return 0, nil, fmt.Errorf("proposal pipeline reserved_slot=0 target_slot=0: %w", ctx.Err())
 		}
 	}
 	defer func() { <-c.pipeline }()
@@ -585,7 +585,7 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 	offeredHash := sha256.Sum256(value)
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+			return 0, nil, fmt.Errorf("proposal entry reserved_slot=0 target_slot=0: %w", err)
 		}
 		if c.localMode {
 			if pending := c.RecorderTip(); pending > c.Tip() {
@@ -603,9 +603,12 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 		}
 		proposed := value
 		if c.isLeaderScheduleSlot(slot) {
-			if err := c.WaitTip(ctx, slot-1); err != nil {
-				c.releaseSlot(slot)
-				return 0, nil, err
+			// The schedule cannot rely on another proposer completing this gap.
+			if c.Tip() < slot-1 {
+				if err := c.recoverThroughOwned(ctx, slot-1); err != nil {
+					c.releaseSlot(slot)
+					return 0, nil, fmt.Errorf("proposal schedule_prefix reserved_slot=%d target_slot=%d: %w", slot, slot-1, err)
+				}
 			}
 			order, err := c.calculateLeaderSchedule(slot)
 			if err != nil {
@@ -1391,13 +1394,21 @@ func (c *Core) waitLeaderSchedule(ctx context.Context, slot Slot) error {
 		if epoch < exploration {
 			return nil
 		}
-		return c.WaitTip(ctx, start+Slot(epoch-1)*leaderEpochSize)
+		target := start + Slot(epoch-1)*leaderEpochSize
+		if err := c.WaitTip(ctx, target); err != nil {
+			return fmt.Errorf("proposal leader_schedule reserved_slot=%d target_slot=%d: %w", slot, target, err)
+		}
+		return nil
 	}
 	epoch := leaderEpoch(slot)
 	if epoch < c.explorationEpochs() {
 		return nil
 	}
-	return c.WaitTip(ctx, leaderEpochFirst(epoch-1))
+	target := leaderEpochFirst(epoch - 1)
+	if err := c.WaitTip(ctx, target); err != nil {
+		return fmt.Errorf("proposal leader_schedule reserved_slot=%d target_slot=%d: %w", slot, target, err)
+	}
+	return nil
 }
 
 func (c *Core) markEpochStarted(slot Slot) {

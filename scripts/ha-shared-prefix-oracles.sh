@@ -22,8 +22,50 @@ prefix_load_summary() {
   ' "$1" >/dev/null
 }
 prefix_hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+prefix_durability_mode() {
+  case "${1-before-ack}" in before-ack|async) printf '%s\n' "${1-before-ack}" ;; *) return 2 ;; esac
+}
+prefix_async_test_selection() {
+  awk '$0=="TestManagedSQLDurabilityACKBeforePublication" {selected++} END {exit(selected!=1)}' "$1"
+}
+prefix_profile_mode() {
+  # jq can quote the decoded Secret in parse errors. Publish only a complete
+  # sanitized result, never partial stdout or detailed parser stderr.
+  if profile_mode_result=$(jq -ces '
+    if length==1 then .[0] else error("invalid profile schema") end |
+    if type=="object" and (.metadata|type)=="object" and
+      (.metadata.name|type)=="string" and (.metadata.name=="runtime-a" or .metadata.name=="runtime-b") and
+      (.data|type)=="object" and (.data["runtime.json"]|type)=="string"
+    then . else error("invalid profile schema") end |
+    .metadata.name as $name | .data["runtime.json"] | @base64d | fromjson |
+    if type=="object" and (.ApplicationProtocol|type)=="string" and
+      .ApplicationProtocol=="rhiza-managed-request-append-only/v1" and
+      (.Storage|type)=="object" and (.Storage.objstore_durability|type)=="string" and
+      (.Storage.objstore_durability=="before-ack" or .Storage.objstore_durability=="async")
+    then {profileSecret:$name,applicationProtocol:.ApplicationProtocol,durability:.Storage.objstore_durability}
+    else error("invalid profile schema") end' "$1" 2>/dev/null); then
+    printf '%s\n' "$profile_mode_result"
+  else
+    profile_mode_exit=$?
+    printf '%s\n' 'MANAGED_PROFILE_MODE_PARSE_FAILURE' >&2
+    return "$profile_mode_exit"
+  fi
+}
+prefix_mode_oracle() {
+  prefix_durability_mode "$4" >/dev/null || return 2
+  jq -en --arg mode "$4" --slurpfile cr "$1" --slurpfile profile "$2" --slurpfile source "$3" '
+    ($cr|length)==1 and ($profile|length)==1 and ($source|length)==1 and
+    $cr[0].status.bootstrapPlan.durability==$mode and
+    $profile[0].durability==$mode and $source[0].durability_mode==$mode and
+    $profile[0].profileSecret==$cr[0].spec.runtimeProfileRef.name and
+    $profile[0].applicationProtocol=="rhiza-managed-request-append-only/v1" and
+    $profile[0].applicationProtocol==$cr[0].spec.applicationProtocol and
+    $source[0].application_protocol==$profile[0].applicationProtocol and
+    ($source[0].source_sha|test("^[0-9a-f]{40}$"))' >/dev/null
+}
 prefix_binding() {
-  jq -Sce '
+  prefix_durability_mode "${2-before-ack}" >/dev/null || return 2
+  jq -Sce --arg durability "${2-before-ack}" '
     . as $cr | .status.applicationInit.plan as $p | .status.authority as $a |
     if $p.clusterUID==$cr.metadata.uid and $a.owner.uid==$cr.metadata.uid and
       $a.generation==0 and $p.generation==0 and
@@ -31,15 +73,15 @@ prefix_binding() {
       $p.physicalBinding==$cr.status.bootstrapPlan.physicalBinding and
       ($p.physicalBinding|type)=="string" and ($p.physicalBinding|test("^[0-9a-f]{64}$")) and
       ($p.bootstrapPlanDigest|type)=="string" and ($p.bootstrapPlanDigest|test("^[0-9a-f]{64}$")) and
-      $cr.status.bootstrapPlan.durability=="before-ack" and
+      $cr.status.bootstrapPlan.durability==$durability and
       ($p.assignmentID|type)=="string" and ($p.assignmentID|length)>0 and
       ($cr.status.bootstrapPlan.clusterID|type)=="string" and
       ($a.binding.deploymentUID|length)>0 and ($a.binding.storageID|length)>0
-    then {uid:$cr.metadata.uid,owner:$a.owner,generation:$a.generation,binding:$a.binding,plan:$p,cluster:$cr.status.bootstrapPlan.clusterID}
+    then {uid:$cr.metadata.uid,owner:$a.owner,generation:$a.generation,binding:$a.binding,plan:$p,cluster:$cr.status.bootstrapPlan.clusterID,durability:$durability}
     else error("unqualified live UID/generation/storage binding") end' "$1"
 }
 prefix_final_path() {
-  prefix_binding "$1" > "$2" || return 1
+  prefix_binding "$1" "${4-before-ack}" > "$2" || return 1
   p_uid=$(jq -er .uid "$2") p_assignment=$(jq -er .plan.assignmentID "$2")
   p_cluster=$(jq -er .cluster "$2")
   printf '%s/clusters/%s/generations/0/assignments/%s/%s/\n' \

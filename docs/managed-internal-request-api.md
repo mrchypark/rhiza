@@ -83,7 +83,13 @@ The release includes engine-owned recovery and the exact-original receipt path.
 Qualification must distinguish Go normal/race checks, actual provider-SDK
 checks, native Rust/C ABI execution, and scoped Pod/Chaos Mesh experiments.
 None establishes production-cloud parity or recovery from every partition.
-The normal profiles require generation 0, append-only object data, and
-`before-ack` object-store durability. No online HA delete GC or automatic
+The normal profiles require generation 0 and append-only object data, with
+`before-ack` object-store durability by default. Explicit `async` is supported
+only by the **unreleased feature candidate**, not published v0.29.0 images/native
+SDK; no next release version is assigned here. It still requires quorum-WAL ACK
+preservation during surviving-quorum failover and membership changes. Only
+object-store-only recovery after authoritative WAL loss can omit the unpublished
+tail. The installed mode is immutable. See [the Async boundary](managed-async-recovery.md).
+No online HA delete GC or automatic
 old-profile migration is implied. See [managed HA](managed-graph-ha.md) for
 NoPVC restoration and deployment boundaries.

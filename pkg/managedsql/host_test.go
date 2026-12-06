@@ -591,8 +591,15 @@ func sqlClusterForProtocolVoters(t *testing.T, protocol string, voterCount int, 
 	})
 }
 
-func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string) ([]Config, *sqlStatusFixture) {
+func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, durabilityModes ...types.ObjectStoreDurability) ([]Config, *sqlStatusFixture) {
 	t.Helper()
+	if len(durabilityModes) > 1 {
+		t.Fatal("one durability selection required")
+	}
+	durability := types.ObjectStoreDurabilityBeforeAck
+	if len(durabilityModes) == 1 {
+		durability = durabilityModes[0]
+	}
 	format := EvidenceFormat
 	if protocol != "" {
 		format = protocol
@@ -621,7 +628,7 @@ func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int
 		addr := reserve(f, id, i)
 		token := fmt.Sprintf("peer-%d", i)
 		members[i] = quepaxa.Member{ID: id, PeerURL: "quic://" + addr, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(clusterID, id, token))}
-		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck, EnableReconfiguration: enableReconfiguration}
+		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: durability, EnableReconfiguration: enableReconfiguration}
 	}
 	for i := range configs {
 		configs[i].Runtime.Members = members
@@ -661,7 +668,7 @@ func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int
 	// authority write; no legacy assignment is converted after creation.
 	plan.ApplicationProtocol = protocol
 	name, _ := operator.V1Alpha2GenesisDeploymentName(ref.UID)
-	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: clusterID, PhysicalBinding: source, EvidenceFormat: format, Durability: types.ObjectStoreDurabilityBeforeAck, Reconfiguration: enableReconfiguration}
+	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: clusterID, PhysicalBinding: source, EvidenceFormat: format, Durability: durability, Reconfiguration: enableReconfiguration}
 	for i, member := range members {
 		bootstrap.Members = append(bootstrap.Members, operator.V1Alpha2BootstrapMember{PodUID: fmt.Sprintf("pod-%d", i), Member: member})
 	}

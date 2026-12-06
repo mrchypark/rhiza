@@ -67,6 +67,97 @@ done
 [ "$(prefix_exit 0 1)" = 1 ]
 [ "$(prefix_exit 0 0)" = 0 ]
 [ "$(prefix_exit 1 0)" = 1 ]
+# Exact mode agreement across selected input, actual Secret profile, live plan,
+# and original source metadata. No server, provider or cluster is started.
+[ "$(prefix_durability_mode)" = before-ack ]
+printf 'ok package (no tests to run)\n' > "$scratch/test-list"
+if prefix_async_test_selection "$scratch/test-list"; then exit 1; fi
+printf 'TestManagedSQLDurabilityACKBeforePublication\nok package\n' > "$scratch/test-list"
+prefix_async_test_selection "$scratch/test-list"
+printf 'TestManagedSQLDurabilityACKBeforePublication\n' >> "$scratch/test-list"
+if prefix_async_test_selection "$scratch/test-list"; then exit 1; fi
+# Malformed Secret JSON must fail without exposing parser input in public output.
+parse_marker=FAKE_PRIVATE_PROFILE_PARSE_MARKER
+jq -n --arg body "{\"Storage\":{\"admin_token\":\"$parse_marker\",\"objstore_secret_key\":\"$parse_marker\"}} trailing" '{metadata:{name:"runtime-a"},data:{"runtime.json":($body|@base64)}}' > "$scratch/broken-secret"
+if prefix_profile_mode "$scratch/broken-secret" > "$scratch/public-profile-mode.json" 2> "$scratch/public-profile-parse.stderr"; then
+  echo 'FAIL malformed profile was accepted' >&2; exit 1
+else profile_parse_exit=$?; fi
+[ "$profile_parse_exit" -ne 0 ]
+if grep -Fq "$parse_marker" "$scratch/public-profile-mode.json" "$scratch/public-profile-parse.stderr"; then
+  echo 'FAIL profile parser disclosed private input in public output' >&2; exit 1
+fi
+test ! -s "$scratch/public-profile-mode.json"
+grep -Fx 'MANAGED_PROFILE_MODE_PARSE_FAILURE' "$scratch/public-profile-parse.stderr" >/dev/null
+# Valid JSON is not permission to publish arbitrary selected field values.
+schema_marker=FAKE_PRIVATE_SCHEMA_MARKER
+jq -n '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",Storage:{objstore_durability:"before-ack"}} | {metadata:{name:"runtime-a"},data:{"runtime.json":(tojson|@base64)}}' > "$scratch/schema-valid"
+for schema_case in protocol-object protocol-string protocol-null durability-object durability-string durability-null storage-null storage-array storage-string name-object name-string name-null multi-invalid-first multi-invalid-last trailing-invalid-json; do
+  # $marker is a jq variable supplied by --arg, not a shell expansion.
+  # shellcheck disable=SC2016
+  case "$schema_case" in
+    protocol-object) schema_filter='.ApplicationProtocol={admin_token:$marker}' ;;
+    protocol-string) schema_filter='.ApplicationProtocol=$marker' ;;
+    protocol-null) schema_filter='.ApplicationProtocol=null' ;;
+    durability-object) schema_filter='.Storage.objstore_durability={admin_token:$marker}' ;;
+    durability-string) schema_filter='.Storage.objstore_durability=$marker' ;;
+    durability-null) schema_filter='.Storage.objstore_durability=null' ;;
+    storage-null) schema_filter='.Storage=null' ;;
+    storage-array) schema_filter='.Storage=[$marker]' ;;
+    storage-string) schema_filter='.Storage=$marker' ;;
+    *) schema_filter='.ApplicationProtocol={admin_token:$marker}' ;;
+  esac
+  jq --arg marker "$schema_marker" ".data[\"runtime.json\"] |= (@base64d | fromjson | $schema_filter | tojson | @base64)" "$scratch/schema-valid" > "$scratch/schema-bad"
+  case "$schema_case" in
+    name-object) jq --arg marker "$schema_marker" '.metadata.name={admin_token:$marker}' "$scratch/schema-valid" > "$scratch/schema-bad" ;;
+    name-string) jq --arg marker "$schema_marker" '.metadata.name=$marker' "$scratch/schema-valid" > "$scratch/schema-bad" ;;
+    name-null) jq '.metadata.name=null' "$scratch/schema-valid" > "$scratch/schema-bad" ;;
+    multi-invalid-first) jq -s '.[]' "$scratch/schema-bad" "$scratch/schema-valid" > "$scratch/schema-stream"; cp "$scratch/schema-stream" "$scratch/schema-bad" ;;
+    multi-invalid-last) jq -s '.[]' "$scratch/schema-valid" "$scratch/schema-bad" > "$scratch/schema-stream"; cp "$scratch/schema-stream" "$scratch/schema-bad" ;;
+    trailing-invalid-json) cp "$scratch/schema-valid" "$scratch/schema-bad"; printf '\n{"private":"%s"\n' "$schema_marker" >> "$scratch/schema-bad" ;;
+  esac
+  if prefix_profile_mode "$scratch/schema-bad" > "$scratch/schema-public.json" 2> "$scratch/schema-public.stderr"; then
+    echo 'FAIL invalid profile schema was accepted' >&2; exit 1
+  else schema_exit=$?; fi
+  [ "$schema_exit" -ne 0 ]
+  if grep -Fq "$schema_marker" "$scratch/schema-public.json" "$scratch/schema-public.stderr"; then
+    echo 'FAIL profile schema disclosed private input in public output' >&2; exit 1
+  fi
+  test ! -s "$scratch/schema-public.json"
+  [ "$(cat "$scratch/schema-public.stderr")" = MANAGED_PROFILE_MODE_PARSE_FAILURE ]
+done
+for mode in before-ack async; do
+  [ "$(prefix_durability_mode "$mode")" = "$mode" ]
+  jq --arg mode "$mode" '.spec={applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:"runtime-a"}} | .status.bootstrapPlan.durability=$mode' "$scratch/cr" > "$scratch/mode-cr"
+  prefix_binding "$scratch/mode-cr" "$mode" > "$scratch/mode-binding"
+  jq -e --arg mode "$mode" '.durability==$mode' "$scratch/mode-binding" >/dev/null
+  jq -n --arg mode "$mode" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",Storage:{admin_token:"do-not-publish",objstore_durability:$mode}} | {metadata:{name:"runtime-a"},data:{"runtime.json":(tojson|@base64)}}' > "$scratch/secret"
+  prefix_profile_mode "$scratch/secret" > "$scratch/profile-mode"
+  jq '.metadata.name="runtime-b"' "$scratch/secret" > "$scratch/secret-b"
+  prefix_profile_mode "$scratch/secret-b" > "$scratch/profile-mode-b"
+  jq -e --arg mode "$mode" '.profileSecret=="runtime-b" and .applicationProtocol=="rhiza-managed-request-append-only/v1" and .durability==$mode' "$scratch/profile-mode-b" >/dev/null
+  if grep -F do-not-publish "$scratch/profile-mode"; then exit 1; fi
+  jq -n --arg mode "$mode" '{durability_mode:$mode,source_sha:("e"*40),application_protocol:"rhiza-managed-request-append-only/v1"}' > "$scratch/source-mode"
+  prefix_mode_oracle "$scratch/mode-cr" "$scratch/profile-mode" "$scratch/source-mode" "$mode"
+  for mismatch in profile plan source; do
+    cp "$scratch/profile-mode" "$scratch/other-profile"
+    cp "$scratch/mode-cr" "$scratch/other-cr"
+    cp "$scratch/source-mode" "$scratch/other-source"
+    other=async; [ "$mode" != async ] || other=before-ack
+    case "$mismatch" in
+      profile) jq --arg mode "$other" '.durability=$mode' "$scratch/profile-mode" > "$scratch/other-profile" ;;
+      plan) jq --arg mode "$other" '.status.bootstrapPlan.durability=$mode' "$scratch/mode-cr" > "$scratch/other-cr" ;;
+      source) jq --arg mode "$other" '.durability_mode=$mode' "$scratch/source-mode" > "$scratch/other-source" ;;
+    esac
+    if prefix_mode_oracle "$scratch/other-cr" "$scratch/other-profile" "$scratch/other-source" "$mode"; then exit 1; fi
+  done
+done
+for invalid in '' invalid BeforeAck 'before-ack async'; do
+  if prefix_durability_mode "$invalid"; then exit 1; else test "$?" = 2; fi
+  if prefix_binding "$scratch/cr" "$invalid" >/dev/null 2>&1; then exit 1; fi
+  if GITHUB_ACTIONS=false sh scripts/test-shared-prefix-ha.sh --ci "$scratch/not-created" --durability "$invalid" > "$scratch/invalid.log" 2>&1; then exit 1; else test "$?" = 2; fi
+  grep -F 'invalid durability' "$scratch/invalid.log" >/dev/null
+  test ! -e "$scratch/not-created"
+done
 # Offline diagnostic orchestration: fake API only, never a product server/cluster.
 (
   set -eu
