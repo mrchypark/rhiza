@@ -472,20 +472,29 @@ for role in non-fast fast; do
   ' "$logs/$role-during-pods-after.json" >/dev/null
   printf 'target_node=%s\ntarget_pod=%s\ntarget_uid=%s\nscenario=single fault targeted at pre-apply %s preference\nlimit=not atomic role proof at injection and not proof of each write executor; post-injection rank may change\n' "$target_node" "$target_pod" "$target_uid" "$role" > "$logs/$role-role-witness.txt"
   # 10s is the declared PodChaos duration, NOT an assertion of 10s process downtime.
-  chaos_k wait --for=condition=AllRecovered podchaos/container-kill --timeout=60s > "$logs/$role-recovered.wait"
-  chaos_k get podchaos/container-kill -o json > "$logs/$role-recovered.json"
-  mark "$role-recovered-observed"
-  jq -e '(.status.experiment.containerRecords|length)==1 and all(.status.experiment.containerRecords[];.recoveredCount>=.injectedCount and .injectedCount>0)' "$logs/$role-recovered.json" >/dev/null
+  # BEGIN shared-prefix one-shot completion
+  # Existing direct_chaos_fault treats container-kill as one shot. Observe its
+  # process replacement, then remove the experiment; AllRecovered is not the
+  # process-exit oracle for the already recorded single injection.
+  oneshot_deadline=$(( $(date +%s) + 60 )) oneshot_tries=0
+  while :; do
+    k -n "$namespace" get pod "$target_pod" -o json > "$logs/$role-target-after.json"
+    docker exec "$cluster-control-plane" crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps -a -o json > "$private/$role-cri-after.json"
+    jq --arg uid "$target_uid" '{containers:[.containers[]|select(.labels["io.kubernetes.pod.uid"]==$uid)]}' "$private/$role-cri-after.json" > "$logs/$role-cri-after.json"
+    if prefix_oneshot_termination_oracle "$logs/$role-target-before.json" "$logs/$role-target-after.json" "$logs/$role-cri-before.json" "$logs/$role-cri-after.json" && [ "$(date +%s)" -le "$oneshot_deadline" ]; then break; fi
+    oneshot_tries=$((oneshot_tries+1))
+    [ "$oneshot_tries" -lt 60 ] && [ "$(date +%s)" -lt "$oneshot_deadline" ] || exit 1
+    sleep 1
+  done
+  mark "$role-one-shot-termination-observed"
+  chaos_k get podchaos/container-kill -o json > "$logs/$role-before-delete.json"
+  jq -e --slurpfile created "$logs/$role-create.json" --slurpfile injected "$logs/$role-injected-before.json" '.metadata.uid==$created[0].metadata.uid and .metadata.uid==$injected[0].metadata.uid and .spec==$created[0].spec' "$logs/$role-before-delete.json" >/dev/null
   chaos_k delete podchaos/container-kill --wait=true --timeout=45s > "$logs/$role-delete.log"
   chaos_k get podchaos/container-kill --ignore-not-found -o json > "$logs/$role-absent.json"
   [ ! -s "$logs/$role-absent.json" ]
   fault_name=''
-  k -n "$namespace" wait --for=condition=Ready "pod/$target_pod" --timeout=120s > "$logs/$role-ready.wait"
-  k -n "$namespace" get pod "$target_pod" -o json > "$logs/$role-target-after.json"
-  jq -e --arg uid "$target_uid" --arg old "containerd://$old_id" '.metadata.uid==$uid and any(.status.containerStatuses[];.name=="sql" and .ready and .containerID!=$old and .lastState.terminated.containerID==$old)' "$logs/$role-target-after.json" >/dev/null
-  docker exec "$cluster-control-plane" crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps -a -o json > "$private/$role-cri-after.json"
-  jq --arg uid "$target_uid" '{containers:[.containers[]|select(.labels["io.kubernetes.pod.uid"]==$uid)]}' "$private/$role-cri-after.json" > "$logs/$role-cri-after.json"
-  jq -e --arg id "$old_id" 'all(.containers[];.id!=$id or .state=="CONTAINER_EXITED")' "$logs/$role-cri-after.json" >/dev/null
+  mark "$role-recovered-observed"
+  # END shared-prefix one-shot completion
   wait_roster a "$role-restored" 3 bootstrap
   wait_roster b "$role-control-restored" 3 bootstrap
   canary_id=2; [ "$role" != fast ] || canary_id=3

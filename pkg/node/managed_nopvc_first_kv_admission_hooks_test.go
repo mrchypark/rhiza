@@ -3,7 +3,9 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"path/filepath"
@@ -32,6 +34,11 @@ type managedNoPVCFirstKVCase struct {
 	cancel      bool
 	binding     bool
 	nodeClose   bool
+	lateControl bool
+}
+
+func TestManagedAdmissionSQLKVFixedReplayLateControlRequiresOwnProof(t *testing.T) {
+	testManagedNoPVCFirstKVAdmissionFixedPrefix(t, managedNoPVCFirstKVCase{lateControl: true})
 }
 
 func TestManagedNoPVCFirstKVAdmissionReplaysFixedCertifiedPrefix(t *testing.T) {
@@ -155,6 +162,22 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 	}
 	n.server = server
 	t.Cleanup(server.Close)
+	var ownerMu sync.Mutex
+	var lateOwner *managedGraphControlOperation
+	lateValue := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{211})
+	if test.lateControl {
+		restoreOwner := localtesthooks.SetProposalEntry(func(value []byte) {
+			n.managedGraphControlMu.Lock()
+			op := n.managedGraphControl
+			if op != nil && op.binding == binding && bytes.Equal(op.value, value) {
+				ownerMu.Lock()
+				lateOwner = op
+				ownerMu.Unlock()
+			}
+			n.managedGraphControlMu.Unlock()
+		})
+		t.Cleanup(restoreOwner)
+	}
 	if test.callerScope {
 		marker := &struct{}{}
 		type markerKey struct{}
@@ -176,6 +199,7 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 
 	entered, resume := make(chan struct{}), make(chan struct{})
 	var stateCalls atomic.Int32
+	var lateRecorded atomic.Bool
 	closeDone := make(chan error, 1)
 	restore := localtesthooks.Set(func(event string) {
 		if event == "node:managed-runtime-state:after-certified-tip" && stateCalls.Add(1) == 2 {
@@ -184,6 +208,21 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 		}
 		if event == "node:replay-local-decisions-through:applied" {
 			switch {
+			case test.lateControl && lateRecorded.CompareAndSwap(false, true):
+				if n.core.Tip() != 1 || mat.Tip() != 1 {
+					t.Error("clean fixed prefix acquired a proposal before late control was observed")
+					return
+				}
+				// Quorum recorder support fixes the original selected value;
+				// a minority-only ISR need not be the later consensus winner.
+				for id, peer := range transport.peers {
+					if _, err := peer.Record(ctx, quepaxa.RecordRequest{Slot: 2, Step: 5, ConfigID: 1, Proposal: quepaxa.Proposal{ProposerID: "n2", Hash: sha256.Sum256(lateValue), Value: lateValue}}); err != nil {
+						t.Errorf("record late control on %s: %v", id, err)
+					}
+				}
+				if n.core.Tip() != 1 || n.core.RecorderTip() != 2 {
+					t.Error("late control did not establish actual C1/R2 after replay")
+				}
 			case test.advance:
 				var next [types.ReadBarrierNonceSize]byte
 				for i := range next {
@@ -288,6 +327,21 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 		}
 	}
 	wantCertified, wantRecorded := quepaxa.Slot(1), quepaxa.Slot(1)
+	wantApplied := uint64(1)
+	if test.lateControl {
+		wantCertified, wantRecorded, wantApplied = 3, 3, 3
+		ownerMu.Lock()
+		op := lateOwner
+		ownerMu.Unlock()
+		original, exists := n.core.CertifiedValue(2)
+		proof, proofExists := n.core.CertifiedValue(3)
+		if !lateRecorded.Load() || !exists || !bytes.Equal(original.Value, lateValue) || len(original.Certificate) == 0 || n.core.ValidateCertifiedValue(ctx, original) != nil {
+			t.Fatalf("late control lost its exact original-slot certificate: recorded=%t exists=%t value_matches=%t certificate_bytes=%d validation=%v progress=%+v", lateRecorded.Load(), exists, bytes.Equal(original.Value, lateValue), len(original.Certificate), n.core.ValidateCertifiedValue(ctx, original), n.core.RuntimeProgressSnapshot())
+		}
+		if op == nil || op.binding != binding || op.slot != 3 || !proofExists || !managedGraphControlCertificateMatches(n.core, op, proof) || len(proof.Certificate) == 0 || bytes.Equal(proof.Value, lateValue) {
+			t.Fatal("late control admission lacks exact own-nonce/binding/certificate proof")
+		}
+	}
 	if test.advance {
 		wantCertified = 2
 		wantRecorded = 2
@@ -296,10 +350,10 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 		wantRecorded = 2
 	}
 	progress := n.core.RuntimeProgressSnapshot()
-	if progress.CertifiedTip != wantCertified || progress.RecorderTip != wantRecorded || (!test.nodeClose && mat.Tip() != 1) {
+	if progress.CertifiedTip != wantCertified || progress.RecorderTip != wantRecorded || (!test.nodeClose && mat.Tip() != wantApplied) {
 		t.Fatalf("fixed replay changed the certified/apply prefix unexpectedly: progress=%+v applied=%d want_certified=%d want_recorded=%d", progress, mat.Tip(), wantCertified, wantRecorded)
 	}
-	if !test.advance {
+	if !test.advance && !test.lateControl {
 		if _, exists := n.core.CertifiedValue(2); exists {
 			t.Fatal("admission submitted an application decision beyond the fixed prefix")
 		}
@@ -311,7 +365,7 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 			t.Fatalf("certified original request changed during bounded replay: decision=%+v status=%+v error=%v", original, status, statusErr)
 		}
 	}
-	if !test.advance && !test.pending && !test.cancel && !test.binding && !test.nodeClose {
+	if !test.advance && !test.pending && !test.cancel && !test.binding && !test.nodeClose && !test.lateControl {
 		response, err := server.KVPut(ctx, network.KVMutationRequest{RequestID: "first-kv-after-certified-prefix", Key: "first-key", Value: []byte("first-value")})
 		if err != nil || response.Status != types.MutationCommitted || !response.Applied || response.Slot != 2 {
 			t.Fatalf("first KV did not commit after admission: response=%+v error=%v", response, err)

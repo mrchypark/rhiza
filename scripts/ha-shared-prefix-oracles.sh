@@ -136,6 +136,26 @@ prefix_fault_oracle() {
 prefix_exit() {
   if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then printf '1\n'; else printf '%s\n' "$1"; fi
 }
+prefix_oneshot_termination_oracle() {
+  jq -en --slurpfile before "$1" --slurpfile after "$2" --slurpfile cri_before "$3" --slurpfile cri_after "$4" '
+    ([$before[0].status.containerStatuses[]|select(.name=="sql")]) as $old |
+    ([$after[0].status.containerStatuses[]|select(.name=="sql")]) as $new |
+    ($before|length)==1 and ($after|length)==1 and ($cri_before|length)==1 and ($cri_after|length)==1 and
+    ($before[0].metadata.uid|type)=="string" and ($before[0].metadata.uid|length)>0 and
+    $after[0].metadata.uid==$before[0].metadata.uid and $after[0].metadata.name==$before[0].metadata.name and
+    $before[0].metadata.deletionTimestamp==null and $after[0].metadata.deletionTimestamp==null and
+    ($old|length)==1 and ($new|length)==1 and $old[0].ready==true and $new[0].ready==true and
+    ($old[0].containerID|startswith("containerd://")) and ($old[0].containerID|length)>13 and
+    ($new[0].containerID|startswith("containerd://")) and ($new[0].containerID|length)>13 and
+    $new[0].containerID!=$old[0].containerID and ($new[0].state.running|type)=="object" and
+    any($after[0].status.conditions[]; .type=="Ready" and .status=="True") and
+    $new[0].lastState.terminated.containerID==$old[0].containerID and
+    ($new[0].lastState.terminated.exitCode|type)=="number" and
+    ($new[0].lastState.terminated.finishedAt|type)=="string" and ($new[0].lastState.terminated.finishedAt|length)>0 and
+    any($cri_before[0].containers[]; .id==($old[0].containerID|sub("^containerd://";"")) and .state=="CONTAINER_RUNNING" and .labels["io.kubernetes.pod.uid"]==$before[0].metadata.uid and .labels["io.kubernetes.container.name"]=="sql") and
+    all($cri_after[0].containers[]; .id!=($old[0].containerID|sub("^containerd://";"")) or .state=="CONTAINER_EXITED") and
+    any($cri_after[0].containers[]; .id==($new[0].containerID|sub("^containerd://";"")) and .state=="CONTAINER_RUNNING" and .labels["io.kubernetes.pod.uid"]==$before[0].metadata.uid and .labels["io.kubernetes.container.name"]=="sql")' >/dev/null
+}
 
 # Post-failure evidence only; no init/run/scale/fault calls are allowed here.
 prefix_diag_k() {

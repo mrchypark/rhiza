@@ -506,7 +506,7 @@ spec:
                     clusterID: {type: string, minLength: 1, maxLength: 256}
                     physicalBinding: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
                     evidenceFormat: {type: string, minLength: 1, maxLength: 256}
-                    durability: {type: string, enum: [before-ack]}
+                    durability: {type: string, enum: [before-ack, async]}
                     reconfiguration: {type: boolean}
                     members:
                       type: array

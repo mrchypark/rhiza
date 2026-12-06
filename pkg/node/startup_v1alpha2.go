@@ -442,7 +442,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		through := quepaxa.Slot(state.CertifiedTip)
 		if verifiedBarrier != 0 {
 			through = target
-		} else {
+		} else if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			// This replay extends the previously observed ReadIndex cut. Own
 			// a certified boundary through the captured prefix before a later
 			// recorder can appear; do not turn that new pending value into
@@ -466,6 +466,27 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 				logManagedGraphAdmissionTargetFailure("admitted", "runtime_post", target, err)
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
+		}
+		if verifiedBarrier == 0 && state.CertifiedTip == uint64(through) && state.AppliedTip == uint64(through) && state.RecorderTip > state.CertifiedTip {
+			// A clean SQL/KV prefix needs replay, not a proposal. Only an
+			// actually observed, exactly bound late control can require one
+			// additional owned proof. Ordinary ISR and prefix growth still
+			// fail closed; this is not a loop over a moving recorder tip.
+			observation, observeErr := n.core.ObserveManagedAppendOnlyControl(ctx)
+			if ctx.Err() != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_runtime_post", ctx.Err())
+			}
+			if observeErr == nil && observation.BelongsTo(n.core) && uint64(observation.CommittedTip) == state.CertifiedTip && uint64(observation.ObservedSlot) == state.RecorderTip && observation.ApplicationProtocol == n.managedApplicationProtocol() && observation.Generation == binding.identity.Member.Generation {
+				verifiedBarrier, err = n.waitManagedAppendOnlyControlThrough(ctx, binding, observation.ObservedSlot)
+				if err != nil {
+					return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
+				}
+				target = max(target, verifiedBarrier)
+				state, err = n.checkInternalApplicationRuntimeOnce(ctx)
+				if err != nil {
+					return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
+				}
+			}
 		}
 	}
 	historyIncomplete := state.CertifiedTip < uint64(target) || state.AppliedTip != state.CertifiedTip || state.RecorderTip > state.CertifiedTip

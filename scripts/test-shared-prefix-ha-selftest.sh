@@ -56,6 +56,68 @@ for filter in '.spec.duration="20s"' '.spec.selector.pods.rhiza+=["other"]' '.st
   jq "$filter" "$scratch/fault" > "$scratch/bad"
   if prefix_fault_oracle "$scratch/bad" rhiza pod; then exit 1; fi
 done
+# Execute the actual driver's completion block against a one-shot API fixture.
+# AllInjected remains true/AllRecovered false while the old process is dead and
+# its replacement is Ready. No Kubernetes or container command is executed.
+awk '/# BEGIN shared-prefix one-shot completion/ {copy=1; next} /# END shared-prefix one-shot completion/ {copy=0} copy {print; found=1} END {exit !found}' scripts/test-shared-prefix-ha.sh > "$scratch/oneshot-driver.sh"
+jq -n '{metadata:{name:"pod",uid:"uid"},status:{conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",ready:true,containerID:"containerd://old",state:{running:{startedAt:"2026-12-07T00:00:00Z"}}}]}}' > "$scratch/oneshot-target-before.json"
+jq '.status.containerStatuses[0] |= (.containerID="containerd://new" | .state.running.startedAt="2026-12-07T00:00:12Z" | .lastState.terminated={containerID:"containerd://old",exitCode:137,finishedAt:"2026-12-07T00:00:10Z"})' "$scratch/oneshot-target-before.json" > "$scratch/oneshot-pod-valid.json"
+jq -n '{containers:[{id:"old",state:"CONTAINER_RUNNING",labels:{"io.kubernetes.pod.uid":"uid","io.kubernetes.container.name":"sql"}}]}' > "$scratch/oneshot-cri-before.json"
+jq '.containers[0].state="CONTAINER_EXITED" | .containers += [(.containers[0] | .id="new" | .state="CONTAINER_RUNNING")]' "$scratch/oneshot-cri-before.json" > "$scratch/oneshot-cri-valid.json"
+jq '.metadata={uid:"chaos-uid"} | .status.conditions += [{type:"AllRecovered",status:"False"}] | .status.experiment.desiredPhase="Run"' "$scratch/fault" > "$scratch/oneshot-create.json"
+cp "$scratch/oneshot-create.json" "$scratch/oneshot-injected-before.json"
+for oneshot_case in valid no-termination no-new-ready experiment-remains; do
+  cp "$scratch/oneshot-pod-valid.json" "$scratch/oneshot-pod.json"
+  cp "$scratch/oneshot-cri-valid.json" "$scratch/oneshot-cri.json"
+  rm -f "$scratch/oneshot-deleted"
+  case "$oneshot_case" in
+    no-termination) jq 'del(.status.containerStatuses[0].lastState.terminated)' "$scratch/oneshot-pod-valid.json" > "$scratch/oneshot-pod.json"; cp "$scratch/oneshot-cri-before.json" "$scratch/oneshot-cri.json" ;;
+    no-new-ready) jq '.status.containerStatuses[0].ready=false | .status.conditions[0].status="False"' "$scratch/oneshot-pod-valid.json" > "$scratch/oneshot-pod.json" ;;
+  esac
+  # Separate sh preserves actual errexit semantics despite the outer if.
+  if sh -eu -c '
+    . scripts/ha-shared-prefix-oracles.sh
+    logs=$1 oneshot_case=$2 role=oneshot target_pod=pod target_uid=uid old_id=old namespace=rhiza cluster=owned
+    private=$(mktemp -d "$logs/oneshot-private.XXXXXX")
+    trap '\''rm -f "$private"/*; rmdir "$private"; test ! -d "$private"'\'' EXIT HUP INT TERM
+    fault_name=container-kill
+    k() { case "$*" in *"get pod "*) cat "$logs/oneshot-pod.json" ;; *wait*) : ;; *) return 90 ;; esac; }
+    docker() { cat "$logs/oneshot-cri.json"; }
+    chaos_k() {
+      case "$*" in
+        wait*) echo "AllRecovered=False for completed one-shot" >&2; return 1 ;;
+        delete*) touch "$logs/oneshot-deleted" ;;
+        *--ignore-not-found*) test -f "$logs/oneshot-deleted"; if [ "$oneshot_case" = experiment-remains ]; then cat "$logs/oneshot-create.json"; fi ;;
+        get*) cat "$logs/oneshot-create.json" ;;
+        *) return 91 ;;
+      esac
+    }
+    mark() { printf "%s\n" "$1"; }
+    sleep() { :; }
+    . "$logs/oneshot-driver.sh"
+    test -f "$logs/oneshot-deleted"
+    test ! -s "$logs/oneshot-absent.json"
+  ' fixture "$scratch" "$oneshot_case" > "$scratch/oneshot-public.log" 2>&1; then oneshot_exit=0; else oneshot_exit=$?; fi
+  case "$oneshot_case" in
+    valid) [ "$oneshot_exit" = 0 ] || { cat "$scratch/oneshot-public.log" >&2; echo 'FAIL completed one-shot rejected while AllRecovered is false' >&2; exit 1; } ;;
+    experiment-remains) [ "$oneshot_exit" -ne 0 ] && test -f "$scratch/oneshot-deleted" || { echo 'FAIL remaining experiment accepted' >&2; exit 1; } ;;
+    *) [ "$oneshot_exit" -ne 0 ] || { echo 'FAIL incomplete one-shot termination accepted' >&2; exit 1; }; test ! -f "$scratch/oneshot-deleted" ;;
+  esac
+done
+for oneshot_bad in wrong-uid wrong-terminated-id old-still-running new-cri-missing deleting; do
+  cp "$scratch/oneshot-pod-valid.json" "$scratch/oneshot-pod.json"
+  cp "$scratch/oneshot-cri-valid.json" "$scratch/oneshot-cri.json"
+  case "$oneshot_bad" in
+    wrong-uid) jq '.metadata.uid="other"' "$scratch/oneshot-pod-valid.json" > "$scratch/oneshot-pod.json" ;;
+    wrong-terminated-id) jq '.status.containerStatuses[0].lastState.terminated.containerID="containerd://other"' "$scratch/oneshot-pod-valid.json" > "$scratch/oneshot-pod.json" ;;
+    old-still-running) jq '.containers[0].state="CONTAINER_RUNNING"' "$scratch/oneshot-cri-valid.json" > "$scratch/oneshot-cri.json" ;;
+    new-cri-missing) jq '.containers|=map(select(.id=="old"))' "$scratch/oneshot-cri-valid.json" > "$scratch/oneshot-cri.json" ;;
+    deleting) jq '.metadata.deletionTimestamp="2026-12-07T00:00:13Z"' "$scratch/oneshot-pod-valid.json" > "$scratch/oneshot-pod.json" ;;
+  esac
+  if prefix_oneshot_termination_oracle "$scratch/oneshot-target-before.json" "$scratch/oneshot-pod.json" "$scratch/oneshot-cri-before.json" "$scratch/oneshot-cri.json"; then
+    echo 'FAIL invalid one-shot process identity accepted' >&2; exit 1
+  fi
+done
 jq -n '{metadata:{uid:"uid"},status:{authority:{owner:{uid:"uid"},generation:0,binding:{deploymentUID:"dep",storageID:"store"}},applicationInit:{plan:{clusterUID:"uid",generation:0,deploymentUID:"dep",storageID:"store",assignmentID:"init",physicalBinding:("a"*64),bootstrapPlanDigest:("b"*64)}},bootstrapPlan:{clusterID:"cluster",physicalBinding:("a"*64),durability:"before-ack"}}}' > "$scratch/cr"
 path=$(prefix_final_path "$scratch/cr" "$scratch/binding" tenant-a)
 [ "$path" = tenant-a/clusters/756964/generations/0/assignments/696e6974/cluster/ ]
