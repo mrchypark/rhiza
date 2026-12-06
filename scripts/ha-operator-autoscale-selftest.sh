@@ -1,6 +1,9 @@
 #!/bin/sh
 # shellcheck disable=SC2154,SC2034,SC2329,SC1091
 # Sourced by the driver in --self-test; no cluster/network execution.
+for fixture_source in scripts/test-operator-autoscale.sh scripts/ha-operator-autoscale-phases.sh; do
+  grep -F 'Retained-bootstrap-client canary only; no arbitrary client-loss or continuous Service availability qualification.' "$fixture_source" >/dev/null
+done
 autoscale_prepare_audit_log
 audit_file="$logs/audit/audit.log"
 [ -f "$audit_file" ] && [ -r "$audit_file" ] && [ -w "$audit_file" ]
@@ -283,7 +286,7 @@ autoscale_transport_selftest() (
   set -eu
   . scripts/ha-operator-autoscale-phases.sh
   private=$scratch namespace=test selector=test context=test uid=test-cluster deployment_uid=deployment row=0
-  jq -n --arg uid "$uid" '{metadata:{uid:$uid,generation:8},status:{authority:{owner:{uid:$uid},generation:0,binding:{deploymentUID:"deployment",storageID:"storage"}}}}' > "$scratch/unit-qualified-cr.json"
+  jq -n --arg uid "$uid" '{metadata:{uid:$uid,generation:8},status:{bootstrapPlan:{members:[{podUID:"retained"}]},authority:{owner:{uid:$uid},generation:0,binding:{deploymentUID:"deployment",storageID:"storage"}}}}' > "$scratch/unit-qualified-cr.json"
   client_scope=$(client_scope_identity "$scratch/unit-qualified-cr.json")
   (
     kubectl() { return 1; }
@@ -306,8 +309,14 @@ autoscale_transport_selftest() (
           elif $mode=="deployment-binding" then .status.authority.binding.deploymentUID="other"
           elif $mode=="storage-binding" then .status.authority.binding.storageID="other"
           elif $mode=="extra-binding" then .status.authority.binding.extra="other"
+          elif $mode=="no-bootstrap" then .status.bootstrapPlan.members=[]
           else . end |
           .status.repair={state:$mode}' "$scratch/unit-qualified-cr.json" ;;
+      *' get pod a '*)
+        jq -n --arg mode "$fixture_mode" '{metadata:{name:"a",uid:(if $mode=="pin-uid-drift" then "changed" else "retained" end),resourceVersion:"7",annotations:{existing:"preserved"}}}' ;;
+      *' patch pod a '*)
+        jq -e '.==[{op:"test",path:"/metadata/uid",value:"retained"},{op:"test",path:"/metadata/resourceVersion",value:"7"},{op:"add",path:"/metadata/annotations",value:{existing:"preserved","controller.kubernetes.io/pod-deletion-cost":"10000"}}]' "$logs/client-retained-patch.json" >/dev/null || return 1
+        [ "$fixture_mode" != pin-patch-failed ] ;;
       *' get pods '*)
         jq -n --arg mode "$fixture_mode" '
           def pod($name;$uid): {metadata:{name:$name,uid:$uid},status:{phase:"Running",conditions:[{type:"Ready",status:"True"}],containerStatuses:[{name:"sql",containerID:("container-"+$uid),restartCount:0}]}};
@@ -315,21 +324,25 @@ autoscale_transport_selftest() (
           if $mode=="restart" then .items[0].status.containerStatuses[0].restartCount=1
           elif $mode=="container-change" then .items[0].status.containerStatuses[0].containerID="changed"
           elif $mode=="nonselected-restart" then .items[1].status.containerStatuses[0].restartCount=1
+          elif $mode=="retiring-first" then .items += [pod("0-retiring";"retiring")]
           else . end' ;;
       *' get endpoints '*)
         jq -n --arg mode "$fixture_mode" '{subsets:[{addresses:[
           {targetRef:{kind:"Pod",name:(if $mode=="rotated" then "c" else "a" end),uid:(if $mode=="no-ready" then "stale" elif $mode=="rotated" then "replacement" else "retained" end)}},
-          {targetRef:{kind:"Pod",name:"z",uid:(if $mode=="no-ready" then "stale" else "other" end)}}]}]}' ;;
+          {targetRef:{kind:"Pod",name:"z",uid:(if $mode=="no-ready" then "stale" else "other" end)}},
+          (if $mode=="retiring-first" then {targetRef:{kind:"Pod",name:"0-retiring",uid:"retiring"}} else empty end)]}]}' ;;
       *) return 1 ;;
     esac
   }
   forward() {
     fixture_forwards=$((fixture_forwards+1))
     [ "$2" = 8080 ] || return 1
-    case "$3" in pod/a|pod/c) ;; *) return 1 ;; esac
+    case "$3" in pod/a|pod/c|pod/0-retiring) ;; *) return 1 ;; esac
     forward_pid=client-$fixture_forwards forward_port=23456 fixture_alive=1
     pids="$pids $forward_pid"
     printf '%s\n' "$3" > "$logs/$1-forward.log"
+    [ "$fixture_mode" != retiring-first ] || fixture_mode=ready
+    [ "$fixture_mode" != retained-retire-before-write ] || fixture_mode=rotated
     [ "$fixture_mode" != startup-failed ]
   }
   kill() { [ "$1" = -0 ] && [ "$fixture_alive" = 1 ]; }
@@ -361,6 +374,15 @@ autoscale_transport_selftest() (
     [ "$fixture_mode" != no-ready-after-write ] || fixture_mode=no-ready
     printf 200
   }
+  client_pin
+  for fixture_mode in no-bootstrap pin-uid-drift pin-patch-failed; do
+    (
+      if client_pin 2>/dev/null; then exit 1; fi
+      [ "$fixture_requests" = 0 ] && [ "$fixture_forwards" = 0 ]
+      printf 'pin_case=%s rejected=1 HTTP_calls=0 forwards=0\n' "$fixture_mode"
+    )
+  done
+  fixture_mode=ready
   fixture_unit=unit-first
   commit_readback "$fixture_unit"
   [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ]
@@ -372,6 +394,14 @@ autoscale_transport_selftest() (
   [ "$fixture_requests" = 4 ] && [ "$fixture_forwards" = 2 ] && [ "$fixture_closes" = 2 ]
   [ "$(awk '{print $1}' "$logs/$fixture_unit-requests.txt" | sort -u)" = client-2 ]
   printf '%s\n' 'unit_pair_same_PID=1 next_unit_fresh_PID=1 storage_forward_preserved=1'
+  (
+    fixture_mode=retiring-first fixture_unit=unit-retiring-first fixture_requests=0 fixture_forwards=0 fixture_closes=0
+    commit_readback "$fixture_unit"
+    [ "$(cat "$logs/$fixture_unit-forward.log")" = pod/a ]
+    [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ]
+    [ "$pids" = storage-owned ]
+    printf '%s\n' 'retiring_first_Pod_not_selected=1 retained_pair_same_PID=1'
+  )
   for fixture_single in create final; do
     (
       fixture_unit=unit-$fixture_single fixture_forwards=0 fixture_requests=0 fixture_closes=0
@@ -382,13 +412,13 @@ autoscale_transport_selftest() (
       printf 'single_unit=%s HTTP_calls=1 forwards=1 closes=1\n' "$fixture_single"
     )
   done
-  for fixture_mode in startup-failed no-ready uid-drift authority-generation deployment-binding storage-binding extra-binding restart container-change nonselected-restart http-failed die-after-write drift-after-write no-ready-after-write stop-failed rotated Closed Completed; do
+  for fixture_mode in startup-failed no-ready uid-drift authority-generation deployment-binding storage-binding extra-binding restart container-change nonselected-restart http-failed die-after-write drift-after-write no-ready-after-write stop-failed rotated retained-retire-before-write Closed Completed; do
     (
       fixture_unit=unit-$fixture_mode fixture_forwards=0 fixture_requests=0 fixture_closes=0 fixture_alive=1
       pids=storage-owned client_forward_pid=''
       if commit_readback "$fixture_unit" 2>/dev/null; then fixture_exit=0; else fixture_exit=$?; fi
       case "$fixture_unit" in
-        unit-rotated|unit-Closed|unit-Completed)
+        unit-Closed|unit-Completed)
           [ "$fixture_exit" = 0 ] && [ "$fixture_requests" = 2 ] && [ "$fixture_forwards" = 1 ] && [ "$fixture_closes" = 1 ]
           [ "$pids" = storage-owned ] && [ -z "$client_forward_pid" ] ;;
         unit-http-failed|unit-die-after-write|unit-drift-after-write|unit-no-ready-after-write)

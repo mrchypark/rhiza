@@ -32,22 +32,27 @@ After both controllers finish, a linearizable query must return every committed
 test row, including the initial bootstrap row, with exact IDs and values.
 Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
 
-Each create, write/readback pair and final query opens a fresh forward to a
-Ready Pod within the initial qualified cluster UID, authority generation and
-full binding. The pair keeps that same Pod and forward throughout; lost readiness,
+The fixture pins the name/UID of one initially Ready bootstrap Pod and sets its
+`controller.kubernetes.io/pod-deletion-cost` to `10000` using a JSON Patch with
+UID and resourceVersion tests, preserving existing annotations. This requests
+best-effort retention during downscale; it does not guarantee deletion protection.
+Each create, write/readback pair and final query opens a fresh forward to that
+same Ready name/UID within the initial qualified cluster UID, authority generation
+and full binding. Loss of the fixed UID fails without selecting a replacement.
+The pair keeps that same Pod and forward throughout; lost readiness,
 PID/HTTP failures or observed scope drift fail without reconnecting or retrying.
 Successful units close and verify their owned client forward. Pod UID/container
 identities and restart counts remain checked across units and roster snapshots;
 a new unit cannot hide a retained Pod's restart. The storage forward stays separate.
-These per-step canaries do not prove uninterrupted Service traffic, and do not
-wait for extra repair stabilization or reuse past repair completion certificates.
+These retained-bootstrap-client canaries do not qualify arbitrary client-Pod
+loss or continuous Service availability. They do not wait for extra repair
+stabilization or reuse past repair completion certificates.
 
-The profile-reference and multi-namespace options below require an operator
-image built from this change. The previously published v0.28.0 image predates
-these options; override the operator, profile `InitImage` and workload image
-with the same tested candidate until a release containing this change exists.
-This is an unreleased candidate feature, not a claim that the public v0.28.0
-image supports these flags or CR fields.
+The profile-reference and multi-namespace options below require v0.29.0 or
+later. The previously published v0.28.0 image predates these options.
+The manifests select v0.29.0 for the operator, profile `InitImage` and workload
+image. For an unreleased candidate, override all three with the same tested
+image.
 
 For example, create a private Kustomize overlay next to the checkout (`rhiza`
 and `rhiza-candidate` are sibling directories):
@@ -66,8 +71,7 @@ image workflow, then render and apply the private overlay with `kubectl
 kustomize /path/to/private-overlay` and `kubectl apply -k
 /path/to/private-overlay`. Set the private runtime profile's `InitImage` and
 the CR workload image to that same candidate separately; the Kustomize override
-does not rewrite Secret contents. Do not apply the unmodified stable-image
-overlay for this feature.
+does not rewrite Secret contents.
 
 This overlay selects the existing generation-zero managed initialization path.
 Each managed CR selects its own same-namespace profile Secret; the
@@ -117,7 +121,7 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the public v0.28.0 reference-host image.
+The example CR selects policy 9 and the public v0.29.0 reference-host image.
 The managed reconciler requires exactly one workload container, although the
 CRD admits a list of up to 64. Its image must provide `rhiza-ha-init`; arbitrary
 app command/env/ports are not supported.

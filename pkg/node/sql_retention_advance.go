@@ -69,10 +69,12 @@ func (n *Node) advanceSQLRetention(ctx context.Context) {
 	}
 	target, err := n.material.SQLRetentionBarrierTarget(operation)
 	if err != nil {
+		n.observeSQLRetention("target-error", err)
 		n.sqlRetentionBarrierErrors.Add(1)
 		return
 	}
 	n.sqlRetentionBarrierTarget.Store(target)
+	n.observeSQLRetention("scan", nil)
 	n.sqlRetentionScannedTip.Store(applied)
 	n.sqlRetentionScanned.Store(true)
 	if target == 0 || !n.Ready() {
@@ -80,6 +82,7 @@ func (n *Node) advanceSQLRetention(ctx context.Context) {
 	}
 	if n.sqlRetentionQuorumBlocked.Load() {
 		if _, _, err := n.core.ReadIndex(operation); err != nil {
+			n.observeSQLRetention("read-index-error", err)
 			return
 		}
 		n.sqlRetentionQuorumBlocked.Store(false)
@@ -94,6 +97,7 @@ func (n *Node) proposeSQLRetentionBarrier(operation, lifetime context.Context) {
 	}
 	var nonce [types.ReadBarrierNonceSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
+		n.observeSQLRetention("nonce-error", err)
 		n.sqlRetentionBarrierErrors.Add(1)
 		return
 	}
@@ -101,6 +105,7 @@ func (n *Node) proposeSQLRetentionBarrier(operation, lifetime context.Context) {
 		return
 	}
 	n.sqlRetentionBarrierAttempts.Add(1)
+	n.observeSQLRetention("proposal-start", nil)
 	value := types.EncodeReadBarrier(nonce)
 	var err error
 	if n.core.LocalMode() {
@@ -108,6 +113,7 @@ func (n *Node) proposeSQLRetentionBarrier(operation, lifetime context.Context) {
 	} else {
 		_, err = n.server.ProposeRetentionControl(operation, value)
 	}
+	n.observeSQLRetention("proposal-return", err)
 	if err == nil {
 		n.sqlRetentionBarrierCompleted.Add(1)
 	} else {

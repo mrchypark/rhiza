@@ -356,7 +356,7 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'head=%s\ncluster=%s\nnode=%s\ngateway=%s\nmetrics_sha256=%s\nkeda_sha256=%s\nscope=actual autoscaler scale-path functional test, not performance, chaos or cloud parity\n' "$head" "$cluster" "$node_image" "$gateway" "$RHIZA_METRICS_SHA256" "$RHIZA_KEDA_SHA256" > "$logs/source.txt"
+printf 'head=%s\ncluster=%s\nnode=%s\ngateway=%s\nmetrics_sha256=%s\nkeda_sha256=%s\nscope=actual autoscaler scale-path functional test, not performance, chaos or cloud parity. Retained-bootstrap-client canary only; no arbitrary client-loss or continuous Service availability qualification.\n' "$head" "$cluster" "$node_image" "$gateway" "$RHIZA_METRICS_SHA256" "$RHIZA_KEDA_SHA256" > "$logs/source.txt"
 cp "$RHIZA_METRICS_MANIFEST" "$logs/metrics-install.yaml"
 cp "$RHIZA_KEDA_MANIFEST" "$logs/keda-install.yaml"
 kind get clusters > "$logs/clusters-before.txt"

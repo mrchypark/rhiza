@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -88,6 +89,32 @@ func TestManagedRetentionProcessHelper(t *testing.T) {
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}}
 	store := &operator.V1Alpha2StatusStore{Kube: &operator.Kubernetes{BaseURL: c.API, Namespace: c.Ref.Namespace, TokenFile: c.Token, Client: client}}
 	n := node.New(&c.Runtime)
+	var observationMu sync.Mutex
+	var progress localtesthooks.RetentionObservation
+	var lastProgressLog time.Time
+	var observations uint64
+	defer localtesthooks.SetRetentionObservation(func(event localtesthooks.RetentionObservation) {
+		observationMu.Lock()
+		defer observationMu.Unlock()
+		now := time.Now()
+		targetChanged := false
+		if event.Stage == "scan" || event.Stage == "proposal-start" || event.Stage == "proposal-return" || event.Stage == "read-index-error" || event.Stage == "target-error" || event.Stage == "nonce-error" {
+			targetChanged = progress.Target != event.Target
+			progress = event
+		}
+		if event.Err == nil && !targetChanged && now.Sub(lastProgressLog) < time.Second {
+			return
+		}
+		observations++
+		if observations > 4096 {
+			if observations == 4097 {
+				fmt.Fprintln(os.Stderr, "retention diagnostic limit reached; further observations suppressed")
+			}
+			return
+		}
+		lastProgressLog = now
+		fmt.Fprintf(os.Stderr, "retention at=%s stage=%s target=%d slot=%d applied=%d certified=%d recorder=%d error=%v\n", now.UTC().Format(time.RFC3339Nano), event.Stage, progress.Target, event.Slot, progress.Applied, progress.Certified, progress.Recorder, event.Err)
+	})()
 	checker := &mixedProviderNodeChecker{n: n, store: store, ref: c.Ref, plan: c.Plan, identity: c.Identity}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -139,6 +166,10 @@ func TestManagedRetentionProcessHelper(t *testing.T) {
 			reply.Snapshot, err = n.InspectManagedKV(op, true)
 		case "inspect-local":
 			reply.Snapshot, err = n.InspectManagedKVRead(op)
+			if err == nil {
+				runtime := reply.Snapshot.Runtime
+				fmt.Fprintf(os.Stderr, "retention inspection at=%s applied=%d certified=%d recorder=%d target=%d\n", time.Now().UTC().Format(time.RFC3339Nano), runtime.AppliedTip, runtime.CertifiedTip, runtime.RecorderTip, n.SQLRetentionBarriers().LastTargetSlot)
+			}
 		case "admit":
 			err = n.AdmitManaged(op)
 		case "sql":
@@ -228,7 +259,10 @@ func launchRetentionProcess(t *testing.T, c retentionProcessConfig) *retentionPr
 		t.Fatal(err)
 	}
 	_ = protocolWrite.Close()
-	t.Cleanup(func() { p.stop() })
+	t.Cleanup(func() {
+		p.stop()
+		t.Logf("retention process pid=%d logs:\n%s", p.cmd.Process.Pid, p.logs.String())
+	})
 	return p
 }
 

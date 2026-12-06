@@ -8,6 +8,10 @@ import (
 )
 
 func TestRetentionHooksCannotAlterProductionDefaults(t *testing.T) {
+	defer SetRetentionObservation(func(RetentionObservation) {
+		t.Fatal("production build invoked retention observation")
+	})()
+	ObserveRetention(RetentionObservation{Stage: "production-no-op"})
 	SetRetentionPaused(true)
 	if RetentionPaused() {
 		t.Fatal("production retention worker was paused by test hook")
