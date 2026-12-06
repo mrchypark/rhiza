@@ -42,12 +42,11 @@ a new unit cannot hide a retained Pod's restart. The storage forward stays separ
 These per-step canaries do not prove uninterrupted Service traffic, and do not
 wait for extra repair stabilization or reuse past repair completion certificates.
 
-The profile-reference and multi-namespace options below require an operator
-image built from this change. The previously published v0.28.0 image predates
-these options; override the operator, profile `InitImage` and workload image
-with the same tested candidate until a release containing this change exists.
-This is an unreleased candidate feature, not a claim that the public v0.28.0
-image supports these flags or CR fields.
+The profile-reference and multi-namespace options below require v0.29.0 or
+later. The previously published v0.28.0 image predates these options.
+The manifests select v0.29.0 for the operator, profile `InitImage` and workload
+image. For an unreleased candidate, override all three with the same tested
+image.
 
 For example, create a private Kustomize overlay next to the checkout (`rhiza`
 and `rhiza-candidate` are sibling directories):
@@ -66,8 +65,7 @@ image workflow, then render and apply the private overlay with `kubectl
 kustomize /path/to/private-overlay` and `kubectl apply -k
 /path/to/private-overlay`. Set the private runtime profile's `InitImage` and
 the CR workload image to that same candidate separately; the Kustomize override
-does not rewrite Secret contents. Do not apply the unmodified stable-image
-overlay for this feature.
+does not rewrite Secret contents.
 
 This overlay selects the existing generation-zero managed initialization path.
 Each managed CR selects its own same-namespace profile Secret; the
@@ -117,7 +115,7 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the public v0.28.0 reference-host image.
+The example CR selects policy 9 and the public v0.29.0 reference-host image.
 The managed reconciler requires exactly one workload container, although the
 CRD admits a list of up to 64. Its image must provide `rhiza-ha-init`; arbitrary
 app command/env/ports are not supported.
