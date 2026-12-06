@@ -268,6 +268,53 @@ done
   prefix_diag_quiescent
   mock_load_running=yes
   if prefix_diag_quiescent; then exit 1; fi
+  # Exercise the actual cleanup dispatch with offline callbacks, including a live helper.
+  # shellcheck disable=SC2016
+  cleanup_diagnostics=$(sed -n '/^    mkdir -p "\$logs\/failure-diagnostic"$/,/^    if \[ -n "\$fault_name" \]; then$/p' scripts/test-shared-prefix-ha.sh | sed '$d')
+  test -n "$cleanup_diagnostics"
+  # Called indirectly by the extracted production block.
+  # shellcheck disable=SC2329
+  timeout() {
+    printf '%s\n' "$6" >> "$diag_test/cleanup-calls"
+    case "$6" in
+      --diagnose-quiescence) return "$mock_quiescence_rc" ;;
+      --diagnose-sql|--diagnose-readback) return 0 ;;
+      *) return 99 ;;
+    esac
+  }
+  for mock_quiescence_rc in 1 0; do
+    # Inputs consumed by the extracted production block, not interpolated here.
+    # shellcheck disable=SC2034
+    logs="$diag_test/cleanup-$mock_quiescence_rc" private="$diag_private" namespace=rhiza cluster=rhiza-prefix-offline nsuid=owned-namespace-uid
+    # shellcheck disable=SC2034
+    original=1 client_created=1 diagnostic_failed=0
+    : > "$diag_test/cleanup-calls"
+    set +e # The cleanup caller deliberately disables errexit to preserve original.exit.
+    eval "$cleanup_diagnostics"
+    set -e
+    printf 'cleanup callback quiescence_exit=%s\n' "$mock_quiescence_rc"
+    cat "$diag_test/cleanup-calls"
+    grep -Fx -- --diagnose-sql "$diag_test/cleanup-calls" >/dev/null || { echo 'FAIL readonly SQL logs skipped' >&2; exit 1; }
+    test "$(cat "$logs/failure-diagnostic/sql.exit")" = 0
+    test "$original" = 1
+    if [ "$mock_quiescence_rc" = 1 ]; then
+      if grep -Fx -- --diagnose-readback "$diag_test/cleanup-calls"; then exit 1; fi
+      test -s "$logs/failure-diagnostic/readback-skipped.txt"
+      test "$diagnostic_failed" = 1
+    else
+      grep -Fx -- --diagnose-readback "$diag_test/cleanup-calls" >/dev/null
+      test "$diagnostic_failed" = 0
+    fi
+  done
+  # shellcheck disable=SC2034
+  logs="$diag_test/cleanup-no-namespace" nsuid='' mock_quiescence_rc=1
+  : > "$diag_test/cleanup-calls"
+  set +e
+  eval "$cleanup_diagnostics"
+  set -e
+  if grep -E -- '--diagnose-(sql|readback)' "$diag_test/cleanup-calls"; then exit 1; fi
+  test -s "$logs/failure-diagnostic/sql-unavailable.txt"
+  unset -f timeout
   mock_load_running=no
   prefix_diag_sql
   test -s "$diag_logs/sql/pod-a-uid-sql-current.log"

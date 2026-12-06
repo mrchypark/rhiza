@@ -72,7 +72,7 @@ cleanup() {
   fi
   for pid in $pids; do stop_pid "$pid" || failed=1; done
   if [ "$owned" = 1 ]; then
-    # Observation only, after clients/observer stop and before deleting any target.
+    # Read-only SQL logs need no helper quiescence; ledger readback still does.
     # Independent exits NEVER replace original.exit or turn a baseline failure green.
     mkdir -p "$logs/failure-diagnostic"
     quiescent_rc=0
@@ -84,10 +84,10 @@ cleanup() {
     fi
     date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/sql-start.time"
     diagnostic_rc=not-attempted
-    if [ -n "$nsuid" ] && [ "$quiescent_rc" -eq 0 ]; then
+    if [ -n "$nsuid" ]; then
       timeout --signal=TERM --kill-after=3s 60s sh "$0" --diagnose-sql "$logs/failure-diagnostic" "$private" "$namespace" "kind-$cluster" "$logs" "$nsuid" > "$logs/failure-diagnostic/sql-process.log" 2>&1
       diagnostic_rc=$?
-    else printf 'namespace unavailable or helper termination unverified; SQL logs not collected\n' > "$logs/failure-diagnostic/sql-unavailable.txt"; fi
+    else printf 'namespace unavailable; SQL logs not collected\n' > "$logs/failure-diagnostic/sql-unavailable.txt"; fi
     printf '%s\n' "$diagnostic_rc" > "$logs/failure-diagnostic/sql.exit"
     case "$diagnostic_rc" in 0|not-attempted) ;; *) diagnostic_failed=1 ;; esac
     date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/sql-end.time"

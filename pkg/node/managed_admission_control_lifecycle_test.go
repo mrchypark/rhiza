@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"log"
 	"reflect"
 	"strings"
@@ -15,6 +17,8 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -113,6 +117,188 @@ func TestManagedAdmissionJoinsOlderOwnerBeforeRecoveringCapturedRecorder(t *test
 	}
 	if count != 1 {
 		t.Fatalf("original occurs at %d slots", count)
+	}
+}
+
+func TestManagedAdmissionNewOwnerRecoversVacantSlotBeforeCapturedTarget(t *testing.T) {
+	for _, target := range []quepaxa.Slot{11, 13} {
+		t.Run(fmt.Sprintf("target%d", target), func(t *testing.T) {
+			f := newManagedGraphAdmissionRaceFixture(t)
+			f.transport.releaseHeld()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if slot, _, err := f.node.core.Propose(ctx, freshAdmissionControlValue(31)); err != nil || slot != 9 {
+				t.Fatalf("setup slot=%d err=%v", slot, err)
+			}
+			if err := f.node.replayLocalDecisions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			prefix, _, err := f.node.core.DecisionsFrom(1, 9)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := freshAdmissionControlValue(193)
+			recordFreshAdmissionControl(t, ctx, f, target, original, true)
+			progress := f.node.core.RuntimeProgressSnapshot()
+			if progress.CertifiedTip != 9 || progress.RecorderTip != target || f.node.material.Tip() != 9 {
+				t.Fatalf("missing captured recorder gap: %+v", progress)
+			}
+			if _, exists := f.node.core.CertifiedValue(10); exists || f.node.managedGraphControl != nil {
+				t.Fatal("fixture needs vacant slot 10 and no existing owner")
+			}
+			var owner *managedGraphControlOperation
+			var proposed []byte
+			var proposals int
+			restore := localtesthooks.SetProposalEntry(func(value []byte) {
+				f.node.managedGraphControlMu.Lock()
+				defer f.node.managedGraphControlMu.Unlock()
+				owner = f.node.managedGraphControl
+				proposed = bytes.Clone(value)
+				proposals++
+			})
+			defer restore()
+			proof, err := f.node.waitManagedAppendOnlyControlProof(ctx, f.node.internalApplication.Load())
+			if err != nil {
+				t.Fatalf("new owner failed captured target=%d: proof=%d err=%v", target, proof, err)
+			}
+			requireFreshAdmissionOwnCertificate(t, f, target, original, owner, proposed)
+			if proof != owner.slot || proposals != 1 {
+				t.Fatalf("proof=%d owner=%d own proposal count=%d; want one proposal", proof, owner.slot, proposals)
+			}
+			decision, _ := f.node.core.CertifiedValue(target)
+			if err := f.node.core.ValidateCertifiedValue(ctx, decision); err != nil {
+				t.Fatal("original-slot certificate invalid", err)
+			}
+			after, _, err := f.node.core.DecisionsFrom(1, int(proof))
+			if err != nil || len(after) < 9 || !reflect.DeepEqual(prefix, after[:9]) {
+				t.Fatal("recovery changed the prior certified prefix", err)
+			}
+			originalCount := 0
+			for _, d := range after {
+				if bytes.Equal(d.Value, original) {
+					originalCount++
+					if d.Slot != target {
+						t.Fatal("original resubmitted outside its captured slot")
+					}
+				}
+			}
+			if originalCount != 1 {
+				t.Fatalf("original occurrence count=%d", originalCount)
+			}
+		})
+	}
+}
+
+func TestManagedAdmissionSQLRefusalDiagnosticIsFixedAndRedacted(t *testing.T) {
+	f := newManagedGraphAdmissionRaceFixture(t)
+	// Only the logger input uses SQL policy; do not relabel the fixture's Core binding.
+	n := &Node{material: f.node.material, managedStartup: &ManagedStartupConfig{
+		Identity: ManagedStartupIdentity{ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol},
+	}}
+	var output managedGraphAdmissionLogBuffer
+	old := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(old)
+	progress := quepaxa.RuntimeProgress{RecorderTip: 13, CertifiedTip: 9}
+	for _, reason := range []string{"observed_control_barrier_failed_or_short", "observed_control_certificate_mismatch", "private-token request-body raw-error"} {
+		err := n.refuseManagedGraphAdmissionAtReason(reason, 11, progress)
+		if err == nil || !strings.Contains(err.Error(), "target=11 recorded=13 certified=9 applied=8") {
+			t.Fatal("diagnostic changed refusal semantics", err)
+		}
+	}
+	for _, reason := range []string{"observed_control_barrier_failed_or_short", "observed_control_certificate_mismatch", "unclassified"} {
+		want := "MANAGED_SQL_ADMISSION_REFUSED reason=" + reason + " target=11 recorded=13 certified=9 applied=8"
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing fixed SQL diagnostic: %s", output.String())
+		}
+	}
+	if strings.Contains(output.String(), "private-token") || strings.Contains(output.String(), "request-body") || strings.Contains(output.String(), "raw-error") || strings.Contains(output.String(), "MANAGED_GRAPH_ADMISSION_REFUSED") {
+		t.Fatal("SQL diagnostic leaked private reason or used Graph tag")
+	}
+}
+
+func TestManagedAdmissionNewOwnerWideGapWithoutQuorumRemainsClosed(t *testing.T) {
+	f := newManagedGraphAdmissionRaceFixture(t)
+	f.transport.releaseHeld()
+	setup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if slot, _, err := f.node.core.Propose(setup, freshAdmissionControlValue(31)); err != nil || slot != 9 {
+		t.Fatalf("setup slot=%d err=%v", slot, err)
+	}
+	if err := f.node.replayLocalDecisions(setup); err != nil {
+		t.Fatal(err)
+	}
+	original := freshAdmissionControlValue(193)
+	recordFreshAdmissionControl(t, setup, f, 11, original, true)
+	f.transport.unavailable.Store(quepaxa.NodeID("n2"), true)
+	f.transport.unavailable.Store(quepaxa.NodeID("n3"), true)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	proof, err := f.node.waitManagedAppendOnlyControlProof(ctx, f.node.internalApplication.Load())
+	if err == nil || proof != 0 || f.node.core.Tip() != 9 || f.node.material.Tip() != 9 {
+		t.Fatalf("missing quorum acquired authority: proof=%d err=%v C=%d A=%d", proof, err, f.node.core.Tip(), f.node.material.Tip())
+	}
+	if _, certified := f.node.core.CertifiedValue(11); certified {
+		t.Fatal("missing quorum manufactured the original-slot certificate")
+	}
+	stored, exists := f.node.core.Value(sha256.Sum256(original))
+	if !exists || !bytes.Equal(stored, original) {
+		t.Fatal("quorum refusal lost the captured original bytes")
+	}
+}
+
+func TestManagedAdmissionOriginalRecoveryRequiresActualCertificate(t *testing.T) {
+	for _, minority := range []bool{false, true} {
+		t.Run(fmt.Sprintf("minority%t", minority), func(t *testing.T) {
+			f := newManagedGraphAdmissionRaceFixture(t)
+			f.transport.releaseHeldUncertified()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			value, err := types.EncodeManagedGraphExecution(types.GraphCommand{RequestID: "original-certificate-evidence", Cypher: "CREATE (:OriginalCertificateEvidence {id:'same-slot'})"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordFreshAdmissionControl(t, ctx, f, 9, value, false)
+			if minority {
+				f.transport.unavailable.Store(quepaxa.NodeID("n2"), true)
+				f.transport.unavailable.Store(quepaxa.NodeID("n3"), true)
+			}
+			err = f.node.core.RecoverThrough(ctx, 9)
+			decision, certified := f.node.core.CertifiedValue(9)
+			if minority {
+				if err == nil || certified || f.node.core.Tip() != 8 || f.node.material.Tip() != 8 {
+					t.Fatalf("minority recovery created authority: err=%v certified=%t", err, certified)
+				}
+				t.Logf("minority recovery refused; certificate_present=false C=%d A=%d", f.node.core.Tip(), f.node.material.Tip())
+				return
+			}
+			if err != nil || !certified || decision.Slot != 9 || !bytes.Equal(decision.Value, value) || decision.Hash != sha256.Sum256(value) {
+				t.Fatalf("normal original-slot consensus missing: err=%v certified=%t", err, certified)
+			}
+			if err := f.node.core.ValidateCertifiedValue(ctx, decision); err != nil {
+				t.Fatal("original certificate invalid", err)
+			}
+			var proof quepaxa.Decision
+			if err := json.Unmarshal(decision.Certificate, &proof); err != nil {
+				t.Fatal(err)
+			}
+			recorders := map[quepaxa.NodeID]bool{}
+			for _, summary := range proof.Summaries {
+				peer := f.transport.graphReviewTransport[summary.RecorderID]
+				if peer == nil || peer.RecorderTip() < 9 {
+					t.Fatal("certificate names recorder without actual slot-9 state")
+				}
+				stored, found := peer.Value(decision.Hash)
+				if !found || !bytes.Equal(stored, value) {
+					t.Fatal("certificate recorder lacks actual original bytes")
+				}
+				recorders[summary.RecorderID] = true
+			}
+			if proof.Slot != 9 || proof.Proposal.Hash != decision.Hash || len(recorders) < 2 {
+				t.Fatal("certificate lacks exact slot/hash and actual recorder quorum")
+			}
+			t.Logf("normal recovery slot=%d hash=%x certificate_valid=true actual_recorders=%v", decision.Slot, decision.Hash, recorders)
+		})
 	}
 }
 

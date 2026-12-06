@@ -356,7 +356,7 @@ func (n *Node) waitManagedAppendOnlyControlThrough(ctx context.Context, binding 
 		n.managedGraphControl = op
 		n.wg.Add(1) // Shutdown drains the caller binding borrower before Wait.
 		n.managedGraphControlMu.Unlock()
-		go n.runManagedAppendOnlyBarrier(binding, op)
+		go n.runManagedAppendOnlyBarrier(binding, op, target)
 		return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
 	}
 }
@@ -383,7 +383,7 @@ func managedGraphControlCertificateMatches(core *quepaxa.Core, op *managedGraphC
 	return core != nil
 }
 
-func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, op *managedGraphControlOperation) {
+func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, op *managedGraphControlOperation, target quepaxa.Slot) {
 	defer n.wg.Done()
 	// A waiter may time out or disconnect. The shared barrier belongs to the
 	// application binding lifetime, not to whichever caller started it first.
@@ -392,11 +392,24 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 	started := false
 	if ctx.Err() != nil {
 		op.err = ctx.Err()
+	} else if n.internalApplication.Load() != binding || binding.core != n.core || !n.core.CanParticipateReadIndex() {
+		op.err = network.ErrNotReady
 	} else {
 		started = true
-		op.slot, op.err = n.server.ProposeCheckpointBarrier(ctx, op.value)
+		// A wider gap can accept our nonce in a vacant slot below target.
+		// Keep the ordinary next-slot proposal path; recover only wider captured
+		// prefixes at their original slots before proposing our own nonce once.
+		if target > n.core.Tip()+1 {
+			op.err = n.core.RecoverThrough(ctx, target)
+		}
 		if op.err != nil {
+			log.Print("MANAGED_CONTROL_WAIT_DETAIL leaf=worker_propose reason=captured_prefix_recovery")
 			logManagedControlWaitFailure("worker_propose", op.err)
+		} else {
+			op.slot, op.err = n.server.ProposeCheckpointBarrier(ctx, op.value)
+			if op.err != nil {
+				logManagedControlWaitFailure("worker_propose", op.err)
+			}
 		}
 	}
 	if !started {
@@ -489,6 +502,13 @@ func (n *Node) refuseManagedGraphAdmissionAtReason(reason string, target quepaxa
 			decisionHash = fmt.Sprintf("%x", decision.Hash)
 		}
 		log.Printf("MANAGED_GRAPH_ADMISSION_REFUSED reason=%s target=%d recorded=%d certified=%d applied=%d recorder_hash=%s recorder_hash_certified=%t certified_recorder_hash=%s", reason, target, progress.RecorderTip, progress.CertifiedTip, applied, recorderHash, progress.RecorderHashIsCertified, decisionHash)
+	} else if n.managedApplicationProtocol() == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
+		safeReason := "unclassified"
+		switch reason {
+		case "observed_control_barrier_failed_or_short", "observed_control_certificate_mismatch":
+			safeReason = reason
+		}
+		log.Printf("MANAGED_SQL_ADMISSION_REFUSED reason=%s target=%d recorded=%d certified=%d applied=%d", safeReason, target, progress.RecorderTip, progress.CertifiedTip, applied)
 	}
 	return fmt.Errorf("internal application has unresolved certified history: target=%d recorded=%d certified=%d applied=%d", target, progress.RecorderTip, progress.CertifiedTip, applied)
 }
