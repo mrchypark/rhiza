@@ -1,0 +1,74 @@
+name: Shared prefix SQL HA qualification
+on:
+  push:
+    branches: [feature/shared-prefix-ha-qualification]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: shared-prefix-ha-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  isolated-kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Helper and role contract regressions
+        shell: sh
+        run: |
+          set -eu
+          go test -C scripts/ha-managed-load-src -race -mod=readonly ./...
+          go vet -C scripts/ha-managed-load-src -mod=readonly ./...
+          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ha-init ./pkg/quepaxa ./pkg/managedsql -run '^TestHARole' -count=1 -timeout=60s
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+      - name: Install pinned local tools
+        shell: sh
+        run: |
+          set -eu
+          tools="$RUNNER_TEMP/shared-prefix-tools"
+          mkdir "$tools"
+          GOBIN="$tools" go install sigs.k8s.io/kind@v0.32.0
+          curl -fsSL --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
+          curl -fsSL --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
+          chmod 0755 "$tools/yq" "$tools/kubectl"
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Offline evidence oracle regressions
+        run: sh scripts/test-shared-prefix-ha-selftest.sh
+      - name: Actual dual-cluster shared bucket isolation and scoped faults
+        shell: sh
+        run: |
+          set -eu
+          # Leave time for owned-resource cleanup and evidence upload before job timeout.
+          if timeout --signal=TERM --kill-after=120s 35m sh scripts/test-shared-prefix-ha.sh --ci "$RUNNER_TEMP/shared-prefix-ha" > "$RUNNER_TEMP/shared-prefix-runner.log" 2>&1; then result=0; else result=$?; fi
+          printf '%s\n' "$result" > "$RUNNER_TEMP/shared-prefix-runner.exit"
+          tail -n 40 "$RUNNER_TEMP/shared-prefix-runner.log"
+          exit "$result"
+      - name: Preserve original evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-prefix-ha-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/shared-prefix-ha
+            ${{ runner.temp }}/shared-prefix-runner.log
+            ${{ runner.temp }}/shared-prefix-runner.exit
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove only owned downloaded tools
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          tools="$RUNNER_TEMP/shared-prefix-tools"
+          if [ -d "$tools" ]; then
+            rm -f "$tools/kind" "$tools/yq" "$tools/kubectl"
+            rmdir "$tools"
+          fi

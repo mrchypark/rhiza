@@ -1,0 +1,104 @@
+# Replace every REPLACE_WITH_ value in a private copy before applying.
+# One existing bucket, two base prefixes, one already-installed managed operator.
+# This is not a bucket provisioner or an IAM/ACL isolation boundary.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: runtime-alpha
+  namespace: rhiza
+type: Opaque
+stringData:
+  runtime.json: |
+    {
+      "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+      "InitImage": "ghcr.io/mrchypark/rhiza-operator:v0.29.0",
+      "PeerPort": 9000,
+      "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+      "ProfileSecretName": "runtime-alpha",
+      "Storage": {
+        "enable_reconfiguration": true,
+        "admin_token": "REPLACE_WITH_ALPHA_PRIVATE_ADMIN_TOKEN",
+        "objstore_provider": "s3",
+        "objstore_endpoint": "REPLACE_WITH_SAME_S3_HOST_AND_OPTIONAL_PORT",
+        "objstore_bucket": "REPLACE_WITH_SAME_EXISTING_BUCKET",
+        "objstore_prefix": "team-alpha",
+        "objstore_region": "REPLACE_WITH_SAME_REGION",
+        "objstore_access_key": "REPLACE_WITH_ALPHA_ACCESS_KEY",
+        "objstore_secret_key": "REPLACE_WITH_ALPHA_SECRET_KEY",
+        "objstore_durability": "before-ack"
+      }
+    }
+---
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: database-alpha
+  namespace: rhiza
+spec:
+  logicalID: database-alpha
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: runtime-alpha
+    key: runtime.json
+  voterCount: 3
+  automaticRecovery: "OFF"
+  provisionalRetentionSeconds: 172800
+  deletionPolicy: Orphan
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: app
+            image: ghcr.io/mrchypark/rhiza-operator:v0.29.0
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: runtime-beta
+  namespace: rhiza
+type: Opaque
+stringData:
+  runtime.json: |
+    {
+      "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+      "InitImage": "ghcr.io/mrchypark/rhiza-operator:v0.29.0",
+      "PeerPort": 9000,
+      "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+      "ProfileSecretName": "runtime-beta",
+      "Storage": {
+        "enable_reconfiguration": true,
+        "admin_token": "REPLACE_WITH_BETA_PRIVATE_ADMIN_TOKEN",
+        "objstore_provider": "s3",
+        "objstore_endpoint": "REPLACE_WITH_SAME_S3_HOST_AND_OPTIONAL_PORT",
+        "objstore_bucket": "REPLACE_WITH_SAME_EXISTING_BUCKET",
+        "objstore_prefix": "team-beta",
+        "objstore_region": "REPLACE_WITH_SAME_REGION",
+        "objstore_access_key": "REPLACE_WITH_BETA_ACCESS_KEY",
+        "objstore_secret_key": "REPLACE_WITH_BETA_SECRET_KEY",
+        "objstore_durability": "before-ack"
+      }
+    }
+---
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: database-beta
+  namespace: rhiza
+spec:
+  logicalID: database-beta
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: runtime-beta
+    key: runtime.json
+  voterCount: 3
+  automaticRecovery: "OFF"
+  provisionalRetentionSeconds: 172800
+  deletionPolicy: Orphan
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: app
+            image: ghcr.io/mrchypark/rhiza-operator:v0.29.0

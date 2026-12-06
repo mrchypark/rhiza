@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+src=$(CDPATH='' cd -- "$(dirname -- "$0")/ha-managed-load-src" && pwd)
+if [ "${1-}" = --self-test ]; then
+  exec env GOWORK=off go test -C "$src" -mod=readonly -count=1 ./...
+fi
+cache="$RUNNER_TEMP/ha-managed-helper-cache"
+mkdir -p "$cache"
+digest=$(cd "$src" && shasum -a 256 go.mod main.go ../../client/http.go | shasum -a 256 | awk '{print $1}')
+bin="$cache/load-$digest"
+if [ ! -x "$bin" ]; then
+  (cd "$src" && GOWORK=off CGO_ENABLED=0 go build -mod=readonly -o "$bin" .)
+fi
+exec "$bin" "$@"

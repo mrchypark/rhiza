@@ -239,6 +239,7 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		return nil, errors.New("managed host and authentication token required")
 	}
 	mux := http.NewServeMux()
+	registerHARoleObservation(mux, host)
 	decode := func(w http.ResponseWriter, r *http.Request, dst any) bool {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

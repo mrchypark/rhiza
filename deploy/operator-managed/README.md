@@ -156,6 +156,70 @@ runtime Secret. Workload readiness checks initial admission and local health,
 not current quorum on every probe. Verify current quorum with an authenticated
 linearizable query through your configured client endpoint.
 
+## Two clusters sharing an existing bucket
+
+[shared-prefix.example.yaml](shared-prefix.example.yaml) contains two
+three-voter CRs, database-alpha and database-beta, and their separate
+runtime-alpha and runtime-beta Secrets in the existing rhiza namespace.
+It uses the same runtime profile schema as profile.example.json. Both profiles
+select one S3 provider, endpoint, existing bucket and region; their base prefixes
+are team-alpha and team-beta. Each cluster still has only one provider/bucket:
+there are no independent DATA/CONTROL bucket settings.
+
+Install only the namespace/operator overlay for this recipe; do not also apply
+automatic-example.yaml or create its unrelated runtime Secret:
+
+    kubectl apply --validate=strict -k deploy/operator-managed
+    kubectl rollout status deployment/rhiza-operator -n rhiza
+
+Its default namespace watch, operator permissions and shared rhiza-managed-host
+account already cover both CRs;
+no all-namespace grant or second operator is needed. If that Host Role was
+previously narrowed with resourceNames, include both installed CR names.
+This same-namespace example assumes mutually trusted workloads. Separate
+Secrets and derived paths do not replace namespace or storage IAM isolation.
+
+Make a private copy outside the checkout, protect it, and replace every
+REPLACE_WITH_ value before applying it. Use the same existing bucket and
+endpoint in both profiles, and credentials with the intended storage access.
+The endpoint is host[:port], not a URL; TLS remains enabled by default.
+Do not commit the private copy or print its Secret contents.
+
+    umask 077
+    cp deploy/operator-managed/shared-prefix.example.yaml /absolute/private/shared-prefix.yaml
+    chmod 600 /absolute/private/shared-prefix.yaml
+    # Edit the private file: replace every REPLACE_WITH_ value.
+    kubectl apply --validate=strict -f /absolute/private/shared-prefix.yaml
+    kubectl -n rhiza get rhizaclusters database-alpha database-beta
+
+These are manual deployment commands, not an automatic cloud test. The example
+does not provision a bucket, endpoint or credentials. For another namespace,
+reuse the explicit watch/RBAC installation below and adjust the Secret/CR
+namespace together.
+
+The operator derives the actual object-key scope for each cluster:
+
+    <base>/clusters/<hex CR UID>/generations/0/assignments/<hex assignment ID>/<clusterID>/...
+
+The assignment ID is derived from the CR UID and initialized Deployment UID;
+users do not fill in these generated path components. Sharing the same base
+prefix is also supported: distinct CR UIDs still produce disjoint scopes.
+This is destination binding for managed writers, not a bucket ACL against
+another identity with unrestricted bucket credentials.
+
+Choose the base prefix before genesis. The Secret reference is creation-only,
+and changing an initialized profile's provider, bucket, endpoint or base prefix
+is rejected rather than migrating or redirecting the existing cluster.
+Credential changes are not a coordinated zero-downtime rotation; use the
+deployment procedure described above. The operator does not support managed
+filesystem/NFS storage or explicit async durability. Keep automaticRecovery OFF;
+this example does not enable whole-generation disaster recovery.
+
+The example/profile and in-memory namespace tests check configuration wiring,
+different-base and shared-base isolation, and committed-profile retargeting
+rejection. They are not evidence of a successful Kubernetes deployment,
+real-provider IAM isolation, load performance or chaos recovery.
+
 ## One operator, multiple namespaces
 
 `--namespace` (default `POD_NAMESPACE`) is the operator's control namespace,

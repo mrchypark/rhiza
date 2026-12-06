@@ -108,6 +108,61 @@ func TestManagedNamespaceRejectsForeignBeforeAdapter(t *testing.T) {
 	}
 }
 
+func TestManagedNamespacesSharedBucketIsolation(t *testing.T) {
+	for name, roots := range map[string][2]string{
+		"different-base": {"team-alpha", "team-beta"},
+		"shared-base":    {"shared", "shared"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			base := &namespaceCountBucket{Bucket: objstore.NewInMemBucket()}
+			prefixes := [2]string{}
+			buckets := [2]objstore.Bucket{}
+			for i, uid := range []string{"alpha-uid", "beta-uid"} {
+				// Keep assignment/cluster equal so UID alone must isolate a shared base.
+				_, prefix, err := ManagedNamespacePrefixes(roots[i], uid, 0, "assignment", "cluster")
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefixes[i] = prefix
+				buckets[i], err = BindNamespace(base, prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := buckets[i].Upload(ctx, prefix+"/archive/head.bin", strings.NewReader(uid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if prefixes[0] == prefixes[1] || strings.HasPrefix(prefixes[0]+"/", prefixes[1]+"/") || strings.HasPrefix(prefixes[1]+"/", prefixes[0]+"/") {
+				t.Fatal("cluster namespaces overlap")
+			}
+			for i, uid := range []string{"alpha-uid", "beta-uid"} {
+				r, err := buckets[i].Get(ctx, prefixes[i]+"/archive/head.bin")
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, readErr := io.ReadAll(r)
+				closeErr := r.Close()
+				if readErr != nil || closeErr != nil || string(got) != uid {
+					t.Fatal("own namespace readback differed")
+				}
+				calls := base.calls
+				foreign := prefixes[1-i] + "/archive/head.bin"
+				if r, err := buckets[i].Get(ctx, foreign); err == nil {
+					_ = r.Close()
+					t.Fatal("foreign read accepted")
+				}
+				if buckets[i].Upload(ctx, foreign, strings.NewReader("foreign")) == nil || buckets[i].Delete(ctx, foreign) == nil {
+					t.Fatal("foreign mutation accepted")
+				}
+				if base.calls != calls {
+					t.Fatal("foreign key reached the shared adapter")
+				}
+			}
+		})
+	}
+}
+
 type pausedNamespaceBucket struct {
 	objstore.Bucket
 	ready, release chan struct{}

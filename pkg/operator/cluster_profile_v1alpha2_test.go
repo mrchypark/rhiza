@@ -1,9 +1,11 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func profileTestKube(t *testing.T, server *httptest.Server, namespace string) *Kubernetes {
@@ -95,6 +99,102 @@ func TestClusterProfileNamespaceCredentialsAndSecretKey(t *testing.T) {
 		if secret["secretName"] != "runtime" || projection["key"] != "profile.json" || projection["path"] != "runtime.json" {
 			t.Fatal("selected Secret key was not projected to the fixed host path")
 		}
+	}
+}
+
+func TestSharedPrefixExampleSameNamespaceProfiles(t *testing.T) {
+	b, err := os.ReadFile("../../deploy/operator-managed/shared-prefix.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := map[string]V1Alpha2RuntimeProfile{}
+	clusters := map[string]V1Alpha2Cluster{}
+	objects := map[string]map[string]any{}
+	decoder := yaml.NewDecoder(bytes.NewReader(b))
+	for {
+		var doc map[string]any
+		if err := decoder.Decode(&doc); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		meta := doc["metadata"].(map[string]any)
+		name := meta["name"].(string)
+		if meta["namespace"] != "rhiza" {
+			t.Fatal("example must reuse the installed managed namespace")
+		}
+		meta["uid"], meta["resourceVersion"] = name+"-uid", "1"
+		switch doc["kind"] {
+		case "Secret":
+			profileJSON := doc["stringData"].(map[string]any)["runtime.json"].(string)
+			profile, err := DecodeV1Alpha2RuntimeProfile(strings.NewReader(profileJSON))
+			if err != nil || profile.ProfileSecretName != name {
+				t.Fatalf("example profile identity: %v", err)
+			}
+			if _, exists := profiles[name]; exists {
+				t.Fatal("duplicate profile Secret")
+			}
+			profiles[name] = profile
+			objects["/api/v1/namespaces/rhiza/secrets/"+name] = map[string]any{
+				"apiVersion": "v1", "kind": "Secret", "metadata": meta,
+				"data": map[string][]byte{"runtime.json": []byte(profileJSON)},
+			}
+		case "RhizaCluster":
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cluster, err := DecodeV1Alpha2Cluster(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, exists := clusters[name]; exists {
+				t.Fatal("duplicate cluster")
+			}
+			clusters[name] = cluster
+			objects["/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/rhiza/rhizaclusters/"+name] = doc
+		default:
+			t.Fatal("unexpected example resource")
+		}
+	}
+	if len(profiles) != 2 || len(clusters) != 2 {
+		t.Fatal("example must contain two profiles and two clusters")
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		object, ok := objects[r.URL.Path]
+		if r.Method != http.MethodGet || !ok {
+			t.Errorf("unexpected profile request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(object)
+	}))
+	defer server.Close()
+	kube := profileTestKube(t, server, "rhiza")
+	bindings := map[string]string{}
+	for _, suffix := range []string{"alpha", "beta"} {
+		name, secret := "database-"+suffix, "runtime-"+suffix
+		cluster, ok := clusters[name]
+		if !ok || cluster.Spec.RuntimeProfileRef == nil || cluster.Spec.RuntimeProfileRef.Name != secret || runtimeProfileKey(cluster.Spec.RuntimeProfileRef) != "runtime.json" {
+			t.Fatal("cluster must select its own same-namespace Secret")
+		}
+		ref := V1Alpha2ClusterRef{Namespace: "rhiza", Name: name, UID: name + "-uid"}
+		profile, err := LoadV1Alpha2ClusterRuntimeProfile(context.Background(), kube, ref)
+		if err != nil || !reflect.DeepEqual(profile, profiles[secret]) {
+			t.Fatalf("same-namespace profile selection failed: %v", err)
+		}
+		storage := profile.Storage
+		if storage.ObjStoreProvider != "s3" || storage.ObjStoreBucket != "REPLACE_WITH_SAME_EXISTING_BUCKET" || storage.ObjStoreEndpoint != "REPLACE_WITH_SAME_S3_HOST_AND_OPTIONAL_PORT" || storage.ObjStoreRegion != "REPLACE_WITH_SAME_REGION" || storage.ObjStorePrefix != "team-"+suffix || storage.ObjStoreDurability != "before-ack" {
+			t.Fatal("example must share one destination with distinct base prefixes")
+		}
+		plan, _, err := BuildV1Alpha2RuntimePlan(ref, cluster.Spec.LogicalID, name+"-deployment", profile, nil)
+		if err != nil || plan.Generation != 0 {
+			t.Fatalf("example runtime plan failed: %v", err)
+		}
+		bindings[name] = plan.PhysicalBinding
+	}
+	if bindings["database-alpha"] == bindings["database-beta"] {
+		t.Fatal("cluster storage bindings overlapped")
 	}
 }
 

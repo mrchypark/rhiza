@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+. scripts/ha-shared-prefix-oracles.sh
+grep -F -- '--acks "/results/$tenant/init/acks.jsonl,' scripts/test-shared-prefix-ha.sh >/dev/null
+grep -F -- '--operations "/results/$tenant/init/operations.jsonl,' scripts/test-shared-prefix-ha.sh >/dev/null
+scratch=$(mktemp -d)
+trap 'rm -f "$scratch"/*; rmdir "$scratch"' EXIT HUP INT TERM
+prefix_test_dockerfile Dockerfile.operator > "$scratch/Dockerfile"
+[ "$(grep -c 'go build -tags=rhiza_local_testhooks -o' "$scratch/Dockerfile")" = 2 ]
+[ "$(grep -c '^ENV RHIZA_TEST_HA_ROLE=1$' "$scratch/Dockerfile")" = 1 ]
+# URLs is the helper's actual JSON string, not an invented endpoint array.
+jq -n '{config:{urls:"http://client-a:8080",phase:"baseline",duration_ns:180000000000,concurrency:4,seed:42,write_percent:50,rate_per_second:64},read:{attempts:10,success:10,errors:0,http_errors:0,unknown:0},write:{attempts:11,success:11,errors:0,http_errors:0,unknown:0}}' > "$scratch/summary"
+prefix_load_summary "$scratch/summary" http://client-a:8080 baseline zero-errors
+for filter in '.config.urls=["http://client-a:8080"]' '.config.urls="http://client-b:8080"' '.config.phase="fast"' '.config.rate_per_second=0' '.read.success=0' '.write.attempts=12'; do
+  jq "$filter" "$scratch/summary" > "$scratch/bad"
+  if prefix_load_summary "$scratch/bad" http://client-a:8080 baseline zero-errors; then exit 1; fi
+done
+jq '.config.phase="fast" | .read.attempts=12 | .read.errors=2 | .read.http_errors=2' "$scratch/summary" > "$scratch/fault-summary"
+prefix_load_summary "$scratch/fault-summary" http://client-a:8080 fast observe-errors
+if prefix_load_summary "$scratch/fault-summary" http://client-a:8080 fast zero-errors; then exit 1; fi
+printf '["a/key","b/key"]\n' > "$scratch/keys"
+prefix_keys_oracle "$scratch/keys" a/ b/
+for bad in '[]' '["a/key"]' '["a/key","b/key","wrong/key"]' '["a/key","b/key","a/key"]'; do
+  printf '%s\n' "$bad" > "$scratch/keys"
+  if prefix_keys_oracle "$scratch/keys" a/ b/; then exit 1; fi
+done
+printf '%s\n' '{"node_id":"n2","config_id":1,"tip":7,"next_slot":8,"proposer_order":["n1","n2","n3"]}' \
+  '{"node_id":"n3","config_id":1,"tip":7,"next_slot":8,"proposer_order":["n1","n2","n3"]}' > "$scratch/roles"
+prefix_role_oracle "$scratch/roles" n1 fast '["n1","n2","n3"]'
+jq -c 'if .node_id=="n2" then .node_id="n1" else . end' "$scratch/roles" > "$scratch/nonfast"
+prefix_role_oracle "$scratch/nonfast" n2 non-fast '["n1","n2","n3"]'
+if prefix_role_oracle "$scratch/roles" n1 non-fast '["n1","n2","n3"]'; then exit 1; fi
+jq -c '.tip+=16 | .next_slot+=16 | .proposer_order=["n2","n3","n1"]' "$scratch/roles" > "$scratch/rotated"
+# The obsolete post-kill rank oracle rejects this normal schedule rotation.
+if prefix_role_oracle "$scratch/rotated" n1 fast '["n1","n2","n3"]'; then exit 1; fi
+prefix_role_after_oracle "$scratch/rotated" n1 '["n1","n2","n3"]' "$scratch/roles"
+jq -c '.tip+=16 | .next_slot+=16 | .proposer_order=["n2","n3","n1"]' "$scratch/nonfast" > "$scratch/rotated-nonfast"
+prefix_role_after_oracle "$scratch/rotated-nonfast" n2 '["n1","n2","n3"]' "$scratch/nonfast"
+for filter in '.[1].config_id=2' '.[0].tip=6|.[0].next_slot=7' '.[0].proposer_order=["n2","n3","other"]' '.[1].node_id="n2"'; do
+  jq -sc "$filter | .[]" "$scratch/rotated" > "$scratch/bad"
+  if prefix_role_after_oracle "$scratch/bad" n1 '["n1","n2","n3"]' "$scratch/roles"; then exit 1; fi
+done
+for filter in '.[1].next_slot=0' '.[1].config_id=2' '.[1].node_id="n2"' '.[0].proposer_order=["n2","n1","n3"]' '.[0].next_slot=9'; do
+  jq -sc "$filter | .[]" "$scratch/roles" > "$scratch/bad"
+  if prefix_role_oracle "$scratch/bad" n1 fast '["n1","n2","n3"]'; then exit 1; fi
+done
+jq -n '{spec:{action:"container-kill",mode:"one",duration:"10s",containerNames:["sql"],selector:{namespaces:["rhiza"],pods:{rhiza:["pod"]}}},status:{conditions:[{type:"AllInjected",status:"True"}],experiment:{containerRecords:[{id:"rhiza/pod/sql",phase:"Injected",injectedCount:1,recoveredCount:0}]}}}' > "$scratch/fault"
+prefix_fault_oracle "$scratch/fault" rhiza pod
+for filter in '.spec.duration="20s"' '.spec.selector.pods.rhiza+=["other"]' '.status.experiment.containerRecords[0].recoveredCount=1' '.status.conditions[0].status="False"'; do
+  jq "$filter" "$scratch/fault" > "$scratch/bad"
+  if prefix_fault_oracle "$scratch/bad" rhiza pod; then exit 1; fi
+done
+jq -n '{metadata:{uid:"uid"},status:{authority:{owner:{uid:"uid"},generation:0,binding:{deploymentUID:"dep",storageID:"store"}},applicationInit:{plan:{clusterUID:"uid",generation:0,deploymentUID:"dep",storageID:"store",assignmentID:"init",physicalBinding:("a"*64),bootstrapPlanDigest:("b"*64)}},bootstrapPlan:{clusterID:"cluster",physicalBinding:("a"*64),durability:"before-ack"}}}' > "$scratch/cr"
+path=$(prefix_final_path "$scratch/cr" "$scratch/binding" tenant-a)
+[ "$path" = tenant-a/clusters/756964/generations/0/assignments/696e6974/cluster/ ]
+for filter in '.status.authority.generation=1' '.status.applicationInit.plan.clusterUID="other"' '.status.authority.binding.storageID="other"' '.status.bootstrapPlan.physicalBinding="other"' '.status.bootstrapPlan.durability="async"' '.status.applicationInit.plan.bootstrapPlanDigest=""' 'del(.status.applicationInit.plan.physicalBinding,.status.bootstrapPlan.physicalBinding)'; do
+  jq "$filter" "$scratch/cr" > "$scratch/bad"
+  if prefix_binding "$scratch/bad" >/dev/null 2>&1; then exit 1; fi
+done
+[ "$(prefix_exit 42 1)" = 42 ]
+[ "$(prefix_exit 0 1)" = 1 ]
+[ "$(prefix_exit 0 0)" = 0 ]
+printf 'PASS shared-prefix binding/key/role/fault/exit oracles; no cluster execution\n'
