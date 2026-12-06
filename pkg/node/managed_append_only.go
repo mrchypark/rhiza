@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -22,6 +24,49 @@ import (
 )
 
 const managedGraphInitialRootRetry = 3 * time.Second
+
+// Core quorum callbacks can outlive their caller, including failed startup.
+// Borrow before touching Node resources; shutdown cancels and drains borrowers.
+type checkpointValidationLifetime struct {
+	mu      sync.Mutex
+	closing bool
+	active  sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+func newCheckpointValidationLifetime() *checkpointValidationLifetime {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &checkpointValidationLifetime{ctx: ctx, cancel: cancel}
+}
+
+func (b *checkpointValidationLifetime) stop() {
+	if b != nil {
+		b.mu.Lock()
+		b.closing = true
+		b.cancel()
+		b.mu.Unlock()
+	}
+}
+
+func (b *checkpointValidationLifetime) borrow(ctx context.Context) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	if b == nil {
+		return ctx, nil, fmt.Errorf("checkpoint validation lifetime unavailable")
+	}
+	b.mu.Lock()
+	if b.closing {
+		b.mu.Unlock()
+		return ctx, nil, fmt.Errorf("checkpoint validation is closing: %w", context.Canceled)
+	}
+	b.active.Add(1)
+	b.mu.Unlock()
+	op, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(b.ctx, cancel)
+	return op, func() { stop(); cancel(); b.active.Done() }, nil
+}
 
 func (n *Node) managedCheckpointPublisherDelay(interval time.Duration) time.Duration {
 	delay := min(interval, time.Minute)
@@ -88,6 +133,7 @@ func (n *Node) managedAppendOnlyCoreConfig() (*quepaxa.ManagedAppendOnlyConfig, 
 	}
 	var walIdentity [32]byte
 	copy(walIdentity[:], identity)
+	lifetime := n.checkpointValidation.Load()
 	return &quepaxa.ManagedAppendOnlyConfig{
 		Binding: quepaxa.ManagedAppendOnlyBinding{
 			ApplicationProtocol: profile.ApplicationProtocol,
@@ -96,7 +142,9 @@ func (n *Node) managedAppendOnlyCoreConfig() (*quepaxa.ManagedAppendOnlyConfig, 
 			Generation:          profile.Generation,
 			WALIdentity:         walIdentity,
 		},
-		Verify: n.verifyManagedAppendOnlyCandidate,
+		Verify: func(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate) error {
+			return n.verifyManagedAppendOnlyCandidateWithLifetime(ctx, candidate, lifetime)
+		},
 	}, nil
 }
 
@@ -109,6 +157,19 @@ func (n *Node) managedStartupWALIdentity() string {
 }
 
 func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate) error {
+	if n == nil {
+		return fmt.Errorf("managed append-only candidate verifier unavailable")
+	}
+	return n.verifyManagedAppendOnlyCandidateWithLifetime(ctx, candidate, n.checkpointValidation.Load())
+}
+
+func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate, lifetime *checkpointValidationLifetime) (resultErr error) {
+	ctx, release, err := lifetime.borrow(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer func() { resultErr = errors.Join(resultErr, ctx.Err(), lifetime.ctx.Err()) }()
 	if n == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
 		return fmt.Errorf("managed append-only candidate verifier unavailable")
 	}
@@ -150,14 +211,14 @@ func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate q
 		return fmt.Errorf("managed append-only candidate contents are invalid: %w", err)
 	}
 	if n.core != nil {
-		if err := n.verifyManagedAppendOnlyLocalHistory(candidate.Seal); err == nil {
+		if err := n.verifyManagedAppendOnlyLocalHistory(ctx, candidate.Seal); err == nil {
 			return ctx.Err()
 		}
 	}
-	return n.verifyManagedAppendOnlyArchiveHistory(ctx, candidate.Seal)
+	return n.verifyManagedAppendOnlyArchiveHistory(ctx, candidate.Seal, candidate.DecisionSlot)
 }
 
-func (n *Node) verifyManagedAppendOnlyLocalHistory(seal quepaxa.CheckpointSeal) error {
+func (n *Node) verifyManagedAppendOnlyLocalHistory(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 	core := n.core
 	if core == nil {
 		return fmt.Errorf("local Core history unavailable")
@@ -171,9 +232,12 @@ func (n *Node) verifyManagedAppendOnlyLocalHistory(seal quepaxa.CheckpointSeal) 
 		return fmt.Errorf("local certified cut leader order unavailable/mismatched: %w", err)
 	}
 	if n.config.EnableReconfiguration {
-		history, err := core.CheckpointMembership(seal.Index)
-		if err != nil || seal.Membership == nil || !reflect.DeepEqual(history, *seal.Membership) {
+		_, err := core.CheckpointMembership(seal.Index)
+		if err != nil || seal.Membership == nil {
 			return fmt.Errorf("local certified cut membership unavailable/mismatched: %w", err)
+		}
+		if err := core.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+			return err
 		}
 	} else if seal.Membership != nil {
 		return fmt.Errorf("fixed-membership candidate carries an unexpected history proof")
@@ -185,7 +249,7 @@ func (n *Node) verifyManagedAppendOnlyLocalHistory(seal quepaxa.CheckpointSeal) 
 // with a real passive Core using the trusted bootstrap membership. The
 // temporary recovery base is an already-certified archive base, not candidate
 // validity or application installation authority.
-func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal quepaxa.CheckpointSeal) (resultErr error) {
+func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal quepaxa.CheckpointSeal, decisionSlot quepaxa.Slot) (resultErr error) {
 	if n == nil || n.archive == nil || n.config == nil || seal.Index == 0 {
 		return fmt.Errorf("managed append-only archive history verifier unavailable")
 	}
@@ -255,13 +319,113 @@ func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal q
 	}
 	if n.config.EnableReconfiguration {
 		history, historyErr := observer.CheckpointMembership(seal.Index)
-		if historyErr != nil || seal.Membership == nil || !reflect.DeepEqual(history, *seal.Membership) {
+		if historyErr == nil && seal.Membership != nil {
+			historyErr = observer.ValidateManagedCheckpointMembership(ctx, seal)
+		}
+		if historyErr != nil || seal.Membership == nil {
+			log.Print(managedAppendOnlyMembershipFailureDiagnostic(seal, decisionSlot, base, observer.ConfigIDForSlot(seal.Index+1), history, historyErr))
 			return errors.Join(fmt.Errorf("managed append-only certified archive membership differs"), historyErr)
 		}
 	} else if seal.Membership != nil {
 		return fmt.Errorf("fixed-membership archive candidate carries an unexpected history proof")
 	}
 	return ctx.Err()
+}
+
+// Membership contents and errors can contain endpoints or arbitrary input; only
+// fixed classifications, numeric boundaries and digests belong in this log.
+func managedAppendOnlyMembershipFailureDiagnostic(seal quepaxa.CheckpointSeal, decisionSlot, archiveBase quepaxa.Slot, actualConfig uint, actual quepaxa.MembershipRecord, historyErr error) string {
+	reason := "record_mismatch"
+	if historyErr != nil {
+		reason = "history_error"
+	} else if seal.Membership == nil {
+		reason = "membership_missing"
+	} else if reflect.DeepEqual(actual, *seal.Membership) {
+		return ""
+	}
+	expected := quepaxa.MembershipRecord{}
+	if seal.Membership != nil {
+		expected = *seal.Membership
+	}
+	firstTransition, transitionField := -1, "none"
+	var expectedAnchorMembers, actualAnchorMembers []quepaxa.Member
+	if expected.Anchor != nil {
+		expectedAnchorMembers = expected.Anchor.Cluster.Members
+	}
+	if actual.Anchor != nil {
+		actualAnchorMembers = actual.Anchor.Cluster.Members
+	}
+	for i := 0; i < min(len(expected.Transitions), len(actual.Transitions)); i++ {
+		left, right := expected.Transitions[i], actual.Transitions[i]
+		if reflect.DeepEqual(left, right) {
+			continue
+		}
+		firstTransition = i
+		transitionField = "representation"
+		for j, pair := range [][2]quepaxa.DecidedValue{{left.Freeze, right.Freeze}, {left.Terminal, right.Terminal}} {
+			prefix := "freeze_"
+			if j == 1 {
+				prefix = "terminal_"
+			}
+			switch {
+			case pair[0].Slot != pair[1].Slot:
+				transitionField = prefix + "slot"
+			case pair[0].Hash != pair[1].Hash:
+				transitionField = prefix + "hash"
+			case !reflect.DeepEqual(pair[0].Value, pair[1].Value):
+				transitionField = prefix + "value"
+			case !reflect.DeepEqual(pair[0].Certificate, pair[1].Certificate):
+				transitionField = prefix + "certificate"
+			default:
+				continue
+			}
+			break
+		}
+		break
+	}
+	return fmt.Sprintf("MANAGED_CHECKPOINT_MEMBERSHIP_FAILURE reason=%s candidate_index=%d candidate_decision_slot=%d expected_config=%d actual_config=%d archive_base=%d expected={%s} actual={%s} bootstrap_diff=%t bootstrap_identity_diff=%t transitions_diff=%t first_transition=%d transition_field=%s anchor_diff=%t anchor_identity_diff=%t abort_diff=%t",
+		reason, uint64(seal.Index), uint64(decisionSlot), seal.ConfigID, actualConfig, uint64(archiveBase),
+		managedAppendOnlyMembershipRecordDiagnostic(seal.Membership), managedAppendOnlyMembershipRecordDiagnostic(&actual),
+		!reflect.DeepEqual(expected.Genesis, actual.Genesis), !managedAppendOnlyMemberIdentitiesEqual(expected.Genesis.Members, actual.Genesis.Members),
+		!reflect.DeepEqual(expected.Transitions, actual.Transitions), firstTransition, transitionField,
+		!reflect.DeepEqual(expected.Anchor, actual.Anchor), !managedAppendOnlyMemberIdentitiesEqual(expectedAnchorMembers, actualAnchorMembers), !reflect.DeepEqual(expected.Abort, actual.Abort))
+}
+
+func managedAppendOnlyMemberIdentitiesEqual(left, right []quepaxa.Member) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i].ID != right[i].ID || left[i].PublicKey != right[i].PublicKey || left[i].WALIdentity != right[i].WALIdentity {
+			return false
+		}
+	}
+	return true
+}
+
+func managedAppendOnlyMembershipRecordDiagnostic(record *quepaxa.MembershipRecord) string {
+	if record == nil {
+		return "present=false"
+	}
+	encoded, err := json.Marshal(record)
+	var digest [32]byte
+	if err == nil {
+		digest = sha256.Sum256(encoded)
+	}
+	var terminal, anchorCut, abortSlot quepaxa.Slot
+	var anchorConfig uint
+	var anchorRetiredNil bool
+	if len(record.Transitions) != 0 {
+		terminal = record.Transitions[len(record.Transitions)-1].Terminal.Slot
+	}
+	if record.Anchor != nil {
+		anchorCut, anchorConfig, anchorRetiredNil = record.Anchor.Through, record.Anchor.Cluster.ConfigID, record.Anchor.RetiredIDs == nil
+	}
+	if record.Abort != nil {
+		abortSlot = record.Abort.Terminal.Slot
+	}
+	return fmt.Sprintf("present=true hash=%x hash_valid=%t genesis_config=%d transitions=%d transitions_nil=%t last_terminal=%d anchor_present=%t anchor_cut=%d anchor_config=%d anchor_retired_nil=%t abort_present=%t abort_slot=%d",
+		digest, err == nil, record.Genesis.ConfigID, len(record.Transitions), record.Transitions == nil, uint64(terminal), record.Anchor != nil, uint64(anchorCut), anchorConfig, anchorRetiredNil, record.Abort != nil, uint64(abortSlot))
 }
 
 // managedCheckpointSelectionDiagnostic contains only fixed source reason codes and

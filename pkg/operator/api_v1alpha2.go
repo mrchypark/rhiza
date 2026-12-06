@@ -27,15 +27,22 @@ type V1Alpha2Cluster struct {
 }
 
 type V1Alpha2ClusterSpec struct {
-	ApplicationProtocol         string           `json:"applicationProtocol,omitempty"`
-	GenesisIntent               *string          `json:"genesisIntent,omitempty"`
-	LogicalID                   string           `json:"logicalID"`
-	VoterCount                  int32            `json:"voterCount"`
-	Replicas                    *int32           `json:"replicas,omitempty"`
-	Workload                    V1Alpha2Workload `json:"workload"`
-	AutomaticRecovery           string           `json:"automaticRecovery,omitempty"`
-	ProvisionalRetentionSeconds *int64           `json:"provisionalRetentionSeconds,omitempty"`
-	DeletionPolicy              string           `json:"deletionPolicy,omitempty"`
+	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef `json:"runtimeProfileRef,omitempty"`
+	ApplicationProtocol         string                     `json:"applicationProtocol,omitempty"`
+	GenesisIntent               *string                    `json:"genesisIntent,omitempty"`
+	LogicalID                   string                     `json:"logicalID"`
+	VoterCount                  int32                      `json:"voterCount"`
+	Replicas                    *int32                     `json:"replicas,omitempty"`
+	Workload                    V1Alpha2Workload           `json:"workload"`
+	AutomaticRecovery           string                     `json:"automaticRecovery,omitempty"`
+	ProvisionalRetentionSeconds *int64                     `json:"provisionalRetentionSeconds,omitempty"`
+	DeletionPolicy              string                     `json:"deletionPolicy,omitempty"`
+}
+
+// Runtime profiles are Secret references local to the RhizaCluster namespace.
+type V1Alpha2RuntimeProfileRef struct {
+	Name string `json:"name"`
+	Key  string `json:"key,omitempty"`
 }
 
 // Only this intentionally narrow template subset is supported. Unknown pod
@@ -79,6 +86,11 @@ var v1alpha2Name = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
 
 func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
+	if ref := c.Spec.RuntimeProfileRef; ref != nil {
+		if !validV1Alpha2ProfileSecretName(ref.Name) || !validRuntimeProfileKey(runtimeProfileKey(ref)) {
+			return fmt.Errorf("invalid same-namespace runtime profile Secret reference")
+		}
+	}
 	// Structural decoding is also used to inspect historical recovery intent.
 	// Installed runtime capability is checked separately before initialization.
 	if c.Spec.ApplicationProtocol != "" && c.Spec.ApplicationProtocol != types.ManagedApplicationProtocolSQLKV {
@@ -160,10 +172,17 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 	if err := validateV1Alpha2MetadataUpdate(old.Metadata, next.Metadata); err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || next.Spec.VoterCount < old.Spec.VoterCount-1 || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (old.Spec.Replicas != nil) != (next.Spec.Replicas != nil) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || next.Spec.VoterCount < old.Spec.VoterCount-1 || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (old.Spec.Replicas != nil) != (next.Spec.Replicas != nil) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil
+}
+
+func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
+	if old == nil || next == nil {
+		return old == nil && next == nil
+	}
+	return old.Name == next.Name && runtimeProfileKey(old) == runtimeProfileKey(next)
 }
 
 func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {

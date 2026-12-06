@@ -71,3 +71,13 @@ func TestManagedRuntimeProfileSelectionBeforeKubernetes(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchNamespacesRejectsGlobalProfileBeforeKubernetes(t *testing.T) {
+	t.Setenv("RHIZA_AUTOMATIC_RECOVERY", "")
+	t.Setenv("RHIZA_MANAGED_RUNTIME_PROFILE", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	err := runConfigured(context.Background(), "control", time.Second, "", runtimeOptions{WatchNamespaces: "alpha,beta"}, "private-profile")
+	if err == nil || !strings.Contains(err.Error(), "runtimeProfileRef") {
+		t.Fatalf("global credentials were accepted for a multi-namespace watch: %v", err)
+	}
+}

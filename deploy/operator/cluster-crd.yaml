@@ -63,6 +63,8 @@ spec:
                   message: applicationProtocol is creation-only and immutable
                 - rule: 'has(self.genesisIntent) == has(oldSelf.genesisIntent) && (!has(self.genesisIntent) || self.genesisIntent == oldSelf.genesisIntent)'
                   message: genesisIntent is creation-only and immutable
+                - rule: 'has(self.runtimeProfileRef) == has(oldSelf.runtimeProfileRef) && (!has(self.runtimeProfileRef) || self.runtimeProfileRef == oldSelf.runtimeProfileRef)'
+                  message: runtimeProfileRef is creation-only and immutable
                 - rule: '!has(self.statefulSet) && !has(self.container) && !has(self.adoptClusterID) && !has(self.automatic) && !has(self.policy) && !has(self.bootstrap) && !has(self.clusterDomain) && !has(self.anchorID) && !has(self.httpPort) && !has(self.peerPort) && !has(self.voterPods)'
                   message: legacy cluster fields are unsupported
                 - rule: self.voterCount >= oldSelf.voterCount - 1
@@ -72,6 +74,21 @@ spec:
               properties:
                 applicationProtocol: {type: string, maxLength: 64, enum: [rhiza-managed-request-append-only/v1, rhiza-managed-request-graph-append-only/v1]}
                 genesisIntent: {type: string, maxLength: 6, enum: [Create]}
+                runtimeProfileRef:
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                    key:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      default: runtime.json
+                      pattern: '^[-._a-zA-Z0-9]+$'
                 statefulSet: {type: string}
                 container: {type: string}
                 adoptClusterID: {type: string}

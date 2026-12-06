@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/node"
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -459,7 +460,11 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 			proof.Survivors = append(proof.Survivors, pod.Member.NodeID)
 		}
 		slices.Sort(proof.Survivors)
-		if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
+		if snapshot.PendingOK {
+			if !frozenReplicaLeaveMatches(snapshot, record) {
+				return "resume-leave", fmt.Errorf("frozen leave target differs from the exact closed repair")
+			}
+		} else if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
 			return "resume-leave-health", err
 		}
 		latest, err := h.live(ctx)
@@ -470,13 +475,42 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 		if !ok || !reflect.DeepEqual(current.Plan, record.Plan) || current.State != "Closed" || replicaDecisionBlockedWith(latest, &record.Plan) {
 			return "frozen", fmt.Errorf("closed leave changed before survivor-certified mutation")
 		}
-		if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
+		// The exact durable freeze already owns this REMOVE; a fresh ReadIndex
+		// health proof cannot succeed until its terminal has been completed.
+		if snapshot.PendingOK {
+			if err := h.resumeLeave(ctx, current); err != nil {
+				return "resume-leave", err
+			}
+		} else if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
 			return "resume-leave", err
 		}
 		return h.finishReplicaStepAfterRepair(ctx, step)
 	default:
 		return "ordinary-repair", nil
 	}
+}
+
+func frozenReplicaLeaveMatches(snapshot node.ManagedRepairSnapshot, record operator.V1Alpha2RepairRecord) bool {
+	plan := record.Plan
+	if !snapshot.PendingOK || record.State != "Closed" || plan.Sequence != operator.V1Alpha2RepairLeave || uint64(snapshot.Current.ConfigID) != plan.ExpectedConfigID || uint64(snapshot.AbortSlot) != plan.ExpectedAbortSlot {
+		return false
+	}
+	target := quepaxa.Cluster{ConfigID: snapshot.Current.ConfigID + 1}
+	var ids []types.NodeID
+	found := false
+	for _, member := range snapshot.Current.Members {
+		if member.ID == plan.OldNodeID {
+			if member.WALIdentity != "" && member.WALIdentity != plan.OldWALIdentity {
+				return false
+			}
+			found = true
+			continue
+		}
+		target.Members = append(target.Members, member)
+		ids = append(ids, member.ID)
+	}
+	slices.Sort(ids)
+	return found && len(ids) >= 3 && slices.Equal(ids, plan.FinalVoterIDs) && reflect.DeepEqual(snapshot.Pending, target)
 }
 
 func (h *Host) cancelReplicaStepOnVoterLoss(ctx context.Context, a operator.V1Alpha2AdmissionSnapshot, step operator.V1Alpha2ReplicaStep) (bool, error) {

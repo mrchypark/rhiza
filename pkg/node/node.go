@@ -96,6 +96,7 @@ type Node struct {
 	managedGraphControl          *managedGraphControlOperation
 	managedPeerVerified          atomic.Bool
 	internalApplication          atomic.Pointer[internalApplicationBinding]
+	checkpointValidation         atomic.Pointer[checkpointValidationLifetime]
 }
 
 type managedGraphControlOperation struct {
@@ -123,10 +124,12 @@ type nodeRecoveryPhases struct {
 
 // New creates a new Node.
 func New(config *types.ExecutionConfig) *Node {
-	return &Node{
+	n := &Node{
 		managedGraphInitialRootDone: make(chan struct{}),
 		config:                      config,
 	}
+	n.checkpointValidation.Store(newCheckpointValidationLifetime())
+	return n
 }
 
 func validateObjectStoreConfig(config *types.ExecutionConfig) (bool, error) {
@@ -360,6 +363,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}()
 	ctx, n.cancel = context.WithCancel(ctx)
 	n.lifetime = ctx
+	previousValidation := n.checkpointValidation.Load()
+	previousValidation.stop()
+	if previousValidation != nil {
+		previousValidation.active.Wait()
+	}
+	n.checkpointValidation.Store(newCheckpointValidationLifetime())
 	var stagedCheckpointDir string
 	var stagedCheckpointFiles []checkpoint.File
 	var stagedCheckpointIndex uint64
@@ -1790,6 +1799,8 @@ func (n *Node) abortOpen() error {
 }
 
 func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) error {
+	validation := n.checkpointValidation.Load()
+	validation.stop()
 	internal := n.stopInternalApplication()
 	n.managedPeerVerified.Store(false)
 	n.managedAdmitted.Store(false)
@@ -1810,6 +1821,9 @@ func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) erro
 	}
 	if internal != nil {
 		internal.active.Wait()
+	}
+	if validation != nil {
+		validation.active.Wait()
 	}
 	if n.peerControl != nil {
 		n.peerControl.Close()

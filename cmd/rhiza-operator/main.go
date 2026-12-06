@@ -15,7 +15,8 @@ import (
 )
 
 func main() {
-	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace containing RhizaCluster resources")
+	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "operator control namespace for leader election and the default watch")
+	watchNamespaces := flag.String("watch-namespaces", os.Getenv("RHIZA_OPERATOR_WATCH_NAMESPACES"), "comma-separated managed cluster namespaces, or *; defaults to the control namespace")
 	deleteNamespaces := flag.String("delete-namespaces", os.Getenv("RHIZA_OPERATOR_DELETE_NAMESPACES"), "legacy option; initialization does not delete Pods")
 	poll := flag.Duration("poll-interval", 10*time.Second, "Kubernetes reconciliation poll interval")
 	profile := flag.String("managed-runtime-profile", os.Getenv("RHIZA_MANAGED_RUNTIME_PROFILE"), "private runtime.json file selecting the managed SQL reference host")
@@ -29,7 +30,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	options := runtimeOptions{LeaderElection: *leaderElection, LeaseName: *leaseName, Identity: *identity, HealthListen: *healthListen}
+	options := runtimeOptions{LeaderElection: *leaderElection, LeaseName: *leaseName, Identity: *identity, HealthListen: *healthListen, WatchNamespaces: *watchNamespaces}
 	if err := runConfigured(ctx, *namespace, *poll, *deleteNamespaces, options, *profile); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}
@@ -40,10 +41,11 @@ func run(ctx context.Context, namespace string, poll time.Duration, deleteNamesp
 }
 
 type runtimeOptions struct {
-	LeaderElection bool
-	LeaseName      string
-	Identity       string
-	HealthListen   string
+	WatchNamespaces string
+	LeaderElection  bool
+	LeaseName       string
+	Identity        string
+	HealthListen    string
 }
 
 func runConfigured(ctx context.Context, namespace string, poll time.Duration, deleteNamespaces string, options runtimeOptions, profilePaths ...string) error {
@@ -57,6 +59,9 @@ func runConfigured(ctx context.Context, namespace string, poll time.Duration, de
 	if len(profilePaths) == 1 {
 		profilePath = profilePaths[0]
 	}
+	if options.WatchNamespaces != "" && profilePath != "" {
+		return fmt.Errorf("watch namespaces requires cluster-local runtimeProfileRef, not an installed profile")
+	}
 	var profile operator.V1Alpha2RuntimeProfile
 	if profilePath != "" {
 		var err error
@@ -69,6 +74,10 @@ func runConfigured(ctx context.Context, namespace string, poll time.Duration, de
 	if err != nil {
 		return fmt.Errorf("configure Kubernetes client: %w", err)
 	}
+	namespaces, err := operator.ParseV1Alpha2WatchNamespaces(options.WatchNamespaces, kube.Namespace)
+	if err != nil {
+		return err
+	}
 	health := &operatorHealth{}
 	if err := startOperatorHealth(ctx, options.HealthListen, health); err != nil {
 		return fmt.Errorf("start operator health server: %w", err)
@@ -78,7 +87,7 @@ func runConfigured(ctx context.Context, namespace string, poll time.Duration, de
 		if profilePath != "" {
 			return operator.RunV1Alpha2ManagedInitialization(ctx, kube, poll, profile)
 		}
-		return operator.RunV1Alpha2Initialization(ctx, kube, poll)
+		return operator.RunV1Alpha2NamespacedInitialization(ctx, kube, poll, namespaces)
 	}
 	if !options.LeaderElection {
 		health.leader.Store(true)

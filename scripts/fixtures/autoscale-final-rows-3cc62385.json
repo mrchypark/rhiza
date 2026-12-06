@@ -1,0 +1,13 @@
+[
+  [1, "bootstrap"],
+  [2, "hpa-initial-3"],
+  [3, "hpa-up-5-intermediate-4"],
+  [4, "hpa-up-5"],
+  [5, "hpa-down-3-intermediate-4"],
+  [6, "hpa-down-3"],
+  [7, "keda-initial-3"],
+  [8, "keda-up-5-intermediate-4"],
+  [9, "keda-up-5"],
+  [10, "keda-down-3-intermediate-4"],
+  [11, "keda-down-3"]
+]

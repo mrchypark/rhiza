@@ -131,8 +131,22 @@ func (c *Core) ValidateManagedCheckpointRoot(ctx context.Context, candidate Mana
 		return fmt.Errorf("managed checkpoint root identity is invalid")
 	}
 	candidate.Seal = cloneManagedCheckpointSeal(seal)
+	var membershipSnapshot MembershipRecord
+	if c.reconfigEnabled {
+		c.mu.RLock()
+		membershipSnapshot, err = c.checkpointMembershipAtLocked(seal.Index)
+		c.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
 	if err := c.validateManagedCheckpointRootLocal(candidate); err != nil {
 		return err
+	}
+	if c.reconfigEnabled {
+		if err := c.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+			return err
+		}
 	}
 	if err := c.verifyMembershipAnchorContext(ctx, seal); err != nil {
 		return err
@@ -168,9 +182,25 @@ func (c *Core) ValidateManagedCheckpointRoot(ctx context.Context, candidate Mana
 	if err := c.validateManagedCheckpointRootLocal(candidate); err != nil {
 		return err
 	}
+	if c.reconfigEnabled {
+		if err := c.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+			return err
+		}
+	}
 	decision, ok = c.CertifiedValue(candidate.DecisionSlot)
 	if !ok || decision.Hash != candidate.Hash || !bytes.Equal(decision.Value, candidate.Value) || !bytes.Equal(decision.Certificate, certificateBytes) {
 		return fmt.Errorf("managed checkpoint decision changed during root verification")
+	}
+	if c.reconfigEnabled {
+		c.mu.RLock()
+		current, historyErr := c.checkpointMembershipAtLocked(seal.Index)
+		c.mu.RUnlock()
+		if historyErr != nil {
+			return historyErr
+		}
+		if !sameMembershipRecord(membershipSnapshot, current) {
+			return fmt.Errorf("managed checkpoint membership changed during root verification")
+		}
 	}
 	return nil
 }
@@ -198,13 +228,11 @@ func (c *Core) validateManagedCheckpointRootLocal(candidate ManagedCheckpointCan
 		if seal.Membership == nil {
 			return fmt.Errorf("managed checkpoint lacks historical membership proof")
 		}
-		localMembership, err := c.checkpointMembershipAtLocked(seal.Index)
+		_, err := c.checkpointMembershipAtLocked(seal.Index)
 		if err != nil {
 			if seal.Index <= c.tip {
 				return err
 			}
-		} else if !membershipRecordMatches(localMembership, *seal.Membership) {
-			return fmt.Errorf("managed checkpoint membership differs from available local history")
 		}
 		if seal.ConfigID != c.clusterForSlotLocked(seal.Index+1).ConfigID {
 			return fmt.Errorf("managed checkpoint cut config differs from available local history")

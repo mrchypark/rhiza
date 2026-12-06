@@ -84,7 +84,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if !changed {
 		return nil
 	}
-	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, cluster.Spec.Workload.PodTemplate.Spec.Containers)
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 	if err != nil {
 		return err
 	}
