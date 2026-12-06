@@ -162,12 +162,22 @@ func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]
 		return nil, 0, nil, err
 	}
 	defer snapshot.Close()
-	file, err := os.CreateTemp(filepath.Dir(m.dbPath), ".rhiza-checkpoint-sqlite-*")
+	// This read-only upload copy is not restore intent. Keep crash residue out
+	// of the restore-evidence namespace while retaining the DB parent's storage.
+	dir, err := os.MkdirTemp(filepath.Dir(m.dbPath), "rhiza-managed-checkpoint-snapshot-*")
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	file, err := os.CreateTemp(dir, ".rhiza-checkpoint-sqlite-*")
+	if err != nil {
+		_ = os.Remove(dir)
+		return nil, 0, nil, err
+	}
 	path := file.Name()
-	cleanup := func() { _ = os.Remove(path) }
+	cleanup := func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir) // Never recursively remove unexpected evidence.
+	}
 	if err := file.Close(); err != nil {
 		cleanup()
 		return nil, 0, nil, err

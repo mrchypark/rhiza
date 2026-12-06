@@ -35,8 +35,11 @@ jobs:
           cat "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt"
           . scripts/ha-shared-prefix-oracles.sh
           prefix_async_test_selection "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt"
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedSQLDurabilityACKBeforePublication$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ha-init ./pkg/quepaxa ./pkg/managedsql -run '^Test(HARole|ManagedOperationDiagnostic|ManagedSQLDurabilityACKBeforePublication)' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks ./pkg/managedsql -list '^TestManagedKVGraphDurabilityACKBeforePublication$' > "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-kv-graph-tests.txt"
+          cat "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-kv-graph-tests.txt"
+          test "$(grep -xc 'TestManagedKVGraphDurabilityACKBeforePublication' "$RUNNER_TEMP/shared-prefix-${{ matrix.durability }}-selected-kv-graph-tests.txt")" -eq 1
+          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManaged(KVGraph|SQL)DurabilityACKBeforePublication$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ha-init ./pkg/quepaxa ./pkg/managedsql -run '^Test(HARole|ManagedOperationDiagnostic|Managed(KVGraph|SQL)DurabilityACKBeforePublication)' -count=1 -timeout=60s
       - uses: azure/setup-helm@v4
         timeout-minutes: 1
         with:
@@ -87,6 +90,7 @@ jobs:
             ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-runner.exit
             ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-cleanup-status.txt
             ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-selected-async-tests.txt
+            ${{ runner.temp }}/shared-prefix-${{ matrix.durability }}-selected-kv-graph-tests.txt
           if-no-files-found: warn
           retention-days: 14
       - name: Remove only owned downloaded tools

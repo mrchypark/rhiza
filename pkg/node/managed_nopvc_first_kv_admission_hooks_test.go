@@ -26,19 +26,24 @@ import (
 )
 
 type managedNoPVCFirstKVCase struct {
-	name        string
-	application bool
-	callerScope bool
-	advance     bool
-	pending     bool
-	cancel      bool
-	binding     bool
-	nodeClose   bool
-	lateControl bool
+	name         string
+	application  bool
+	callerScope  bool
+	advance      bool
+	pending      bool
+	cancel       bool
+	binding      bool
+	nodeClose    bool
+	lateControl  bool
+	lateOriginal bool
 }
 
 func TestManagedAdmissionSQLKVFixedReplayLateControlRequiresOwnProof(t *testing.T) {
 	testManagedNoPVCFirstKVAdmissionFixedPrefix(t, managedNoPVCFirstKVCase{lateControl: true})
+}
+
+func TestManagedAdmissionSQLKVFixedReplayLateOriginalRequiresOwnProof(t *testing.T) {
+	testManagedNoPVCFirstKVAdmissionFixedPrefix(t, managedNoPVCFirstKVCase{lateControl: true, lateOriginal: true})
 }
 
 func TestManagedNoPVCFirstKVAdmissionReplaysFixedCertifiedPrefix(t *testing.T) {
@@ -165,6 +170,12 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 	var ownerMu sync.Mutex
 	var lateOwner *managedGraphControlOperation
 	lateValue := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{211})
+	if test.lateOriginal {
+		lateValue, err = types.EncodeManagedKVCommand(types.KVCommand{RequestID: "late-original", Operation: "put", Key: "late-key", Value: []byte("late-value")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if test.lateControl {
 		restoreOwner := localtesthooks.SetProposalEntry(func(value []byte) {
 			n.managedGraphControlMu.Lock()

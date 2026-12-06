@@ -162,6 +162,10 @@ func TestManagedAdmissionPreexistingOriginalStillRequiresQuorumCertificate(t *te
 		t.Fatal(err)
 	}
 	recordFreshAdmissionControl(t, ctx, f, 9, seed, false)
+	// Withhold actual remote voters for all values, not just read barriers.
+	// Otherwise ordinary original recovery can legitimately obtain a certificate.
+	f.transport.unavailable.Store(quepaxa.NodeID("n2"), true)
+	f.transport.unavailable.Store(quepaxa.NodeID("n3"), true)
 	before, _, err := f.node.core.DecisionsFrom(1, 8)
 	if err != nil {
 		t.Fatal(err)

@@ -23,6 +23,13 @@ membership change must still preserve acknowledged history through the surviving
 quorum. Membership repair source synchronization and checkpoint verification
 remain mandatory; Async is not permission to delete WALs or bypass those gates.
 
+Public request recovery uses the same Async boundary: a live quorum and the
+exact certified original can recover a terminal result before publication,
+including a SQL rejection whose transaction rolled back. It does not label
+remote publication as confirmed. Missing, expired, uncertified, or mismatched
+originals remain unknown; insufficient quorum and cancellation cannot authorize
+recovery. BeforeAck still requires its remote publication barrier.
+
 Permanent loss of the authoritative WALs can lose the unpublished tail beyond
 the last verified object-store cut, including acknowledged operations. The
 publication interval is not a guaranteed maximum loss window. A restored cut

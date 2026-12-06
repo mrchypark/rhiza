@@ -467,26 +467,20 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
 		}
-		if verifiedBarrier == 0 && state.CertifiedTip == uint64(through) && state.AppliedTip == uint64(through) && state.RecorderTip > state.CertifiedTip {
-			// A clean SQL/KV prefix needs replay, not a proposal. Only an
-			// actually observed, exactly bound late control can require one
-			// additional owned proof. Ordinary ISR and prefix growth still
-			// fail closed; this is not a loop over a moving recorder tip.
-			observation, observeErr := n.core.ObserveManagedAppendOnlyControl(ctx)
-			if ctx.Err() != nil {
-				return logManagedSQLQueryFailure(ctx, "admission_runtime_post", ctx.Err())
-			}
-			if observeErr == nil && observation.BelongsTo(n.core) && uint64(observation.CommittedTip) == state.CertifiedTip && uint64(observation.ObservedSlot) == state.RecorderTip && observation.ApplicationProtocol == n.managedApplicationProtocol() && observation.Generation == binding.identity.Member.Generation {
-				verifiedBarrier, err = n.waitManagedAppendOnlyControlThrough(ctx, binding, observation.ObservedSlot)
-				if err != nil {
-					return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
-				}
-				target = max(target, verifiedBarrier)
-				state, err = n.checkInternalApplicationRuntimeOnce(ctx)
-				if err != nil {
-					return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
-				}
-			}
+	}
+	if verifiedBarrier == 0 && isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) &&
+		state.CertifiedTip >= uint64(target) && state.AppliedTip == state.CertifiedTip && state.RecorderTip > state.CertifiedTip {
+		// A completed replay can be followed by another request's recorder ISR,
+		// including after an earlier recovery became a no-op. Resolve this one
+		// captured suffix by real consensus, then require a separate own proof.
+		verifiedBarrier, err = n.waitManagedAppendOnlyControlThrough(ctx, binding, quepaxa.Slot(state.RecorderTip))
+		if err != nil {
+			return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
+		}
+		target = max(target, verifiedBarrier)
+		state, err = n.checkInternalApplicationRuntimeOnce(ctx)
+		if err != nil {
+			return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
 		}
 	}
 	historyIncomplete := state.CertifiedTip < uint64(target) || state.AppliedTip != state.CertifiedTip || state.RecorderTip > state.CertifiedTip
@@ -948,10 +942,8 @@ func (n *Node) validateCheckpointFiles(ctx context.Context, files []checkpoint.F
 	if len(files) != 1 || files[0].Role != checkpoint.RoleSQLite {
 		return fmt.Errorf("mixed checkpoint requires exactly one SQLite file")
 	}
-	// The publisher's completed snapshot is deliberately adjacent to the live
-	// database and retains its .rhiza-checkpoint-* name until publication ends.
-	// Validate it through production restore in an isolated stage, just like the
-	// Graph branch, without relaxing the live startup artifact guard.
+	// Validate the publisher's read-only snapshot through production restore
+	// in an isolated stage without relaxing the live startup artifact guard.
 	stage, err := os.MkdirTemp("", "rhiza-managed-checkpoint-validation-*")
 	if err != nil {
 		return err

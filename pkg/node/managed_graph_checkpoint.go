@@ -303,6 +303,7 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 	if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() {
 		return 0, network.ErrNotReady
 	}
+	localtesthooks.Hit("node:managed-control:before-recorder-snapshot")
 	progress := n.core.RuntimeProgressSnapshot()
 	target := quepaxa.Slot(0)
 	if progress.RecorderTip > progress.CertifiedTip {

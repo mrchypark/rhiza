@@ -239,6 +239,14 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 	if err != nil {
 		return fail(err)
 	}
+	// Admission established a live ReadIndex quorum, and the cut above binds
+	// the exact retained original to a certificate or verified recovery root.
+	// Async's absent object-store ACK barrier is not absent quorum-WAL proof.
+	// Only exact terminal originals qualify; pending/unknown states do not.
+	terminal := original.Receipt.Status == types.MutationCommitted || original.Receipt.Status == types.MutationRejected
+	asyncQuorumWAL := n.config != nil && !n.config.Local &&
+		n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+		n.bucket != nil && n.archive != nil && terminal
 	leaf = "durability_result"
 	if k == types.MutationSQL {
 		if original.SQL == nil || original.KV != nil {
@@ -246,7 +254,8 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 		}
 		c := original.SQL
 		resolved, err := n.server.ResolveExecute(ctx, network.ExecuteRequest{RequestID: c.RequestID, SQL: c.SQL, Args: c.Args, WantRows: c.WantRows, RequireOne: c.RequireOne, Statements: c.Statements})
-		if err != nil || resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
+		durable := resolved.Durability == network.ResolveExecuteDurabilityConfirmed || asyncQuorumWAL && resolved.Durability == network.ResolveExecuteDurabilityNotConfigured
+		if err != nil || resolved.State != network.ResolveExecuteRetained || !durable || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
 			return fail(errors.Join(fmt.Errorf("original SQL result is not durably confirmed"), err))
 		}
 		result.Receipt, result.Statements = *resolved.Receipt, resolved.Statements
@@ -256,7 +265,8 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 		}
 		c := original.KV
 		resolved, err := n.server.ResolveKV(ctx, c.Operation, network.KVMutationRequest{RequestID: c.RequestID, Key: c.Key, Value: c.Value, Expected: c.Expected, ExpectedExists: c.ExpectedExists, TTLMS: c.TTLMS})
-		if err != nil || resolved.State != network.ResolveKVRetained || resolved.Durability != network.ResolveKVDurabilityConfirmed || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
+		durable := resolved.Durability == network.ResolveKVDurabilityConfirmed || asyncQuorumWAL && resolved.Durability == network.ResolveKVDurabilityNotConfigured
+		if err != nil || resolved.State != network.ResolveKVRetained || !durable || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
 			return fail(errors.Join(fmt.Errorf("original KV result is not durably confirmed"), err))
 		}
 		result.Receipt = *resolved.Receipt
@@ -265,7 +275,8 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 			return fail(fmt.Errorf("stored Graph original is unavailable"))
 		}
 		resolved, err := n.server.ResolveGraph(ctx, *original.Graph)
-		if err != nil || resolved.State != network.ResolveKVRetained || resolved.Durability != network.ResolveKVDurabilityConfirmed || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
+		durable := resolved.Durability == network.ResolveKVDurabilityConfirmed || asyncQuorumWAL && resolved.Durability == network.ResolveKVDurabilityNotConfigured
+		if err != nil || resolved.State != network.ResolveKVRetained || !durable || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
 			return fail(errors.Join(fmt.Errorf("original Graph result is not durably confirmed"), err))
 		}
 		result.Receipt = *resolved.Receipt

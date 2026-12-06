@@ -19,8 +19,128 @@ import (
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestManagedAdmissionLateOriginalAfterNoOpRecoveryKeepsExactTarget(t *testing.T) {
+	for _, operation := range []string{"read", "write"} {
+		t.Run(operation, func(t *testing.T) {
+			n, _, f := newKVWrapperFixture(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := n.ExecuteManagedSQL(ctx, network.ExecuteRequest{RequestID: "late-source-create", SQL: "CREATE TABLE late_source(id INTEGER)"}); err != nil {
+				t.Fatal(err)
+			}
+			base := n.core.Tip()
+			first, err := types.EncodeManagedKVCommand(types.KVCommand{RequestID: "late-first", Operation: "put", Key: "first", Value: []byte("first-value")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			last, err := types.EncodeManagedKVCommand(types.KVCommand{RequestID: "late-last", Operation: "put", Key: "last", Value: []byte("last-value")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			states, snapshots := 0, 0
+			injected := false
+			var owner *managedGraphControlOperation
+			var proposed []byte
+			var ownerProposals int
+			restoreProposal := localtesthooks.SetProposalEntry(func(value []byte) {
+				n.managedGraphControlMu.Lock()
+				defer n.managedGraphControlMu.Unlock()
+				if op := n.managedGraphControl; op != nil && bytes.Equal(op.value, value) {
+					owner, proposed = op, bytes.Clone(value)
+					ownerProposals++
+				}
+			})
+			defer restoreProposal()
+			restore := localtesthooks.Set(func(event string) {
+				switch event {
+				case "node:managed-runtime-state:after-certified-tip":
+					states++
+					if states == 3 { // CheckManagedLocalRead also observes once for public query.
+						if operation == "read" {
+							recordFreshAdmissionControl(t, ctx, f, base+1, first, true)
+						}
+					}
+					if states == 2 && operation == "write" {
+						recordFreshAdmissionControl(t, ctx, f, base+1, first, true)
+					}
+				case "node:managed-control:before-recorder-snapshot":
+					snapshots++
+					if snapshots == 2 {
+						if err := n.core.RecoverThrough(ctx, base+1); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "node:managed-admission:before-final-runtime-observation":
+					if !injected {
+						injected = true
+						recordFreshAdmissionControl(t, ctx, f, base+2, last, true)
+						if n.core.Tip() != base+1 || n.material.Tip() != uint64(base+1) {
+							t.Fatal("missing exact C=A=ReadIndex target before late R")
+						}
+					}
+				}
+			})
+			defer restore()
+			if operation == "read" {
+				var response network.QueryResponse
+				response, err = n.QueryManagedSQL(ctx, network.QueryRequest{SQL: "SELECT COUNT(*) FROM late_source", Consistency: "linearizable"})
+				if err == nil && (fmt.Sprint(response.Rows) != "[[0]]" || response.AppliedSlot < uint64(base+3)) {
+					t.Fatal("linearizable read lacks exact value and recovered cut")
+				}
+			} else {
+				var response network.ExecuteResponse
+				response, err = n.ExecuteManagedSQL(ctx, network.ExecuteRequest{RequestID: "late-source-insert", SQL: "INSERT INTO late_source VALUES (1)"})
+				if err == nil && (response.Status != types.MutationCommitted || response.RowsAffected != 1 || response.Slot <= uint64(base+3)) {
+					t.Fatal("write lacks a real committed receipt beyond own proof")
+				}
+			}
+			if !injected {
+				t.Fatalf("required late-original boundary missing: states=%d snapshots=%d err=%v", states, snapshots, err)
+			}
+			if err != nil {
+				t.Fatalf("late original invalidated exact completed target=%d: %v", base+1, err)
+			}
+			for slot, value := range map[quepaxa.Slot][]byte{base + 1: first, base + 2: last} {
+				decision, exists := n.core.CertifiedValue(slot)
+				if !exists || !bytes.Equal(decision.Value, value) || len(decision.Certificate) == 0 || n.core.ValidateCertifiedValue(ctx, decision) != nil {
+					t.Fatal("original lacks exact original-slot certificate")
+				}
+			}
+			requireFreshAdmissionOwnCertificate(t, f, base+2, last, owner, proposed)
+			if owner.slot != base+3 || ownerProposals != 1 {
+				t.Fatalf("late recovery did not use one distinct own barrier: slot=%d proposals=%d", owner.slot, ownerProposals)
+			}
+			original, found, err := n.RetainedRequest(ctx, "kv", "late-last")
+			if err != nil || !found || original.Slot != uint64(base+2) || original.Receipt.Status != types.MutationCommitted {
+				t.Fatal("original request lost its original-slot committed receipt", err)
+			}
+			tip := n.core.Tip()
+			duplicate, err := n.ExecuteManagedKV(ctx, "put", network.KVMutationRequest{RequestID: "late-last", Key: "last", Value: []byte("last-value")})
+			if err != nil || !reflect.DeepEqual(duplicate.MutationReceipt, original.Receipt) || n.core.Tip() != tip {
+				t.Fatal("duplicate original changed its receipt or submitted another decision", err)
+			}
+			decisions, _, err := n.core.DecisionsFrom(base+1, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range [][]byte{first, last} {
+				count := 0
+				for _, d := range decisions {
+					if bytes.Equal(d.Value, value) {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("original appears %d times", count)
+				}
+			}
+		})
+	}
+}
 
 func TestManagedAdmissionJoinsOlderOwnerBeforeRecoveringCapturedRecorder(t *testing.T) {
 	f := newManagedGraphAdmissionRaceFixture(t)

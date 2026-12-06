@@ -33,8 +33,8 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	if len(files) != 1 || files[0].Role != materializer.CheckpointSQLite || cut < receipt.Slot || filepath.Dir(files[0].Path) != n.config.DataDir || !strings.HasPrefix(filepath.Base(files[0].Path), ".rhiza-checkpoint-sqlite-") {
-		t.Fatalf("fixture did not produce the real adjacent owned snapshot at the ACK cut: cut=%d", cut)
+	if len(files) != 1 || files[0].Role != materializer.CheckpointSQLite || cut < receipt.Slot || filepath.Dir(filepath.Dir(files[0].Path)) != n.config.DataDir || !strings.HasPrefix(filepath.Base(filepath.Dir(files[0].Path)), "rhiza-managed-checkpoint-snapshot-") || !strings.HasPrefix(filepath.Base(files[0].Path), ".rhiza-checkpoint-sqlite-") {
+		t.Fatalf("fixture did not produce the isolated owned snapshot at the ACK cut: cut=%d", cut)
 	}
 	before, err := os.ReadFile(files[0].Path)
 	if err != nil {
@@ -69,6 +69,9 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 	if _, err := os.Stat(files[0].Path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("owned snapshot cleanup failed: %v", err)
 	}
+	if _, err := os.Stat(filepath.Dir(files[0].Path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned snapshot directory cleanup failed: %v", err)
+	}
 	// Once no legitimate snapshot remains, a separate interrupted artifact must
 	// still block the live startup inspector and retain the original evidence.
 	interrupted := filepath.Join(n.config.DataDir, ".rhiza-restore-interrupted")
@@ -78,7 +81,7 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 	}
 	live := filepath.Join(n.config.DataDir, "sqlite.db")
 	for name, inspect := range map[string]func() error{
-		"startup-guard": func() error { return materializer.ValidateManagedRestoreState(live) },
+		"startup-guard":            func() error { return materializer.ValidateManagedRestoreState(live) },
 		"startup-policy-inspector": func() error { _, _, err := n.inspectApplicationFile(ctx, live); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
