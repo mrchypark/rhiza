@@ -32,15 +32,21 @@ After both controllers finish, a linearizable query must return every committed
 test row, including the initial bootstrap row, with exact IDs and values.
 Run `sh scripts/test-operator-autoscale.sh --self-test` without a cluster first.
 
-Each create, write/readback pair and final query opens a fresh forward to a
-Ready Pod within the initial qualified cluster UID, authority generation and
-full binding. The pair keeps that same Pod and forward throughout; lost readiness,
+The fixture pins the name/UID of one initially Ready bootstrap Pod and sets its
+`controller.kubernetes.io/pod-deletion-cost` to `10000` using a JSON Patch with
+UID and resourceVersion tests, preserving existing annotations. This requests
+best-effort retention during downscale; it does not guarantee deletion protection.
+Each create, write/readback pair and final query opens a fresh forward to that
+same Ready name/UID within the initial qualified cluster UID, authority generation
+and full binding. Loss of the fixed UID fails without selecting a replacement.
+The pair keeps that same Pod and forward throughout; lost readiness,
 PID/HTTP failures or observed scope drift fail without reconnecting or retrying.
 Successful units close and verify their owned client forward. Pod UID/container
 identities and restart counts remain checked across units and roster snapshots;
 a new unit cannot hide a retained Pod's restart. The storage forward stays separate.
-These per-step canaries do not prove uninterrupted Service traffic, and do not
-wait for extra repair stabilization or reuse past repair completion certificates.
+These retained-bootstrap-client canaries do not qualify arbitrary client-Pod
+loss or continuous Service availability. They do not wait for extra repair
+stabilization or reuse past repair completion certificates.
 
 The profile-reference and multi-namespace options below require v0.29.0 or
 later. The previously published v0.28.0 image predates these options.

@@ -67,10 +67,26 @@ client_observe() {
       select(.metadata as $pod | any($ready[]; .name==$pod.name and .uid==$pod.uid)) |
       {name:.metadata.name,uid:.metadata.uid}] | sort_by(.name)' "$logs/$1-forward-pods.json" > "$logs/$1-forward-ready.json"
 }
+client_pin() {
+  client_observe retained || return 1
+  jq -ec --slurpfile cr "$logs/retained-forward-cr.json" '
+    first(.[] | select(.uid as $uid | any($cr[0].status.bootstrapPlan.members[]; .podUID==$uid)))' \
+    "$logs/retained-forward-ready.json" > "$logs/client-retained-pod.json" || return 1
+  client_pod=$(jq -er '.name' "$logs/client-retained-pod.json") || return 1
+  k -n "$namespace" get pod "$client_pod" -o json > "$logs/client-retained-before-patch.json" || return 1
+  jq --slurpfile target "$logs/client-retained-pod.json" '
+    if .metadata.uid!=$target[0].uid then error("retained client Pod changed") else
+    [{op:"test",path:"/metadata/uid",value:.metadata.uid},
+     {op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
+     {op:"add",path:"/metadata/annotations",value:((.metadata.annotations // {}) + {"controller.kubernetes.io/pod-deletion-cost":"10000"})}] end' \
+    "$logs/client-retained-before-patch.json" > "$logs/client-retained-patch.json" || return 1
+  # Prefer retaining this bootstrap client during downscale; deletion cost is best-effort.
+  k -n "$namespace" patch pod "$client_pod" --type=json --patch-file "$logs/client-retained-patch.json" -o json > "$logs/client-retained-patched.json"
+}
 client_begin() {
   [ -z "${client_forward_pid-}" ] || return 1
   client_observe "$1-start" || return 1
-  client_target=$(jq -ec 'first(.[])' "$logs/$1-start-forward-ready.json") || return 1
+  client_target=$(jq -ec --slurpfile retained "$logs/client-retained-pod.json" 'first(.[] | select(.==$retained[0]))' "$logs/$1-start-forward-ready.json") || return 1
   printf '%s\n' "$client_target" > "$logs/$1-forward-target.json" || return 1
   client_pod=$(printf '%s\n' "$client_target" | jq -er '.name') || return 1
   forward "$1" 8080 "pod/$client_pod" || return 1
@@ -171,6 +187,7 @@ deployment_name=$(jq -r '.items[0].metadata.name' "$prefix-deployment.json")
 managed_functional_operator_running current "$operator_pod_uid" "$operator_deployment_uid" "$operator_containers"
 client_scope=$(client_scope_identity "$prefix-cr.json")
 printf '%s\n' "$client_scope" > "$logs/client-qualified-scope.json"
+client_pin
 row=0
 client_begin create
 post create execute '{"request_id":"autoscale-create","sql":"CREATE TABLE autoscale (id INTEGER PRIMARY KEY,value TEXT)"}'
@@ -251,4 +268,4 @@ autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-ro
 client_end
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete
-printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit; final linearizable exact eleven-row preservation. Threshold control-path test only, not load/performance qualification.\n' > "$logs/qualification.txt"
+printf 'PASS: actual HPA and KEDA each certified 3->4->5->4->3 via RhizaCluster /scale; actual memory metrics; exact intermediate/end rosters and ACK/readback; scoped scale-writer audit; final linearizable exact eleven-row preservation. Threshold control-path test only, not load/performance qualification. Retained-bootstrap-client canary only; no arbitrary client-loss or continuous Service availability qualification.\n' > "$logs/qualification.txt"
