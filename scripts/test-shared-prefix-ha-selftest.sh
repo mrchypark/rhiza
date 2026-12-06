@@ -2,7 +2,12 @@
 set -eu
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 . scripts/ha-shared-prefix-oracles.sh
+grep -F 'managedOperationUnavailable(w, "execute", err)' cmd/rhiza-ha-init/serve.go >/dev/null
+grep -F 'managedOperationUnavailable(w, "query", err)' cmd/rhiza-ha-init/serve.go >/dev/null
+# These are intentional source literals, not shell-expanded request values.
+# shellcheck disable=SC2016
 grep -F -- '--acks "/results/$tenant/init/acks.jsonl,' scripts/test-shared-prefix-ha.sh >/dev/null
+# shellcheck disable=SC2016
 grep -F -- '--operations "/results/$tenant/init/operations.jsonl,' scripts/test-shared-prefix-ha.sh >/dev/null
 scratch=$(mktemp -d)
 trap 'rm -f "$scratch"/*; rmdir "$scratch"' EXIT HUP INT TERM
@@ -61,4 +66,85 @@ done
 [ "$(prefix_exit 42 1)" = 42 ]
 [ "$(prefix_exit 0 1)" = 1 ]
 [ "$(prefix_exit 0 0)" = 0 ]
+[ "$(prefix_exit 1 0)" = 1 ]
+# Offline diagnostic orchestration: fake API only, never a product server/cluster.
+(
+  set -eu
+  diag_test=$(mktemp -d "/tmp/rhiza-prefix-diagnostic-selftest.XXXXXX")
+  trap 'rm -rf "$diag_test"; test ! -e "$diag_test"' EXIT HUP INT TERM
+  diag_private="$diag_test/private" diag_logs="$diag_test/evidence" diag_source="$diag_test/source"
+  mkdir -p "$diag_private" "$diag_logs" "$diag_source"
+  printf 'private-test-admin\n' > "$diag_private/admin.token"
+  printf 'cluster-a\n' > "$diag_source/a.uid"
+  printf 'cluster-b\n' > "$diag_source/b.uid"
+  for t in a b; do
+    restart=0; [ "$t" != a ] || restart=1
+    jq -n --arg t "$t" --argjson restart "$restart" '{
+      metadata:{name:("pod-"+$t),uid:("pod-"+$t+"-uid"),labels:{"rhiza.mrchypark.dev/cluster-uid":("cluster-"+$t)}},
+      spec:{nodeName:"owned-kind-node",containers:[{name:"sql",env:[{name:"PRIVATE_ENV",value:"must-not-dump-env"}]}],initContainers:[{name:"identity"}]},
+      status:{containerStatuses:[{name:"sql",containerID:("containerd://"+$t+"-new"),restartCount:$restart,lastState:{terminated:{containerID:("containerd://"+$t+"-old")}}}],initContainerStatuses:[{name:"identity",containerID:("containerd://"+$t+"-init"),restartCount:0}]}}' > "$diag_test/$t-pod.json"
+  done
+  mock_identity_changed=no mock_no_ledgers=no mock_load_running=no
+  prefix_diag_k() {
+    printf '%s\n' "$*" >> "$diag_test/calls"
+    case "$*" in
+      'get pods -l rhiza.mrchypark.dev/cluster-uid=cluster-a -o json') jq '{items:[.]}' "$diag_test/a-pod.json" ;;
+      'get pods -l rhiza.mrchypark.dev/cluster-uid=cluster-b -o json') jq '{items:[.]}' "$diag_test/b-pod.json" ;;
+      'get pod pod-a -o json'|'get pod pod-b -o json')
+        mock_t=a; [ "$3" != pod-b ] || mock_t=b
+        mock_count=0; [ ! -f "$diag_test/$mock_t-get.count" ] || mock_count=$(cat "$diag_test/$mock_t-get.count")
+        mock_count=$((mock_count+1)); printf '%s\n' "$mock_count" > "$diag_test/$mock_t-get.count"
+        if [ "$mock_identity_changed" = yes ] && [ $((mock_count % 2)) -eq 0 ]; then jq '.metadata.uid="changed-uid"' "$diag_test/$mock_t-pod.json"; else cat "$diag_test/$mock_t-pod.json"; fi ;;
+      logs*)
+        printf '2026-12-06T12:49:02Z managed SQL unavailable operation=execute code=sql_not_submitted stage=pending recovery_required=false\nprivate-test-admin\n' ;;
+      'exec client -- sh -c '*)
+        case "$*" in *'/proc/'*) [ "$mock_load_running" = no ]; return $? ;; esac
+        if [ "$mock_no_ledgers" = yes ]; then printf 'init\tno\tno\tno\nbaseline\tno\tno\tno\n'
+        elif [ "$mock_no_ledgers" = partial ]; then printf 'init\tyes\tyes\tno\nbaseline\tno\tno\tno\n'; else
+          printf 'init\tyes\tyes\tyes\nbaseline\tyes\tyes\tyes\nnon-fast\tno\tno\tno\nfast\tno\tno\tno\nscale\tno\tno\tno\n'
+        fi ;;
+      'exec client -- /usr/local/bin/ha-managed-load verify '*)
+        case "$*" in *http://client-b:8080*) return 7 ;; esac ;;
+      'exec client -- cat /results/a/failure-diagnostic-verify/summary.json')
+        printf '%s\n' '{"ack_ids":5,"verified_ack_ids":5,"submitted_ids":8,"verified_submitted_ids":8,"unverified_submitted_ids":0,"unknown_present_not_ack":1,"unknown_absent_unresolved":2,"mismatches":0,"batch_size_limit":64}' ;;
+      'exec client -- cat /results/b/failure-diagnostic-verify/summary.json')
+        printf '%s\n' '{"ack_ids":5,"verified_ack_ids":1,"submitted_ids":8,"verified_submitted_ids":2,"unverified_submitted_ids":6,"unknown_present_not_ack":0,"unknown_absent_unresolved":0,"mismatches":1,"batch_size_limit":64}' ;;
+      *) return 99 ;;
+    esac
+  }
+  prefix_diag_quiescent
+  mock_load_running=yes
+  if prefix_diag_quiescent; then exit 1; fi
+  mock_load_running=no
+  prefix_diag_sql
+  test -s "$diag_logs/sql/pod-a-uid-sql-current.log"
+  test -s "$diag_logs/sql/pod-a-uid-sql-previous.log"
+  test ! -e "$diag_logs/sql/pod-b-uid-sql-previous.log"
+  test -s "$diag_logs/sql/pod-a-uid-identity-current.log"
+  jq -e '.identityStable and .before.uid=="pod-a-uid" and .before.containers[0].previousContainerID=="containerd://a-old"' "$diag_logs/sql/pod-a-uid-identity.json" >/dev/null
+  grep -F 'code=sql_not_submitted stage=pending' "$diag_logs/sql/allowlist-classifications.log" >/dev/null
+  if grep -R -E 'private-test-admin|must-not-dump-env' "$diag_logs"; then exit 1; fi
+  if prefix_diag_verify; then exit 1; else diagnostic_test_exit=$?; fi
+  [ "$diagnostic_test_exit" -eq 1 ]
+  [ "$(cat "$diag_logs/readback/a.exit")" = 0 ]
+  [ "$(cat "$diag_logs/readback/b.exit")" = 7 ]
+  jq -e '.unverified_submitted_ids==6' "$diag_logs/readback/b-observation.json" >/dev/null
+  jq -e '.unknown_absent_unresolved==2' "$diag_logs/readback/a-observation.json" >/dev/null
+  grep -F -- '--acks /results/a/init/acks.jsonl,/results/a/baseline/acks.jsonl --operations /results/a/init/operations.jsonl,/results/a/baseline/operations.jsonl' "$diag_test/calls" >/dev/null
+  if grep -E '/ha-managed-load (init|run)' "$diag_test/calls"; then exit 1; fi
+  mock_identity_changed=yes
+  diag_logs="$diag_test/changed"; mkdir -p "$diag_logs/sql"
+  if prefix_diag_pod pod-a pod-a-uid; then exit 1; fi
+  jq -e '.identityStable==false' "$diag_logs/sql/pod-a-uid-identity.json" >/dev/null
+  mock_no_ledgers=yes
+  diag_logs="$diag_test/no-ledgers"
+  prefix_diag_verify
+  test -s "$diag_logs/readback/a-skipped.txt"
+  test ! -e "$diag_logs/readback/a.exit"
+  mock_no_ledgers=partial
+  diag_logs="$diag_test/open-ledger"
+  prefix_diag_verify
+  test -s "$diag_logs/readback/a-skipped.txt"
+  test ! -e "$diag_logs/readback/a.exit"
+)
 printf 'PASS shared-prefix binding/key/role/fault/exit oracles; no cluster execution\n'

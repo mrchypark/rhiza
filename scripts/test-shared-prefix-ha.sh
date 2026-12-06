@@ -6,6 +6,25 @@ cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 . scripts/ha-managed-bootstrap-fixture.sh
 . scripts/ha-managed-scale-qualification.sh
 . scripts/ha-managed-podchaos.sh
+if [ "$#" -eq 7 ]; then
+  case "$1" in
+    --diagnose-sql|--diagnose-readback|--diagnose-quiescence)
+      [ "$GITHUB_ACTIONS" = true ] || exit 2
+      diag_mode=$1 diag_logs=$2 diag_private=$3 diag_namespace=$4 diag_context=$5 diag_source=$6 diag_nsuid=$7
+      case "$diag_private" in "$RUNNER_TEMP"/rhiza-prefix-private.*) ;; *) exit 2 ;; esac
+      case "$diag_context" in kind-rhiza-prefix-*) ;; *) exit 2 ;; esac
+      [ "$diag_namespace" = rhiza ] && [ "$diag_logs" = "$diag_source/failure-diagnostic" ] || exit 2
+      [ "$(prefix_diag_k get namespace "$diag_namespace" -o jsonpath='{.metadata.uid}')" = "$diag_nsuid" ] || exit 1
+      diag_rc=0
+      case "$diag_mode" in
+        --diagnose-sql) if prefix_diag_sql; then :; else diag_rc=$?; fi ;;
+        --diagnose-readback) if prefix_diag_verify; then :; else diag_rc=$?; fi ;;
+        --diagnose-quiescence) if prefix_diag_quiescent; then :; else diag_rc=$?; fi ;;
+      esac
+      exit "$diag_rc"
+      ;;
+  esac
+fi
 [ "$#" = 2 ] && [ "$1" = --ci ] || { echo 'usage: test-shared-prefix-ha.sh --ci NEW_ABSOLUTE_EVIDENCE_DIR' >&2; exit 2; }
 [ "$GITHUB_ACTIONS" = true ] || { echo 'actual qualification is GitHub Actions only' >&2; exit 2; }
 logs=$2
@@ -24,7 +43,7 @@ cluster="rhiza-prefix-$nonce" namespace=rhiza control=rhiza-prefix-chaos
 release="prefix-chaos-$nonce" image="rhiza-prefix:$head-$nonce" client_image="rhiza-prefix-client:$head-$nonce"
 node_image=kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
 floci_image=floci/floci:2.3.0@sha256:e0b292df4dc9559b7b1bf4f51bdda4bb8e269276236438cd03cae661260ea8a9
-owned=0 built=0 client_built=0 client_created=0 pids='' fault_name='' phase=preparation observer_pid=''
+owned=0 built=0 client_built=0 client_created=0 pids='' fault_name='' phase=preparation observer_pid='' nsuid=''
 k() { kubectl --kubeconfig "$private/kubeconfig" --context "kind-$cluster" --request-timeout=20s "$@"; }
 mark() { phase=$1; printf '%s\t%s\t%s\n' "$(date +%s.%N)" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" "$phase" >> "$logs/timeline.tsv"; }
 stop_pid() {
@@ -37,22 +56,55 @@ stop_pid() {
   ! kill -0 "$stop" 2>/dev/null
 }
 cleanup() {
-  original=$? failed=0
+  original=$? failed=0 diagnostic_failed=0
   trap - EXIT HUP INT TERM
+  # Preserve the first exit while bounded cleanup runs; outer KILL remains the hard cap.
+  trap ':' HUP INT TERM
   set +e
   printf '%s\n' "$original" > "$logs/original.exit"
+  date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/cleanup-start.time"
   if [ -n "$observer_pid" ]; then
     touch "$logs/$measure-observer.stop"
     wait "$observer_pid" || failed=1
+    if kill -0 "$observer_pid" 2>/dev/null; then stop_pid "$observer_pid" || failed=1; fi
     pids=$(printf '%s\n' "$pids" | awk -v pid="$observer_pid" '{for(i=1;i<=NF;i++) if($i!=pid) print $i}')
   fi
   for pid in $pids; do stop_pid "$pid" || failed=1; done
   if [ "$owned" = 1 ]; then
+    # Observation only, after clients/observer stop and before deleting any target.
+    # Independent exits NEVER replace original.exit or turn a baseline failure green.
+    mkdir -p "$logs/failure-diagnostic"
+    quiescent_rc=0
+    if [ "$client_created" = 1 ]; then
+      timeout --signal=TERM --kill-after=3s 15s sh "$0" --diagnose-quiescence "$logs/failure-diagnostic" "$private" "$namespace" "kind-$cluster" "$logs" "$nsuid" > "$logs/failure-diagnostic/quiescence-process.log" 2>&1
+      quiescent_rc=$?
+      printf '%s\n' "$quiescent_rc" > "$logs/failure-diagnostic/quiescence.exit"
+      [ "$quiescent_rc" -eq 0 ] || diagnostic_failed=1
+    fi
+    date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/sql-start.time"
+    diagnostic_rc=not-attempted
+    if [ -n "$nsuid" ] && [ "$quiescent_rc" -eq 0 ]; then
+      timeout --signal=TERM --kill-after=3s 60s sh "$0" --diagnose-sql "$logs/failure-diagnostic" "$private" "$namespace" "kind-$cluster" "$logs" "$nsuid" > "$logs/failure-diagnostic/sql-process.log" 2>&1
+      diagnostic_rc=$?
+    else printf 'namespace unavailable or helper termination unverified; SQL logs not collected\n' > "$logs/failure-diagnostic/sql-unavailable.txt"; fi
+    printf '%s\n' "$diagnostic_rc" > "$logs/failure-diagnostic/sql.exit"
+    case "$diagnostic_rc" in 0|not-attempted) ;; *) diagnostic_failed=1 ;; esac
+    date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/sql-end.time"
+    if [ "$original" -ne 0 ] && [ "$client_created" = 1 ] && [ "$quiescent_rc" -eq 0 ]; then
+      date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/readback-start.time"
+      timeout --signal=TERM --kill-after=3s 90s sh "$0" --diagnose-readback "$logs/failure-diagnostic" "$private" "$namespace" "kind-$cluster" "$logs" "$nsuid" > "$logs/failure-diagnostic/readback-process.log" 2>&1
+      diagnostic_rc=$?
+      printf '%s\n' "$diagnostic_rc" > "$logs/failure-diagnostic/readback.exit"
+      [ "$diagnostic_rc" -eq 0 ] || diagnostic_failed=1
+      date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/failure-diagnostic/readback-end.time"
+    else
+      printf 'no verify attempted: original_exit=%s client_created=%s quiescent_exit=%s\n' "$original" "$client_created" "$quiescent_rc" > "$logs/failure-diagnostic/readback-skipped.txt"
+    fi
     if [ -n "$fault_name" ]; then
       k -n "$namespace" get podchaos "$fault_name" -o json > "$logs/fault-at-cleanup.json" 2>&1
       k -n "$namespace" delete podchaos "$fault_name" --wait=true --timeout=45s > "$logs/fault-cleanup.log" 2>&1 || failed=1
     fi
-    k -n "$namespace" get pods,deployments,rhizaclusters,endpoints,podchaos -o json > "$logs/final-state.json" 2>&1
+    k -n "$namespace" get pods,deployments,rhizaclusters,endpoints,podchaos -o json > "$logs/final-state.json" 2> "$logs/final-state.stderr"
     k -n "$namespace" get events -o json > "$logs/final-events.json" 2>&1
     k -n "$namespace" logs deployment/rhiza-operator --tail=200 --limit-bytes=65536 > "$logs/operator-final.log" 2>&1
     k -n "$namespace" logs deployment/floci --tail=100 --limit-bytes=32768 > "$logs/floci-final.log" 2>&1
@@ -88,7 +140,8 @@ cleanup() {
   case "$private" in "$RUNNER_TEMP"/rhiza-prefix-private.*) rm -rf "$private" || failed=1 ;; *) failed=1 ;; esac
   [ ! -e "$private" ] || failed=1
   result=$(prefix_exit "$original" "$failed")
-  printf 'original_exit=%s\ncleanup_failed=%s\nexit=%s\nhead=%s\nphase=%s\ncluster=%s\n' "$original" "$failed" "$result" "$head" "$phase" "$cluster" > "$logs/result.txt"
+  printf 'original_exit=%s\ncleanup_failed=%s\ndiagnostic_failed=%s\nexit=%s\nhead=%s\nphase=%s\ncluster=%s\n' "$original" "$failed" "$diagnostic_failed" "$result" "$head" "$phase" "$cluster" > "$logs/result.txt"
+  date -u +%Y-%m-%dT%H:%M:%S.%NZ > "$logs/cleanup-end.time"
   exit "$result"
 }
 trap cleanup EXIT

@@ -1,4 +1,6 @@
 #!/bin/sh
+# shellcheck disable=SC2154
+# The CI driver supplies the diag_* scope; pure oracles use positional inputs.
 # Pure evidence checks; drivers own Kubernetes, HTTP, fault scope and cleanup.
 prefix_test_dockerfile() {
   awk '{
@@ -91,4 +93,154 @@ prefix_fault_oracle() {
 }
 prefix_exit() {
   if [ "$1" -eq 0 ] && [ "$2" -ne 0 ]; then printf '1\n'; else printf '%s\n' "$1"; fi
+}
+
+# Post-failure evidence only; no init/run/scale/fault calls are allowed here.
+prefix_diag_k() {
+  diag_request_timeout=3s
+  [ "$1" != exec ] || diag_request_timeout=0
+  kubectl --kubeconfig "$diag_private/kubeconfig" --context "$diag_context" --request-timeout="$diag_request_timeout" -n "$diag_namespace" "$@"
+}
+prefix_diag_redact() {
+  # Literal replacement, not a token-as-regex/argv. Private raw files are removed with private/.
+  awk 'NR==FNR { secret=$0; next } {
+    line=$0; out=""
+    while (length(secret)>0 && (at=index(line,secret))>0) {
+      out=out substr(line,1,at-1) "[REDACTED]"; line=substr(line,at+length(secret))
+    }
+    print out line
+  }' "$diag_private/admin.token" "$1"
+}
+prefix_diag_identity() {
+  jq '{name:.metadata.name,uid:.metadata.uid,clusterUID:.metadata.labels["rhiza.mrchypark.dev/cluster-uid"],node:.spec.nodeName,
+    containers:[(.status.containerStatuses[]?,.status.initContainerStatuses[]?)|
+      {name,containerID,restartCount,previousContainerID:.lastState.terminated.containerID}],
+    initNames:[.spec.initContainers[]?.name]}' "$1"
+}
+prefix_diag_quiescent() {
+  # Pod-local process NAMES only: never args, environment, token or Secret contents.
+  # The single-quoted program expands inside the client Pod, not on the host.
+  # shellcheck disable=SC2016
+  prefix_diag_k exec client -- sh -c '
+    i=0
+    while :; do
+      found=0
+      for file in /proc/[0-9]*/comm; do
+        name=""
+        IFS= read -r name < "$file" || continue
+        if [ "$name" = ha-managed-load ]; then printf "%s %s\n" "$file" "$name"; found=1; fi
+      done
+      [ "$found" -ne 0 ] || exit 0
+      i=$((i+1)); [ "$i" -lt 10 ] || exit 1
+      sleep 1
+    done'
+}
+prefix_diag_pod() {
+  dp_pod=$1 dp_uid=$2
+  dp_prefix="$diag_logs/sql/$dp_uid"
+  if prefix_diag_k get pod "$dp_pod" -o json > "$diag_private/$dp_uid-before.json" 2> "$diag_private/$dp_uid-before.stderr"; then dp_rc=0; else dp_rc=$?; fi
+  printf '%s\n' "$dp_rc" > "$dp_prefix-before.exit"
+  prefix_diag_redact "$diag_private/$dp_uid-before.stderr" | head -c 16384 > "$dp_prefix-before.stderr"
+  [ "$dp_rc" -eq 0 ] || return 1
+  prefix_diag_identity "$diag_private/$dp_uid-before.json" > "$dp_prefix-before.json" || return 1
+  jq -e --arg uid "$dp_uid" '.uid==$uid' "$dp_prefix-before.json" >/dev/null || return 1
+  jq -r '[.spec.containers[]|select(.name=="sql")|.name]+[.spec.initContainers[]?.name] | .[0:5][]' "$diag_private/$dp_uid-before.json" > "$diag_private/$dp_uid-containers.txt"
+  dp_failed=0
+  if [ "$(jq '.spec.initContainers|length' "$diag_private/$dp_uid-before.json")" -gt 4 ]; then
+    printf 'init container cap4 exceeded; logs incomplete\n' > "$dp_prefix-truncated.txt"
+    dp_failed=1
+  fi
+  while IFS= read -r dp_container; do
+    dp_restart=$(jq -r --arg c "$dp_container" '[.containers[]|select(.name==$c)|.restartCount][0] // 0' "$dp_prefix-before.json")
+    for dp_stream in current previous; do
+      [ "$dp_stream" != previous ] || [ "$dp_restart" -gt 0 ] || continue
+      dp_tag="$dp_prefix-$dp_container-$dp_stream"
+      set -- logs "$dp_pod" -c "$dp_container" --timestamps --tail=2000 --limit-bytes=65536
+      [ "$dp_stream" != previous ] || set -- "$@" --previous
+      if prefix_diag_k "$@" > "$diag_private/$dp_uid-$dp_container-$dp_stream.raw" 2> "$diag_private/$dp_uid-$dp_container-$dp_stream.stderr"; then dp_rc=0; else dp_rc=$?; fi
+      printf '%s\n' "$dp_rc" > "$dp_tag.exit"
+      prefix_diag_redact "$diag_private/$dp_uid-$dp_container-$dp_stream.raw" > "$dp_tag.log" || dp_failed=1
+      prefix_diag_redact "$diag_private/$dp_uid-$dp_container-$dp_stream.stderr" | head -c 16384 > "$dp_tag.stderr"
+      [ "$dp_rc" -eq 0 ] || dp_failed=1
+    done
+  done < "$diag_private/$dp_uid-containers.txt"
+  if prefix_diag_k get pod "$dp_pod" -o json > "$diag_private/$dp_uid-after.json" 2> "$diag_private/$dp_uid-after.stderr"; then dp_rc=0; else dp_rc=$?; fi
+  printf '%s\n' "$dp_rc" > "$dp_prefix-after.exit"
+  prefix_diag_redact "$diag_private/$dp_uid-after.stderr" | head -c 16384 > "$dp_prefix-after.stderr"
+  if [ "$dp_rc" -eq 0 ]; then
+    prefix_diag_identity "$diag_private/$dp_uid-after.json" > "$dp_prefix-after.json"
+    jq --slurpfile before "$dp_prefix-before.json" '{before:$before[0],after:.,identityStable:(.==$before[0])}' "$dp_prefix-after.json" > "$dp_prefix-identity.json"
+    jq -e '.identityStable' "$dp_prefix-identity.json" >/dev/null || dp_failed=1
+  else dp_failed=1; fi
+  return "$dp_failed"
+}
+prefix_diag_sql() {
+  mkdir -p "$diag_logs/sql" || return 1
+  [ -s "$diag_private/admin.token" ] || return 1
+  ds_pids='' ds_failed=0 ds_total=0
+  for ds_tenant in a b; do
+    if [ ! -s "$diag_source/$ds_tenant.uid" ]; then printf 'unavailable cluster UID\n' > "$diag_logs/sql/$ds_tenant-unavailable.txt"; continue; fi
+    ds_uid=$(cat "$diag_source/$ds_tenant.uid")
+    if prefix_diag_k get pods -l "rhiza.mrchypark.dev/cluster-uid=$ds_uid" -o json > "$diag_private/$ds_tenant-pods.json" 2> "$diag_logs/sql/$ds_tenant-pods.stderr"; then ds_rc=0; else ds_rc=$?; fi
+    printf '%s\n' "$ds_rc" > "$diag_logs/sql/$ds_tenant-pods.exit"
+    if [ "$ds_rc" -ne 0 ]; then ds_failed=1; continue; fi
+    jq -r '.items|sort_by(.metadata.uid)|.[]|[.metadata.name,.metadata.uid]|@tsv' "$diag_private/$ds_tenant-pods.json" > "$diag_logs/sql/$ds_tenant-pods.tsv"
+    while IFS="$(printf '\t')" read -r ds_pod ds_pod_uid; do
+      ds_total=$((ds_total+1))
+      if [ "$ds_total" -gt 12 ]; then printf 'pod cap12 exceeded; logs incomplete\n' > "$diag_logs/sql/truncated.txt"; ds_failed=1; continue; fi
+      prefix_diag_pod "$ds_pod" "$ds_pod_uid" > "$diag_logs/sql/$ds_pod_uid-worker.log" 2>&1 &
+      ds_pid=$!; ds_pids="$ds_pids $ds_pid"
+      printf '%s\t%s\t%s\t%s\n' "$ds_pid" "$ds_tenant" "$ds_pod" "$ds_pod_uid" >> "$diag_logs/sql/workers.tsv"
+    done < "$diag_logs/sql/$ds_tenant-pods.tsv"
+  done
+  for ds_pid in $ds_pids; do if wait "$ds_pid"; then ds_rc=0; else ds_rc=$?; fi; printf '%s\t%s\n' "$ds_pid" "$ds_rc" >> "$diag_logs/sql/workers.exit"; [ "$ds_rc" -eq 0 ] || ds_failed=1; done
+  # Keep raw redacted logs; this extract is only the existing server allowlist classification.
+  grep -hE 'managed SQL unavailable operation=(execute|query|recover-pending|leave-voter|unknown) code=(internal|commit_unknown|sql_not_submitted|sql_recovery_required|timeout|canceled|invalid_request|not_ready|quorum_unavailable|request_conflict|durability_unavailable|overloaded) stage=(unknown|validation|authority|pending|repair|admission|reservation) recovery_required=(true|false)' "$diag_logs"/sql/*-sql-*.log > "$diag_logs/sql/allowlist-classifications.log" 2> "$diag_logs/sql/classification.stderr"
+  ds_class_rc=$?
+  printf '%s\n' "$ds_class_rc" > "$diag_logs/sql/classification.exit"
+  [ "$ds_class_rc" -le 1 ] || ds_failed=1
+  return "$ds_failed"
+}
+prefix_diag_verify() {
+  mkdir -p "$diag_logs/readback" || return 1
+  dv_failed=0
+  for dv_tenant in a b; do
+    # Probe existing CLOSED ledgers only. Never create a schema, row, phase or retry.
+    # shellcheck disable=SC2016
+    if prefix_diag_k exec client -- sh -c '
+      for phase in init baseline non-fast fast scale; do
+        dir=/results/$1/$phase
+        a=no; o=no; f=no
+        [ ! -f "$dir/acks.jsonl" ] || a=yes
+        [ ! -f "$dir/operations.jsonl" ] || o=yes
+        [ ! -f "$dir/finished.json" ] || f=yes
+        printf "%s\t%s\t%s\t%s\n" "$phase" "$a" "$o" "$f"
+      done' sh "$dv_tenant" > "$diag_logs/readback/$dv_tenant-ledgers.tsv" 2> "$diag_logs/readback/$dv_tenant-probe.stderr"; then dv_rc=0; else dv_rc=$?; fi
+    printf '%s\n' "$dv_rc" > "$diag_logs/readback/$dv_tenant-probe.exit"
+    if [ "$dv_rc" -ne 0 ]; then dv_failed=1; continue; fi
+    dv_acks='' dv_ops='' dv_sep=''
+    while IFS="$(printf '\t')" read -r dv_phase dv_a dv_o dv_f; do
+      if [ "$dv_a:$dv_o:$dv_f" = yes:yes:yes ]; then
+        dv_acks="$dv_acks$dv_sep/results/$dv_tenant/$dv_phase/acks.jsonl"
+        dv_ops="$dv_ops$dv_sep/results/$dv_tenant/$dv_phase/operations.jsonl"
+        dv_sep=,
+      fi
+    done < "$diag_logs/readback/$dv_tenant-ledgers.tsv"
+    if [ -z "$dv_ops" ]; then printf 'no closed ledger pair; no query executed\n' > "$diag_logs/readback/$dv_tenant-skipped.txt"; continue; fi
+    # A/B independent verifies run concurrently under the caller's fixed 90s budget.
+    prefix_diag_k exec client -- /usr/local/bin/ha-managed-load verify --urls "http://client-$dv_tenant:8080" --token-file /auth/admin.token --acks "$dv_acks" --operations "$dv_ops" --timeout 5s --output "/results/$dv_tenant/failure-diagnostic-verify" > "$diag_logs/readback/$dv_tenant-process.log" 2>&1 &
+    dv_pid=$!
+    printf '%s\t%s\n' "$dv_pid" "$dv_tenant" >> "$diag_logs/readback/workers.tsv"
+  done
+  if [ -f "$diag_logs/readback/workers.tsv" ]; then
+    while IFS="$(printf '\t')" read -r dv_pid dv_tenant; do
+      if wait "$dv_pid"; then dv_rc=0; else dv_rc=$?; fi
+      printf '%s\n' "$dv_rc" > "$diag_logs/readback/$dv_tenant.exit"
+      [ "$dv_rc" -eq 0 ] || dv_failed=1
+      if prefix_diag_k exec client -- cat "/results/$dv_tenant/failure-diagnostic-verify/summary.json" > "$diag_logs/readback/$dv_tenant-summary.json" 2> "$diag_logs/readback/$dv_tenant-summary.stderr"; then
+        jq '{ack_ids,verified_ack_ids,submitted_ids,verified_submitted_ids,unverified_submitted_ids,unknown_present_not_ack,unknown_absent_unresolved,mismatches,batch_size_limit,scope:"post-failure diagnostic of closed ledger pairs only; NOT original qualification PASS"}' "$diag_logs/readback/$dv_tenant-summary.json" > "$diag_logs/readback/$dv_tenant-observation.json" || dv_failed=1
+      else printf 'summary unavailable; unverified count unknown\n' > "$diag_logs/readback/$dv_tenant-unverified.txt"; dv_failed=1; fi
+    done < "$diag_logs/readback/workers.tsv"
+  fi
+  return "$dv_failed"
 }

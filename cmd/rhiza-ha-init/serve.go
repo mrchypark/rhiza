@@ -194,7 +194,26 @@ func managedOperationUnavailable(w http.ResponseWriter, operation string, err er
 	default:
 		operation = "unknown"
 	}
-	code, stage, recoveryRequired := "internal", "unknown", false
+	causeCode := "internal"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		causeCode = "timeout"
+	case errors.Is(err, context.Canceled):
+		causeCode = "canceled"
+	case errors.Is(err, network.ErrInvalidRequest):
+		causeCode = "invalid_request"
+	case errors.Is(err, network.ErrNotReady):
+		causeCode = "not_ready"
+	case errors.Is(err, quepaxa.ErrQuorumUnavailable):
+		causeCode = "quorum_unavailable"
+	case errors.Is(err, network.ErrRequestConflict):
+		causeCode = "request_conflict"
+	case errors.Is(err, network.ErrDurabilityUnavailable):
+		causeCode = "durability_unavailable"
+	case errors.Is(err, network.ErrOverloaded):
+		causeCode = "overloaded"
+	}
+	code, stage, recoveryRequired := causeCode, "unknown", false
 	switch {
 	case errors.Is(err, network.ErrCommitUnknown):
 		code, recoveryRequired = "commit_unknown", true
@@ -211,25 +230,9 @@ func managedOperationUnavailable(w http.ResponseWriter, operation string, err er
 				stage = string(pre.Stage)
 			}
 		}
-	case errors.Is(err, context.DeadlineExceeded):
-		code = "timeout"
-	case errors.Is(err, context.Canceled):
-		code = "canceled"
-	case errors.Is(err, network.ErrInvalidRequest):
-		code = "invalid_request"
-	case errors.Is(err, network.ErrNotReady):
-		code = "not_ready"
-	case errors.Is(err, quepaxa.ErrQuorumUnavailable):
-		code = "quorum_unavailable"
-	case errors.Is(err, network.ErrRequestConflict):
-		code = "request_conflict"
-	case errors.Is(err, network.ErrDurabilityUnavailable):
-		code = "durability_unavailable"
-	case errors.Is(err, network.ErrOverloaded):
-		code = "overloaded"
 	}
 	// Only allowlisted values: causes may contain SQL, request IDs or credentials.
-	log.Printf("managed SQL unavailable operation=%s code=%s stage=%s recovery_required=%t", operation, code, stage, recoveryRequired)
+	log.Printf("managed SQL unavailable operation=%s code=%s stage=%s recovery_required=%t cause_code=%s", operation, code, stage, recoveryRequired, causeCode)
 	http.Error(w, "operation unavailable", http.StatusServiceUnavailable)
 }
 
