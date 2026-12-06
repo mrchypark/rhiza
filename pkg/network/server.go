@@ -1011,7 +1011,7 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 		localtesthooks.Hit("network:retention-control:accepted")
 	}
 	var coreStarted, prewriteDenied bool
-	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value)
+	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value, call.retentionControl)
 	if s.localMode && prewriteDenied {
 		s.releaseProposalAttempt()
 		s.proposeMu.Lock()
@@ -1023,7 +1023,7 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 				if err := s.beginLocalRetry(ctx); err != nil {
 					call.err = err
 				} else {
-					call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value)
+					call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value, call.retentionControl)
 					if coreStarted && call.err != nil && !prewriteDenied {
 						s.FailLocalLifecycle(call.err)
 					}
@@ -1069,7 +1069,7 @@ func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, conte
 	return s.proposalRoot.WithDeadline(deadline)
 }
 
-func (s *Server) runProposalAttempt(ctx context.Context, value []byte) (quepaxa.Slot, error, bool, bool) {
+func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention bool) (quepaxa.Slot, error, bool, bool) {
 	if s.localMode {
 		if err := s.validateExecutionPolicy(value); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrInvalidRequest, err), false, false
@@ -1080,10 +1080,18 @@ func (s *Server) runProposalAttempt(ctx context.Context, value []byte) (quepaxa.
 	}
 	slot, err := s.proposeOnce(ctx, value)
 	if err != nil {
+		if retention {
+			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "core-error", Slot: uint64(slot), Err: err})
+		}
 		return slot, err, true, s.localMode && quepaxa.IsLocalAdmissionDenial(err)
 	}
 	if err = s.applyDecisions(ctx, slot); err == nil {
 		err = s.waitDurable(ctx, slot)
+		if retention && err != nil {
+			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "durability-error", Slot: uint64(slot), Err: err})
+		}
+	} else if retention {
+		localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "apply-error", Slot: uint64(slot), Err: err})
 	}
 	return slot, err, true, false
 }
