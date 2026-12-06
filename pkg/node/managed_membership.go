@@ -66,19 +66,26 @@ type ManagedRepairPreparationChecker interface {
 // CaptureManagedPreparedRepairSource pins the current certified application
 // prefix before an ADD-first membership change. The returned archive head is
 // fixed evidence, not an authorization to mutate membership.
-func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r ManagedMembershipRequest) (ManagedRepairSource, error) {
+func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r ManagedMembershipRequest) (result ManagedRepairSource, resultErr error) {
+	leaf := "request"
+	var target quepaxa.Slot
 	if n == nil || r.Action != ManagedMembershipAdd || r.Addition != nil || r.HandoffHeadHash != "" || r.RepairOperationID == "" {
-		return ManagedRepairSource{}, network.ErrInvalidRequest
+		return ManagedRepairSource{}, (*Node)(nil).logManagedPreparedSourceFailure(leaf, target, network.ErrInvalidRequest)
 	}
 	n.membershipWorkMu.RLock()
 	defer n.membershipWorkMu.RUnlock()
+	// Observe runtime counters before releasing the existing lifetime guard.
+	defer func() { n.logManagedPreparedSourceFailure(leaf, target, resultErr) }()
+	leaf = "runtime_ready"
 	if err := n.managedRepairReady(); err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "checker"
 	checker, ok := n.managedStartup.Checker.(ManagedRepairPreparationChecker)
 	if !ok {
 		return ManagedRepairSource{}, network.ErrNotReady
 	}
+	leaf = "revision"
 	current := n.core.CurrentCluster()
 	current.Members = append([]quepaxa.Member(nil), current.Members...)
 	abortSlot, _, _ := n.core.LastReconfigurationAbort()
@@ -86,6 +93,7 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	if n.archive == nil || current.ConfigID != r.ExpectedConfigID || abortSlot != r.ExpectedAbortSlot || pending {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source config/revision changed: %w", network.ErrRequestConflict)
 	}
+	leaf = "old_member"
 	var oldMember quepaxa.Member
 	oldFound := false
 	for _, member := range current.Members {
@@ -97,28 +105,35 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	if !oldFound || r.OldWALIdentity == "" {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source voter missing: %w", network.ErrRequestConflict)
 	}
+	leaf = "registration_initial"
 	registered, err := n.managedVoterWALIdentityLocked(ctx, current.ConfigID, abortSlot, oldMember)
 	if err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "registration_match_initial"
 	if registered != r.OldWALIdentity {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source WAL changed: %w", network.ErrRequestConflict)
 	}
 	var readIndex quepaxa.Slot
+	leaf = "read_index"
 	if r.AddOnly {
 		readIndex, _, err = n.core.ReadIndex(ctx)
 	} else {
 		readIndex, _, err = n.core.ReadIndexExcluding(ctx, r.OldNodeID)
 	}
+	target = readIndex
 	if err != nil {
 		return ManagedRepairSource{}, fmt.Errorf("verify current membership quorum: %w", err)
 	}
+	leaf = "wait_tip"
 	if err := n.core.WaitTip(ctx, readIndex); err != nil {
 		return ManagedRepairSource{}, fmt.Errorf("wait for current ADD-first quorum tip: %w", err)
 	}
+	leaf = "context_after_quorum"
 	if err := ctx.Err(); err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "quorum_revision"
 	currentAfterQuorum := n.core.CurrentCluster()
 	currentAfterQuorum.Members = append([]quepaxa.Member(nil), currentAfterQuorum.Members...)
 	abortAfterQuorum, _, _ := n.core.LastReconfigurationAbort()
@@ -126,26 +141,33 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	if !reflect.DeepEqual(currentAfterQuorum, current) || abortAfterQuorum != abortSlot || pendingAfterQuorum {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source changed after quorum read: %w", network.ErrRequestConflict)
 	}
+	leaf = "checker_before_archive"
 	if err := checker.ValidateManagedRepairPreparation(ctx, n.managedStartup.Identity, r, current, abortSlot); err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "registration_after_quorum"
 	registered, err = n.managedVoterWALIdentityLocked(ctx, current.ConfigID, abortSlot, oldMember)
 	if err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "registration_match_after_quorum"
 	if registered != r.OldWALIdentity {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source WAL changed after quorum read: %w", network.ErrRequestConflict)
 	}
+	leaf = "capture_tip"
 	tip := n.core.Tip()
+	target = tip
 	if tip <= r.ExpectedAbortSlot {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source tip precedes enrollment revision: %w", network.ErrRequestConflict)
 	}
+	leaf = "archive_sync"
 	if err := n.archive.SyncThrough(ctx, n.core, tip); err != nil {
 		return ManagedRepairSource{}, fmt.Errorf("sync fixed ADD-first source: %w", err)
 	}
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("node:managed-repair:after-fixed-source-sync")
 	}
+	leaf = "read_only_view"
 	prefix := path.Join(n.config.ObjStorePrefix, string(n.config.ClusterID))
 	bootstrap := quepaxa.Cluster{ConfigID: 1, Members: n.config.Members}
 	var view *recovery.ReadOnlyView
@@ -157,14 +179,17 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	if err != nil {
 		return ManagedRepairSource{}, fmt.Errorf("verify fixed ADD-first source: %w", err)
 	}
+	leaf = "checker_after_archive"
 	if err := checker.ValidateManagedRepairPreparation(ctx, n.managedStartup.Identity, r, current, abortSlot); err != nil {
 		return ManagedRepairSource{}, err
 	}
+	leaf = "prefix"
 	viewTip := view.Tip()
 	corePrefix, prefixOK := n.core.PrefixHash(viewTip)
 	if viewTip < tip || !prefixOK || view.PrefixHash() != corePrefix {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source prefix differs from live source: %w", network.ErrRequestConflict)
 	}
+	leaf = "registration_final"
 	currentAfterArchive := n.core.CurrentCluster()
 	currentAfterArchive.Members = append([]quepaxa.Member(nil), currentAfterArchive.Members...)
 	abortAfterArchive, _, _ := n.core.LastReconfigurationAbort()
@@ -173,11 +198,38 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	if registrationErr != nil {
 		return ManagedRepairSource{}, registrationErr
 	}
+	leaf = "final_revision"
 	if !reflect.DeepEqual(currentAfterArchive, current) || abortAfterArchive != abortSlot || pendingAfterArchive || n.core.Tip() < tip || registered != r.OldWALIdentity {
 		return ManagedRepairSource{}, fmt.Errorf("prepared repair source changed after archive sync: %w", network.ErrRequestConflict)
 	}
 	preparedConfig := current
 	return ManagedRepairSource{Head: view.CapturedHead(), HeadHash: view.HeadHash(), Survivors: current, PreparedConfig: &preparedConfig, PreparedSlot: viewTip, PreparedHash: view.PrefixHash()}, nil
+}
+
+func (n *Node) logManagedPreparedSourceFailure(leaf string, target quepaxa.Slot, err error) error {
+	if err == nil {
+		return nil
+	}
+	switch leaf {
+	case "request", "runtime_ready", "checker", "revision", "old_member",
+		"registration_initial", "registration_match_initial", "read_index", "wait_tip", "context_after_quorum", "quorum_revision",
+		"checker_before_archive", "registration_after_quorum", "registration_match_after_quorum", "capture_tip",
+		"archive_sync", "read_only_view", "checker_after_archive", "prefix", "registration_final", "final_revision":
+	default:
+		return err
+	}
+	var certified, applied, recorded uint64
+	if n != nil {
+		if n.core != nil {
+			progress := n.core.RuntimeProgressSnapshot()
+			certified, recorded = uint64(progress.CertifiedTip), uint64(progress.RecorderTip)
+		}
+		if n.material != nil {
+			applied = n.material.Tip()
+		}
+	}
+	log.Printf("MANAGED_PREPARED_SOURCE_FAILURE leaf=%s cause=%s target=%d certified=%d applied=%d recorded=%d", leaf, managedMembershipCauseClass(err), target, certified, applied, recorded)
+	return err
 }
 
 // CaptureManagedRepairSource requires the exact completed REMOVE journal and

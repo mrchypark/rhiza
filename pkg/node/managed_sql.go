@@ -604,41 +604,53 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {
-			return network.ExecuteResponse{}, err
+			return network.ExecuteResponse{}, logManagedSQLExecuteFailure("borrow", err)
 		}
 		defer release()
 		ctx = scoped
 	}
 	if n.internalApplicationProfile() {
 		if err := network.ValidateExecuteRequest(req); err != nil {
-			return network.ExecuteResponse{}, err
+			return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", err)
 		}
 		if err := n.admitInternalApplication(ctx); err != nil {
-			return network.ExecuteResponse{}, err
+			return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", err)
 		}
 		if err := n.recordManagedApplicationStart(ctx); err != nil {
-			return network.ExecuteResponse{}, err
+			return network.ExecuteResponse{}, logManagedSQLExecuteFailure("application_start", err)
 		}
-		return n.server.Execute(ctx, req)
+		response, err := n.server.Execute(ctx, req)
+		return response, logManagedSQLExecuteFailure("server", err)
 	}
 	state, err := n.managedStateWithContext(ctx)
 	if err != nil {
-		return network.ExecuteResponse{}, err
+		return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", err)
 	}
 	checker, ok := n.managedStartup.Checker.(ManagedSQLWriteChecker)
 	if !ok {
-		return network.ExecuteResponse{}, fmt.Errorf("exact managed SQL reservation checker unavailable")
+		return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", fmt.Errorf("exact managed SQL reservation checker unavailable"))
 	}
 	if err := network.ValidateExecuteRequest(req); err != nil {
-		return network.ExecuteResponse{}, err
+		return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", err)
 	}
 	if err := checker.ValidateManagedSQLWrite(ctx, n.managedStartup.Identity, state, req); err != nil {
-		return network.ExecuteResponse{}, err
+		return network.ExecuteResponse{}, logManagedSQLExecuteFailure("admission", err)
 	}
 	if err := n.recordManagedApplicationStart(ctx); err != nil {
-		return network.ExecuteResponse{}, err
+		return network.ExecuteResponse{}, logManagedSQLExecuteFailure("application_start", err)
 	}
-	return n.server.Execute(ctx, req)
+	response, err := n.server.Execute(ctx, req)
+	return response, logManagedSQLExecuteFailure("server", err)
+}
+
+func logManagedSQLExecuteFailure(stage string, err error) error {
+	if err != nil {
+		switch stage {
+		case "borrow", "admission", "application_start", "server":
+			log.Printf("MANAGED_SQL_EXECUTE_FAILURE stage=%s cause=%s", stage, managedMembershipCauseClass(err))
+		}
+	}
+	return err
 }
 
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
