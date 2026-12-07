@@ -249,7 +249,11 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	main := pod["containers"].([]map[string]any)[0]
 	main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
 	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
-	probe := map[string]any{"exec": map[string]any{"command": []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+	probeCmd := []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}
+	if httpPort != 8080 {
+		probeCmd = append(probeCmd, "--listen", fmt.Sprintf("http://127.0.0.1:%d/readyz", httpPort))
+	}
+	probe := map[string]any{"exec": map[string]any{"command": probeCmd}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
 	if p := c.ReadinessProbe; p != nil {
 		if p.InitialDelaySeconds != nil {
 			probe["initialDelaySeconds"] = *p.InitialDelaySeconds

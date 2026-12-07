@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -121,7 +122,9 @@ func runServe(args []string) error {
 	if err := tlsPaths.validate(); err != nil {
 		return err
 	}
-	if host, port, err := net.SplitHostPort(*listen); err != nil || net.ParseIP(host) == nil || port != "8080" {
+	host, port, err := net.SplitHostPort(*listen)
+	portNum, portErr := strconv.Atoi(port)
+	if err != nil || net.ParseIP(host) == nil || portErr != nil || portNum < 1 || portNum > 65535 {
 		return errors.New("invalid managed SQL listen address")
 	}
 	ref := operator.V1Alpha2ClusterRef{Name: os.Getenv("RHIZA_CLUSTER_NAME"), Namespace: os.Getenv("POD_NAMESPACE"), UID: os.Getenv("RHIZA_CLUSTER_UID")}
