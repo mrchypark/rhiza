@@ -12,6 +12,9 @@ import (
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
 	"io"
 	"path"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -46,6 +49,7 @@ type localHead struct {
 	Tip         quepaxa.Slot    `json:"tip"`
 	Prefix      [32]byte        `json:"prefix"`
 	Tail        [32]byte        `json:"tail"`
+	TailSeq     uint64          `json:"tail_seq,omitempty"`
 	Origin      *LocalSnapshot  `json:"origin,omitempty"`
 	Snapshot    *LocalSnapshot  `json:"snapshot,omitempty"`
 	Catalog     []LocalSnapshot `json:"catalog,omitempty"`
@@ -67,6 +71,10 @@ type LocalArchive struct {
 	Binding        LocalBinding
 	head           localHead
 	headHash       [32]byte
+	tip            quepaxa.Slot
+	prefixHash     [32]byte
+	tailHash       [32]byte
+	tailSeq        uint64
 	version        *objstore.ObjectVersion
 	bindingVersion *objstore.ObjectVersion
 	controlVersion *objstore.ObjectVersion
@@ -97,6 +105,7 @@ func OpenLocalArchiveOwned(ctx context.Context, bucket objstore.Bucket, prefix s
 func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string, owner *internalobjstore.LocalFilesystemOwner) (*LocalArchive, error) {
 	bucket = checkpoint.LocalBucket(bucket)
 	a := &LocalArchive{bucket: bucket, prefix: prefix}
+	beforeBindingAttrs, beforeBindingErr := a.bucket.Attributes(ctx, a.key("BINDING"))
 	data, err := a.read(ctx, "BINDING", 64<<10)
 	if err != nil {
 		return nil, err
@@ -117,8 +126,10 @@ func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string
 			a.bucket = &readOnlyLocalArchiveBucket{Bucket: a.bucket}
 		}
 	}
-	if bindingAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && bindingAttrs.Version != nil {
-		a.bindingVersion = bindingAttrs.Version
+	if beforeBindingErr == nil && beforeBindingAttrs.Version != nil {
+		if afterBindingAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(beforeBindingAttrs.Version, afterBindingAttrs.Version) {
+			a.bindingVersion = afterBindingAttrs.Version
+		}
 	}
 	if err := a.validateLocalControl(ctx, data); err != nil {
 		return nil, err
@@ -126,6 +137,7 @@ func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string
 	if err := a.readLocalHead(ctx, data); err != nil {
 		return nil, err
 	}
+	a.tip, a.prefixHash, a.tailHash, a.tailSeq = a.head.Tip, a.head.Prefix, a.head.Tail, a.head.TailSeq
 	hash := a.head.Tail
 	next, prefixHash := a.head.Tip, a.head.Prefix
 	seen := make(map[[32]byte]bool)
@@ -160,6 +172,9 @@ func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string
 	}
 	if next != base || prefixHash != basePrefix {
 		return nil, fmt.Errorf("local archive does not reach its origin")
+	}
+	if err := a.replayLocalTail(ctx); err != nil {
+		return nil, err
 	}
 	if a.head.Snapshot != nil {
 		p, ok := a.prefixAt(a.head.Snapshot.Seal.Index)
@@ -331,7 +346,9 @@ func (a *LocalArchive) ReadOnly() *LocalArchive {
 	defer a.mu.Unlock()
 	return &LocalArchive{
 		bucket: &readOnlyLocalArchiveBucket{Bucket: a.bucket}, prefix: a.prefix,
-		Binding: a.Binding, head: a.head, headHash: a.headHash, version: a.version,
+		Binding: a.Binding, head: a.head, headHash: a.headHash,
+		tip: a.tip, prefixHash: a.prefixHash, tailHash: a.tailHash, tailSeq: a.tailSeq,
+		version: a.version,
 		extents: append([]Extent(nil), a.extents...), failure: a.failure, readOnly: true,
 	}
 }
@@ -396,7 +413,7 @@ func (a *LocalArchive) Failure() error {
 	return a.failure
 }
 
-func (a *LocalArchive) Tip() quepaxa.Slot { a.mu.Lock(); defer a.mu.Unlock(); return a.head.Tip }
+func (a *LocalArchive) Tip() quepaxa.Slot { a.mu.Lock(); defer a.mu.Unlock(); return a.tip }
 func (a *LocalArchive) Snapshot() *LocalSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -453,27 +470,27 @@ func (a *LocalArchive) SyncThrough(ctx context.Context, core source, through que
 	return a.localManager().WithLocalMaintenanceContext(ctx, func(ctx context.Context) error { return a.syncThrough(ctx, core, through) })
 }
 func (a *LocalArchive) syncThrough(ctx context.Context, core source, through quepaxa.Slot) error {
-	if err := a.checkLocalHeadForSync(ctx); err != nil {
-		return err
-	}
 	if a.failure != nil {
 		return a.failure
 	}
-	through = max(through, a.head.Tip)
-	prefix, ok := core.PrefixHash(a.head.Tip)
-	if a.head.Tip == 0 {
+	through = max(through, a.tip)
+	if a.tip >= through {
+		return a.checkLocalHeadForSync(ctx)
+	}
+	prefix, ok := core.PrefixHash(a.tip)
+	if a.tip == 0 {
 		prefix, ok = [32]byte{}, true
 	}
-	if !ok || prefix != a.head.Prefix {
+	if !ok || prefix != a.prefixHash {
 		return fmt.Errorf("local backup prefix diverged or proof is unavailable")
 	}
 	builder := NewManager(a.bucket, a.prefix, a.Binding.Bootstrap.ConfigID)
-	for a.head.Tip < through {
+	for a.tip < through {
 		previousObject := uint64(1)
-		if a.head.Tail == ([32]byte{}) {
+		if a.tailHash == ([32]byte{}) {
 			previousObject = 0
 		}
-		extent, data, _, err := builder.buildExtent(core, a.head.Tip+1, through, a.head.Tail, previousObject)
+		extent, data, _, err := builder.buildExtent(core, a.tip+1, through, a.tailHash, previousObject)
 		if err != nil {
 			return err
 		}
@@ -493,23 +510,73 @@ func (a *LocalArchive) syncThrough(ctx context.Context, core source, through que
 			}
 		}
 		hash := sha256.Sum256(data)
-		name := fmt.Sprintf("extents/%x", hash)
-		if err := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists()); err != nil && !a.bucket.IsConditionNotMetErr(err) {
-			return err
+		seq := a.tailSeq + 1
+		name := fmt.Sprintf("tail/%020d", seq)
+		checkErrCh := make(chan error, 1)
+		go func() {
+			checkErrCh <- a.checkLocalHeadForSync(ctx)
+		}()
+		uploadErr := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists())
+		checkErr := <-checkErrCh
+		if uploadErr != nil {
+			if a.bucket.IsConditionNotMetErr(uploadErr) || !checkpoint.LocalBeforeDispatch(uploadErr) {
+				a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", uploadErr)
+				return a.failure
+			}
+			if checkErr != nil {
+				return checkErr
+			}
+			return uploadErr
 		}
-		got, err := a.read(ctx, name, maxExtentSize)
+		if checkErr != nil {
+			a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", checkErr)
+			return a.failure
+		}
+		a.tip, a.prefixHash, a.tailHash, a.tailSeq = extent.End, extent.EndPrefix, hash, seq
+		a.extents = append(a.extents, extent)
+	}
+	return nil
+}
+
+func (a *LocalArchive) replayLocalTail(ctx context.Context) error {
+	type tailEntry struct {
+		seq  uint64
+		name string
+	}
+	var entries []tailEntry
+	if err := a.bucket.Iter(ctx, a.key("tail"), func(name string) error {
+		base := path.Base(name)
+		seq, err := strconv.ParseUint(base, 10, 64)
+		if err != nil || seq == 0 || name != a.key(fmt.Sprintf("tail/%020d", seq)) {
+			return fmt.Errorf("unknown Local tail metadata: %s", name)
+		}
+		if seq <= a.head.TailSeq {
+			return nil
+		}
+		entries = append(entries, tailEntry{seq: seq, name: name})
+		return nil
+	}, objstore.WithRecursiveIter()); err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
+	for _, entry := range entries {
+		if entry.seq != a.tailSeq+1 {
+			return fmt.Errorf("local archive tail sequence gap: got %d, want %d", entry.seq, a.tailSeq+1)
+		}
+		encoded, err := a.read(ctx, strings.TrimPrefix(entry.name, a.prefix+"/"), maxExtentSize)
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(got, data) {
-			return fmt.Errorf("local extent publication readback mismatch")
-		}
-		head := a.head
-		head.Tip, head.Prefix, head.Tail = extent.End, extent.EndPrefix, hash
-		if err := a.publish(ctx, head); err != nil {
+		hash := sha256.Sum256(encoded)
+		extent, err := decodeExtent(encoded)
+		if err != nil {
 			return err
 		}
+		if extent.Start != a.tip+1 || extent.StartPrefix != a.prefixHash || extent.ConfigID != a.Binding.Bootstrap.ConfigID || extent.PreviousHash != a.tailHash || (extent.PreviousHash == ([32]byte{}) && extent.PreviousObject != 0) || (extent.PreviousHash != ([32]byte{}) && extent.PreviousObject != 1) {
+			return fmt.Errorf("local archive tail extent chain mismatch")
+		}
 		a.extents = append(a.extents, extent)
+		a.tip, a.prefixHash, a.tailHash, a.tailSeq = extent.End, extent.EndPrefix, hash, entry.seq
 	}
 	return nil
 }
@@ -535,7 +602,7 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 		return err
 	}
 	prefix, ok := a.prefixAt(snapshot.Seal.Index)
-	if !ok || prefix != snapshot.Seal.PrefixHash || snapshot.Decision.Slot > a.head.Tip {
+	if !ok || prefix != snapshot.Seal.PrefixHash || snapshot.Decision.Slot > a.tip {
 		return fmt.Errorf("local snapshot is not archived")
 	}
 	head := a.head
@@ -549,10 +616,10 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 		head.Catalog = append(append([]LocalSnapshot(nil), head.Catalog...), snapshot)
 	}
 	head.Origin, head.Snapshot = &snapshot, &snapshot
-	head.Tail = [32]byte{}
+	head.Tip, head.Prefix, head.Tail, head.TailSeq = a.tip, a.prefixHash, [32]byte{}, a.tailSeq+1
 	// Re-encode only the retained suffix so its chain terminates at the new
 	// checkpoint. Old immutable objects are unreachable and remain untouched.
-	suffix := localArchiveSuffix{tip: a.head.Tip, prefixes: map[quepaxa.Slot][32]byte{snapshot.Seal.Index: snapshot.Seal.PrefixHash}}
+	suffix := localArchiveSuffix{tip: a.tip, prefixes: map[quepaxa.Slot][32]byte{snapshot.Seal.Index: snapshot.Seal.PrefixHash}}
 	p := snapshot.Seal.PrefixHash
 	for _, extent := range a.extents {
 		for _, value := range extent.Decisions {
@@ -565,12 +632,12 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 	}
 	builder := NewManager(a.bucket, a.prefix, a.Binding.Bootstrap.ConfigID)
 	var refs []Extent
-	for from := snapshot.Seal.Index + 1; from <= a.head.Tip; {
+	for from := snapshot.Seal.Index + 1; from <= a.tip; {
 		previousObject := uint64(1)
 		if head.Tail == ([32]byte{}) {
 			previousObject = 0
 		}
-		extent, data, _, err := builder.buildExtent(suffix, from, a.head.Tip, head.Tail, previousObject)
+		extent, data, _, err := builder.buildExtent(suffix, from, a.tip, head.Tail, previousObject)
 		if err != nil {
 			return err
 		}
@@ -593,6 +660,8 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 	if err := a.publish(ctx, head); err != nil {
 		return err
 	}
+	a.tailHash = head.Tail
+	a.tailSeq = head.TailSeq
 	a.extents = refs
 	return nil
 }

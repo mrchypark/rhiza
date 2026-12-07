@@ -12,6 +12,7 @@ import (
 	"path"
 	"reflect"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -196,6 +197,25 @@ func (a *LocalArchive) localExtentCandidates(ctx context.Context, grace time.Dur
 			return fmt.Errorf("unknown Local extent metadata: %s", name)
 		}
 		if live[name] {
+			return nil
+		}
+		attrs, err := a.bucket.Attributes(ctx, name)
+		if err != nil {
+			return err
+		}
+		if !attrs.LastModified.IsZero() && attrs.LastModified.Before(cutoff) {
+			remove = append(remove, name)
+		}
+		return nil
+	}, objstore.WithRecursiveIter()); err != nil {
+		return nil, err
+	}
+	if err := a.bucket.Iter(ctx, a.key("tail"), func(name string) error {
+		seq, err := strconv.ParseUint(path.Base(name), 10, 64)
+		if err != nil || seq == 0 || name != a.key(fmt.Sprintf("tail/%020d", seq)) {
+			return fmt.Errorf("unknown Local tail metadata: %s", name)
+		}
+		if seq > a.head.TailSeq {
 			return nil
 		}
 		attrs, err := a.bucket.Attributes(ctx, name)

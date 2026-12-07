@@ -61,7 +61,7 @@ func (n *Node) syncLocalBackupThrough(ctx context.Context, slot quepaxa.Slot) er
 	if slot == 0 || n.config.ObjStoreBatchDelay <= 0 {
 		n.localSnapshotMu.Lock()
 		defer n.localSnapshotMu.Unlock()
-		if slot > 0 && n.localBackup != nil && n.localBackup.Tip() >= slot && n.localBackup.Failure() == nil {
+		if n.localBackup == nil || n.core == nil {
 			return nil
 		}
 		return n.syncLocalBackupLocked(ctx)
@@ -88,7 +88,9 @@ func (n *Node) syncLocalBackupThrough(ctx context.Context, slot quepaxa.Slot) er
 func (n *Node) flushLocalBackupBatch(batch *localBackupBatch) {
 	defer n.wg.Done()
 	defer close(batch.done)
+	n.localSyncMu.Lock()
 	baseCtx := n.localGCContext
+	n.localSyncMu.Unlock()
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
@@ -118,12 +120,11 @@ func (n *Node) flushLocalBackupBatch(batch *localBackupBatch) {
 		batch.err = fmt.Errorf("local backup unavailable")
 		return
 	}
-	if n.localBackup.Tip() >= target && n.localBackup.Failure() == nil {
-		return
-	}
 	batch.err = retryLocalMaintenance(baseCtx, func() error {
 		through := max(target, n.core.Tip())
-		return n.localBackup.SyncThrough(baseCtx, n.core, through)
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Second)
+		defer cancel()
+		return n.localBackup.SyncThrough(syncCtx, n.core, through)
 	})
 }
 
