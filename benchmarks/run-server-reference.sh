@@ -85,6 +85,16 @@ inject_benchmark_fault() {
 	fi
 }
 
+count_runtime_failure_lines() {
+	local log=$1 fault_mode=${2:-none}
+	local matches
+	matches=$(grep -Ei 'error|failed|timeout' "$log" | grep -Eiv 'failed to sufficiently increase receive buffer size' || true)
+	if [[ $fault_mode != none ]]; then
+		matches=$(printf '%s\n' "$matches" | grep -Eiv 'operation sync deferred: error_class=(deadline|canceled)\b' || true)
+	fi
+	printf '%s\n' "$matches" | grep -c . || true
+}
+
 # Unit mocks source only the same small helpers used by the actual runner.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 
@@ -614,7 +624,7 @@ elif [[ $profile == sql ]]; then
 fi
 runtime_failure_lines=0
 for log in "$run_dir"/node-*.log; do
-	log_failures=$(grep -Ei 'error|failed|timeout' "$log" | grep -Eivc 'failed to sufficiently increase receive buffer size' || true)
+	log_failures=$(count_runtime_failure_lines "$log" "$failed_node")
 	runtime_failure_lines=$((runtime_failure_lines + log_failures))
 done
 jq -nc --argjson resources "$resource" --argjson result "$result" --argjson count "$count" --argjson overlap "$overlap" --argjson fault_exit_status "$fault_exit_status" --arg client_revision "$client_revision" --arg client_sha256 "$client_sha256" --argjson concurrency "$concurrency" --argjson runtime_failure_lines "$runtime_failure_lines" --argjson max_fault_latency_ms "$max_fault_latency_ms" --argjson object_delta "$object_delta" --argjson object_workload_delta "$object_workload_delta" --argjson object_post_workload_delta "$object_post_workload_delta" --argjson group_delta "$group_delta" --argjson publication "$publication" --argjson object_metric_nodes "$object_metric_nodes" --arg failed_node "$failed_node" --arg target_node "$target_node" --arg bypass_node "$bypass_node" --arg durability "$durability" --arg fault_after "$fault_after" --arg slow_ingress "$slow_ingress" --arg profile "$profile" \

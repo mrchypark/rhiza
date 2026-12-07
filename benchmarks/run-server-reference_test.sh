@@ -333,4 +333,17 @@ for mode in kv-resource-good kv-resource-rm-fail kv-resource-ps-fail kv-resource
   if kill -0 "$pid" 2>/dev/null; then printf 'mock owned process survived: %s\n' "$pid" >&2; exit 1; fi
  done < <(cat "$scratch/$mode/nodes" "$scratch/$mode/bench.pid")
 done
+
+# Runtime failure log filtering: healthy runs reject deferred sync errors,
+# while active SIGKILL fault runs tolerate expected peer-sync deadline/cancel
+# deferral toward the killed voter without hiding real errors.
+cat >"$scratch/fault-node.log" <<'EOF'
+2026/12/07 06:15:50 failed to sufficiently increase receive buffer size (was: 1024 kiB, wanted: 7168 kiB, got: 2048 kiB). See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.
+2026/12/07 06:16:49 operation sync deferred: error_class=deadline error_code_known=false
+EOF
+[[ $(count_runtime_failure_lines "$scratch/fault-node.log" none) == 1 ]]
+[[ $(count_runtime_failure_lines "$scratch/fault-node.log" n1) == 0 ]]
+printf '2026/12/07 06:16:50 unexpected runtime error\n' >>"$scratch/fault-node.log"
+[[ $(count_runtime_failure_lines "$scratch/fault-node.log" n1) == 1 ]]
+
 printf 'server oracle helpers + mocked runner cases PASS\n'
