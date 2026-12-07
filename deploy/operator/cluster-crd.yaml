@@ -212,6 +212,7 @@ spec:
                                   envFrom: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                                   volumeMounts:
                                     type: array
+                                    maxItems: 32
                                     items:
                                       type: object
                                       required: [name, mountPath]
@@ -220,14 +221,12 @@ spec:
                                           message: reserved volumeMount name
                                         - rule: 'self.mountPath.startsWith("/") && !self.mountPath.contains("..") && !self.mountPath.contains("//") && !(self.mountPath in ["/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io"]) && self.mountPath != "/var/lib/rhiza" && !self.mountPath.startsWith("/var/lib/rhiza/") && self.mountPath != "/etc/rhiza/managed" && !self.mountPath.startsWith("/etc/rhiza/managed/") && self.mountPath != "/tmp" && !self.mountPath.startsWith("/tmp/") && self.mountPath != "/var/run/secrets/kubernetes.io/serviceaccount" && !self.mountPath.startsWith("/var/run/secrets/kubernetes.io/serviceaccount/")'
                                           message: reserved volumeMount mountPath
-                                        - rule: '!has(self.mountPropagation) || self.mountPropagation in ["", "None"]'
-                                          message: unsupported volumeMount mountPropagation
                                       properties:
-                                        name: {type: string, minLength: 1}
-                                        mountPath: {type: string, minLength: 1}
+                                        name: {type: string, minLength: 1, maxLength: 63}
+                                        mountPath: {type: string, minLength: 1, maxLength: 512}
                                         subPath: {type: string}
                                         readOnly: {type: boolean}
-                                        mountPropagation: {type: string}
+                                        mountPropagation: {type: string, enum: ["", "None"]}
                                   volumeDevices: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                 automaticRecovery:
                   type: string
