@@ -7,12 +7,12 @@ operator or CLI procedure for doing those things from this rehearsal output.
 
 Managed `before-ack` remains the default. The
 [initializer](../pkg/operator/initializer_v1alpha2.go) and
-[managed Host](../pkg/managedsql/host.go) reject explicit `async`. A proposed
-Async ACK after certification and quorum WAL durability would not prove
-object-store publication. The accepted loss boundary for that proposal is
+[managed Host](../pkg/managedsql/host.go) also permit explicit `async`. An
+Async ACK after certification and quorum WAL durability does not prove
+object-store publication. The accepted loss boundary for `async` recovery is
 only the unpublished tail beyond the verified cut after loss of the old WALs;
 it is not permission to activate a writer without independent fencing and
-live authority. This rehearsal neither enables Async nor tests that ACK path.
+live authority. This rehearsal does not activate a writer.
 
 ## Inputs and execution
 

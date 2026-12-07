@@ -102,8 +102,8 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	if cfg.Runtime.ObjStoreDurability == "" {
 		cfg.Runtime.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck
 	}
-	if cfg.Runtime.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck {
-		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("managed SQL requires configured before-ack durability"))
+	if cfg.Runtime.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck && cfg.Runtime.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
+		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("managed SQL requires before-ack or async durability"))
 	}
 	openStage = "host_binding"
 	namespace, err := node.ManagedNamespaceFor(cfg.StorageRoot, cfg.Ref.UID, cfg.Plan.Generation, cfg.Plan.AssignmentID, string(cfg.Runtime.ClusterID))

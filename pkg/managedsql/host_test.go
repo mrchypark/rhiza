@@ -592,6 +592,17 @@ func sqlClusterForProtocolVoters(t *testing.T, protocol string, voterCount int, 
 }
 
 func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string) ([]Config, *sqlStatusFixture) {
+	return sqlClusterWithPeerReservationAndDurability(t, protocol, voterCount, types.ObjectStoreDurabilityBeforeAck, enableReconfiguration, reserve)
+}
+
+func sqlClusterWithDurability(t *testing.T, durability types.ObjectStoreDurability) ([]Config, *sqlStatusFixture) {
+	t.Helper()
+	return sqlClusterWithPeerReservationAndDurability(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 3, durability, false, func(f *sqlStatusFixture, id types.NodeID, _ int) string {
+		return f.reservePeer(t, id)
+	})
+}
+
+func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string) ([]Config, *sqlStatusFixture) {
 	t.Helper()
 	format := EvidenceFormat
 	if protocol != "" {
@@ -621,7 +632,7 @@ func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int
 		addr := reserve(f, id, i)
 		token := fmt.Sprintf("peer-%d", i)
 		members[i] = quepaxa.Member{ID: id, PeerURL: "quic://" + addr, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(clusterID, id, token))}
-		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck, EnableReconfiguration: enableReconfiguration}
+		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: durability, EnableReconfiguration: enableReconfiguration}
 	}
 	for i := range configs {
 		configs[i].Runtime.Members = members
@@ -661,7 +672,7 @@ func sqlClusterWithPeerReservation(t *testing.T, protocol string, voterCount int
 	// authority write; no legacy assignment is converted after creation.
 	plan.ApplicationProtocol = protocol
 	name, _ := operator.V1Alpha2GenesisDeploymentName(ref.UID)
-	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: clusterID, PhysicalBinding: source, EvidenceFormat: format, Durability: types.ObjectStoreDurabilityBeforeAck, Reconfiguration: enableReconfiguration}
+	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: clusterID, PhysicalBinding: source, EvidenceFormat: format, Durability: durability, Reconfiguration: enableReconfiguration}
 	for i, member := range members {
 		bootstrap.Members = append(bootstrap.Members, operator.V1Alpha2BootstrapMember{PodUID: fmt.Sprintf("pod-%d", i), Member: member})
 	}
@@ -1444,5 +1455,44 @@ func TestManagedSQLConcurrentLegitimateInitialMembers(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("concurrent member open did not finish")
 		}
+	}
+}
+
+func TestManagedSQLRealThreeNodeAsyncInitializationAndWrite(t *testing.T) {
+	configs, f := sqlClusterWithDurability(t, types.ObjectStoreDurabilityAsync)
+	(&sqlWireCloseLifecycle{}).observePUTFailures(t, f)
+	invalidCfg := configs[0]
+	invalidCfg.Runtime.ObjStoreDurability = "invalid"
+	if _, err := Open(context.Background(), invalidCfg); err == nil {
+		t.Fatal("expected invalid durability to be rejected")
+	}
+	hosts := make([]*Host, 2)
+	for i, cfg := range configs[:2] {
+		h, err := f.open(context.Background(), cfg)
+		if h != nil {
+			hosts[i] = h
+			t.Cleanup(func() {
+				if err := f.closeHost(h); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		if err != nil {
+			t.Fatalf("open async member %d: %v", i, err)
+		}
+	}
+	for _, h := range hosts {
+		readySQL(t, h)
+	}
+	if _, err := hosts[0].Execute(context.Background(), ExecuteRequest{RequestID: "create", SQL: "CREATE TABLE app(value TEXT)"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	insert, err := hosts[0].Execute(context.Background(), ExecuteRequest{RequestID: "insert", SQL: "INSERT INTO app VALUES (?)", Args: []any{"async-ok"}})
+	if err != nil || insert.Status != types.MutationCommitted || insert.Slot == 0 {
+		t.Fatalf("async insert lacks committed ACK: %+v %v", insert, err)
+	}
+	q, err := hosts[1].Query(context.Background(), QueryRequest{SQL: "SELECT value FROM app", Consistency: "linearizable"})
+	if err != nil || len(q.Rows) != 1 || q.Rows[0][0] != "async-ok" {
+		t.Fatalf("linearizable read mismatch: %+v err=%v", q, err)
 	}
 }

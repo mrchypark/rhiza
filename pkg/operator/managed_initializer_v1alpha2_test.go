@@ -590,7 +590,6 @@ func TestManagedInitializationRejectsProfileBeforePost(t *testing.T) {
 		{"implicit provider", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreProvider = "" }},
 		{"filesystem provider", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreProvider = "filesystem" }},
 		{"local directory", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDir = "/tmp/not-shared" }},
-		{"async durability", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync }},
 		{"unknown durability", func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = "invalid" }},
 		{"no profile", func(p *V1Alpha2RuntimeProfile) { *p = V1Alpha2RuntimeProfile{} }},
 		{"no admin token", func(p *V1Alpha2RuntimeProfile) { p.Storage.AdminToken = "" }},
@@ -641,15 +640,20 @@ func TestManagedInitializationRejectsProfileBeforePost(t *testing.T) {
 func TestManagedRuntimeProfileSupportedStorage(t *testing.T) {
 	for _, storage := range []types.ExecutionConfig{
 		{ObjStoreProvider: "s3", ObjStoreBucket: "bucket", ObjStoreEndpoint: "s3.example.test", ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck},
+		{ObjStoreProvider: "s3", ObjStoreBucket: "bucket", ObjStoreEndpoint: "s3.example.test", ObjStoreDurability: types.ObjectStoreDurabilityAsync},
 		{ObjStoreProvider: "gcs", ObjStoreBucket: "bucket"},
 		{ObjStoreProvider: "azure", ObjStoreBucket: "container", ObjStoreAzureStorageAccount: "account"},
 	} {
-		t.Run(storage.ObjStoreProvider, func(t *testing.T) {
+		t.Run(storage.ObjStoreProvider+"-"+string(storage.ObjStoreDurability), func(t *testing.T) {
 			storage.AdminToken = "private-admin"
 			profile := V1Alpha2RuntimeProfile{ProfileSecretName: "rhiza-runtime", InitImage: "example/init:v1", PeerPort: 9090, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, Storage: storage}
 			_, plan, err := BuildV1Alpha2RuntimePlan(phase2Ref, "logical", "deployment", profile, nil)
-			if err != nil || plan.Durability != types.ObjectStoreDurabilityBeforeAck {
-				t.Fatalf("supported installed profile: %v durability=%s", err, plan.Durability)
+			wantDurability := storage.ObjStoreDurability
+			if wantDurability == "" {
+				wantDurability = types.ObjectStoreDurabilityBeforeAck
+			}
+			if err != nil || plan.Durability != wantDurability {
+				t.Fatalf("supported installed profile: %v durability=%s want=%s", err, plan.Durability, wantDurability)
 			}
 		})
 	}
