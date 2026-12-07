@@ -488,8 +488,8 @@ func TestSyncThroughCoalescesAlreadyDecidedSuffix(t *testing.T) {
 	if tip := manager.Tip(); tip != core.Tip() {
 		t.Fatalf("archive tip=%d, want decided tip=%d", tip, core.Tip())
 	}
-	if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 4 || blocks != 1 || heads != 1 || locks != 2 {
-		t.Fatalf("object uploads=%d (blocks=%d heads=%d publication-lock=%d), want 4 (1/1/2)", puts, blocks, heads, locks)
+	if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 2 || blocks != 1 || heads != 1 || locks != 0 {
+		t.Fatalf("object uploads=%d (blocks=%d heads=%d publication-lock=%d), want 2 (1/1/0)", puts, blocks, heads, locks)
 	}
 }
 
@@ -2190,11 +2190,11 @@ func TestArchivePublishRevalidatesItsTail(t *testing.T) {
 	if err := manager.SyncThrough(ctx, core, core.Tip()); err != nil {
 		t.Fatal(err)
 	}
-	// Lock confirmation uses its version; HEAD revalidation is unchanged.
+	// Optimistic CAS sync skips redundant pre-lock Load and PUBLISH_LOCK writes; HEAD revalidation is unchanged.
 	heads, gets := bucket.heads.Load(), bucket.gets.Load()
 	headAttributes, headGets, blockGets := bucket.archiveHeads.Load(), bucket.archiveHeadGets.Load(), bucket.blockGets.Load()
-	if heads != 10 || gets != 3 || headAttributes != 4 || headGets != 1 || blockGets != 0 {
-		t.Fatalf("publish physical attributes=%d gets=%d, want 10/3 (archive head attributes=%d gets=%d, block gets=%d; want 4/1/0)", heads, gets, headAttributes, headGets, blockGets)
+	if heads != 4 || gets != 1 || headAttributes != 3 || headGets != 1 || blockGets != 0 {
+		t.Fatalf("publish physical attributes=%d gets=%d, want 4/1 (archive head attributes=%d gets=%d, block gets=%d; want 3/1/0)", heads, gets, headAttributes, headGets, blockGets)
 	}
 }
 
@@ -2223,8 +2223,8 @@ func TestArchivePublicationCostDoesNotGrowWithHistory(t *testing.T) {
 		if err := manager.syncNow(ctx, core, core.Tip()); err != nil {
 			t.Fatal(err)
 		}
-		if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 4 || blocks != 1 || heads != 1 || locks != 2 {
-			t.Fatalf("publication %d used %d PUTs (blocks=%d heads=%d publication-lock=%d), want 4 (1/1/2)", i+1, puts, blocks, heads, locks)
+		if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 2 || blocks != 1 || heads != 1 || locks != 0 {
+			t.Fatalf("publication %d used %d PUTs (blocks=%d heads=%d publication-lock=%d), want 2 (1/1/0)", i+1, puts, blocks, heads, locks)
 		}
 	}
 	foundManifest := false
@@ -2458,5 +2458,206 @@ func TestArchiveTrimRetainsOnlyCheckpointTail(t *testing.T) {
 	values, tip, err = fresh.DecisionsFrom(ctx, 4, 10)
 	if err != nil || tip != slot || len(values) != int(slot-3) {
 		t.Fatalf("compacted tail tip=%d values=%d err=%v", tip, len(values), err)
+	}
+}
+
+func TestArchiveOptimisticSyncCachesExpiredPublicationLock(t *testing.T) {
+	ctx := context.Background()
+	config := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "n1"}}}
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	core, err := quepaxa.New(quepaxa.Config{NodeID: "n1", Cluster: config, WAL: wal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := &countingBucket{Bucket: objstore.NewInMemBucket()}
+	manager := NewManager(bucket, "cluster", 1)
+	defer manager.Close()
+
+	// Seed an expired PUBLISH_LOCK (e.g., after a prior GC/Seal/Trim release).
+	holder := NewManager(bucket, "cluster", 1)
+	defer holder.Close()
+	lease, err := holder.acquireArchiveLock(ctx, holder.publicationLockKey(), "prior-gc", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.releaseArchiveLock(ctx, holder.publicationLockKey(), lease); err != nil {
+		t.Fatal(err)
+	}
+
+	// First sync warms headCAS and caches the expired PUBLISH_LOCK version.
+	if _, _, err := core.Propose(ctx, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Steady-state sync must use 2 PUTs, 3 Attributes, 1 Get, and 0 PUBLISH_LOCK Gets.
+	if _, _, err := core.Propose(ctx, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	bucket.puts.Store(0)
+	bucket.blockPuts.Store(0)
+	bucket.archiveHeadPuts.Store(0)
+	bucket.publicationLockPuts.Store(0)
+	bucket.heads.Store(0)
+	bucket.gets.Store(0)
+	bucket.archiveHeads.Store(0)
+	bucket.archiveHeadGets.Store(0)
+
+	if err := manager.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 2 || blocks != 1 || heads != 1 || locks != 0 {
+		t.Fatalf("steady-state PUTs=%d (blocks=%d heads=%d locks=%d), want 2 (1/1/0)", puts, blocks, heads, locks)
+	}
+	if attrs, gets, headAttrs, headGets := bucket.heads.Load(), bucket.gets.Load(), bucket.archiveHeads.Load(), bucket.archiveHeadGets.Load(); attrs != 4 || gets != 1 || headAttrs != 3 || headGets != 1 {
+		t.Fatalf("steady-state reads attrs=%d gets=%d (headAttrs=%d headGets=%d), want 4/1 (3/1)", attrs, gets, headAttrs, headGets)
+	}
+}
+
+type optimisticSealRaceBucket struct {
+	objstore.Bucket
+	armOnExtentUpload atomic.Bool
+	beforeHeadPublish func()
+}
+
+func (b *optimisticSealRaceBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
+	if strings.HasSuffix(name, "/archive/head.bin") && b.armOnExtentUpload.Swap(false) && b.beforeHeadPublish != nil {
+		b.beforeHeadPublish()
+	}
+	return b.Bucket.Upload(ctx, name, r, opts...)
+}
+
+func TestArchiveOptimisticSyncYieldsToSealOnCASConflict(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	config := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "n1"}}}
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	core, err := quepaxa.New(quepaxa.Config{NodeID: "n1", Cluster: config, WAL: wal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := objstore.NewInMemBucket()
+
+	if _, _, err := core.Propose(ctx, []byte("slot-1")); err != nil {
+		t.Fatal(err)
+	}
+	writer := NewManager(base, "cluster", 1)
+	defer writer.Close()
+	if err := writer.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := core.Propose(ctx, []byte("slot-2")); err != nil {
+		t.Fatal(err)
+	}
+	racedBucket := &optimisticSealRaceBucket{Bucket: base}
+	racedBucket.beforeHeadPublish = func() {
+		if err := Seal(ctx, base, "cluster", "seal-race"); err != nil {
+			t.Errorf("concurrent Seal failed: %v", err)
+		}
+	}
+	racedBucket.armOnExtentUpload.Store(true)
+	writer.bucket = racedBucket
+
+	err = writer.SyncThrough(ctx, core, core.Tip())
+	if !errors.Is(err, ErrArchiveSealed) {
+		t.Fatalf("SyncThrough after concurrent Seal = %v, want ErrArchiveSealed", err)
+	}
+	reader := NewManager(base, "cluster", 1)
+	defer reader.Close()
+	if err := reader.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !reader.head.Sealed || reader.Tip() != 1 {
+		t.Fatalf("archive sealed=%t tip=%d, want sealed=true tip=1", reader.head.Sealed, reader.Tip())
+	}
+}
+
+func TestArchiveOptimisticSyncConcurrentManagersProperty(t *testing.T) {
+	for seed := int64(1); seed <= 3; seed++ {
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			rng := rand.New(rand.NewSource(seed))
+			config := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "n1"}}}
+			wal, err := qlog.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wal.Close()
+			core, err := quepaxa.New(quepaxa.Config{NodeID: "n1", Cluster: config, WAL: wal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bucket := objstore.NewInMemBucket()
+			m1 := NewManager(bucket, "cluster", 1)
+			m2 := NewManager(bucket, "cluster", 1)
+			defer m1.Close()
+			defer m2.Close()
+
+			var lastGen uint64
+			var lastTip quepaxa.Slot
+			for step := 0; step < 12; step++ {
+				count := 1 + rng.Intn(3)
+				for i := 0; i < count; i++ {
+					if _, _, err := core.Propose(ctx, []byte(fmt.Sprintf("s%d-%d-%d", seed, step, i))); err != nil {
+						t.Fatal(err)
+					}
+				}
+				target := core.Tip()
+				var wg sync.WaitGroup
+				errs := make(chan error, 2)
+				for _, m := range []*Manager{m1, m2} {
+					wg.Add(1)
+					go func(mgr *Manager) {
+						defer wg.Done()
+						errs <- mgr.SyncThrough(ctx, core, target)
+					}(m)
+				}
+				wg.Wait()
+				close(errs)
+				for err := range errs {
+					if err != nil {
+						t.Fatalf("step %d SyncThrough: %v", step, err)
+					}
+				}
+				if rng.Intn(3) == 0 {
+					if err := m1.Cleanup(ctx, 0); err != nil {
+						t.Fatalf("step %d Cleanup: %v", step, err)
+					}
+				}
+				verifier := NewManager(bucket, "cluster", 1)
+				if err := verifier.Load(ctx); err != nil {
+					verifier.Close()
+					t.Fatalf("step %d Load: %v", step, err)
+				}
+				if verifier.head.Generation < lastGen || verifier.Tip() < lastTip || verifier.Tip() < target {
+					gen, tip := verifier.head.Generation, verifier.Tip()
+					verifier.Close()
+					t.Fatalf("step %d monotonicity/coverage violated: gen=%d (last=%d) tip=%d (last=%d target=%d)", step, gen, lastGen, tip, lastTip, target)
+				}
+				lastGen, lastTip = verifier.head.Generation, verifier.Tip()
+				verifier.Close()
+			}
+			if err := Seal(ctx, bucket, "cluster", fmt.Sprintf("seal-%d", seed)); err != nil {
+				t.Fatalf("Seal: %v", err)
+			}
+			if _, _, err := core.Propose(ctx, []byte("after-seal")); err != nil {
+				t.Fatal(err)
+			}
+			if err := m2.SyncThrough(ctx, core, core.Tip()); !errors.Is(err, ErrArchiveSealed) {
+				t.Fatalf("post-seal SyncThrough=%v, want ErrArchiveSealed", err)
+			}
+		})
 	}
 }
