@@ -204,6 +204,9 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
+	if err := ApplyV1Alpha2PodTemplate(podSpec, c.Spec.Workload.PodTemplate); err != nil {
+		return V1Alpha2StatusSnapshot{}, err
+	}
 	var secret struct {
 		Metadata v1alpha2BootstrapMetadata
 		Data     map[string][]byte
@@ -230,7 +233,11 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	labels := map[string]string{"rhiza.mrchypark.dev/cluster-uid": ref.UID, "rhiza.mrchypark.dev/generation": "0"}
-	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}, "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": map[string]any{"labels": labels}, "spec": podSpec}}}
+	templateMeta := map[string]any{"labels": labels}
+	if err := ApplyV1Alpha2PodTemplateMetadata(templateMeta, c.Spec.Workload.PodTemplate); err != nil {
+		return V1Alpha2StatusSnapshot{}, err
+	}
+	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}, "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
 	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments"
 	var created map[string]json.RawMessage
 	postErr := kube.Post(ctx, base, desired, &created)
@@ -344,6 +351,10 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 	if json.Unmarshal(expectedTemplate["spec"], &expectedPod) != nil {
 		return false
 	}
+	strip(expectedPod, map[string]string{"terminationGracePeriodSeconds": "30"})
+	expectedTemplate["spec"], _ = json.Marshal(expectedPod)
+	expectedSpec["template"], _ = json.Marshal(expectedTemplate)
+	expected, _ = json.Marshal(expectedSpec)
 	for _, key := range []string{"containers", "initContainers"} {
 		var containers []map[string]json.RawMessage
 		if json.Unmarshal(pod[key], &containers) != nil {

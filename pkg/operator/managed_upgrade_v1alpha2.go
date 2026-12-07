@@ -1,10 +1,12 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 )
 
 // ReconcileV1Alpha2ManagedImageUpgrade applies one workload image generation
@@ -52,8 +54,15 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		Spec             struct {
 			Replicas *int32 `json:"replicas"`
 			Template struct {
-				Spec struct {
-					Containers []V1Alpha2Container `json:"containers"`
+				Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
+				Spec     struct {
+					Containers                    []V1Alpha2Container `json:"containers"`
+					Volumes                       []json.RawMessage   `json:"volumes,omitempty"`
+					NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
+					Tolerations                   []json.RawMessage   `json:"tolerations,omitempty"`
+					Affinity                      json.RawMessage     `json:"affinity,omitempty"`
+					PriorityClassName             string              `json:"priorityClassName,omitempty"`
+					TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
 				} `json:"spec"`
 			} `json:"template"`
 		} `json:"spec"`
@@ -75,21 +84,35 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return fmt.Errorf("managed image upgrade container set changed")
 	}
 	changed := false
+	wantTpl := cluster.Spec.Workload.PodTemplate
 	for i, c := range dep.Spec.Template.Spec.Containers {
-		want := cluster.Spec.Workload.PodTemplate.Spec.Containers[i]
+		want := wantTpl.Spec.Containers[i]
 		if c.Name != want.Name {
 			return fmt.Errorf("managed image upgrade container identity changed")
 		}
 		changed = changed || c.Image != want.Image ||
 			(len(want.Resources) > 0 && !sameJSON(c.Resources, want.Resources)) ||
 			(len(want.Ports) > 0 && !reflect.DeepEqual(c.Ports, want.Ports)) ||
-			(want.ReadinessProbe != nil && !reflect.DeepEqual(c.ReadinessProbe, want.ReadinessProbe))
+			(want.ReadinessProbe != nil && !reflect.DeepEqual(c.ReadinessProbe, want.ReadinessProbe)) ||
+			!reflect.DeepEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
+	}
+	if !changed {
+		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||
+			!auxVolumesEqual(dep.Spec.Template.Spec.Volumes, wantTpl.Spec.Volumes) ||
+			!stringMapEqual(dep.Spec.Template.Spec.NodeSelector, wantTpl.Spec.NodeSelector) ||
+			!jsonSliceEqual(dep.Spec.Template.Spec.Tolerations, wantTpl.Spec.Tolerations) ||
+			!optionalJSONEqual(dep.Spec.Template.Spec.Affinity, wantTpl.Spec.Affinity) ||
+			dep.Spec.Template.Spec.PriorityClassName != wantTpl.Spec.PriorityClassName ||
+			effectiveGracePeriod(dep.Spec.Template.Spec.TerminationGracePeriodSeconds) != effectiveGracePeriod(wantTpl.Spec.TerminationGracePeriodSeconds)
 	}
 	if !changed {
 		return nil
 	}
-	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, wantTpl.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 	if err != nil {
+		return err
+	}
+	if err := ApplyV1Alpha2PodTemplate(podSpec, wantTpl); err != nil {
 		return err
 	}
 	var next map[string]any
@@ -98,7 +121,16 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	}
 	spec := asObject(next["spec"])
 	spec["strategy"] = map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}
-	asObject(spec["template"])["spec"] = podSpec
+	tpl := asObject(spec["template"])
+	tplMeta := asObject(tpl["metadata"])
+	if tplMeta == nil {
+		tplMeta = map[string]any{}
+		tpl["metadata"] = tplMeta
+	}
+	if err := ApplyV1Alpha2PodTemplateMetadata(tplMeta, wantTpl); err != nil {
+		return err
+	}
+	tpl["spec"] = podSpec
 	meta := asObject(next["metadata"])
 	delete(meta, "annotations")
 	delete(meta, "generation")
@@ -115,4 +147,89 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return fmt.Errorf("managed image upgrade readback mismatch")
 	}
 	return nil
+}
+
+func isReservedPodVolume(name string) bool {
+	return name == V1Alpha2BootstrapVolume || name == V1Alpha2ManagedRuntimeProfileVolume || name == "tmp"
+}
+
+func auxVolumeMounts(mounts []V1Alpha2VolumeMount) []V1Alpha2VolumeMount {
+	var out []V1Alpha2VolumeMount
+	for _, m := range mounts {
+		if !isReservedPodVolume(m.Name) {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func auxVolumesEqual(live, want []json.RawMessage) bool {
+	var filtered []json.RawMessage
+	for _, raw := range live {
+		var vol struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &vol) == nil && isReservedPodVolume(vol.Name) {
+			continue
+		}
+		filtered = append(filtered, raw)
+	}
+	return jsonSliceEqual(filtered, want)
+}
+
+func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
+	liveLabels := map[string]string{}
+	var liveAnn map[string]string
+	if live != nil {
+		for k, v := range live.Labels {
+			if !strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				liveLabels[k] = v
+			}
+		}
+		liveAnn = live.Annotations
+	}
+	var wantLabels, wantAnn map[string]string
+	if want != nil {
+		wantLabels = want.Labels
+		wantAnn = want.Annotations
+	}
+	return stringMapEqual(liveLabels, wantLabels) && stringMapEqual(liveAnn, wantAnn)
+}
+
+func stringMapEqual(a, b map[string]string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func jsonSliceEqual(a, b []json.RawMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameJSON(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func optionalJSONEqual(a, b json.RawMessage) bool {
+	ta := bytes.TrimSpace(a)
+	tb := bytes.TrimSpace(b)
+	if len(ta) == 0 && len(tb) == 0 {
+		return true
+	}
+	return sameJSON(a, b)
+}
+
+func effectiveGracePeriod(v *int64) int64 {
+	if v == nil {
+		return 30
+	}
+	return *v
 }

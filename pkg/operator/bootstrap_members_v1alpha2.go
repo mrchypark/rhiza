@@ -71,7 +71,24 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			}
 			res = parsed
 		}
-		entry := map[string]any{"name": c.Name, "image": c.Image, "resources": res, "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "tmp", "mountPath": "/tmp"}}}
+		mounts := []any{
+			map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir},
+			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+		}
+		for _, m := range c.VolumeMounts {
+			mountObj := map[string]any{"name": m.Name, "mountPath": m.MountPath}
+			if m.SubPath != "" {
+				mountObj["subPath"] = m.SubPath
+			}
+			if m.ReadOnly {
+				mountObj["readOnly"] = true
+			}
+			if m.MountPropagation != "" {
+				mountObj["mountPropagation"] = m.MountPropagation
+			}
+			mounts = append(mounts, mountObj)
+		}
+		entry := map[string]any{"name": c.Name, "image": c.Image, "resources": res, "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": mounts}
 		if len(c.Ports) > 0 {
 			ports := make([]map[string]any, 0, len(c.Ports))
 			for _, p := range c.Ports {
@@ -90,7 +107,107 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
-	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "terminationGracePeriodSeconds": int64(30), "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+}
+
+// ApplyV1Alpha2PodTemplate applies optional auxiliary volumes and pod-level
+// scheduling/termination settings from podTemplate.spec onto a managed PodSpec.
+func ApplyV1Alpha2PodTemplate(podSpec map[string]any, tpl V1Alpha2PodTemplate) error {
+	if podSpec == nil {
+		return fmt.Errorf("nil pod spec")
+	}
+	if len(tpl.Spec.Volumes) > 0 {
+		vols, _ := podSpec["volumes"].([]any)
+		for _, rawVol := range tpl.Spec.Volumes {
+			var vol map[string]any
+			if json.Unmarshal(rawVol, &vol) != nil {
+				return fmt.Errorf("invalid pod volume")
+			}
+			vols = append(vols, vol)
+		}
+		podSpec["volumes"] = vols
+	}
+	if len(tpl.Spec.NodeSelector) > 0 {
+		ns := make(map[string]string, len(tpl.Spec.NodeSelector))
+		for k, v := range tpl.Spec.NodeSelector {
+			ns[k] = v
+		}
+		podSpec["nodeSelector"] = ns
+	}
+	if len(tpl.Spec.Tolerations) > 0 {
+		tols := make([]any, 0, len(tpl.Spec.Tolerations))
+		for _, rawTol := range tpl.Spec.Tolerations {
+			var tol map[string]any
+			if json.Unmarshal(rawTol, &tol) != nil {
+				return fmt.Errorf("invalid pod toleration")
+			}
+			tols = append(tols, tol)
+		}
+		podSpec["tolerations"] = tols
+	}
+	if len(bytes.TrimSpace(tpl.Spec.Affinity)) > 0 {
+		var aff map[string]any
+		if json.Unmarshal(tpl.Spec.Affinity, &aff) != nil {
+			return fmt.Errorf("invalid pod affinity")
+		}
+		podSpec["affinity"] = aff
+	}
+	if tpl.Spec.PriorityClassName != "" {
+		podSpec["priorityClassName"] = tpl.Spec.PriorityClassName
+	}
+	if tpl.Spec.TerminationGracePeriodSeconds != nil {
+		podSpec["terminationGracePeriodSeconds"] = *tpl.Spec.TerminationGracePeriodSeconds
+	} else if _, ok := podSpec["terminationGracePeriodSeconds"]; !ok {
+		podSpec["terminationGracePeriodSeconds"] = int64(30)
+	}
+	return nil
+}
+
+// ApplyV1Alpha2PodTemplateMetadata merges user podTemplate.metadata labels and
+// annotations onto a Pod template metadata map while preserving system labels.
+func ApplyV1Alpha2PodTemplateMetadata(meta map[string]any, tpl V1Alpha2PodTemplate) error {
+	if meta == nil {
+		return fmt.Errorf("nil pod template metadata")
+	}
+	mergedLabels := map[string]string{}
+	switch existing := meta["labels"].(type) {
+	case map[string]string:
+		for k, v := range existing {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				mergedLabels[k] = v
+			}
+		}
+	case map[string]any:
+		for k, v := range existing {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				if s, ok := v.(string); ok {
+					mergedLabels[k] = s
+				}
+			}
+		}
+	}
+	if tpl.Metadata != nil {
+		for k, v := range tpl.Metadata.Labels {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				return fmt.Errorf("reserved pod label key %q", k)
+			}
+			mergedLabels[k] = v
+		}
+	}
+	meta["labels"] = mergedLabels
+	if tpl.Metadata != nil && len(tpl.Metadata.Annotations) > 0 {
+		ann := make(map[string]string, len(tpl.Metadata.Annotations))
+		for k, v := range tpl.Metadata.Annotations {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				return fmt.Errorf("reserved pod annotation key %q", k)
+			}
+			ann[k] = v
+		}
+		meta["annotations"] = ann
+	} else {
+		delete(meta, "annotations")
+	}
+	return nil
 }
 
 // V1Alpha2ManagedSQLPodSpec is the first managed reference profile, not an
