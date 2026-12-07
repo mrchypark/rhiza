@@ -13,7 +13,10 @@ import (
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
-const startupRecoveryLease = 2 * time.Minute
+const (
+	startupRecoveryLease          = 2 * time.Minute
+	startupRecoveryAdmissionGrace = 5 * time.Second
+)
 
 // startupRecoveryGuard keeps the archive head and checkpoint root selected at
 // startup alive until recovery has consumed them.
@@ -69,7 +72,11 @@ func (g *startupRecoveryGuard) Snapshot() *recovery.RecoverySnapshot {
 }
 
 func (g *startupRecoveryGuard) PinRoot(ctx context.Context, manager *checkpoint.Manager, root *checkpoint.Checkpoint, owner string) (*checkpoint.Checkpoint, error) {
-	admissionCtx, cancel := context.WithTimeout(ctx, startupRecoveryLease)
+	return g.pinRootWithBudget(ctx, manager, root, owner, startupRecoveryLease, startupRecoveryLease+startupRecoveryAdmissionGrace)
+}
+
+func (g *startupRecoveryGuard) pinRootWithBudget(ctx context.Context, manager *checkpoint.Manager, root *checkpoint.Checkpoint, owner string, lease, admissionBudget time.Duration) (*checkpoint.Checkpoint, error) {
+	admissionCtx, cancel := context.WithTimeout(ctx, admissionBudget)
 	defer cancel()
 	stop := context.AfterFunc(g.ctx, func() {
 		g.mu.Lock()
@@ -86,7 +93,7 @@ func (g *startupRecoveryGuard) PinRoot(ctx context.Context, manager *checkpoint.
 			return nil, err
 		}
 		var err error
-		pin, err = manager.PinRecoveryRoot(admissionCtx, root, owner, startupRecoveryLease)
+		pin, err = manager.PinRecoveryRoot(admissionCtx, root, owner, lease)
 		if err == nil {
 			break
 		}

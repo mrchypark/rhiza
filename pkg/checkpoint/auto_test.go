@@ -213,3 +213,47 @@ func TestAutoCheckpointerExplicitCheckpointAfterStopRemainsStrict(t *testing.T) 
 		t.Fatalf("explicit checkpoint was not promoted: %+v", latest)
 	}
 }
+
+func TestAutoCheckpointerReleasesPromotedClaimWhenCanceledAfterBind(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bucket := objstore.NewInMemBucket()
+	manager := NewManager(bucket, "cancel-after-bind-promote", t.TempDir(), 1)
+	material, err := materializer.Open(filepath.Join(t.TempDir(), "state.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer material.Close()
+	val, err := types.EncodeKVCommand(types.KVCommand{RequestID: "cancel-claim", Operation: "put", Key: "key", Value: []byte("value")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := material.Apply(ctx, 1, val); err != nil {
+		t.Fatal(err)
+	}
+	auto := NewAutoCheckpointer(manager, material, 1, 10*time.Millisecond)
+	auto.ConfigurePublisher("publisher-a", func() uint64 { return 0 }, nil)
+
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	auto.ConfigurePublication(nil, func(pubCtx context.Context, candidate *Checkpoint) error {
+		if err := manager.PromoteCertifiedCurrent(pubCtx, candidate); err != nil {
+			return err
+		}
+		// Simulate Stop()/shutdown canceling the loop context right after promotion
+		// and before create() calls ReleasePublisherClaim.
+		loopCancel()
+		return nil
+	})
+	idx, err := auto.create(loopCtx)
+	if err != nil || idx != 1 {
+		t.Fatalf("create after promote+cancel failed: idx=%d err=%v", idx, err)
+	}
+	// A fresh opener must immediately acquire the publisher claim without waiting 2m.
+	nextClaim, err := manager.AcquirePublisherClaim(ctx, "publisher-b", 1, publisherLease)
+	if err != nil {
+		t.Fatalf("promoted claim survived canceled create(): %v", err)
+	}
+	if err := manager.ReleasePublisherClaim(ctx, nextClaim); err != nil {
+		t.Fatal(err)
+	}
+}
