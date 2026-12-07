@@ -41,7 +41,7 @@ func (b *localPublicationBucket) Attributes(ctx context.Context, name string) (o
 	return b.Bucket.Attributes(ctx, name)
 }
 func (b *localPublicationBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
-	if strings.Contains(name, "/extents/") {
+	if strings.Contains(name, "/extents/") || strings.Contains(name, "/tail/") {
 		b.extents.Add(1)
 	}
 	r, err := b.Bucket.Get(ctx, name)
@@ -114,8 +114,8 @@ func TestLocalPublicationExtentReadsScaleLinearly(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := bucket.extents.Load(); got != int64(count) {
-				t.Fatalf("%d writes read %d extents; want exactly %d publication readbacks", count, got, count)
+			if got := bucket.extents.Load(); got != 0 {
+				t.Fatalf("%d writes read %d extents; want 0 readbacks on 1-PUT tail path", count, got)
 			}
 			bucket.extents.Store(0)
 			if err := a.SyncThrough(ctx, source, source.tip); err != nil {
@@ -128,9 +128,9 @@ func TestLocalPublicationExtentReadsScaleLinearly(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got := bucket.extents.Load(); got != int64(count) {
-				t.Fatalf("Open read %d extents; want full reconstruction of %d", got, count)
+				t.Fatalf("Open read %d tail extents; want full reconstruction of %d", got, count)
 			}
-			key := fmt.Sprintf("local/extents/%x", a.head.Tail)
+			key := fmt.Sprintf("local/tail/%020d", a.tailSeq)
 			if err := bucket.Upload(ctx, key, strings.NewReader("corrupt")); err != nil {
 				t.Fatal(err)
 			}
@@ -260,16 +260,16 @@ func TestLocalSyncThroughSkipsRedundantMetadataReads(t *testing.T) {
 		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, dec.Hash)
 		src.tip = slot
 	}
-	// Propose 1 decision and sync: fast-path skips pre-sync BINDING/control/HEAD GETs,
-	// so only the post-publish HEAD readback performs a metadata GET.
+	// Propose 1 decision and sync: 1-PUT tail path skips HEAD rewrite/readback,
+	// so SyncThrough performs 0 metadata GETs.
 	add(1, []byte("d1"))
 	before := bucket.metadataGets.Load()
 	if err := reopened.SyncThrough(ctx, src, 1); err != nil {
 		t.Fatal(err)
 	}
 	firstDelta := bucket.metadataGets.Load() - before
-	if firstDelta != 1 {
-		t.Fatalf("expected 1 metadata GET (HEAD readback only) on fast-path SyncThrough, got %d", firstDelta)
+	if firstDelta != 0 {
+		t.Fatalf("expected 0 metadata GETs on 1-PUT tail SyncThrough, got %d", firstDelta)
 	}
 	// If external metadata changes (version mismatch), fast-path must fall back to full check.
 	if err := bucket.Bucket.Upload(ctx, "local/local-gc-control", strings.NewReader(`{"corrupt":true}`)); err != nil {
