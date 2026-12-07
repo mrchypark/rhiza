@@ -993,7 +993,34 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		return m.syncNowLocked(ctx, core, through)
 	}
 	if m.cas {
-		return m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
+		err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
+		if !errors.Is(err, errOptimisticCASConflict) {
+			return err
+		}
+		if covered, checkErr := recheck(ctx); checkErr != nil {
+			return checkErr
+		} else if covered {
+			return nil
+		}
+		lockedWork := func(ctx context.Context) error {
+			m.transitionMu.Lock()
+			defer m.transitionMu.Unlock()
+			if err := m.Load(ctx); err != nil {
+				return err
+			}
+			if batch != nil {
+				m.batchMu.Lock()
+				if batch.target > through {
+					through = batch.target
+				}
+				m.batchMu.Unlock()
+				if tip := core.Tip(); tip > through {
+					through = tip
+				}
+			}
+			return m.syncNowLocked(ctx, core, through)
+		}
+		return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, lockedWork)
 	}
 	return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, work)
 }
@@ -1077,6 +1104,11 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
 			return m.refreshPublishedHead(ctx, head, headCAS, append(refs, added...), cacheTail[:cacheTailCount]...)
 		} else if !m.cas {
+			return err
+		} else if optimistic {
+			if m.bucket.IsConditionNotMetErr(err) {
+				return errOptimisticCASConflict
+			}
 			return err
 		}
 		if err := m.Load(ctx); err != nil {
@@ -1639,6 +1671,8 @@ func (m *Manager) publicationLockKey() string { return m.key("archive/PUBLISH_LO
 type publicationLeaseContextKey struct{}
 
 type optimisticSyncContextKey struct{}
+
+var errOptimisticCASConflict = errors.New("optimistic archive CAS conflict")
 
 func (m *Manager) recoveryPinKey(owner string) string {
 	hash := sha256.Sum256([]byte(owner))
