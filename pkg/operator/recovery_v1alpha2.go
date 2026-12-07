@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,33 +73,46 @@ func AssessV1Alpha2Quorum(
 		probe = defaultV1Alpha2RecoveryProbe(http.DefaultClient)
 	}
 	generation := snapshot.Authority().Generation
+	sourceClusterID, err := types.ManagedClusterID(ref.UID, generation)
+	if err != nil {
+		return V1Alpha2QuorumHealth{}, err
+	}
 	deploymentName, err := v1alpha2DeploymentName(ref.UID, generation)
 	if err != nil {
 		return V1Alpha2QuorumHealth{}, err
 	}
-	var podList struct {
-		Items []object `json:"items"`
+	genPods, listErr := listV1Alpha2GenerationPods(ctx, store.Kube, ref.Namespace, ref.UID, deploymentName, generation)
+	podsByUID := make(map[string]object, len(genPods))
+	for _, pod := range genPods {
+		podsByUID[str(nested(pod, "metadata", "uid"))] = pod
 	}
-	listErr := store.Kube.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/pods?labelSelector="+url.QueryEscape("rhiza.mrchypark.dev/cluster-uid="+ref.UID), &podList)
-	podsByUID := make(map[string]object, len(podList.Items))
-	if listErr == nil {
-		for _, pod := range podList.Items {
-			podsByUID[str(nested(pod, "metadata", "uid"))] = pod
+	type probeTarget struct {
+		pod    object
+		nodeID quepaxa.NodeID
+	}
+	targets := make([]probeTarget, 0, len(bootstrap.Members))
+	if generation == 0 {
+		for _, member := range bootstrap.Members {
+			if pod, ok := podsByUID[member.PodUID]; ok {
+				targets = append(targets, probeTarget{pod: pod, nodeID: member.Member.ID})
+			}
+		}
+	}
+	if len(targets) == 0 && len(genPods) > 0 {
+		for _, pod := range genPods {
+			podUID := str(nested(pod, "metadata", "uid"))
+			nodeID, idErr := types.ManagedNodeID(podUID)
+			if idErr != nil {
+				continue
+			}
+			targets = append(targets, probeTarget{pod: pod, nodeID: nodeID})
 		}
 	}
 	reachable := 0
-	quorumVerified := false
+	quorumReported := false
 	readOnlyNode := false
-	for _, member := range bootstrap.Members {
-		pod, ok := podsByUID[member.PodUID]
-		if !ok {
-			continue
-		}
-		if str(nested(pod, "metadata", "labels", "rhiza.mrchypark.dev/deployment")) != "" &&
-			str(nested(pod, "metadata", "labels", "rhiza.mrchypark.dev/deployment")) != deploymentName {
-			continue
-		}
-		status, ok := probe(ctx, pod, bootstrap.ClusterID, member.Member.ID, adminToken)
+	for _, target := range targets {
+		status, ok := probe(ctx, target.pod, sourceClusterID, target.nodeID, adminToken)
 		if !ok {
 			continue
 		}
@@ -106,12 +121,17 @@ func AssessV1Alpha2Quorum(
 			readOnlyNode = true
 		}
 		if status.Quorum {
-			quorumVerified = true
+			quorumReported = true
 		}
 	}
+	voters := len(bootstrap.Members)
+	if len(targets) > voters {
+		voters = len(targets)
+	}
+	quorumVerified := quorumReported && voters > 0 && reachable >= voters/2+1
 	obs := AutoObservation{
 		Known:          listErr == nil,
-		Voters:         len(bootstrap.Members),
+		Voters:         voters,
 		Reachable:      reachable,
 		QuorumVerified: quorumVerified,
 		StoreAvailable: storeAvailable,
@@ -123,7 +143,7 @@ func AssessV1Alpha2Quorum(
 		Generation:        generation,
 		Decision:          decision,
 		Reason:            reason,
-		Voters:            len(bootstrap.Members),
+		Voters:            voters,
 		Reachable:         reachable,
 		QuorumVerified:    quorumVerified,
 		ReadOnlyAvailable: readOnlyNode || storeAvailable,
@@ -148,7 +168,8 @@ func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
 		challenge := hex.EncodeToString(nonce[:])
 		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
-		endpoint := fmt.Sprintf("http://%s:8080/recovery/probe?nonce=%s", podIP, challenge)
+		port := podRecoveryProbePort(pod)
+		endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + "/recovery/probe?nonce=" + url.QueryEscape(challenge)
 		req, err := http.NewRequestWithContext(callCtx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return network.VoterRecoveryStatus{}, false
@@ -226,8 +247,12 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	protocol string,
 	fencer V1Alpha2GenerationFencer,
 ) (V1Alpha2WholeGenerationRecoveryPlan, error) {
-	if store == nil || store.Kube == nil || bucket == nil || fencer == nil || strings.TrimSpace(operationID) == "" {
-		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 recovery requires store, bucket, fencer, and operationID")
+	if store == nil || store.Kube == nil || bucket == nil || fencer == nil || strings.TrimSpace(operationID) == "" || !validNamespace(ref.Namespace) {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 recovery requires valid namespace, store, bucket, fencer, and operationID")
+	}
+	sqlPolicy, window, err := types.ManagedApplicationPolicy(protocol)
+	if err != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, err
 	}
 	admission, err := LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
@@ -240,6 +265,9 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
 	}
+	if bootstrap.EvidenceFormat != "" && bootstrap.EvidenceFormat != protocol {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("recovery protocol %q differs from bootstrap evidence format %q", protocol, bootstrap.EvidenceFormat)
+	}
 	if len(bootstrap.Members) < 3 {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery requires target quorum >= 3 voters, got %d", len(bootstrap.Members))
 	}
@@ -247,23 +275,49 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("async durability whole-generation recovery requires explicit AllowDataLoss policy")
 	}
 	expectedGen := admission.Authority().Generation
+	sourceClusterID, err := types.ManagedClusterID(ref.UID, expectedGen)
+	if err != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, err
+	}
 	deploymentName, err := v1alpha2DeploymentName(ref.UID, expectedGen)
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
 	}
-	if err := scaleV1Alpha2DeploymentZero(ctx, store.Kube, ref.Namespace, deploymentName); err != nil {
-		return V1Alpha2WholeGenerationRecoveryPlan{}, err
+	genPods, listErr := listV1Alpha2GenerationPods(ctx, store.Kube, ref.Namespace, ref.UID, deploymentName, expectedGen)
+	if listErr != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("list active generation pods for fencing scope: %w", listErr)
 	}
-	memberIDs := make([]string, 0, len(bootstrap.Members))
-	podUIDs := make([]string, 0, len(bootstrap.Members))
-	for _, m := range bootstrap.Members {
-		memberIDs = append(memberIDs, string(m.Member.ID))
-		podUIDs = append(podUIDs, m.PodUID)
+	seenPod := make(map[string]bool, len(bootstrap.Members)+len(genPods))
+	seenMember := make(map[string]bool, len(bootstrap.Members)+len(genPods))
+	memberIDs := make([]string, 0, len(bootstrap.Members)+len(genPods))
+	podUIDs := make([]string, 0, len(bootstrap.Members)+len(genPods))
+	addScopeMember := func(podUID, memberID string) {
+		if podUID != "" && !seenPod[podUID] {
+			seenPod[podUID] = true
+			podUIDs = append(podUIDs, podUID)
+		}
+		if memberID != "" && !seenMember[memberID] {
+			seenMember[memberID] = true
+			memberIDs = append(memberIDs, memberID)
+		}
+	}
+	for _, pod := range genPods {
+		podUID := str(nested(pod, "metadata", "uid"))
+		var memberID string
+		if id, idErr := types.ManagedNodeID(podUID); idErr == nil {
+			memberID = string(id)
+		}
+		addScopeMember(podUID, memberID)
+	}
+	if expectedGen == 0 {
+		for _, m := range bootstrap.Members {
+			addScopeMember(m.PodUID, string(m.Member.ID))
+		}
 	}
 	scope := V1Alpha2FenceScope{
 		ClusterUID:      ref.UID,
 		Generation:      expectedGen,
-		SourceClusterID: string(bootstrap.ClusterID),
+		SourceClusterID: string(sourceClusterID),
 		DeploymentName:  deploymentName,
 		BindingUID:      ref.UID,
 		OperationID:     operationID,
@@ -271,16 +325,21 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 		VoterPodUIDs:    podUIDs,
 		PhysicalBinding: bootstrap.PhysicalBinding,
 	}
+	expectedRequestHash := hashJSON(scope)
+	if err := scaleV1Alpha2DeploymentZero(ctx, store.Kube, ref.Namespace, deploymentName); err != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, err
+	}
 	proof, err := fencer.FenceGeneration(ctx, scope)
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
 	}
-	if proof == nil || !proof.ProcessesTerminated || !proof.RecreationBlocked || !proof.StorageQuiesced || proof.OperationID != operationID || proof.SourceClusterID != string(bootstrap.ClusterID) || proof.ProofID == "" || proof.RequestHash == "" {
-		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("incomplete independent fencing proof for whole-generation recovery")
+	if proof == nil || !proof.ProcessesTerminated || !proof.RecreationBlocked || !proof.StorageQuiesced ||
+		proof.OperationID != operationID || proof.SourceClusterID != string(sourceClusterID) ||
+		proof.BindingUID != scope.BindingUID || proof.RequestHash != expectedRequestHash || proof.ProofID == "" {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("incomplete or mismatched independent fencing proof for whole-generation recovery")
 	}
-	sqlPolicy, window, err := types.ManagedApplicationPolicy(protocol)
-	if err != nil {
-		return V1Alpha2WholeGenerationRecoveryPlan{}, err
+	if err := recovery.Seal(ctx, bucket, prefix, operationID); err != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("seal source archive: %w", err)
 	}
 	quepaxaMembers := make([]quepaxa.Member, 0, len(bootstrap.Members))
 	for _, m := range bootstrap.Members {
@@ -303,7 +362,7 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 		"expectedGeneration":          expectedGen,
 		"targetGeneration":            expectedGen + 1,
 		"targetVoterCount":            len(bootstrap.Members),
-		"sourceClusterID":             string(bootstrap.ClusterID),
+		"sourceClusterID":             string(sourceClusterID),
 		"durability":                  bootstrap.Durability,
 		"acceptedUnpublishedTailLoss": bootstrap.Durability == types.ObjectStoreDurabilityAsync,
 		"verifiedCutTip":              uint64(view.Tip()),
@@ -355,14 +414,118 @@ func v1alpha2DeploymentName(clusterUID string, generation int64) (string, error)
 }
 
 func scaleV1Alpha2DeploymentZero(ctx context.Context, kube *Kubernetes, namespace, deploymentName string) error {
-	scalePath := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + deploymentName + "/scale"
+	if !validNamespace(namespace) || deploymentName == "" {
+		return fmt.Errorf("invalid namespace or deployment name for scale")
+	}
+	scalePath := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + url.PathEscape(deploymentName) + "/scale"
 	var scale map[string]json.RawMessage
 	if err := kube.Get(ctx, scalePath, &scale); err != nil {
 		return fmt.Errorf("read generation deployment scale: %w", err)
 	}
+	var scaleMeta struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+	}
+	rawScale, _ := json.Marshal(scale)
+	if json.Unmarshal(rawScale, &scaleMeta) != nil || scaleMeta.Kind != "Scale" || scaleMeta.Metadata.Name != deploymentName || (scaleMeta.Metadata.Namespace != "" && scaleMeta.Metadata.Namespace != namespace) {
+		return fmt.Errorf("unexpected deployment scale identity")
+	}
 	scale["spec"] = json.RawMessage(`{"replicas":0}`)
-	if err := kube.Put(ctx, scalePath, scale, nil); err != nil {
+	var written struct {
+		Spec struct {
+			Replicas *int32 `json:"replicas"`
+		} `json:"spec"`
+	}
+	if err := kube.Put(ctx, scalePath, scale, &written); err != nil {
 		return fmt.Errorf("scale generation deployment to zero: %w", err)
 	}
+	if written.Spec.Replicas == nil || *written.Spec.Replicas != 0 {
+		return fmt.Errorf("deployment scale readback did not confirm replicas=0")
+	}
 	return nil
+}
+
+func listV1Alpha2GenerationPods(ctx context.Context, kube *Kubernetes, namespace, clusterUID, deploymentName string, generation int64) ([]object, error) {
+	if !validNamespace(namespace) {
+		return nil, fmt.Errorf("invalid namespace")
+	}
+	var pods []object
+	token := ""
+	seenTokens := map[string]bool{}
+	genStr := strconv.FormatInt(generation, 10)
+	base := "/api/v1/namespaces/" + namespace + "/pods?labelSelector=" + url.QueryEscape("rhiza.mrchypark.dev/cluster-uid="+clusterUID)
+	for {
+		path := base
+		if token != "" {
+			path += "&continue=" + url.QueryEscape(token)
+		}
+		var page struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []object `json:"items"`
+		}
+		if err := kube.Get(ctx, path, &page); err != nil {
+			return nil, err
+		}
+		for _, pod := range page.Items {
+			depLabel := str(nested(pod, "metadata", "labels", "rhiza.mrchypark.dev/deployment"))
+			genLabel := str(nested(pod, "metadata", "labels", "rhiza.mrchypark.dev/generation"))
+			if depLabel != deploymentName && (depLabel != "" || genLabel != genStr) {
+				continue
+			}
+			pods = append(pods, pod)
+		}
+		token = page.Metadata.Continue
+		if token == "" {
+			break
+		}
+		if seenTokens[token] {
+			return nil, fmt.Errorf("repeated pod list continuation token")
+		}
+		seenTokens[token] = true
+	}
+	return pods, nil
+}
+
+func podRecoveryProbePort(pod object) int {
+	spec, ok := pod["spec"].(map[string]any)
+	if !ok {
+		return 8080
+	}
+	containers, ok := spec["containers"].([]any)
+	if !ok || len(containers) == 0 {
+		return 8080
+	}
+	first, ok := containers[0].(map[string]any)
+	if !ok {
+		return 8080
+	}
+	ports, ok := first["ports"].([]any)
+	if !ok {
+		return 8080
+	}
+	for _, raw := range ports {
+		p, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := p["name"].(string)
+		if name == "http" || name == "" {
+			switch v := p["containerPort"].(type) {
+			case float64:
+				if v >= 1 && v <= 65535 {
+					return int(v)
+				}
+			case int:
+				if v >= 1 && v <= 65535 {
+					return v
+				}
+			}
+		}
+	}
+	return 8080
 }

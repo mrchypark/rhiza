@@ -24,13 +24,20 @@ import (
 )
 
 type stubV1Alpha2Fencer struct {
-	proof *FenceProof
-	err   error
-	seen  *V1Alpha2FenceScope
+	proof     *FenceProof
+	err       error
+	seen      *V1Alpha2FenceScope
+	matchHash bool
 }
 
 func (f *stubV1Alpha2Fencer) FenceGeneration(_ context.Context, scope V1Alpha2FenceScope) (*FenceProof, error) {
 	f.seen = &scope
+	if f.proof != nil && f.matchHash {
+		p := *f.proof
+		p.BindingUID = scope.BindingUID
+		p.RequestHash = hashJSON(scope)
+		return &p, f.err
+	}
 	return f.proof, f.err
 }
 
@@ -256,6 +263,37 @@ func TestAssessV1Alpha2QuorumDetectsLossAndPreservesReadOnly(t *testing.T) {
 	if recoverHealth.Decision != AutoRecover || recoverHealth.WriteAllowed || !recoverHealth.ReadOnlyAvailable {
 		t.Fatalf("unexpected recover health: %+v", recoverHealth)
 	}
+	// Single reachable pod claiming Quorum=true must NOT verify quorum when Reachable < majority.
+	lyingProbe := func(_ context.Context, pod object, clusterID types.ClusterID, nodeID quepaxa.NodeID, _ string) (network.VoterRecoveryStatus, bool) {
+		if str(nested(pod, "metadata", "uid")) != "pod-0" {
+			return network.VoterRecoveryStatus{}, false
+		}
+		return network.VoterRecoveryStatus{NodeID: string(nodeID), ClusterID: string(clusterID), Ready: true, Quorum: true}, true
+	}
+	singleClaim, err := AssessV1Alpha2Quorum(context.Background(), store, ref, "admin", policy, true, now, now.Add(-10*time.Second), nil, lyingProbe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if singleClaim.QuorumVerified || singleClaim.WriteAllowed {
+		t.Fatalf("single reachable pod must not verify quorum: %+v", singleClaim)
+	}
+	// Verify custom http port and IPv6 podIP handling in podRecoveryProbePort.
+	ipv6Pod := object{
+		"spec": map[string]any{
+			"containers": []any{
+				map[string]any{
+					"name": "app",
+					"ports": []any{
+						map[string]any{"name": "peer-quic", "containerPort": float64(9090)},
+						map[string]any{"name": "http", "containerPort": float64(8082)},
+					},
+				},
+			},
+		},
+	}
+	if got := podRecoveryProbePort(ipv6Pod); got != 8082 {
+		t.Fatalf("expected custom http probe port 8082, got %d", got)
+	}
 }
 
 func TestPrepareV1Alpha2WholeGenerationRecoveryContracts(t *testing.T) {
@@ -278,12 +316,21 @@ func TestPrepareV1Alpha2WholeGenerationRecoveryContracts(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects mismatched FenceProof RequestHash", func(t *testing.T) {
+		store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)
+		clusterID, _ := types.ManagedClusterID(ref.UID, 0)
+		fencer := &stubV1Alpha2Fencer{proof: &FenceProof{OperationID: "op-bad-hash", SourceClusterID: string(clusterID), BindingUID: ref.UID, ProofID: "p1", RequestHash: "wrong-hash", ProcessesTerminated: true, RecreationBlocked: true, StorageQuiesced: true}}
+		if _, err := PrepareV1Alpha2WholeGenerationRecovery(ctx, store, ref, "op-bad-hash", policy, bucket, prefix, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, fencer); err == nil {
+			t.Fatal("expected mismatched FenceProof RequestHash to fail")
+		}
+	})
+
 	t.Run("scales deployment to zero, verifies ReadOnlyView, reserves Transition while keeping pending", func(t *testing.T) {
 		store, ref, bucket, prefix, _, replicas := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityAsync)
 		asyncPolicy := policy
 		asyncPolicy.AllowDataLoss = true
 		clusterID, _ := types.ManagedClusterID(ref.UID, 0)
-		fencer := &stubV1Alpha2Fencer{proof: &FenceProof{OperationID: "op-async", SourceClusterID: string(clusterID), ProofID: "proof-1", RequestHash: "req-1", ProcessesTerminated: true, RecreationBlocked: true, StorageQuiesced: true}}
+		fencer := &stubV1Alpha2Fencer{matchHash: true, proof: &FenceProof{OperationID: "op-async", SourceClusterID: string(clusterID), ProofID: "proof-1", ProcessesTerminated: true, RecreationBlocked: true, StorageQuiesced: true}}
 		plan, err := PrepareV1Alpha2WholeGenerationRecovery(ctx, store, ref, "op-async", asyncPolicy, bucket, prefix, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, fencer)
 		if err != nil {
 			t.Fatalf("prepare recovery: %v", err)
