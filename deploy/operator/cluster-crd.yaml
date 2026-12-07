@@ -137,7 +137,7 @@ spec:
                           type: object
                           required: [containers]
                           x-kubernetes-validations:
-                            - rule: '!has(self.initContainers) && !has(self.ephemeralContainers) && (!has(self.volumes) || self.volumes.all(v, has(v.name) && !(v.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"])))'
+                            - rule: '!has(self.initContainers) && !has(self.ephemeralContainers) && (!has(self.volumes) || self.volumes.all(v, has(v.name) && !(v.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !v.name.startsWith("kube-api-access-")))'
                               message: initContainers, ephemeralContainers, and reserved volume names are unsupported
                           properties:
                             volumes:

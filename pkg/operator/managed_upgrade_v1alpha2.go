@@ -175,9 +175,39 @@ func auxVolumesEqual(live, want []json.RawMessage) bool {
 		if json.Unmarshal(raw, &vol) == nil && isReservedPodVolume(vol.Name) {
 			continue
 		}
-		filtered = append(filtered, raw)
+		filtered = append(filtered, normalizeAuxVolumeJSON(raw))
 	}
-	return jsonSliceEqual(filtered, want)
+	normWant := make([]json.RawMessage, len(want))
+	for i, raw := range want {
+		normWant[i] = normalizeAuxVolumeJSON(raw)
+	}
+	return jsonSliceEqual(filtered, normWant)
+}
+
+func normalizeAuxVolumeJSON(raw json.RawMessage) json.RawMessage {
+	var v map[string]json.RawMessage
+	if json.Unmarshal(raw, &v) != nil {
+		return raw
+	}
+	changed := false
+	for _, srcKey := range []string{"configMap", "secret", "projected", "downwardAPI"} {
+		var src map[string]json.RawMessage
+		if len(v[srcKey]) > 0 && json.Unmarshal(v[srcKey], &src) == nil {
+			if sameJSON(src["defaultMode"], json.RawMessage("420")) {
+				delete(src, "defaultMode")
+				v[srcKey], _ = json.Marshal(src)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
@@ -239,10 +269,14 @@ func containerResourcesEqual(live, want json.RawMessage) bool {
 		t := bytes.TrimSpace(raw)
 		return len(t) == 0 || string(t) == "null" || string(t) == "{}"
 	}
-	if isEmpty(live) && isEmpty(want) {
-		return true
+	if isEmpty(want) {
+		if isEmpty(live) {
+			return true
+		}
+		defaultRes, _ := json.Marshal(V1Alpha2ManagedResources(false))
+		return sameJSON(live, defaultRes)
 	}
-	if isEmpty(live) != isEmpty(want) {
+	if isEmpty(live) {
 		return false
 	}
 	return sameJSON(live, want)
