@@ -1390,7 +1390,15 @@ func (m *Manager) cleanup(ctx context.Context, grace time.Duration) error {
 	var keep map[string]struct{}
 	var gcGeneration uint64
 	if err := m.withPublicationLock(ctx, "archive-gc-publish", func(ctx context.Context) error {
-		m.transitionMu.Lock()
+		for !m.transitionMu.TryLock() {
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 		defer m.transitionMu.Unlock()
 		if err := m.cleanupPublication(ctx, priorHead, priorRefs, priorPacked); err != nil {
 			return err
