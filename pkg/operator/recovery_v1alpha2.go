@@ -90,23 +90,27 @@ func AssessV1Alpha2Quorum(
 		pod    object
 		nodeID quepaxa.NodeID
 	}
-	targets := make([]probeTarget, 0, len(bootstrap.Members))
+	targets := make([]probeTarget, 0, len(bootstrap.Members)+len(genPods))
+	seenTargetPod := make(map[string]bool, len(genPods))
 	if generation == 0 {
 		for _, member := range bootstrap.Members {
 			if pod, ok := podsByUID[member.PodUID]; ok {
 				targets = append(targets, probeTarget{pod: pod, nodeID: member.Member.ID})
+				seenTargetPod[member.PodUID] = true
 			}
 		}
 	}
-	if len(targets) == 0 && len(genPods) > 0 {
-		for _, pod := range genPods {
-			podUID := str(nested(pod, "metadata", "uid"))
-			nodeID, idErr := types.ManagedNodeID(podUID)
-			if idErr != nil {
-				continue
-			}
-			targets = append(targets, probeTarget{pod: pod, nodeID: nodeID})
+	for _, pod := range genPods {
+		podUID := str(nested(pod, "metadata", "uid"))
+		if podUID == "" || seenTargetPod[podUID] {
+			continue
 		}
+		nodeID, idErr := types.ManagedNodeID(podUID)
+		if idErr != nil {
+			continue
+		}
+		targets = append(targets, probeTarget{pod: pod, nodeID: nodeID})
+		seenTargetPod[podUID] = true
 	}
 	reachable := 0
 	quorumReported := false
