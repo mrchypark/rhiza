@@ -185,8 +185,8 @@ spec:
                                   resources:
                                     type: object
                                     properties:
-                                      requests: {type: object, additionalProperties: {anyOf: [{type: integer}, {type: string}]}}
-                                      limits: {type: object, additionalProperties: {anyOf: [{type: integer}, {type: string}]}}
+                                      requests: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
+                                      limits: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
                                   ports:
                                     type: array
                                     maxItems: 4
