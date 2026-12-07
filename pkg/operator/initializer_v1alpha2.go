@@ -352,6 +352,26 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 		return false
 	}
 	strip(expectedPod, map[string]string{"terminationGracePeriodSeconds": "30"})
+	normalizeVolumeDefaults := func(p map[string]json.RawMessage) {
+		var vols []map[string]json.RawMessage
+		if json.Unmarshal(p["volumes"], &vols) != nil {
+			return
+		}
+		for _, v := range vols {
+			for _, srcKey := range []string{"configMap", "secret", "projected", "downwardAPI"} {
+				var src map[string]json.RawMessage
+				if len(v[srcKey]) > 0 && json.Unmarshal(v[srcKey], &src) == nil {
+					if sameJSON(src["defaultMode"], json.RawMessage("420")) {
+						delete(src, "defaultMode")
+						v[srcKey], _ = json.Marshal(src)
+					}
+				}
+			}
+		}
+		p["volumes"], _ = json.Marshal(vols)
+	}
+	normalizeVolumeDefaults(pod)
+	normalizeVolumeDefaults(expectedPod)
 	expectedTemplate["spec"], _ = json.Marshal(expectedPod)
 	expectedSpec["template"], _ = json.Marshal(expectedTemplate)
 	expected, _ = json.Marshal(expectedSpec)

@@ -525,6 +525,15 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	if len(pods) != count {
 		return nil, fmt.Errorf("bootstrap identities not ready")
 	}
+	allowedAuxVolumes := make(map[string]bool, len(cluster.Spec.Workload.PodTemplate.Spec.Volumes))
+	for _, rawVol := range cluster.Spec.Workload.PodTemplate.Spec.Volumes {
+		var vol struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(rawVol, &vol) == nil && vol.Name != "" {
+			allowedAuxVolumes[vol.Name] = true
+		}
+	}
 	seenUID, seenKey, seenEndpoint := map[string]bool{}, map[quepaxa.PublicKey]bool{}, map[string]bool{}
 	members := make([]V1Alpha2BootstrapMember, 0, count)
 	for _, p := range pods {
@@ -582,9 +591,20 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		dataVolumes, tmpVolumes, profileVolumes := 0, 0, 0
 		projectionName := ""
+		seenAuxVolumes := map[string]bool{}
 		for _, raw := range p.Spec.Volumes {
 			if expectedMain != nil && sameJSON(raw, expectedProfileVolume) {
 				profileVolumes++
+				continue
+			}
+			var aux struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &aux) == nil && allowedAuxVolumes[aux.Name] {
+				if seenAuxVolumes[aux.Name] {
+					return nil, fmt.Errorf("duplicate bootstrap auxiliary volume")
+				}
+				seenAuxVolumes[aux.Name] = true
 				continue
 			}
 			var v struct {
@@ -611,7 +631,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			projectionName = v.Name
 		}
-		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 {
+		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
 			return nil, fmt.Errorf("invalid bootstrap volume")
 		}
 		if expectedMain != nil {
@@ -656,6 +676,8 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				}
 			}
 			data, tmpMounts, projected, profileMounts := 0, 0, 0, 0
+			matchedAux := make([]bool, len(want.VolumeMounts))
+			auxCount := 0
 			for _, m := range c.VolumeMounts {
 				if expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
 					profileMounts++
@@ -673,9 +695,21 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 					projected++
 					continue
 				}
+				matched := false
+				for idx, wm := range want.VolumeMounts {
+					if !matchedAux[idx] && m.Name == wm.Name && m.MountPath == wm.MountPath && m.ReadOnly == wm.ReadOnly {
+						matchedAux[idx] = true
+						matched = true
+						auxCount++
+						break
+					}
+				}
+				if matched {
+					continue
+				}
 				return nil, fmt.Errorf("invalid managed main mount")
 			}
-			if data != 1 || tmpMounts > 1 || projected > 1 || expectedMain != nil && (profileMounts != 1 || projected != 1) {
+			if data != 1 || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
 				return nil, fmt.Errorf("invalid managed main mounts")
 			}
 		}

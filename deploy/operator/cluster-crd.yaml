@@ -164,7 +164,7 @@ spec:
                                   message: container names must be unique
                                 - rule: 'self.map(c, [c.name, c.image]) == oldSelf.map(c, [c.name, c.image])'
                                   message: workload updates are unsupported
-                                - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, p.name == "peer-quic") : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, p.name == "peer-quic") : [])'
+                                - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
                                   message: peer-quic port is immutable after creation
                               items:
                                 type: object
@@ -213,10 +213,12 @@ spec:
                                       type: object
                                       required: [name, mountPath]
                                       x-kubernetes-validations:
-                                        - rule: '!(self.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"])'
+                                        - rule: '!(self.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !self.name.startsWith("kube-api-access-")'
                                           message: reserved volumeMount name
-                                        - rule: 'self.mountPath != "/var/lib/rhiza" && !self.mountPath.startsWith("/var/lib/rhiza/") && self.mountPath != "/etc/rhiza/managed" && !self.mountPath.startsWith("/etc/rhiza/managed/") && self.mountPath != "/tmp" && !self.mountPath.startsWith("/tmp/")'
+                                        - rule: 'self.mountPath.startsWith("/") && !self.mountPath.contains("..") && !self.mountPath.contains("//") && !(self.mountPath in ["/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io"]) && self.mountPath != "/var/lib/rhiza" && !self.mountPath.startsWith("/var/lib/rhiza/") && self.mountPath != "/etc/rhiza/managed" && !self.mountPath.startsWith("/etc/rhiza/managed/") && self.mountPath != "/tmp" && !self.mountPath.startsWith("/tmp/") && self.mountPath != "/var/run/secrets/kubernetes.io/serviceaccount" && !self.mountPath.startsWith("/var/run/secrets/kubernetes.io/serviceaccount/")'
                                           message: reserved volumeMount mountPath
+                                        - rule: '!has(self.mountPropagation) || self.mountPropagation in ["", "None"]'
+                                          message: unsupported volumeMount mountPropagation
                                       properties:
                                         name: {type: string, minLength: 1}
                                         mountPath: {type: string, minLength: 1}

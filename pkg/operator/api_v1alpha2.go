@@ -229,8 +229,7 @@ func validateV1Alpha2Volumes(volumes []json.RawMessage) (map[string]bool, error)
 		if json.Unmarshal(raw, &vol) != nil || vol.Name == "" {
 			return nil, fmt.Errorf("invalid pod volume entry: name is required")
 		}
-		switch vol.Name {
-		case "rhiza-data", "rhiza-runtime-profile", "tmp":
+		if vol.Name == "rhiza-data" || vol.Name == "rhiza-runtime-profile" || vol.Name == "tmp" || strings.HasPrefix(vol.Name, "kube-api-access-") {
 			return nil, fmt.Errorf("reserved pod volume name %q", vol.Name)
 		}
 		if seen[vol.Name] {
@@ -307,24 +306,35 @@ func validateV1Alpha2Container(c V1Alpha2Container, volumes map[string]bool) err
 		}
 	}
 	for _, m := range c.VolumeMounts {
-		if m.Name == "" || m.MountPath == "" {
-			return fmt.Errorf("volumeMount name and mountPath are required")
+		if m.Name == "" || m.MountPath == "" || !strings.HasPrefix(m.MountPath, "/") {
+			return fmt.Errorf("volumeMount name and absolute mountPath are required")
 		}
-		switch m.Name {
-		case "rhiza-data", "rhiza-runtime-profile", "tmp":
+		if m.MountPropagation != "" && m.MountPropagation != "None" {
+			return fmt.Errorf("unsupported volumeMount mountPropagation %q", m.MountPropagation)
+		}
+		if m.Name == "rhiza-data" || m.Name == "rhiza-runtime-profile" || m.Name == "tmp" || strings.HasPrefix(m.Name, "kube-api-access-") {
 			return fmt.Errorf("reserved volumeMount name %q", m.Name)
 		}
 		if volumes != nil && !volumes[m.Name] {
 			return fmt.Errorf("volumeMount %q references unknown volume", m.Name)
 		}
 		cleaned := path.Clean(m.MountPath)
-		if cleaned == "/var/lib/rhiza" || strings.HasPrefix(cleaned, "/var/lib/rhiza/") ||
-			cleaned == "/etc/rhiza/managed" || strings.HasPrefix(cleaned, "/etc/rhiza/managed/") ||
-			cleaned == "/tmp" || strings.HasPrefix(cleaned, "/tmp/") {
+		if isReservedMountPath(cleaned) {
 			return fmt.Errorf("reserved volumeMount mountPath %q", m.MountPath)
 		}
 	}
 	return nil
+}
+
+func isReservedMountPath(cleaned string) bool {
+	switch cleaned {
+	case "/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io":
+		return true
+	}
+	return cleaned == "/var/lib/rhiza" || strings.HasPrefix(cleaned, "/var/lib/rhiza/") ||
+		cleaned == "/etc/rhiza/managed" || strings.HasPrefix(cleaned, "/etc/rhiza/managed/") ||
+		cleaned == "/tmp" || strings.HasPrefix(cleaned, "/tmp/") ||
+		cleaned == "/var/run/secrets/kubernetes.io/serviceaccount" || strings.HasPrefix(cleaned, "/var/run/secrets/kubernetes.io/serviceaccount/")
 }
 
 func ValidateV1Alpha2Recovery(r V1Alpha2Recovery) error {

@@ -91,10 +91,10 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 			return fmt.Errorf("managed image upgrade container identity changed")
 		}
 		changed = changed || c.Image != want.Image ||
-			(len(want.Resources) > 0 && !sameJSON(c.Resources, want.Resources)) ||
-			(len(want.Ports) > 0 && !reflect.DeepEqual(c.Ports, want.Ports)) ||
-			(want.ReadinessProbe != nil && !reflect.DeepEqual(c.ReadinessProbe, want.ReadinessProbe)) ||
-			!reflect.DeepEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
+			!containerResourcesEqual(c.Resources, want.Resources) ||
+			!normalizedPortsEqual(c.Ports, want.Ports) ||
+			!normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe) ||
+			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||
@@ -232,4 +232,76 @@ func effectiveGracePeriod(v *int64) int64 {
 		return 30
 	}
 	return *v
+}
+
+func containerResourcesEqual(live, want json.RawMessage) bool {
+	isEmpty := func(raw json.RawMessage) bool {
+		t := bytes.TrimSpace(raw)
+		return len(t) == 0 || string(t) == "null" || string(t) == "{}"
+	}
+	if isEmpty(live) && isEmpty(want) {
+		return true
+	}
+	if isEmpty(live) != isEmpty(want) {
+		return false
+	}
+	return sameJSON(live, want)
+}
+
+func normalizedPortsEqual(live, want []V1Alpha2ContainerPort) bool {
+	if len(live) == 0 && len(want) == 0 {
+		return true
+	}
+	if len(live) != len(want) {
+		return false
+	}
+	norm := func(p V1Alpha2ContainerPort) V1Alpha2ContainerPort {
+		if p.Protocol == "" {
+			p.Protocol = "TCP"
+		} else {
+			p.Protocol = strings.ToUpper(p.Protocol)
+		}
+		return p
+	}
+	for i := range live {
+		if norm(live[i]) != norm(want[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizedProbeEqual(live, want *V1Alpha2Probe) bool {
+	norm := func(p *V1Alpha2Probe) (initialDelay, period, timeout, success, failure int32) {
+		period, timeout, success, failure = 5, 2, 1, 3
+		if p == nil {
+			return
+		}
+		if p.InitialDelaySeconds != nil {
+			initialDelay = *p.InitialDelaySeconds
+		}
+		if p.PeriodSeconds != nil {
+			period = *p.PeriodSeconds
+		}
+		if p.TimeoutSeconds != nil {
+			timeout = *p.TimeoutSeconds
+		}
+		if p.SuccessThreshold != nil {
+			success = *p.SuccessThreshold
+		}
+		if p.FailureThreshold != nil {
+			failure = *p.FailureThreshold
+		}
+		return
+	}
+	li, lp, lt, ls, lf := norm(live)
+	wi, wp, wt, ws, wf := norm(want)
+	return li == wi && lp == wp && lt == wt && ls == ws && lf == wf
+}
+
+func volumeMountsEqual(live, want []V1Alpha2VolumeMount) bool {
+	if len(live) == 0 && len(want) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(live, want)
 }
