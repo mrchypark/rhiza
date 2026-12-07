@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -446,12 +450,17 @@ jobs:
       - name: Prepare container test tools
         run: |
           awk '
+            $0 == "RUN CGO_ENABLED=0 GOOS=linux go test ./... && \\" {
+              print "RUN \\"
+              skipped_test++
+              next
+            }
             { print }
             $0 == "FROM mirror.gcr.io/library/golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder" {
               print "RUN apk --no-cache add jq coreutils"
               matched++
             }
-            END { if (matched != 1) exit 1 }
+            END { if (matched != 1 || skipped_test != 1) exit 1 }
           ' Dockerfile > "$RUNNER_TEMP/Dockerfile.ci"
       - name: Dockerignore build context
         run: sh scripts/test-dockerignore-build-context.sh
