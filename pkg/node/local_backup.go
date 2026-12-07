@@ -969,7 +969,9 @@ func (n *Node) finishLocalBackupImportContext(ctx context.Context) error {
 	return nil
 }
 func (n *Node) startLocalBackup(ctx context.Context) {
+	n.localSyncMu.Lock()
 	n.localGCContext, n.localGCCancel = context.WithCancel(ctx)
+	n.localSyncMu.Unlock()
 	interval := n.config.ObjStoreSyncInterval
 	if interval == 0 {
 		interval = time.Minute

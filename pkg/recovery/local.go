@@ -105,6 +105,7 @@ func OpenLocalArchiveOwned(ctx context.Context, bucket objstore.Bucket, prefix s
 func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string, owner *internalobjstore.LocalFilesystemOwner) (*LocalArchive, error) {
 	bucket = checkpoint.LocalBucket(bucket)
 	a := &LocalArchive{bucket: bucket, prefix: prefix}
+	beforeBindingAttrs, beforeBindingErr := a.bucket.Attributes(ctx, a.key("BINDING"))
 	data, err := a.read(ctx, "BINDING", 64<<10)
 	if err != nil {
 		return nil, err
@@ -125,8 +126,10 @@ func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string
 			a.bucket = &readOnlyLocalArchiveBucket{Bucket: a.bucket}
 		}
 	}
-	if bindingAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && bindingAttrs.Version != nil {
-		a.bindingVersion = bindingAttrs.Version
+	if beforeBindingErr == nil && beforeBindingAttrs.Version != nil {
+		if afterBindingAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(beforeBindingAttrs.Version, afterBindingAttrs.Version) {
+			a.bindingVersion = afterBindingAttrs.Version
+		}
 	}
 	if err := a.validateLocalControl(ctx, data); err != nil {
 		return nil, err
@@ -515,15 +518,19 @@ func (a *LocalArchive) syncThrough(ctx context.Context, core source, through que
 		}()
 		uploadErr := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists())
 		checkErr := <-checkErrCh
-		if checkErr != nil {
-			return checkErr
-		}
 		if uploadErr != nil {
-			if a.bucket.IsConditionNotMetErr(uploadErr) {
-				a.failure = fmt.Errorf("Local tail publication conflicted; reopen required: %w", uploadErr)
+			if a.bucket.IsConditionNotMetErr(uploadErr) || !checkpoint.LocalBeforeDispatch(uploadErr) {
+				a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", uploadErr)
 				return a.failure
 			}
+			if checkErr != nil {
+				return checkErr
+			}
 			return uploadErr
+		}
+		if checkErr != nil {
+			a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", checkErr)
+			return a.failure
 		}
 		a.tip, a.prefixHash, a.tailHash, a.tailSeq = extent.End, extent.EndPrefix, hash, seq
 		a.extents = append(a.extents, extent)
@@ -609,7 +616,7 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 		head.Catalog = append(append([]LocalSnapshot(nil), head.Catalog...), snapshot)
 	}
 	head.Origin, head.Snapshot = &snapshot, &snapshot
-	head.Tip, head.Prefix, head.Tail, head.TailSeq = a.tip, a.prefixHash, [32]byte{}, a.tailSeq
+	head.Tip, head.Prefix, head.Tail, head.TailSeq = a.tip, a.prefixHash, [32]byte{}, a.tailSeq+1
 	// Re-encode only the retained suffix so its chain terminates at the new
 	// checkpoint. Old immutable objects are unreachable and remain untouched.
 	suffix := localArchiveSuffix{tip: a.tip, prefixes: map[quepaxa.Slot][32]byte{snapshot.Seal.Index: snapshot.Seal.PrefixHash}}
@@ -654,6 +661,7 @@ func (a *LocalArchive) publishSnapshot(ctx context.Context, snapshot LocalSnapsh
 		return err
 	}
 	a.tailHash = head.Tail
+	a.tailSeq = head.TailSeq
 	a.extents = refs
 	return nil
 }
