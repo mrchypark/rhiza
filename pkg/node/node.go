@@ -59,6 +59,8 @@ type Node struct {
 	localGCContext               context.Context
 	localGCCancel                context.CancelFunc
 	localSnapshotMu              sync.Mutex
+	localSyncMu                  sync.Mutex
+	localSyncBatch               *localBackupBatch
 	localBackupRestorePins       *localRestorePins
 	localRoot                    *localCheckpointDescriptor
 	localRestoreSuffixPending    bool
@@ -1095,7 +1097,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 				return err
 			}
 			if n.config.Local {
-				return n.syncLocalBackup(ctx)
+				return n.syncLocalBackupThrough(ctx, slot)
 			}
 			if err := n.archive.SyncThrough(ctx, core, slot); err != nil {
 				return err
