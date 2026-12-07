@@ -280,12 +280,175 @@ func TestPhase1StrictDecode(t *testing.T) {
 		}
 	}
 	for _, input := range []string{
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"rhiza-data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}` ,
 		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image","env":[{"name":"X","value":"x"}]}]}}}}}`,
 		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"initContainers":[{"name":"init","image":"image"}]}}}}}`,
 	} {
 		if _, err := DecodeV1Alpha2Cluster([]byte(input)); err == nil {
 			t.Errorf("accepted %s", input)
+		}
+	}
+}
+
+func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
+	period := int32(10)
+	baseJSON := `{
+		"apiVersion":"rhiza.mrchypark.dev/v1alpha2",
+		"kind":"RhizaCluster",
+		"metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},
+		"spec":{
+			"logicalID":"c",
+			"voterCount":3,
+			"workload":{"podTemplate":{"spec":{"containers":[{
+				"name":"app",
+				"image":"img:v1",
+				"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"2","memory":"4Gi"}},
+				"ports":[{"name":"http","containerPort":8081,"protocol":"TCP"},{"name":"peer-quic","containerPort":9090,"protocol":"UDP"}],
+				"readinessProbe":{"periodSeconds":10,"failureThreshold":4}
+			}]}}}
+		}
+	}`
+	base, err := DecodeV1Alpha2Cluster([]byte(baseJSON))
+	if err != nil {
+		t.Fatalf("decode valid container fields: %v", err)
+	}
+	if err := ValidateV1Alpha2Cluster(base); err != nil {
+		t.Fatalf("validate base cluster: %v", err)
+	}
+
+	// Updating resources, http port, and readinessProbe timing is allowed.
+	next := base
+	next.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:           "app",
+		Image:          "img:v2",
+		Resources:      json.RawMessage(`{"requests":{"cpu":"500m"}}`),
+		Ports:          []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9090, Protocol: "UDP"}},
+		ReadinessProbe: &V1Alpha2Probe{PeriodSeconds: &period},
+	}}
+	if err := ValidateV1Alpha2ClusterUpdate(base, next); err != nil {
+		t.Fatalf("expected resources/http/probe update to pass, got: %v", err)
+	}
+
+	// Modifying peer-quic port after creation is rejected.
+	badPeer := next
+	badPeer.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:  "app",
+		Image: "img:v2",
+		Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9091, Protocol: "UDP"}},
+	}}
+	if err := ValidateV1Alpha2ClusterUpdate(base, badPeer); err == nil {
+		t.Fatal("expected peer-quic port mutation on update to fail")
+	}
+
+	// Custom readinessProbe handler (exec/httpGet) is rejected by strict decoder.
+	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err == nil {
+		t.Fatal("expected custom readinessProbe handler to be rejected")
+	}
+
+	// V1Alpha2ManagedSQLPodSpec wires --listen, resources, ports, and readinessProbe timing.
+	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
+	pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, next.Spec.Workload.PodTemplate.Spec.Containers)
+	if err != nil {
+		t.Fatalf("build managed SQL pod spec: %v", err)
+	}
+	mainCtr := pod["containers"].([]map[string]any)[0]
+	args := mainCtr["args"].([]string)
+	if args[len(args)-1] != "0.0.0.0:8082" {
+		t.Fatalf("expected --listen 0.0.0.0:8082, got %v", args)
+	}
+	probe := mainCtr["readinessProbe"].(map[string]any)
+	if probe["periodSeconds"] != int32(10) || probe["exec"] == nil {
+		t.Fatalf("expected timing wired with preserved exec check-ready, got %+v", probe)
+	}
+	// Mismatched peer-quic vs profile.PeerPort fails closed.
+	if _, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, badPeer.Spec.Workload.PodTemplate.Spec.Containers); err == nil {
+		t.Fatal("expected mismatched peer-quic vs profile.PeerPort to fail")
+	}
+}
+
+func TestV1Alpha2AuxiliaryVolumesAndPodTemplate(t *testing.T) {
+	validJSON := `{
+		"apiVersion":"rhiza.mrchypark.dev/v1alpha2",
+		"kind":"RhizaCluster",
+		"metadata":{"name":"c","namespace":"ns","uid":"uid"},
+		"spec":{
+			"logicalID":"c",
+			"voterCount":3,
+			"workload":{
+				"podTemplate":{
+					"metadata":{
+						"labels":{"team":"platform"},
+						"annotations":{"prometheus.io/scrape":"true"}
+					},
+					"spec":{
+						"nodeSelector":{"disktype":"nvme"},
+						"tolerations":[{"key":"dedicated","operator":"Equal","value":"rhiza","effect":"NoSchedule"}],
+						"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"zone","operator":"In","values":["a"]}]}]}}},
+						"priorityClassName":"high-priority",
+						"terminationGracePeriodSeconds":60,
+						"volumes":[{"name":"extra-cfg","configMap":{"name":"app-cfg"}}],
+						"containers":[{
+							"name":"app",
+							"image":"img:v1",
+							"volumeMounts":[{"name":"extra-cfg","mountPath":"/etc/app/cfg","readOnly":true}]
+						}]
+					}
+				}
+			}
+		}
+	}`
+	c, err := DecodeV1Alpha2Cluster([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("expected valid auxiliary volume and podTemplate to pass, got: %v", err)
+	}
+	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, c.Spec.Workload.PodTemplate.Spec.Containers)
+	if err != nil {
+		t.Fatalf("build managed SQL pod spec: %v", err)
+	}
+	if err := ApplyV1Alpha2PodTemplate(podSpec, c.Spec.Workload.PodTemplate); err != nil {
+		t.Fatalf("ApplyV1Alpha2PodTemplate: %v", err)
+	}
+	if podSpec["priorityClassName"] != "high-priority" {
+		t.Fatalf("expected priorityClassName high-priority, got %v", podSpec["priorityClassName"])
+	}
+	if podSpec["terminationGracePeriodSeconds"] != int64(60) {
+		t.Fatalf("expected terminationGracePeriodSeconds 60, got %v", podSpec["terminationGracePeriodSeconds"])
+	}
+	vols := podSpec["volumes"].([]any)
+	if len(vols) != 4 { // rhiza-data, tmp, rhiza-runtime-profile, extra-cfg
+		t.Fatalf("expected 4 volumes (3 managed + 1 aux), got %d", len(vols))
+	}
+	mainMounts := podSpec["containers"].([]map[string]any)[0]["volumeMounts"].([]any)
+	if len(mainMounts) != 4 { // rhiza-data, tmp, extra-cfg, rhiza-runtime-profile
+		t.Fatalf("expected 4 volumeMounts (3 managed + 1 aux), got %d", len(mainMounts))
+	}
+	sysLabels := map[string]string{"rhiza.mrchypark.dev/cluster-uid": "uid", "rhiza.mrchypark.dev/generation": "0"}
+	tplMeta := map[string]any{"labels": sysLabels}
+	if err := ApplyV1Alpha2PodTemplateMetadata(tplMeta, c.Spec.Workload.PodTemplate); err != nil {
+		t.Fatalf("ApplyV1Alpha2PodTemplateMetadata: %v", err)
+	}
+	gotLabels := tplMeta["labels"].(map[string]string)
+	if gotLabels["rhiza.mrchypark.dev/cluster-uid"] != "uid" || gotLabels["team"] != "platform" {
+		t.Fatalf("unexpected merged pod labels: %+v", gotLabels)
+	}
+	if _, ok := sysLabels["team"]; ok {
+		t.Fatal("ApplyV1Alpha2PodTemplateMetadata must not mutate caller's selector labels map")
+	}
+
+	invalidCases := []string{
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"metadata":{"labels":{"rhiza.mrchypark.dev/role":"fake"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"metadata":{"annotations":{"rhiza.mrchypark.dev/override":"true"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"terminationGracePeriodSeconds":10,"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"tmp","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/var/lib/rhiza/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/etc/rhiza/managed/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/tmp/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"missing","mountPath":"/etc/extra"}]}]}}}}}`,
+	}
+	for _, tc := range invalidCases {
+		if _, err := DecodeV1Alpha2Cluster([]byte(tc)); err == nil {
+			t.Errorf("expected invalid case to be rejected: %s", tc)
 		}
 	}
 }

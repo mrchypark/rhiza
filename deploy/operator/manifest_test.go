@@ -229,8 +229,9 @@ func TestHAContractSchemas(t *testing.T) {
 			}
 			pod := template["properties"].(map[string]any)["spec"].(map[string]any)
 			podProps := pod["properties"].(map[string]any)
-			if !strings.Contains(pod["x-kubernetes-validations"].([]any)[0].(map[string]any)["rule"].(string), "!has(self.volumes)") {
-				t.Fatal("pod volumes must be rejected")
+			rule := pod["x-kubernetes-validations"].([]any)[0].(map[string]any)["rule"].(string)
+			if !strings.Contains(rule, "!has(self.initContainers)") || !strings.Contains(rule, "rhiza-data") {
+				t.Fatal("reserved pod volumes and additional container types must be rejected")
 			}
 			containers := podProps["containers"].(map[string]any)
 			if containers["minItems"] != 1 || len(containers["x-kubernetes-validations"].([]any)) == 0 {

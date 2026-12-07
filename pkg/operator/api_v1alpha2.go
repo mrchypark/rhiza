@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path"
 	"reflect"
 	"regexp"
 	"strings"
@@ -51,14 +52,50 @@ type V1Alpha2Workload struct {
 	PodTemplate V1Alpha2PodTemplate `json:"podTemplate"`
 }
 type V1Alpha2PodTemplate struct {
-	Spec V1Alpha2PodSpec `json:"spec"`
+	Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
+	Spec     V1Alpha2PodSpec      `json:"spec"`
+}
+type V1Alpha2PodMetadata struct {
+	Labels      map[string]string `json:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 type V1Alpha2PodSpec struct {
-	Containers []V1Alpha2Container `json:"containers"`
+	Containers                    []V1Alpha2Container `json:"containers"`
+	Volumes                       []json.RawMessage   `json:"volumes,omitempty"`
+	NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
+	Tolerations                   []json.RawMessage   `json:"tolerations,omitempty"`
+	Affinity                      json.RawMessage     `json:"affinity,omitempty"`
+	PriorityClassName             string              `json:"priorityClassName,omitempty"`
+	TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
 }
 type V1Alpha2Container struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
+	Name           string                  `json:"name"`
+	Image          string                  `json:"image"`
+	Resources      json.RawMessage         `json:"resources,omitempty"`
+	Ports          []V1Alpha2ContainerPort `json:"ports,omitempty"`
+	ReadinessProbe *V1Alpha2Probe          `json:"readinessProbe,omitempty"`
+	VolumeMounts   []V1Alpha2VolumeMount   `json:"volumeMounts,omitempty"`
+}
+type V1Alpha2VolumeMount struct {
+	Name             string `json:"name"`
+	MountPath        string `json:"mountPath"`
+	SubPath          string `json:"subPath,omitempty"`
+	ReadOnly         bool   `json:"readOnly,omitempty"`
+	MountPropagation string `json:"mountPropagation,omitempty"`
+}
+
+type V1Alpha2ContainerPort struct {
+	Name          string `json:"name,omitempty"`
+	ContainerPort int32  `json:"containerPort"`
+	Protocol      string `json:"protocol,omitempty"`
+}
+
+type V1Alpha2Probe struct {
+	InitialDelaySeconds *int32 `json:"initialDelaySeconds,omitempty"`
+	PeriodSeconds       *int32 `json:"periodSeconds,omitempty"`
+	TimeoutSeconds      *int32 `json:"timeoutSeconds,omitempty"`
+	SuccessThreshold    *int32 `json:"successThreshold,omitempty"`
+	FailureThreshold    *int32 `json:"failureThreshold,omitempty"`
 }
 
 type V1Alpha2Recovery struct {
@@ -125,7 +162,30 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	if v := c.Spec.ProvisionalRetentionSeconds; v != nil && (*v < 0 || *v > math.MaxInt64/int64(time.Second)) {
 		return fmt.Errorf("invalid provisionalRetentionSeconds")
 	}
-	containers := c.Spec.Workload.PodTemplate.Spec.Containers
+	if err := validateV1Alpha2PodMetadata(c.Spec.Workload.PodTemplate.Metadata); err != nil {
+		return err
+	}
+	podSpec := c.Spec.Workload.PodTemplate.Spec
+	if podSpec.TerminationGracePeriodSeconds != nil && *podSpec.TerminationGracePeriodSeconds < 30 {
+		return fmt.Errorf("terminationGracePeriodSeconds must be >= 30")
+	}
+	if len(bytes.TrimSpace(podSpec.Affinity)) > 0 {
+		var aff map[string]json.RawMessage
+		if decodeV1Alpha2(podSpec.Affinity, &aff) != nil {
+			return fmt.Errorf("invalid podTemplate.spec.affinity")
+		}
+	}
+	for _, rawTol := range podSpec.Tolerations {
+		var tol map[string]json.RawMessage
+		if decodeV1Alpha2(rawTol, &tol) != nil {
+			return fmt.Errorf("invalid podTemplate.spec.tolerations entry")
+		}
+	}
+	seenVols, err := validateV1Alpha2Volumes(podSpec.Volumes)
+	if err != nil {
+		return err
+	}
+	containers := podSpec.Containers
 	// This phase-one template resource bound is not proof of voter membership.
 	if len(containers) == 0 || len(containers) > 64 {
 		return fmt.Errorf("podTemplate requires between 1 and 64 containers")
@@ -135,9 +195,146 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		if len(container.Name) > 63 || !v1alpha2Name.MatchString(container.Name) || strings.Contains(container.Name, ".") || !v1alpha2NonBlank.MatchString(container.Image) || utf8.RuneCountInString(container.Image) > 2048 || seen[container.Name] || strings.HasPrefix(container.Name, "rhiza-") {
 			return fmt.Errorf("invalid, duplicate, or reserved container name or image")
 		}
+		if err := validateV1Alpha2Container(container, seenVols); err != nil {
+			return err
+		}
 		seen[container.Name] = true
 	}
 	return nil
+}
+
+func validateV1Alpha2PodMetadata(m *V1Alpha2PodMetadata) error {
+	if m == nil {
+		return nil
+	}
+	for k := range m.Labels {
+		if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+			return fmt.Errorf("reserved pod label key %q", k)
+		}
+	}
+	for k := range m.Annotations {
+		if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+			return fmt.Errorf("reserved pod annotation key %q", k)
+		}
+	}
+	return nil
+}
+
+func validateV1Alpha2Volumes(volumes []json.RawMessage) (map[string]bool, error) {
+	seen := make(map[string]bool, len(volumes))
+	for _, raw := range volumes {
+		var vol struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &vol) != nil || vol.Name == "" {
+			return nil, fmt.Errorf("invalid pod volume entry: name is required")
+		}
+		if vol.Name == "rhiza-data" || vol.Name == "rhiza-runtime-profile" || vol.Name == "tmp" || strings.HasPrefix(vol.Name, "kube-api-access-") {
+			return nil, fmt.Errorf("reserved pod volume name %q", vol.Name)
+		}
+		if seen[vol.Name] {
+			return nil, fmt.Errorf("duplicate pod volume name %q", vol.Name)
+		}
+		seen[vol.Name] = true
+	}
+	return seen, nil
+}
+
+func validateV1Alpha2Container(c V1Alpha2Container, volumes map[string]bool) error {
+	if len(bytes.TrimSpace(c.Resources)) > 0 {
+		var res map[string]json.RawMessage
+		if decodeV1Alpha2(c.Resources, &res) != nil || len(res) == 0 {
+			return fmt.Errorf("invalid container resources")
+		}
+		for k := range res {
+			if k != "requests" && k != "limits" {
+				return fmt.Errorf("unsupported container resources key %q", k)
+			}
+		}
+	}
+	var httpPort, peerPort int32
+	for _, p := range c.Ports {
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+			return fmt.Errorf("invalid container port %d", p.ContainerPort)
+		}
+		proto := strings.ToUpper(p.Protocol)
+		if proto == "" {
+			proto = "TCP"
+		}
+		if proto != "TCP" && proto != "UDP" {
+			return fmt.Errorf("unsupported container port protocol %q", p.Protocol)
+		}
+		switch p.Name {
+		case "http", "":
+			if proto != "TCP" {
+				return fmt.Errorf("http container port must use TCP")
+			}
+			if httpPort != 0 {
+				return fmt.Errorf("duplicate http container port")
+			}
+			httpPort = p.ContainerPort
+		case "peer-quic":
+			if proto != "UDP" {
+				return fmt.Errorf("peer-quic container port must use UDP")
+			}
+			if peerPort != 0 {
+				return fmt.Errorf("duplicate peer-quic container port")
+			}
+			peerPort = p.ContainerPort
+		default:
+			return fmt.Errorf("unsupported container port name %q", p.Name)
+		}
+	}
+	if httpPort != 0 && peerPort != 0 && httpPort == peerPort {
+		return fmt.Errorf("http and peer-quic container ports must differ")
+	}
+	if p := c.ReadinessProbe; p != nil {
+		if p.InitialDelaySeconds != nil && *p.InitialDelaySeconds < 0 {
+			return fmt.Errorf("invalid readinessProbe initialDelaySeconds")
+		}
+		if p.PeriodSeconds != nil && *p.PeriodSeconds <= 0 {
+			return fmt.Errorf("invalid readinessProbe periodSeconds")
+		}
+		if p.TimeoutSeconds != nil && *p.TimeoutSeconds <= 0 {
+			return fmt.Errorf("invalid readinessProbe timeoutSeconds")
+		}
+		if p.SuccessThreshold != nil && *p.SuccessThreshold <= 0 {
+			return fmt.Errorf("invalid readinessProbe successThreshold")
+		}
+		if p.FailureThreshold != nil && *p.FailureThreshold <= 0 {
+			return fmt.Errorf("invalid readinessProbe failureThreshold")
+		}
+	}
+	for _, m := range c.VolumeMounts {
+		if m.Name == "" || m.MountPath == "" || !strings.HasPrefix(m.MountPath, "/") {
+			return fmt.Errorf("volumeMount name and absolute mountPath are required")
+		}
+		if m.MountPropagation != "" && m.MountPropagation != "None" {
+			return fmt.Errorf("unsupported volumeMount mountPropagation %q", m.MountPropagation)
+		}
+		if m.Name == "rhiza-data" || m.Name == "rhiza-runtime-profile" || m.Name == "tmp" || strings.HasPrefix(m.Name, "kube-api-access-") {
+			return fmt.Errorf("reserved volumeMount name %q", m.Name)
+		}
+		if volumes != nil && !volumes[m.Name] {
+			return fmt.Errorf("volumeMount %q references unknown volume", m.Name)
+		}
+		cleaned := path.Clean(m.MountPath)
+		if isReservedMountPath(cleaned) {
+			return fmt.Errorf("reserved volumeMount mountPath %q", m.MountPath)
+		}
+	}
+	return nil
+}
+
+func isReservedMountPath(cleaned string) bool {
+	switch cleaned {
+	case "/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io":
+		return true
+	}
+	return cleaned == "/var/lib/rhiza" || strings.HasPrefix(cleaned, "/var/lib/rhiza/") ||
+		cleaned == "/etc/rhiza/managed" || strings.HasPrefix(cleaned, "/etc/rhiza/managed/") ||
+		cleaned == "/tmp" || strings.HasPrefix(cleaned, "/tmp/") ||
+		cleaned == "/var/run/secrets/kubernetes.io/serviceaccount" || strings.HasPrefix(cleaned, "/var/run/secrets/kubernetes.io/serviceaccount/")
 }
 
 func ValidateV1Alpha2Recovery(r V1Alpha2Recovery) error {
@@ -194,8 +391,20 @@ func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
 		if a[i].Name != b[i].Name {
 			return false
 		}
+		if peerPortOf(a[i].Ports) != peerPortOf(b[i].Ports) {
+			return false
+		}
 	}
 	return true
+}
+
+func peerPortOf(ports []V1Alpha2ContainerPort) int32 {
+	for _, p := range ports {
+		if p.Name == "peer-quic" {
+			return p.ContainerPort
+		}
+	}
+	return 0
 }
 
 func effectiveBackoff(v *int32) int32 {

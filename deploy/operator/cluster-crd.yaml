@@ -117,19 +117,45 @@ spec:
                     podTemplate:
                       type: object
                       required: [spec]
-                      x-kubernetes-validations:
-                        - rule: '!has(self.metadata)'
-                          message: pod template metadata is unsupported
                       properties:
-                        metadata: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                        metadata:
+                          type: object
+                          properties:
+                            labels:
+                              type: object
+                              maxProperties: 64
+                              additionalProperties: {type: string}
+                              x-kubernetes-validations:
+                                - rule: 'self.all(k, !k.startsWith("rhiza.mrchypark.dev/"))'
+                                  message: rhiza.mrchypark.dev/ pod labels are reserved
+                            annotations:
+                              type: object
+                              maxProperties: 64
+                              additionalProperties: {type: string}
+                              x-kubernetes-validations:
+                                - rule: 'self.all(k, !k.startsWith("rhiza.mrchypark.dev/"))'
+                                  message: rhiza.mrchypark.dev/ pod annotations are reserved
                         spec:
                           type: object
                           required: [containers]
                           x-kubernetes-validations:
-                            - rule: '!has(self.volumes) && !has(self.initContainers) && !has(self.ephemeralContainers)'
-                              message: pod volumes and additional container types are unsupported
+                            - rule: '!has(self.initContainers) && !has(self.ephemeralContainers) && (!has(self.volumes) || self.volumes.all(v, has(v.name) && !(v.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !v.name.startsWith("kube-api-access-")))'
+                              message: initContainers, ephemeralContainers, and reserved volume names are unsupported
                           properties:
-                            volumes: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                            volumes:
+                              type: array
+                              maxItems: 64
+                              items:
+                                type: object
+                                required: [name]
+                                properties:
+                                  name: {type: string, minLength: 1}
+                                x-kubernetes-preserve-unknown-fields: true
+                            nodeSelector: {type: object, additionalProperties: {type: string}}
+                            tolerations: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                            affinity: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                            priorityClassName: {type: string}
+                            terminationGracePeriodSeconds: {type: integer, format: int64, minimum: 30}
                             initContainers: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                             ephemeralContainers: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                             containers:
@@ -141,12 +167,14 @@ spec:
                                   message: container names must be unique
                                 - rule: 'self.map(c, [c.name, c.image]) == oldSelf.map(c, [c.name, c.image])'
                                   message: workload updates are unsupported
+                                - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
+                                  message: peer-quic port is immutable after creation
                               items:
                                 type: object
                                 required: [name, image]
                                 x-kubernetes-validations:
-                                  - rule: '!has(self.env) && !has(self.envFrom) && !has(self.volumeMounts) && !has(self.volumeDevices)'
-                                    message: container environment and volumes are unsupported
+                                  - rule: '!has(self.env) && !has(self.envFrom) && !has(self.volumeDevices)'
+                                    message: container environment and volumeDevices are unsupported
                                 properties:
                                   name:
                                     type: string
@@ -157,9 +185,48 @@ spec:
                                       - rule: '!self.startsWith("rhiza-")'
                                         message: rhiza- container names are reserved
                                   image: {type: string, minLength: 1, maxLength: 2048, pattern: '[^\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]'}
+                                  resources:
+                                    type: object
+                                    properties:
+                                      requests: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
+                                      limits: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
+                                  ports:
+                                    type: array
+                                    maxItems: 4
+                                    items:
+                                      type: object
+                                      required: [containerPort]
+                                      properties:
+                                        name: {type: string, enum: [http, peer-quic]}
+                                        containerPort: {type: integer, format: int32, minimum: 1, maximum: 65535}
+                                        protocol: {type: string, enum: [TCP, UDP]}
+                                  readinessProbe:
+                                    type: object
+                                    properties:
+                                      initialDelaySeconds: {type: integer, format: int32, minimum: 0}
+                                      periodSeconds: {type: integer, format: int32, minimum: 1}
+                                      timeoutSeconds: {type: integer, format: int32, minimum: 1}
+                                      successThreshold: {type: integer, format: int32, minimum: 1}
+                                      failureThreshold: {type: integer, format: int32, minimum: 1}
                                   env: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                                   envFrom: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
-                                  volumeMounts: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                                  volumeMounts:
+                                    type: array
+                                    maxItems: 32
+                                    items:
+                                      type: object
+                                      required: [name, mountPath]
+                                      x-kubernetes-validations:
+                                        - rule: '!(self.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !self.name.startsWith("kube-api-access-")'
+                                          message: reserved volumeMount name
+                                        - rule: 'self.mountPath.startsWith("/") && !self.mountPath.contains("..") && !self.mountPath.contains("//") && !(self.mountPath in ["/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io"]) && self.mountPath != "/var/lib/rhiza" && !self.mountPath.startsWith("/var/lib/rhiza/") && self.mountPath != "/etc/rhiza/managed" && !self.mountPath.startsWith("/etc/rhiza/managed/") && self.mountPath != "/tmp" && !self.mountPath.startsWith("/tmp/") && self.mountPath != "/var/run/secrets/kubernetes.io/serviceaccount" && !self.mountPath.startsWith("/var/run/secrets/kubernetes.io/serviceaccount/")'
+                                          message: reserved volumeMount mountPath
+                                      properties:
+                                        name: {type: string, minLength: 1, maxLength: 63}
+                                        mountPath: {type: string, minLength: 1, maxLength: 512}
+                                        subPath: {type: string}
+                                        readOnly: {type: boolean}
+                                        mountPropagation: {type: string, enum: ["", "None"]}
                                   volumeDevices: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
                 automaticRecovery:
                   type: string

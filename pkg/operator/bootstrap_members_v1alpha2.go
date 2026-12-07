@@ -63,10 +63,151 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 	}
 	main := make([]map[string]any, 0, len(containers))
 	for _, c := range containers {
-		main = append(main, map[string]any{"name": c.Name, "image": c.Image, "resources": V1Alpha2ManagedResources(false), "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "tmp", "mountPath": "/tmp"}}})
+		res := any(V1Alpha2ManagedResources(false))
+		if len(bytes.TrimSpace(c.Resources)) > 0 {
+			var parsed any
+			if json.Unmarshal(c.Resources, &parsed) != nil {
+				return nil, fmt.Errorf("invalid managed container resources")
+			}
+			res = parsed
+		}
+		mounts := []any{
+			map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir},
+			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+		}
+		for _, m := range c.VolumeMounts {
+			mountObj := map[string]any{"name": m.Name, "mountPath": m.MountPath}
+			if m.SubPath != "" {
+				mountObj["subPath"] = m.SubPath
+			}
+			if m.ReadOnly {
+				mountObj["readOnly"] = true
+			}
+			if m.MountPropagation != "" {
+				mountObj["mountPropagation"] = m.MountPropagation
+			}
+			mounts = append(mounts, mountObj)
+		}
+		entry := map[string]any{"name": c.Name, "image": c.Image, "resources": res, "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": mounts}
+		if len(c.Ports) > 0 {
+			ports := make([]map[string]any, 0, len(c.Ports))
+			for _, p := range c.Ports {
+				proto := strings.ToUpper(p.Protocol)
+				if proto == "" {
+					proto = "TCP"
+				}
+				portObj := map[string]any{"containerPort": p.ContainerPort, "protocol": proto}
+				if p.Name != "" {
+					portObj["name"] = p.Name
+				}
+				ports = append(ports, portObj)
+			}
+			entry["ports"] = ports
+		}
+		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
-	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "terminationGracePeriodSeconds": int64(30), "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+}
+
+// ApplyV1Alpha2PodTemplate applies optional auxiliary volumes and pod-level
+// scheduling/termination settings from podTemplate.spec onto a managed PodSpec.
+func ApplyV1Alpha2PodTemplate(podSpec map[string]any, tpl V1Alpha2PodTemplate) error {
+	if podSpec == nil {
+		return fmt.Errorf("nil pod spec")
+	}
+	if len(tpl.Spec.Volumes) > 0 {
+		vols, _ := podSpec["volumes"].([]any)
+		for _, rawVol := range tpl.Spec.Volumes {
+			var vol map[string]any
+			if json.Unmarshal(rawVol, &vol) != nil {
+				return fmt.Errorf("invalid pod volume")
+			}
+			vols = append(vols, vol)
+		}
+		podSpec["volumes"] = vols
+	}
+	if len(tpl.Spec.NodeSelector) > 0 {
+		ns := make(map[string]string, len(tpl.Spec.NodeSelector))
+		for k, v := range tpl.Spec.NodeSelector {
+			ns[k] = v
+		}
+		podSpec["nodeSelector"] = ns
+	}
+	if len(tpl.Spec.Tolerations) > 0 {
+		tols := make([]any, 0, len(tpl.Spec.Tolerations))
+		for _, rawTol := range tpl.Spec.Tolerations {
+			var tol map[string]any
+			if json.Unmarshal(rawTol, &tol) != nil {
+				return fmt.Errorf("invalid pod toleration")
+			}
+			tols = append(tols, tol)
+		}
+		podSpec["tolerations"] = tols
+	}
+	if len(bytes.TrimSpace(tpl.Spec.Affinity)) > 0 {
+		var aff map[string]any
+		if json.Unmarshal(tpl.Spec.Affinity, &aff) != nil {
+			return fmt.Errorf("invalid pod affinity")
+		}
+		podSpec["affinity"] = aff
+	}
+	if tpl.Spec.PriorityClassName != "" {
+		podSpec["priorityClassName"] = tpl.Spec.PriorityClassName
+	}
+	if tpl.Spec.TerminationGracePeriodSeconds != nil {
+		podSpec["terminationGracePeriodSeconds"] = *tpl.Spec.TerminationGracePeriodSeconds
+	} else if _, ok := podSpec["terminationGracePeriodSeconds"]; !ok {
+		podSpec["terminationGracePeriodSeconds"] = int64(30)
+	}
+	return nil
+}
+
+// ApplyV1Alpha2PodTemplateMetadata merges user podTemplate.metadata labels and
+// annotations onto a Pod template metadata map while preserving system labels.
+func ApplyV1Alpha2PodTemplateMetadata(meta map[string]any, tpl V1Alpha2PodTemplate) error {
+	if meta == nil {
+		return fmt.Errorf("nil pod template metadata")
+	}
+	mergedLabels := map[string]string{}
+	switch existing := meta["labels"].(type) {
+	case map[string]string:
+		for k, v := range existing {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				mergedLabels[k] = v
+			}
+		}
+	case map[string]any:
+		for k, v := range existing {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				if s, ok := v.(string); ok {
+					mergedLabels[k] = s
+				}
+			}
+		}
+	}
+	if tpl.Metadata != nil {
+		for k, v := range tpl.Metadata.Labels {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				return fmt.Errorf("reserved pod label key %q", k)
+			}
+			mergedLabels[k] = v
+		}
+	}
+	meta["labels"] = mergedLabels
+	if tpl.Metadata != nil && len(tpl.Metadata.Annotations) > 0 {
+		ann := make(map[string]string, len(tpl.Metadata.Annotations))
+		for k, v := range tpl.Metadata.Annotations {
+			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+				return fmt.Errorf("reserved pod annotation key %q", k)
+			}
+			ann[k] = v
+		}
+		meta["annotations"] = ann
+	} else {
+		delete(meta, "annotations")
+	}
+	return nil
 }
 
 // V1Alpha2ManagedSQLPodSpec is the first managed reference profile, not an
@@ -92,10 +233,45 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	init := pod["initContainers"].([]map[string]any)
 	pod["serviceAccountName"] = V1Alpha2ManagedHostServiceAccount
 	pod["automountServiceAccountToken"] = true
+	c := containers[0]
+	httpPort := int32(8080)
+	for _, p := range c.Ports {
+		if p.Name == "http" || p.Name == "" {
+			httpPort = p.ContainerPort
+		}
+		if p.Name == "peer-quic" && profile.PeerPort > 0 && int(p.ContainerPort) != profile.PeerPort {
+			return nil, fmt.Errorf("container peer-quic port %d differs from runtime profile peerPort %d", p.ContainerPort, profile.PeerPort)
+		}
+	}
+	if profile.PeerPort > 0 && int(httpPort) == profile.PeerPort {
+		return nil, fmt.Errorf("container http port %d conflicts with runtime profile peerPort %d", httpPort, profile.PeerPort)
+	}
 	main := pod["containers"].([]map[string]any)[0]
 	main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
-	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", "0.0.0.0:8080"}
-	main["readinessProbe"] = map[string]any{"exec": map[string]any{"command": []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
+	probeCmd := []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}
+	if httpPort != 8080 {
+		probeCmd = append(probeCmd, "--listen", fmt.Sprintf("http://127.0.0.1:%d/readyz", httpPort))
+	}
+	probe := map[string]any{"exec": map[string]any{"command": probeCmd}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+	if p := c.ReadinessProbe; p != nil {
+		if p.InitialDelaySeconds != nil {
+			probe["initialDelaySeconds"] = *p.InitialDelaySeconds
+		}
+		if p.PeriodSeconds != nil {
+			probe["periodSeconds"] = *p.PeriodSeconds
+		}
+		if p.TimeoutSeconds != nil {
+			probe["timeoutSeconds"] = *p.TimeoutSeconds
+		}
+		if p.SuccessThreshold != nil {
+			probe["successThreshold"] = *p.SuccessThreshold
+		}
+		if p.FailureThreshold != nil {
+			probe["failureThreshold"] = *p.FailureThreshold
+		}
+	}
+	main["readinessProbe"] = probe
 	main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
@@ -353,6 +529,15 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	if len(pods) != count {
 		return nil, fmt.Errorf("bootstrap identities not ready")
 	}
+	allowedAuxVolumes := make(map[string]bool, len(cluster.Spec.Workload.PodTemplate.Spec.Volumes))
+	for _, rawVol := range cluster.Spec.Workload.PodTemplate.Spec.Volumes {
+		var vol struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(rawVol, &vol) == nil && vol.Name != "" {
+			allowedAuxVolumes[vol.Name] = true
+		}
+	}
 	seenUID, seenKey, seenEndpoint := map[string]bool{}, map[quepaxa.PublicKey]bool{}, map[string]bool{}
 	members := make([]V1Alpha2BootstrapMember, 0, count)
 	for _, p := range pods {
@@ -410,9 +595,20 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		dataVolumes, tmpVolumes, profileVolumes := 0, 0, 0
 		projectionName := ""
+		seenAuxVolumes := map[string]bool{}
 		for _, raw := range p.Spec.Volumes {
 			if expectedMain != nil && sameJSON(raw, expectedProfileVolume) {
 				profileVolumes++
+				continue
+			}
+			var aux struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &aux) == nil && allowedAuxVolumes[aux.Name] {
+				if seenAuxVolumes[aux.Name] {
+					return nil, fmt.Errorf("duplicate bootstrap auxiliary volume")
+				}
+				seenAuxVolumes[aux.Name] = true
 				continue
 			}
 			var v struct {
@@ -439,7 +635,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			projectionName = v.Name
 		}
-		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 {
+		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
 			return nil, fmt.Errorf("invalid bootstrap volume")
 		}
 		if expectedMain != nil {
@@ -484,6 +680,8 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				}
 			}
 			data, tmpMounts, projected, profileMounts := 0, 0, 0, 0
+			matchedAux := make([]bool, len(want.VolumeMounts))
+			auxCount := 0
 			for _, m := range c.VolumeMounts {
 				if expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
 					profileMounts++
@@ -501,9 +699,21 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 					projected++
 					continue
 				}
+				matched := false
+				for idx, wm := range want.VolumeMounts {
+					if !matchedAux[idx] && m.Name == wm.Name && m.MountPath == wm.MountPath && m.ReadOnly == wm.ReadOnly {
+						matchedAux[idx] = true
+						matched = true
+						auxCount++
+						break
+					}
+				}
+				if matched {
+					continue
+				}
 				return nil, fmt.Errorf("invalid managed main mount")
 			}
-			if data != 1 || tmpMounts > 1 || projected > 1 || expectedMain != nil && (profileMounts != 1 || projected != 1) {
+			if data != 1 || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
 				return nil, fmt.Errorf("invalid managed main mounts")
 			}
 		}
