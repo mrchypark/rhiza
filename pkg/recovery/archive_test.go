@@ -2190,11 +2190,11 @@ func TestArchivePublishRevalidatesItsTail(t *testing.T) {
 	if err := manager.SyncThrough(ctx, core, core.Tip()); err != nil {
 		t.Fatal(err)
 	}
-	// Optimistic CAS sync skips redundant Load and PUBLISH_LOCK writes; HEAD revalidation is unchanged.
+	// Optimistic CAS sync skips redundant pre-lock Load and PUBLISH_LOCK writes; HEAD revalidation is unchanged.
 	heads, gets := bucket.heads.Load(), bucket.gets.Load()
 	headAttributes, headGets, blockGets := bucket.archiveHeads.Load(), bucket.archiveHeadGets.Load(), bucket.blockGets.Load()
-	if heads != 3 || gets != 1 || headAttributes != 2 || headGets != 1 || blockGets != 0 {
-		t.Fatalf("publish physical attributes=%d gets=%d, want 3/1 (archive head attributes=%d gets=%d, block gets=%d; want 2/1/0)", heads, gets, headAttributes, headGets, blockGets)
+	if heads != 4 || gets != 1 || headAttributes != 3 || headGets != 1 || blockGets != 0 {
+		t.Fatalf("publish physical attributes=%d gets=%d, want 4/1 (archive head attributes=%d gets=%d, block gets=%d; want 3/1/0)", heads, gets, headAttributes, headGets, blockGets)
 	}
 }
 
@@ -2515,8 +2515,8 @@ func TestArchiveOptimisticSyncCachesExpiredPublicationLock(t *testing.T) {
 	if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 2 || blocks != 1 || heads != 1 || locks != 0 {
 		t.Fatalf("steady-state PUTs=%d (blocks=%d heads=%d locks=%d), want 2 (1/1/0)", puts, blocks, heads, locks)
 	}
-	if attrs, gets, headAttrs, headGets := bucket.heads.Load(), bucket.gets.Load(), bucket.archiveHeads.Load(), bucket.archiveHeadGets.Load(); attrs != 3 || gets != 1 || headAttrs != 2 || headGets != 1 {
-		t.Fatalf("steady-state reads attrs=%d gets=%d (headAttrs=%d headGets=%d), want 3/1 (2/1)", attrs, gets, headAttrs, headGets)
+	if attrs, gets, headAttrs, headGets := bucket.heads.Load(), bucket.gets.Load(), bucket.archiveHeads.Load(), bucket.archiveHeadGets.Load(); attrs != 4 || gets != 1 || headAttrs != 3 || headGets != 1 {
+		t.Fatalf("steady-state reads attrs=%d gets=%d (headAttrs=%d headGets=%d), want 4/1 (3/1)", attrs, gets, headAttrs, headGets)
 	}
 }
 

@@ -965,15 +965,30 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
-		m.mu.Lock()
-		needLoad := !m.cas || m.headCAS == nil
-		m.mu.Unlock()
-		if needLoad {
-			if m.cas {
-				if err := m.ensurePublicationLockFree(ctx); err != nil {
-					return err
-				}
+		if m.cas {
+			type lockResult struct {
+				fast bool
+				err  error
 			}
+			lockResCh := make(chan lockResult, 1)
+			go func() {
+				fast, err := m.ensurePublicationLockFree(ctx)
+				lockResCh <- lockResult{fast: fast, err: err}
+			}()
+			loadErr := m.Load(ctx)
+			lockRes := <-lockResCh
+			if lockRes.err != nil {
+				return lockRes.err
+			}
+			if !lockRes.fast {
+				// PUBLISH_LOCK was read from S3 (e.g. after GC/Seal/Trim); refresh
+				// headCAS after lock observation so stale pre-GC headCAS is not used.
+				loadErr = m.Load(ctx)
+			}
+			if loadErr != nil {
+				return loadErr
+			}
+		} else {
 			if err := m.Load(ctx); err != nil {
 				return err
 			}
@@ -1040,18 +1055,8 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		var cacheTail [2]Extent
 		cacheTailCount := 0
 		_, optimistic := ctx.Value(optimisticSyncContextKey{}).(bool)
-		var lockErrCh chan error
-		if optimistic {
-			lockErrCh = make(chan error, 1)
-			go func() {
-				lockErrCh <- m.ensurePublicationLockFree(ctx)
-			}()
-		}
 		head.ConfigID = m.configID
 		if head.Generation == ^uint64(0) {
-			if lockErrCh != nil {
-				<-lockErrCh
-			}
 			return fmt.Errorf("archive generation exhausted")
 		}
 		nextGeneration := head.Generation + 1
@@ -1060,15 +1065,9 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
 			if err != nil {
-				if lockErrCh != nil {
-					<-lockErrCh
-				}
 				return err
 			}
 			if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
-				if lockErrCh != nil {
-					<-lockErrCh
-				}
 				return err
 			}
 			extent.object = nextGeneration
@@ -1085,20 +1084,12 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 			head.Tip, head.TailHash, head.TailObject = extent.End, extent.hash, nextGeneration
 			previous, previousObject = extent.hash, nextGeneration
 			if sourceTip < through && extent.End == sourceTip {
-				if lockErrCh != nil {
-					<-lockErrCh
-				}
 				return fmt.Errorf("archive source tip %d is behind required slot %d", sourceTip, through)
 			}
 			if extent.End == through {
 				break
 			}
 			from = extent.End + 1
-		}
-		if lockErrCh != nil {
-			if err := <-lockErrCh; err != nil {
-				return err
-			}
 		}
 		head.Generation = nextGeneration
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
@@ -1964,39 +1955,39 @@ func (m *Manager) withOptimisticPublicationRecheck(ctx context.Context, owner st
 	}
 }
 
-func (m *Manager) ensurePublicationLockFree(ctx context.Context) error {
+func (m *Manager) ensurePublicationLockFree(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	key := m.publicationLockKey()
 	attrs, err := m.bucket.Attributes(objmetrics.WithExpectedNotFound(ctx), key)
 	if err != nil {
 		if m.bucket.IsObjNotFoundErr(err) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 	m.mu.Lock()
 	cached := m.cachedFreePubLock
 	m.mu.Unlock()
 	if cached != nil && sameObjectVersion(cached.version, attrs.Version) && cached.LeaseUntilMS <= time.Now().UnixMilli() {
-		return nil
+		return true, nil
 	}
 	stored, err := m.readArchiveLock(ctx, key)
 	if err != nil {
 		if m.bucket.IsObjNotFoundErr(err) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	if stored.LeaseUntilMS > time.Now().UnixMilli() {
 		m.traceArchiveBusy(ctx, "archive-sync", key, "held", "site", false)
-		return ErrArchiveBusy
+		return false, ErrArchiveBusy
 	}
 	m.mu.Lock()
 	m.cachedFreePubLock = stored
 	m.mu.Unlock()
-	return nil
+	return false, nil
 }
 
 func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrace bool, work func(context.Context) error) error {
