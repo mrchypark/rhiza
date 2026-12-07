@@ -265,6 +265,12 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	if hasV1Alpha2Transition(admission.Transition()) {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 authority transition is already active")
 	}
+	if _, repairing := admission.Repair(); repairing {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 authority repair is active")
+	}
+	if _, scaling, _ := admission.ReplicaStep(); scaling {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 authority replica step is active")
+	}
 	bootstrap, err := admission.status.BootstrapPlan()
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
