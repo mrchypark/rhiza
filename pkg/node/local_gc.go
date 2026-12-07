@@ -12,6 +12,7 @@ import (
 	"github.com/mrchypark/rhiza/internal/objstore"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
@@ -44,10 +45,86 @@ func retryLocalMaintenance(ctx context.Context, work func() error) error {
 	}
 }
 
+type localBackupBatch struct {
+	through quepaxa.Slot
+	done    chan struct{}
+	err     error
+}
+
 func (n *Node) syncLocalBackup(ctx context.Context) error {
 	n.localSnapshotMu.Lock()
 	defer n.localSnapshotMu.Unlock()
 	return n.syncLocalBackupLocked(ctx)
+}
+
+func (n *Node) syncLocalBackupThrough(ctx context.Context, slot quepaxa.Slot) error {
+	if slot == 0 || n.config.ObjStoreBatchDelay <= 0 {
+		n.localSnapshotMu.Lock()
+		defer n.localSnapshotMu.Unlock()
+		if slot > 0 && n.localBackup != nil && n.localBackup.Tip() >= slot && n.localBackup.Failure() == nil {
+			return nil
+		}
+		return n.syncLocalBackupLocked(ctx)
+	}
+	n.localSyncMu.Lock()
+	batch := n.localSyncBatch
+	if batch == nil {
+		batch = &localBackupBatch{through: slot, done: make(chan struct{})}
+		n.localSyncBatch = batch
+		n.wg.Add(1)
+		go n.flushLocalBackupBatch(batch)
+	} else if slot > batch.through {
+		batch.through = slot
+	}
+	n.localSyncMu.Unlock()
+	select {
+	case <-batch.done:
+		return batch.err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func (n *Node) flushLocalBackupBatch(batch *localBackupBatch) {
+	defer n.wg.Done()
+	defer close(batch.done)
+	baseCtx := n.localGCContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	timer := time.NewTimer(n.config.ObjStoreBatchDelay)
+	select {
+	case <-baseCtx.Done():
+		timer.Stop()
+		n.localSyncMu.Lock()
+		if n.localSyncBatch == batch {
+			n.localSyncBatch = nil
+		}
+		n.localSyncMu.Unlock()
+		batch.err = context.Cause(baseCtx)
+		return
+	case <-timer.C:
+	}
+	n.localSyncMu.Lock()
+	target := batch.through
+	if n.localSyncBatch == batch {
+		n.localSyncBatch = nil
+	}
+	n.localSyncMu.Unlock()
+
+	n.localSnapshotMu.Lock()
+	defer n.localSnapshotMu.Unlock()
+	if n.localBackup == nil || n.core == nil {
+		batch.err = fmt.Errorf("local backup unavailable")
+		return
+	}
+	if n.localBackup.Tip() >= target && n.localBackup.Failure() == nil {
+		return
+	}
+	batch.err = retryLocalMaintenance(baseCtx, func() error {
+		through := max(target, n.core.Tip())
+		return n.localBackup.SyncThrough(baseCtx, n.core, through)
+	})
 }
 
 func (n *Node) syncLocalBackupLocked(ctx context.Context) error {

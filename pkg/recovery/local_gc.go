@@ -234,17 +234,42 @@ func (a *LocalArchive) validateLocalCatalog() error {
 	return nil
 }
 
+func (a *LocalArchive) checkLocalHeadForSync(ctx context.Context) error {
+	if a.failure != nil {
+		return a.failure
+	}
+	// syncThrough runs inside WithLocalMaintenanceContext, which already
+	// validated and CAS-locked local-gc-control. Verify immutable BINDING and
+	// current HEAD versions via lightweight Attributes calls before fallback.
+	if a.bindingVersion != nil && a.version != nil {
+		if bAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(a.bindingVersion, bAttrs.Version) {
+			if hAttrs, err := a.bucket.Attributes(ctx, a.key("HEAD")); err == nil && sameObjectVersion(a.version, hAttrs.Version) {
+				return nil
+			}
+		}
+	}
+	return a.checkLocalHead(ctx)
+}
+
 func (a *LocalArchive) checkLocalHead(ctx context.Context) error {
 	if a.failure != nil {
 		return a.failure
 	}
 	fresh := &LocalArchive{bucket: a.bucket, prefix: a.prefix, Binding: a.Binding}
+	bAttrs, bErr := a.bucket.Attributes(ctx, a.key("BINDING"))
 	binding, err := a.read(ctx, "BINDING", 64<<10)
 	if err != nil {
 		return err
 	}
 	if sha256.Sum256(binding) != a.head.BindingHash {
 		return fmt.Errorf("local archive identity mismatch")
+	}
+	if bErr == nil && bAttrs.Version != nil {
+		if bAfter, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(bAttrs.Version, bAfter.Version) {
+			a.bindingVersion = bAttrs.Version
+		} else {
+			a.bindingVersion = nil
+		}
 	}
 	if err := a.validateLocalControl(ctx, binding); err != nil {
 		return err

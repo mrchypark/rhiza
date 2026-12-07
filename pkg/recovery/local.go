@@ -61,16 +61,18 @@ type localArchiveMaintenanceControl struct {
 // LocalArchive reuses the decision extent format without shared-voter leases,
 // generation recovery, or any relaxation of consensus certificate validation.
 type LocalArchive struct {
-	mu       sync.Mutex
-	bucket   objstore.Bucket
-	prefix   string
-	Binding  LocalBinding
-	head     localHead
-	headHash [32]byte
-	version  *objstore.ObjectVersion
-	extents  []Extent
-	failure  error
-	readOnly bool
+	mu             sync.Mutex
+	bucket         objstore.Bucket
+	prefix         string
+	Binding        LocalBinding
+	head           localHead
+	headHash       [32]byte
+	version        *objstore.ObjectVersion
+	bindingVersion *objstore.ObjectVersion
+	controlVersion *objstore.ObjectVersion
+	extents        []Extent
+	failure        error
+	readOnly       bool
 }
 
 func OpenLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string) (*LocalArchive, error) {
@@ -114,6 +116,9 @@ func openLocalArchive(ctx context.Context, bucket objstore.Bucket, prefix string
 			a.readOnly = true
 			a.bucket = &readOnlyLocalArchiveBucket{Bucket: a.bucket}
 		}
+	}
+	if bindingAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && bindingAttrs.Version != nil {
+		a.bindingVersion = bindingAttrs.Version
 	}
 	if err := a.validateLocalControl(ctx, data); err != nil {
 		return nil, err
@@ -381,7 +386,14 @@ func (a *LocalArchive) validateLocalControl(ctx context.Context, binding []byte)
 	if err := strictLocalJSON(data, &control); err != nil || control.Version != localArchiveFormatVersion || control.LocationHash != a.Binding.ArchiveLocationHash || control.BindingHash != fmt.Sprintf("%x", sha256.Sum256(binding)) {
 		return fmt.Errorf("invalid Local maintenance control")
 	}
+	a.controlVersion = after.Version
 	return nil
+}
+
+func (a *LocalArchive) Failure() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.failure
 }
 
 func (a *LocalArchive) Tip() quepaxa.Slot { a.mu.Lock(); defer a.mu.Unlock(); return a.head.Tip }
@@ -441,7 +453,7 @@ func (a *LocalArchive) SyncThrough(ctx context.Context, core source, through que
 	return a.localManager().WithLocalMaintenanceContext(ctx, func(ctx context.Context) error { return a.syncThrough(ctx, core, through) })
 }
 func (a *LocalArchive) syncThrough(ctx context.Context, core source, through quepaxa.Slot) error {
-	if err := a.checkLocalHead(ctx); err != nil {
+	if err := a.checkLocalHeadForSync(ctx); err != nil {
 		return err
 	}
 	if a.failure != nil {

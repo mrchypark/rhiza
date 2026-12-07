@@ -229,3 +229,55 @@ func TestLocalHeadACKCancellationReadback(t *testing.T) {
 		})
 	}
 }
+
+type localMetadataGetCountingBucket struct {
+	objstore.Bucket
+	metadataGets atomic.Int64
+}
+
+func (b *localMetadataGetCountingBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
+	if strings.HasSuffix(name, "/HEAD") || strings.HasSuffix(name, "/BINDING") {
+		b.metadataGets.Add(1)
+	}
+	return b.Bucket.Get(ctx, name)
+}
+
+func TestLocalSyncThroughSkipsRedundantMetadataReads(t *testing.T) {
+	ctx := context.Background()
+	bucket := &localMetadataGetCountingBucket{Bucket: objstore.NewInMemBucket()}
+	a, err := CreateLocalArchive(ctx, bucket, "local", localTestBinding(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenLocalArchive(ctx, bucket, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := localArchiveSuffix{prefixes: map[quepaxa.Slot][32]byte{0: {}}}
+	add := func(slot quepaxa.Slot, val []byte) {
+		dec := quepaxa.DecidedValue{Slot: slot, Value: val, Hash: sha256.Sum256(val), Certificate: json.RawMessage(`{}`)}
+		src.values = append(src.values, dec)
+		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, dec.Hash)
+		src.tip = slot
+	}
+	// Propose 1 decision and sync: fast-path skips pre-sync BINDING/control/HEAD GETs,
+	// so only the post-publish HEAD readback performs a metadata GET.
+	add(1, []byte("d1"))
+	before := bucket.metadataGets.Load()
+	if err := reopened.SyncThrough(ctx, src, 1); err != nil {
+		t.Fatal(err)
+	}
+	firstDelta := bucket.metadataGets.Load() - before
+	if firstDelta != 1 {
+		t.Fatalf("expected 1 metadata GET (HEAD readback only) on fast-path SyncThrough, got %d", firstDelta)
+	}
+	// If external metadata changes (version mismatch), fast-path must fall back to full check.
+	if err := bucket.Bucket.Upload(ctx, "local/local-gc-control", strings.NewReader(`{"corrupt":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	add(2, []byte("d2"))
+	if err := reopened.SyncThrough(ctx, src, 2); err == nil {
+		t.Fatal("expected SyncThrough to reject corrupt local-gc-control after version change")
+	}
+	_ = a
+}
