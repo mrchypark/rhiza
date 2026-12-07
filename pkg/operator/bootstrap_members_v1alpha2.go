@@ -63,7 +63,31 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 	}
 	main := make([]map[string]any, 0, len(containers))
 	for _, c := range containers {
-		main = append(main, map[string]any{"name": c.Name, "image": c.Image, "resources": V1Alpha2ManagedResources(false), "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "tmp", "mountPath": "/tmp"}}})
+		res := any(V1Alpha2ManagedResources(false))
+		if len(bytes.TrimSpace(c.Resources)) > 0 {
+			var parsed any
+			if json.Unmarshal(c.Resources, &parsed) != nil {
+				return nil, fmt.Errorf("invalid managed container resources")
+			}
+			res = parsed
+		}
+		entry := map[string]any{"name": c.Name, "image": c.Image, "resources": res, "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "tmp", "mountPath": "/tmp"}}}
+		if len(c.Ports) > 0 {
+			ports := make([]map[string]any, 0, len(c.Ports))
+			for _, p := range c.Ports {
+				proto := strings.ToUpper(p.Protocol)
+				if proto == "" {
+					proto = "TCP"
+				}
+				portObj := map[string]any{"containerPort": p.ContainerPort, "protocol": proto}
+				if p.Name != "" {
+					portObj["name"] = p.Name
+				}
+				ports = append(ports, portObj)
+			}
+			entry["ports"] = ports
+		}
+		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
 	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
@@ -92,10 +116,41 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	init := pod["initContainers"].([]map[string]any)
 	pod["serviceAccountName"] = V1Alpha2ManagedHostServiceAccount
 	pod["automountServiceAccountToken"] = true
+	c := containers[0]
+	httpPort := int32(8080)
+	for _, p := range c.Ports {
+		if p.Name == "http" || p.Name == "" {
+			httpPort = p.ContainerPort
+		}
+		if p.Name == "peer-quic" && profile.PeerPort > 0 && int(p.ContainerPort) != profile.PeerPort {
+			return nil, fmt.Errorf("container peer-quic port %d differs from runtime profile peerPort %d", p.ContainerPort, profile.PeerPort)
+		}
+	}
+	if profile.PeerPort > 0 && int(httpPort) == profile.PeerPort {
+		return nil, fmt.Errorf("container http port %d conflicts with runtime profile peerPort %d", httpPort, profile.PeerPort)
+	}
 	main := pod["containers"].([]map[string]any)[0]
 	main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
-	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", "0.0.0.0:8080"}
-	main["readinessProbe"] = map[string]any{"exec": map[string]any{"command": []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
+	probe := map[string]any{"exec": map[string]any{"command": []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+	if p := c.ReadinessProbe; p != nil {
+		if p.InitialDelaySeconds != nil {
+			probe["initialDelaySeconds"] = *p.InitialDelaySeconds
+		}
+		if p.PeriodSeconds != nil {
+			probe["periodSeconds"] = *p.PeriodSeconds
+		}
+		if p.TimeoutSeconds != nil {
+			probe["timeoutSeconds"] = *p.TimeoutSeconds
+		}
+		if p.SuccessThreshold != nil {
+			probe["successThreshold"] = *p.SuccessThreshold
+		}
+		if p.FailureThreshold != nil {
+			probe["failureThreshold"] = *p.FailureThreshold
+		}
+	}
+	main["readinessProbe"] = probe
 	main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})

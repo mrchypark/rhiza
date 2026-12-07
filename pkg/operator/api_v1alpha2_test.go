@@ -289,3 +289,79 @@ func TestPhase1StrictDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
+	period := int32(10)
+	baseJSON := `{
+		"apiVersion":"rhiza.mrchypark.dev/v1alpha2",
+		"kind":"RhizaCluster",
+		"metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},
+		"spec":{
+			"logicalID":"c",
+			"voterCount":3,
+			"workload":{"podTemplate":{"spec":{"containers":[{
+				"name":"app",
+				"image":"img:v1",
+				"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"2","memory":"4Gi"}},
+				"ports":[{"name":"http","containerPort":8081,"protocol":"TCP"},{"name":"peer-quic","containerPort":9090,"protocol":"UDP"}],
+				"readinessProbe":{"periodSeconds":10,"failureThreshold":4}
+			}]}}}
+		}
+	}`
+	base, err := DecodeV1Alpha2Cluster([]byte(baseJSON))
+	if err != nil {
+		t.Fatalf("decode valid container fields: %v", err)
+	}
+	if err := ValidateV1Alpha2Cluster(base); err != nil {
+		t.Fatalf("validate base cluster: %v", err)
+	}
+
+	// Updating resources, http port, and readinessProbe timing is allowed.
+	next := base
+	next.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:           "app",
+		Image:          "img:v2",
+		Resources:      json.RawMessage(`{"requests":{"cpu":"500m"}}`),
+		Ports:          []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9090, Protocol: "UDP"}},
+		ReadinessProbe: &V1Alpha2Probe{PeriodSeconds: &period},
+	}}
+	if err := ValidateV1Alpha2ClusterUpdate(base, next); err != nil {
+		t.Fatalf("expected resources/http/probe update to pass, got: %v", err)
+	}
+
+	// Modifying peer-quic port after creation is rejected.
+	badPeer := next
+	badPeer.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:  "app",
+		Image: "img:v2",
+		Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9091, Protocol: "UDP"}},
+	}}
+	if err := ValidateV1Alpha2ClusterUpdate(base, badPeer); err == nil {
+		t.Fatal("expected peer-quic port mutation on update to fail")
+	}
+
+	// Custom readinessProbe handler (exec/httpGet) is rejected by strict decoder.
+	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err == nil {
+		t.Fatal("expected custom readinessProbe handler to be rejected")
+	}
+
+	// V1Alpha2ManagedSQLPodSpec wires --listen, resources, ports, and readinessProbe timing.
+	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
+	pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, next.Spec.Workload.PodTemplate.Spec.Containers)
+	if err != nil {
+		t.Fatalf("build managed SQL pod spec: %v", err)
+	}
+	mainCtr := pod["containers"].([]map[string]any)[0]
+	args := mainCtr["args"].([]string)
+	if args[len(args)-1] != "0.0.0.0:8082" {
+		t.Fatalf("expected --listen 0.0.0.0:8082, got %v", args)
+	}
+	probe := mainCtr["readinessProbe"].(map[string]any)
+	if probe["periodSeconds"] != int32(10) || probe["exec"] == nil {
+		t.Fatalf("expected timing wired with preserved exec check-ready, got %+v", probe)
+	}
+	// Mismatched peer-quic vs profile.PeerPort fails closed.
+	if _, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, badPeer.Spec.Workload.PodTemplate.Spec.Containers); err == nil {
+		t.Fatal("expected mismatched peer-quic vs profile.PeerPort to fail")
+	}
+}

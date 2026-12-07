@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 )
 
 // ReconcileV1Alpha2ManagedImageUpgrade applies one workload image generation
@@ -79,7 +80,10 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		if c.Name != want.Name {
 			return fmt.Errorf("managed image upgrade container identity changed")
 		}
-		changed = changed || c.Image != want.Image
+		changed = changed || c.Image != want.Image ||
+			(len(want.Resources) > 0 && !sameJSON(c.Resources, want.Resources)) ||
+			(len(want.Ports) > 0 && !reflect.DeepEqual(c.Ports, want.Ports)) ||
+			(want.ReadinessProbe != nil && !reflect.DeepEqual(c.ReadinessProbe, want.ReadinessProbe))
 	}
 	if !changed {
 		return nil

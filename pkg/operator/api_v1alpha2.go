@@ -57,8 +57,25 @@ type V1Alpha2PodSpec struct {
 	Containers []V1Alpha2Container `json:"containers"`
 }
 type V1Alpha2Container struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
+	Name           string                  `json:"name"`
+	Image          string                  `json:"image"`
+	Resources      json.RawMessage         `json:"resources,omitempty"`
+	Ports          []V1Alpha2ContainerPort `json:"ports,omitempty"`
+	ReadinessProbe *V1Alpha2Probe          `json:"readinessProbe,omitempty"`
+}
+
+type V1Alpha2ContainerPort struct {
+	Name          string `json:"name,omitempty"`
+	ContainerPort int32  `json:"containerPort"`
+	Protocol      string `json:"protocol,omitempty"`
+}
+
+type V1Alpha2Probe struct {
+	InitialDelaySeconds *int32 `json:"initialDelaySeconds,omitempty"`
+	PeriodSeconds       *int32 `json:"periodSeconds,omitempty"`
+	TimeoutSeconds      *int32 `json:"timeoutSeconds,omitempty"`
+	SuccessThreshold    *int32 `json:"successThreshold,omitempty"`
+	FailureThreshold    *int32 `json:"failureThreshold,omitempty"`
 }
 
 type V1Alpha2Recovery struct {
@@ -135,7 +152,78 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		if len(container.Name) > 63 || !v1alpha2Name.MatchString(container.Name) || strings.Contains(container.Name, ".") || !v1alpha2NonBlank.MatchString(container.Image) || utf8.RuneCountInString(container.Image) > 2048 || seen[container.Name] || strings.HasPrefix(container.Name, "rhiza-") {
 			return fmt.Errorf("invalid, duplicate, or reserved container name or image")
 		}
+		if err := validateV1Alpha2Container(container); err != nil {
+			return err
+		}
 		seen[container.Name] = true
+	}
+	return nil
+}
+
+func validateV1Alpha2Container(c V1Alpha2Container) error {
+	if len(bytes.TrimSpace(c.Resources)) > 0 {
+		var res map[string]json.RawMessage
+		if decodeV1Alpha2(c.Resources, &res) != nil || len(res) == 0 {
+			return fmt.Errorf("invalid container resources")
+		}
+		for k := range res {
+			if k != "requests" && k != "limits" {
+				return fmt.Errorf("unsupported container resources key %q", k)
+			}
+		}
+	}
+	var httpPort, peerPort int32
+	for _, p := range c.Ports {
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+			return fmt.Errorf("invalid container port %d", p.ContainerPort)
+		}
+		proto := strings.ToUpper(p.Protocol)
+		if proto == "" {
+			proto = "TCP"
+		}
+		if proto != "TCP" && proto != "UDP" {
+			return fmt.Errorf("unsupported container port protocol %q", p.Protocol)
+		}
+		switch p.Name {
+		case "http", "":
+			if proto != "TCP" {
+				return fmt.Errorf("http container port must use TCP")
+			}
+			if httpPort != 0 {
+				return fmt.Errorf("duplicate http container port")
+			}
+			httpPort = p.ContainerPort
+		case "peer-quic":
+			if proto != "UDP" {
+				return fmt.Errorf("peer-quic container port must use UDP")
+			}
+			if peerPort != 0 {
+				return fmt.Errorf("duplicate peer-quic container port")
+			}
+			peerPort = p.ContainerPort
+		default:
+			return fmt.Errorf("unsupported container port name %q", p.Name)
+		}
+	}
+	if httpPort != 0 && peerPort != 0 && httpPort == peerPort {
+		return fmt.Errorf("http and peer-quic container ports must differ")
+	}
+	if p := c.ReadinessProbe; p != nil {
+		if p.InitialDelaySeconds != nil && *p.InitialDelaySeconds < 0 {
+			return fmt.Errorf("invalid readinessProbe initialDelaySeconds")
+		}
+		if p.PeriodSeconds != nil && *p.PeriodSeconds <= 0 {
+			return fmt.Errorf("invalid readinessProbe periodSeconds")
+		}
+		if p.TimeoutSeconds != nil && *p.TimeoutSeconds <= 0 {
+			return fmt.Errorf("invalid readinessProbe timeoutSeconds")
+		}
+		if p.SuccessThreshold != nil && *p.SuccessThreshold <= 0 {
+			return fmt.Errorf("invalid readinessProbe successThreshold")
+		}
+		if p.FailureThreshold != nil && *p.FailureThreshold <= 0 {
+			return fmt.Errorf("invalid readinessProbe failureThreshold")
+		}
 	}
 	return nil
 }
@@ -194,8 +282,20 @@ func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
 		if a[i].Name != b[i].Name {
 			return false
 		}
+		if peerPortOf(a[i].Ports) != peerPortOf(b[i].Ports) {
+			return false
+		}
 	}
 	return true
+}
+
+func peerPortOf(ports []V1Alpha2ContainerPort) int32 {
+	for _, p := range ports {
+		if p.Name == "peer-quic" {
+			return p.ContainerPort
+		}
+	}
+	return 0
 }
 
 func effectiveBackoff(v *int32) int32 {
