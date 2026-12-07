@@ -155,8 +155,9 @@ type Manager struct {
 	cacheMu      sync.Mutex
 	head         archiveHead
 	tip          quepaxa.Slot
-	headCAS      *objstore.ObjectVersion
-	cas          bool
+	headCAS           *objstore.ObjectVersion
+	cachedFreePubLock *archiveGCLock
+	cas               bool
 	batchMu      sync.Mutex
 	batch        *syncBatch
 	ctx          context.Context
@@ -922,24 +923,31 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 	}
 	m.mu.Lock()
 	exhausted := m.head.Generation == ^uint64(0)
+	sealed := m.head.Sealed
+	hasCAS := m.cas && m.headCAS != nil
 	m.mu.Unlock()
 	if exhausted {
 		return fmt.Errorf("archive generation exhausted")
 	}
-	// Another manager may already have durably published this batch's effective
-	// target. Only a validated, non-sealed remote HEAD can skip admission.
-	if err := m.Load(ctx); err == nil {
-		m.mu.Lock()
-		tip, sealed := m.tip, m.head.Sealed
-		m.mu.Unlock()
-		if sealed {
-			return ErrArchiveSealed
-		}
-		if tip >= through {
-			return nil
+	if sealed {
+		return ErrArchiveSealed
+	}
+	if !hasCAS {
+		// Another manager may already have durably published this batch's effective
+		// target. Only a validated, non-sealed remote HEAD can skip admission.
+		if err := m.Load(ctx); err == nil {
+			m.mu.Lock()
+			tip, sealed := m.tip, m.head.Sealed
+			m.mu.Unlock()
+			if sealed {
+				return ErrArchiveSealed
+			}
+			if tip >= through {
+				return nil
+			}
 		}
 	}
-	return m.withPublicationLockRecheck(ctx, "archive-sync", func(ctx context.Context) (bool, error) {
+	recheck := func(ctx context.Context) (bool, error) {
 		if err := m.Load(ctx); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return false, ctxErr
@@ -953,11 +961,22 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			return false, ErrArchiveSealed
 		}
 		return tip >= through, nil
-	}, func(ctx context.Context) error {
+	}
+	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
-		if err := m.Load(ctx); err != nil {
-			return err
+		m.mu.Lock()
+		needLoad := !m.cas || m.headCAS == nil
+		m.mu.Unlock()
+		if needLoad {
+			if m.cas {
+				if err := m.ensurePublicationLockFree(ctx); err != nil {
+					return err
+				}
+			}
+			if err := m.Load(ctx); err != nil {
+				return err
+			}
 		}
 		if batch != nil {
 			// Callers may join while remote admission is in progress. Include
@@ -972,7 +991,11 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			}
 		}
 		return m.syncNowLocked(ctx, core, through)
-	})
+	}
+	if m.cas {
+		return m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
+	}
+	return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, work)
 }
 
 func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepaxa.Slot) error {
@@ -989,8 +1012,19 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		added := make([]Extent, 0, 1)
 		var cacheTail [2]Extent
 		cacheTailCount := 0
+		_, optimistic := ctx.Value(optimisticSyncContextKey{}).(bool)
+		var lockErrCh chan error
+		if optimistic {
+			lockErrCh = make(chan error, 1)
+			go func() {
+				lockErrCh <- m.ensurePublicationLockFree(ctx)
+			}()
+		}
 		head.ConfigID = m.configID
 		if head.Generation == ^uint64(0) {
+			if lockErrCh != nil {
+				<-lockErrCh
+			}
 			return fmt.Errorf("archive generation exhausted")
 		}
 		nextGeneration := head.Generation + 1
@@ -999,9 +1033,15 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
 			if err != nil {
+				if lockErrCh != nil {
+					<-lockErrCh
+				}
 				return err
 			}
 			if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
+				if lockErrCh != nil {
+					<-lockErrCh
+				}
 				return err
 			}
 			extent.object = nextGeneration
@@ -1018,12 +1058,20 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 			head.Tip, head.TailHash, head.TailObject = extent.End, extent.hash, nextGeneration
 			previous, previousObject = extent.hash, nextGeneration
 			if sourceTip < through && extent.End == sourceTip {
+				if lockErrCh != nil {
+					<-lockErrCh
+				}
 				return fmt.Errorf("archive source tip %d is behind required slot %d", sourceTip, through)
 			}
 			if extent.End == through {
 				break
 			}
 			from = extent.End + 1
+		}
+		if lockErrCh != nil {
+			if err := <-lockErrCh; err != nil {
+				return err
+			}
 		}
 		head.Generation = nextGeneration
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
@@ -1039,8 +1087,10 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 }
 
 func (m *Manager) publishHead(ctx context.Context, head archiveHead, headCAS *objstore.ObjectVersion) error {
-	if err := m.confirmPublicationLease(ctx); err != nil {
-		return err
+	if _, optimistic := ctx.Value(optimisticSyncContextKey{}).(bool); !optimistic {
+		if err := m.confirmPublicationLease(ctx); err != nil {
+			return err
+		}
 	}
 	data, err := encodeHead(head)
 	if err != nil {
@@ -1588,6 +1638,8 @@ func (m *Manager) publicationLockKey() string { return m.key("archive/PUBLISH_LO
 
 type publicationLeaseContextKey struct{}
 
+type optimisticSyncContextKey struct{}
+
 func (m *Manager) recoveryPinKey(owner string) string {
 	hash := sha256.Sum256([]byte(owner))
 	return m.key(fmt.Sprintf("archive/recovery-pins/%x", hash))
@@ -1840,6 +1892,77 @@ func (m *Manager) withPublicationLockRecheck(ctx context.Context, owner string, 
 			}
 		}
 	}
+}
+
+func (m *Manager) withOptimisticPublicationRecheck(ctx context.Context, owner string, recheck func(context.Context) (bool, error), work func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	workCtx := context.WithValue(ctx, optimisticSyncContextKey{}, true)
+	for {
+		err := work(workCtx)
+		if !errors.Is(err, ErrArchiveBusy) {
+			return err
+		}
+		if _, bounded := ctx.Deadline(); !bounded {
+			m.traceArchiveBusy(ctx, owner, m.publicationLockKey(), "returned", "terminal", false)
+			return err
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if recheck != nil {
+			covered, err := recheck(ctx)
+			if err != nil {
+				return err
+			}
+			if covered {
+				return nil
+			}
+		}
+	}
+}
+
+func (m *Manager) ensurePublicationLockFree(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := m.publicationLockKey()
+	attrs, err := m.bucket.Attributes(objmetrics.WithExpectedNotFound(ctx), key)
+	if err != nil {
+		if m.bucket.IsObjNotFoundErr(err) {
+			return nil
+		}
+		return err
+	}
+	m.mu.Lock()
+	cached := m.cachedFreePubLock
+	m.mu.Unlock()
+	if cached != nil && sameObjectVersion(cached.version, attrs.Version) && cached.LeaseUntilMS <= time.Now().UnixMilli() {
+		return nil
+	}
+	stored, err := m.readArchiveLock(ctx, key)
+	if err != nil {
+		if m.bucket.IsObjNotFoundErr(err) {
+			return nil
+		}
+		return err
+	}
+	if stored.LeaseUntilMS > time.Now().UnixMilli() {
+		m.traceArchiveBusy(ctx, "archive-sync", key, "held", "site", false)
+		return ErrArchiveBusy
+	}
+	m.mu.Lock()
+	m.cachedFreePubLock = stored
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrace bool, work func(context.Context) error) error {

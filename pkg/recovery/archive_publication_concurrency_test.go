@@ -63,7 +63,9 @@ func TestArchivePublicationLockSerializesIndependentManagers(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- firstManager.SyncThrough(ctx, archiveCertifiedWindow{source: core, tip: 1}, 1)
+		firstDone <- firstManager.withPublicationLock(ctx, "first-publisher", func(workCtx context.Context) error {
+			return firstManager.syncNowLocked(workCtx, archiveCertifiedWindow{source: core, tip: 1}, 1)
+		})
 	}()
 	select {
 	case <-probe.held:
