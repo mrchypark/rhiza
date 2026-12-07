@@ -569,3 +569,47 @@ func assertStartupPublisherRefusal(t *testing.T, observations []checkpoint.Publi
 		t.Fatalf("wrong refusal branch=%+v", event)
 	}
 }
+
+func TestStartupRecoveryPinRootAdmissionExceedsLeasePlusRetry(t *testing.T) {
+	if startupRecoveryAdmissionGrace <= time.Second {
+		t.Fatalf("startupRecoveryAdmissionGrace=%v must exceed 1s retry interval", startupRecoveryAdmissionGrace)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bucket := objstore.NewInMemBucket()
+	manager := checkpoint.NewManager(bucket, "startup-grace", t.TempDir(), 1)
+	claim, err := manager.AcquirePublisherClaim(ctx, "initial", 0, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "state.db")
+	policySnapshot(t, file, "grace")
+	root, err := manager.CreateFiles(ctx, claim, []checkpoint.Source{{Role: checkpoint.RoleSQLite, Path: file}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.PromoteCertifiedCurrent(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ReleasePublisherClaim(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	// Hold a short-lived publisher claim and verify pinRootWithBudget waits past
+	// the lease boundary using the grace margin instead of failing at expiry.
+	shortLease := 200 * time.Millisecond
+	if _, err := manager.AcquirePublisherClaim(ctx, "expiring-publisher", 1, shortLease); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := newStartupRecoveryGuard(ctx, nil, "startup-grace-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	pinned, err := guard.pinRootWithBudget(ctx, manager, root, guard.Owner(), time.Minute, shortLease+startupRecoveryAdmissionGrace)
+	if err != nil {
+		t.Fatalf("pinRootWithBudget failed across lease expiry boundary: %v", err)
+	}
+	if pinned == nil || pinned.Index != 1 {
+		t.Fatalf("unexpected pinned checkpoint: %+v", pinned)
+	}
+}
