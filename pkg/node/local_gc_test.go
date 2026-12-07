@@ -970,3 +970,83 @@ func TestLocalGCConfigInvalidBeforeIO(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalSyncThroughBatchRespectsExternalHEADChange(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	config := types.ExecutionConfig{
+		Local:                true,
+		NodeID:               "local",
+		ClusterID:            "batch-head-check",
+		DataDir:              filepath.Join(root, "data"),
+		ObjStoreProvider:     "filesystem",
+		ObjStoreDir:          filepath.Join(root, "objects"),
+		ObjStoreDurability:   types.ObjectStoreDurabilityBeforeAck,
+		ObjStoreBatchDelay:   2 * time.Millisecond,
+		ObjStoreSyncInterval: time.Hour,
+		CheckpointInterval:   time.Hour,
+	}
+	node := New(&config)
+	if err := node.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = node.Shutdown() }()
+
+	// Advance tip via syncLocalBackupThrough, then corrupt external HEAD.
+	if _, _, err := node.core.Propose(ctx, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	tip := node.core.Tip()
+	if err := node.syncLocalBackupThrough(ctx, tip); err != nil {
+		t.Fatal(err)
+	}
+	var headPath string
+	if err := filepath.WalkDir(config.ObjStoreDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr == nil && !d.IsDir() && d.Name() == "HEAD" {
+			headPath = p
+		}
+		return walkErr
+	}); err != nil || headPath == "" {
+		t.Fatalf("locate HEAD path=%q err=%v", headPath, err)
+	}
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	// Calling syncLocalBackupThrough for an already-synced slot must still detect the corrupted HEAD.
+	if err := node.syncLocalBackupThrough(ctx, tip); err == nil {
+		t.Fatal("expected syncLocalBackupThrough to detect external HEAD change even when Tip() >= slot")
+	}
+}
+
+func TestLocalSyncThroughBatchShutdownDoesNotPoison(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	config := types.ExecutionConfig{
+		Local:                true,
+		NodeID:               "local",
+		ClusterID:            "batch-shutdown",
+		DataDir:              filepath.Join(root, "data"),
+		ObjStoreProvider:     "filesystem",
+		ObjStoreDir:          filepath.Join(root, "objects"),
+		ObjStoreDurability:   types.ObjectStoreDurabilityBeforeAck,
+		ObjStoreBatchDelay:   10 * time.Millisecond,
+		ObjStoreSyncInterval: time.Hour,
+		CheckpointInterval:   time.Hour,
+	}
+	node := New(&config)
+	if err := node.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := node.core.Propose(ctx, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- node.syncLocalBackupThrough(ctx, node.core.Tip())
+	}()
+	// Trigger Shutdown concurrently while batch timer / flush may be in flight.
+	if err := node.Shutdown(); err != nil {
+		t.Fatalf("Shutdown failed during batched local sync: %v", err)
+	}
+	<-errCh
+}
