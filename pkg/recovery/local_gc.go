@@ -258,20 +258,51 @@ func (a *LocalArchive) checkLocalHeadForSync(ctx context.Context) error {
 	if a.failure != nil {
 		return a.failure
 	}
-	// syncThrough runs inside WithLocalMaintenanceContext, which already
-	// validated and CAS-locked local-gc-control. Verify immutable BINDING and
-	// current HEAD versions via lightweight Attributes calls before fallback.
-	if a.bindingVersion != nil && a.version != nil {
-		if bAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(a.bindingVersion, bAttrs.Version) {
-			if hAttrs, err := a.bucket.Attributes(ctx, a.key("HEAD")); err == nil && sameObjectVersion(a.version, hAttrs.Version) {
-				return nil
+	// Verify immutable BINDING, current HEAD, and unlocked local-gc-control
+	// versions via parallel Attributes calls before falling back to full reads.
+	if a.bindingVersion != nil && a.version != nil && a.controlVersion != nil {
+		var (
+			wg      sync.WaitGroup
+			bMatch  bool
+			hMatch  bool
+			cMatch  bool
+		)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if bAttrs, err := a.bucket.Attributes(ctx, a.key("BINDING")); err == nil && sameObjectVersion(a.bindingVersion, bAttrs.Version) {
+				bMatch = true
 			}
+		}()
+		go func() {
+			defer wg.Done()
+			if hAttrs, err := a.bucket.Attributes(ctx, a.key("HEAD")); err == nil && sameObjectVersion(a.version, hAttrs.Version) {
+				hMatch = true
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if cAttrs, err := a.bucket.Attributes(ctx, a.key("local-gc-control")); err == nil && sameObjectVersion(a.controlVersion, cAttrs.Version) {
+				cMatch = true
+			}
+		}()
+		wg.Wait()
+		if bMatch && hMatch && cMatch {
+			return nil
 		}
 	}
-	return a.checkLocalHead(ctx)
+	return a.checkLocalHeadForFreeSync(ctx)
+}
+
+func (a *LocalArchive) checkLocalHeadForFreeSync(ctx context.Context) error {
+	return a.checkLocalHeadWithControl(ctx, true)
 }
 
 func (a *LocalArchive) checkLocalHead(ctx context.Context) error {
+	return a.checkLocalHeadWithControl(ctx, false)
+}
+
+func (a *LocalArchive) checkLocalHeadWithControl(ctx context.Context, requireFree bool) error {
 	if a.failure != nil {
 		return a.failure
 	}
@@ -291,8 +322,12 @@ func (a *LocalArchive) checkLocalHead(ctx context.Context) error {
 			a.bindingVersion = nil
 		}
 	}
-	if err := a.validateLocalControl(ctx, binding); err != nil {
+	control, err := a.validateLocalControlState(ctx, binding)
+	if err != nil {
 		return err
+	}
+	if requireFree && control.Token != "" {
+		return checkpoint.ErrLocalMaintenanceBusy
 	}
 	if err := fresh.readLocalHead(ctx, binding); err != nil {
 		return err

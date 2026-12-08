@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	internalobjstore "github.com/mrchypark/rhiza/internal/objstore"
 	"github.com/mrchypark/rhiza/internal/types"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
@@ -386,25 +388,34 @@ func (a *LocalArchive) MaintenanceResolved(ctx context.Context) (bool, error) {
 }
 
 func (a *LocalArchive) validateLocalControl(ctx context.Context, binding []byte) error {
+	_, err := a.validateLocalControlState(ctx, binding)
+	return err
+}
+
+func (a *LocalArchive) validateLocalControlState(ctx context.Context, binding []byte) (localArchiveMaintenanceControl, error) {
 	key := a.key("local-gc-control")
 	before, err := a.bucket.Attributes(ctx, key)
 	if err != nil {
-		return fmt.Errorf("Local maintenance control missing: %w", err)
+		return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control missing: %w", err)
 	}
 	data, err := a.read(ctx, "local-gc-control", 4096)
 	if err != nil {
-		return err
+		return localArchiveMaintenanceControl{}, err
 	}
 	after, err := a.bucket.Attributes(ctx, key)
 	if err != nil || before.Version == nil || !sameObjectVersion(before.Version, after.Version) {
-		return fmt.Errorf("Local maintenance control changed during read")
+		return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control changed during read")
 	}
 	var control localArchiveMaintenanceControl
 	if err := strictLocalJSON(data, &control); err != nil || control.Version != localArchiveFormatVersion || control.LocationHash != a.Binding.ArchiveLocationHash || control.BindingHash != fmt.Sprintf("%x", sha256.Sum256(binding)) {
-		return fmt.Errorf("invalid Local maintenance control")
+		return localArchiveMaintenanceControl{}, fmt.Errorf("invalid Local maintenance control")
 	}
-	a.controlVersion = after.Version
-	return nil
+	if control.Token == "" {
+		a.controlVersion = after.Version
+	} else {
+		a.controlVersion = nil
+	}
+	return control, nil
 }
 
 func (a *LocalArchive) Failure() error {
@@ -467,15 +478,35 @@ func (a *LocalArchive) SyncThrough(ctx context.Context, core source, through que
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.localManager().WithLocalMaintenanceContext(ctx, func(ctx context.Context) error { return a.syncThrough(ctx, core, through) })
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		err := a.syncThrough(ctx, core, through)
+		if !errors.Is(err, checkpoint.ErrLocalMaintenanceBusy) {
+			return err
+		}
+		retry := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			retry.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			retry.Stop()
+			return err
+		case <-retry.C:
+		}
+	}
 }
 func (a *LocalArchive) syncThrough(ctx context.Context, core source, through quepaxa.Slot) error {
+	if err := a.checkLocalHeadForSync(ctx); err != nil {
+		return err
+	}
 	if a.failure != nil {
 		return a.failure
 	}
 	through = max(through, a.tip)
 	if a.tip >= through {
-		return a.checkLocalHeadForSync(ctx)
+		return nil
 	}
 	prefix, ok := core.PrefixHash(a.tip)
 	if a.tip == 0 {
@@ -512,25 +543,12 @@ func (a *LocalArchive) syncThrough(ctx context.Context, core source, through que
 		hash := sha256.Sum256(data)
 		seq := a.tailSeq + 1
 		name := fmt.Sprintf("tail/%020d", seq)
-		checkErrCh := make(chan error, 1)
-		go func() {
-			checkErrCh <- a.checkLocalHeadForSync(ctx)
-		}()
-		uploadErr := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists())
-		checkErr := <-checkErrCh
-		if uploadErr != nil {
+		if uploadErr := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists()); uploadErr != nil {
 			if a.bucket.IsConditionNotMetErr(uploadErr) || !checkpoint.LocalBeforeDispatch(uploadErr) {
 				a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", uploadErr)
 				return a.failure
 			}
-			if checkErr != nil {
-				return checkErr
-			}
 			return uploadErr
-		}
-		if checkErr != nil {
-			a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", checkErr)
-			return a.failure
 		}
 		a.tip, a.prefixHash, a.tailHash, a.tailSeq = extent.End, extent.EndPrefix, hash, seq
 		a.extents = append(a.extents, extent)
