@@ -481,7 +481,9 @@ func (a *LocalArchive) SyncThrough(ctx context.Context, core source, through que
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	for {
-		err := a.syncThrough(ctx, core, through)
+		err := a.localManager().WithBoundedLocalOperation(ctx, func(opCtx context.Context) error {
+			return a.syncThrough(opCtx, core, through)
+		})
 		if !errors.Is(err, checkpoint.ErrLocalMaintenanceBusy) {
 			return err
 		}
@@ -545,6 +547,9 @@ func (a *LocalArchive) syncThrough(ctx context.Context, core source, through que
 		name := fmt.Sprintf("tail/%020d", seq)
 		if uploadErr := a.bucket.Upload(ctx, a.key(name), bytes.NewReader(data), objstore.WithIfNotExists()); uploadErr != nil {
 			if a.bucket.IsConditionNotMetErr(uploadErr) || !checkpoint.LocalBeforeDispatch(uploadErr) {
+				if !a.bucket.IsConditionNotMetErr(uploadErr) {
+					_ = a.localManager().MarkLocalMaintenanceUncertain(ctx)
+				}
 				a.failure = fmt.Errorf("Local tail publication uncertain; reopen required: %w", uploadErr)
 				return a.failure
 			}
