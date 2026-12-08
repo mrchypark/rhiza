@@ -394,28 +394,34 @@ func (a *LocalArchive) validateLocalControl(ctx context.Context, binding []byte)
 
 func (a *LocalArchive) validateLocalControlState(ctx context.Context, binding []byte) (localArchiveMaintenanceControl, error) {
 	key := a.key("local-gc-control")
-	before, err := a.bucket.Attributes(ctx, key)
-	if err != nil {
-		return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control missing: %w", err)
+	for range maxPublishRetries {
+		before, err := a.bucket.Attributes(ctx, key)
+		if err != nil {
+			return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control missing: %w", err)
+		}
+		data, err := a.read(ctx, "local-gc-control", 4096)
+		if err != nil {
+			return localArchiveMaintenanceControl{}, err
+		}
+		after, err := a.bucket.Attributes(ctx, key)
+		if err != nil {
+			return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control changed during read: %w", err)
+		}
+		if before.Version == nil || !sameObjectVersion(before.Version, after.Version) {
+			continue
+		}
+		var control localArchiveMaintenanceControl
+		if err := strictLocalJSON(data, &control); err != nil || control.Version != localArchiveFormatVersion || control.LocationHash != a.Binding.ArchiveLocationHash || control.BindingHash != fmt.Sprintf("%x", sha256.Sum256(binding)) {
+			return localArchiveMaintenanceControl{}, fmt.Errorf("invalid Local maintenance control")
+		}
+		if control.Token == "" {
+			a.controlVersion = after.Version
+		} else {
+			a.controlVersion = nil
+		}
+		return control, nil
 	}
-	data, err := a.read(ctx, "local-gc-control", 4096)
-	if err != nil {
-		return localArchiveMaintenanceControl{}, err
-	}
-	after, err := a.bucket.Attributes(ctx, key)
-	if err != nil || before.Version == nil || !sameObjectVersion(before.Version, after.Version) {
-		return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control changed during read")
-	}
-	var control localArchiveMaintenanceControl
-	if err := strictLocalJSON(data, &control); err != nil || control.Version != localArchiveFormatVersion || control.LocationHash != a.Binding.ArchiveLocationHash || control.BindingHash != fmt.Sprintf("%x", sha256.Sum256(binding)) {
-		return localArchiveMaintenanceControl{}, fmt.Errorf("invalid Local maintenance control")
-	}
-	if control.Token == "" {
-		a.controlVersion = after.Version
-	} else {
-		a.controlVersion = nil
-	}
-	return control, nil
+	return localArchiveMaintenanceControl{}, fmt.Errorf("Local maintenance control changed during read")
 }
 
 func (a *LocalArchive) Failure() error {
