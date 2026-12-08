@@ -48,6 +48,53 @@ func (m *Manager) LocalRecoveryActive(ctx context.Context) (bool, error) {
 // Cancellation stops RPC admission at acknowledgement boundaries. Ambiguous
 // mutations keep the gate held without automatic takeover; recovery requires
 // verified writer termination and resolution of outstanding storage operations.
+// WithBoundedLocalOperation attaches the bounded local RPC operation context
+// without acquiring or mutating local-gc-control.
+func (m *Manager) WithBoundedLocalOperation(ctx context.Context, work func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	opCtx := context.WithValue(ctx, localOperationKey{}, &localOperation{request: ctx, timeout: localRPCTimeout})
+	return work(opCtx)
+}
+
+// MarkLocalMaintenanceUncertain records a held control token after an uncertain
+// mutation so subsequent opens/reconciles observe an unresolved operation.
+func (m *Manager) MarkLocalMaintenanceUncertain(ctx context.Context) error {
+	if m.appendOnly {
+		return nil
+	}
+	controlVersion := types.LocalArchiveFormatVersion
+	gate := NewManager(LocalBucket(m.bucket), m.prefix, "", m.configID)
+	gate.localControlLocationHash = m.localControlLocationHash
+	gate.localControlBindingHash = m.localControlBindingHash
+	key := m.key("local-gc-control")
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	opCtx = context.WithValue(opCtx, localOperationKey{}, &localOperation{request: opCtx, timeout: 5 * time.Second})
+	data, version, err := gate.readStableLeaseObject(opCtx, key, 4096)
+	options := []objstore.ObjectUploadOption{objstore.WithIfNotExists()}
+	if err == nil {
+		var state localMaintenanceControl
+		if err := decodePersistedJSON(data, &state); err != nil {
+			return err
+		}
+		if state.Token != "" {
+			return nil
+		}
+		options = []objstore.ObjectUploadOption{objstore.WithIfMatch(version)}
+	} else if !m.bucket.IsObjNotFoundErr(err) {
+		return err
+	}
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return err
+	}
+	held := localMaintenanceControl{Version: controlVersion, Token: hex.EncodeToString(token[:]), LocationHash: m.localControlLocationHash, BindingHash: m.localControlBindingHash}
+	encoded, _ := json.Marshal(held)
+	return gate.bucket.Upload(opCtx, key, bytes.NewReader(encoded), options...)
+}
+
 func (m *Manager) WithLocalMaintenanceContext(ctx context.Context, work func(context.Context) error) error {
 	if m.appendOnly {
 		return fmt.Errorf("Local maintenance is disabled for append-only manager")

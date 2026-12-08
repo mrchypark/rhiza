@@ -238,13 +238,19 @@ func TestLocalHeadACKCancellationReadback(t *testing.T) {
 type localMetadataGetCountingBucket struct {
 	objstore.Bucket
 	metadataGets atomic.Int64
+	totalPuts    atomic.Int64
 }
 
 func (b *localMetadataGetCountingBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
-	if strings.HasSuffix(name, "/HEAD") || strings.HasSuffix(name, "/BINDING") {
+	if strings.HasSuffix(name, "/HEAD") || strings.HasSuffix(name, "/BINDING") || strings.HasSuffix(name, "/local-gc-control") {
 		b.metadataGets.Add(1)
 	}
 	return b.Bucket.Get(ctx, name)
+}
+
+func (b *localMetadataGetCountingBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
+	b.totalPuts.Add(1)
+	return b.Bucket.Upload(ctx, name, r, opts...)
 }
 
 func TestLocalSyncThroughSkipsRedundantMetadataReads(t *testing.T) {
@@ -265,16 +271,17 @@ func TestLocalSyncThroughSkipsRedundantMetadataReads(t *testing.T) {
 		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, dec.Hash)
 		src.tip = slot
 	}
-	// Propose 1 decision and sync: 1-PUT tail path skips HEAD rewrite/readback,
-	// so SyncThrough performs 0 metadata GETs.
+	// Propose 1 decision and sync: true 1-PUT tail path performs 1 PUT and 0 metadata GETs.
 	add(1, []byte("d1"))
 	before := bucket.metadataGets.Load()
+	beforePuts := bucket.totalPuts.Load()
 	if err := reopened.SyncThrough(ctx, src, 1); err != nil {
 		t.Fatal(err)
 	}
 	firstDelta := bucket.metadataGets.Load() - before
-	if firstDelta != 0 {
-		t.Fatalf("expected 0 metadata GETs on 1-PUT tail SyncThrough, got %d", firstDelta)
+	putDelta := bucket.totalPuts.Load() - beforePuts
+	if firstDelta != 0 || putDelta != 1 {
+		t.Fatalf("expected 0 metadata GETs and 1 PUT on true 1-PUT SyncThrough, got gets=%d puts=%d", firstDelta, putDelta)
 	}
 	// If external metadata changes (version mismatch), fast-path must fall back to full check.
 	if err := bucket.Bucket.Upload(ctx, "local/local-gc-control", strings.NewReader(`{"corrupt":true}`)); err != nil {
@@ -322,7 +329,7 @@ func TestLocalSyncThroughDeterministicFaults(t *testing.T) {
 		src.tip = slot
 	}
 
-	t.Run("head_check_failure_with_persisted_tail_sets_sticky_failure_and_recovers", func(t *testing.T) {
+	t.Run("head_check_failure_before_tail_upload_allows_retry", func(t *testing.T) {
 		ctx := context.Background()
 		base := objstore.NewInMemBucket()
 		bucket := &localTailFaultBucket{Bucket: base}
@@ -336,15 +343,15 @@ func TestLocalSyncThroughDeterministicFaults(t *testing.T) {
 		if err := a.SyncThrough(ctx, src, 1); err == nil {
 			t.Fatal("expected SyncThrough error when HEAD attributes fails")
 		}
-		if a.Failure() == nil {
-			t.Fatal("expected sticky Failure() after uncertain concurrent tail PUT")
+		if a.Failure() != nil {
+			t.Fatalf("unexpected sticky Failure() before tail upload dispatch: %v", a.Failure())
 		}
-		if err := a.SyncThrough(ctx, src, 1); err == nil {
-			t.Fatal("expected sticky Failure() to block subsequent SyncThrough")
+		if err := a.SyncThrough(ctx, src, 1); err != nil {
+			t.Fatalf("retry SyncThrough after transient HEAD check failure: %v", err)
 		}
 		reopened, err := OpenLocalArchive(ctx, base, "local")
 		if err != nil {
-			t.Fatalf("reopen after persisted tail: %v", err)
+			t.Fatalf("reopen after retry tail: %v", err)
 		}
 		if reopened.Tip() != 1 {
 			t.Fatalf("reopened tip=%d, want 1", reopened.Tip())

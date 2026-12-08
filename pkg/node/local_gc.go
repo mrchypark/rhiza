@@ -58,7 +58,7 @@ func (n *Node) syncLocalBackup(ctx context.Context) error {
 }
 
 func (n *Node) syncLocalBackupThrough(ctx context.Context, slot quepaxa.Slot) error {
-	if slot == 0 || n.config.ObjStoreBatchDelay <= 0 {
+	if slot == 0 {
 		n.localSnapshotMu.Lock()
 		defer n.localSnapshotMu.Unlock()
 		if n.localBackup == nil || n.core == nil {
@@ -94,10 +94,21 @@ func (n *Node) flushLocalBackupBatch(batch *localBackupBatch) {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	timer := time.NewTimer(n.config.ObjStoreBatchDelay)
-	select {
-	case <-baseCtx.Done():
-		timer.Stop()
+	if n.config.ObjStoreBatchDelay > 0 {
+		timer := time.NewTimer(n.config.ObjStoreBatchDelay)
+		select {
+		case <-baseCtx.Done():
+			timer.Stop()
+			n.localSyncMu.Lock()
+			if n.localSyncBatch == batch {
+				n.localSyncBatch = nil
+			}
+			n.localSyncMu.Unlock()
+			batch.err = context.Cause(baseCtx)
+			return
+		case <-timer.C:
+		}
+	} else if err := baseCtx.Err(); err != nil {
 		n.localSyncMu.Lock()
 		if n.localSyncBatch == batch {
 			n.localSyncBatch = nil
@@ -105,7 +116,6 @@ func (n *Node) flushLocalBackupBatch(batch *localBackupBatch) {
 		n.localSyncMu.Unlock()
 		batch.err = context.Cause(baseCtx)
 		return
-	case <-timer.C:
 	}
 	n.localSyncMu.Lock()
 	target := batch.through
