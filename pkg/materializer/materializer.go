@@ -874,7 +874,8 @@ func encodeSQLResult(result types.SQLCommandResult) ([]byte, error) {
 		if result.Error != "" {
 			return nil, fmt.Errorf("SQL result error without statements")
 		}
-		return nil, nil
+		// sql_result is NOT NULL; an empty result must bind an empty blob, not NULL.
+		return []byte{}, nil
 	}
 	if len(result.Statements) > MaxSQLStatements {
 		return nil, fmt.Errorf("invalid statement count")
@@ -1729,6 +1730,11 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, slot uint64, com
 	default:
 		return fmt.Errorf("invalid KV operation %q", command.Operation)
 	}
+	value := command.Value
+	if value == nil {
+		// value is NOT NULL; nil must persist as an empty blob.
+		value = []byte{}
+	}
 	fingerprint, err := m.kvFingerprint(command)
 	if err != nil {
 		return err
@@ -1744,7 +1750,7 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, slot uint64, com
 	receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
 	switch command.Operation {
 	case "put":
-		_, err = tx.ExecContext(ctx, `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`, command.Key, command.Value, command.ExpiresAtUnixMS)
+		_, err = tx.ExecContext(ctx, `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`, command.Key, value, command.ExpiresAtUnixMS)
 	case "delete":
 		var affected sql.Result
 		affected, err = tx.ExecContext(ctx, `DELETE FROM _rhiza_kv WHERE key = ?`, command.Key)
@@ -1762,7 +1768,7 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, slot uint64, com
 		}
 		receipt.Applied = exists == command.ExpectedExists && (!exists || bytes.Equal(current, command.Expected))
 		if receipt.Applied {
-			_, err = tx.ExecContext(ctx, `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`, command.Key, command.Value, command.ExpiresAtUnixMS)
+			_, err = tx.ExecContext(ctx, `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`, command.Key, value, command.ExpiresAtUnixMS)
 		}
 	}
 	if err != nil {

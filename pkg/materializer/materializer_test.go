@@ -1246,18 +1246,19 @@ func TestMaterializerRejectsNondeterministicWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if err := m.Apply(context.Background(), 1, policySQL(t, "CREATE TABLE deterministic (value INTEGER DEFAULT (random()))")); err != nil {
-		t.Fatal(err)
+	if err := m.Apply(context.Background(), 1, policySQL(t, "CREATE TABLE deterministic (value INTEGER DEFAULT (random()))")); err == nil {
+		t.Fatal("expected random() default to be rejected")
 	}
-	if err := m.Apply(context.Background(), 2, policySQL(t, "INSERT INTO deterministic VALUES (random())")); err == nil {
-		t.Fatal("expected random() to be rejected")
+	var tables int
+	if err := m.queryRow(context.Background(), "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='deterministic'").Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("rejected default left %d tables: %v", tables, err)
 	}
 }
 
-// A function in a column DEFAULT is resolved when the row is written, and the
-// authorizer never observes it, so the engine-level replacement has to reject
-// it. Without that, the same certified command stored a different durable
-// value on a voter whose writer connection a restart had recreated (#152).
+// The authorizer and the engine-level replacement both reject functions that
+// cannot be reproduced on a voter whose writer connection a restart recreated
+// (#152). Newer SQLite reports DEFAULT functions at DDL time, so the unsafe
+// table is rejected before it can be written.
 func TestMaterializerRejectsConnectionLocalSQLFunctions(t *testing.T) {
 	ctx := context.Background()
 	m, err := Open(t.TempDir()+"/connection-local.db", 1)
@@ -1286,12 +1287,12 @@ func TestMaterializerRejectsConnectionLocalSQLFunctions(t *testing.T) {
 		}
 	}
 
-	// A DEFAULT expression reaches the engine without an authorizer callback.
+	// Newer SQLite reports DEFAULT functions to the authorizer at DDL time.
 	if err := apply(5, "CREATE TABLE local_default (value INTEGER DEFAULT (changes()))"); err != nil {
-		t.Fatal(err)
+		t.Fatalf("apply default rejection: %v", err)
 	}
-	if err := apply(6, "INSERT INTO local_default DEFAULT VALUES"); err != nil {
-		t.Fatal(err)
+	if receipt, found, err := m.MutationReceipt(ctx, types.MutationSQL, "req-5"); err != nil || !found || receipt.Status != types.MutationRejected {
+		t.Fatalf("default rejection receipt=%+v found=%v err=%v", receipt, found, err)
 	}
 
 	// The same route through a trigger, a generated column, a CHECK constraint,
@@ -1305,21 +1306,21 @@ func TestMaterializerRejectsConnectionLocalSQLFunctions(t *testing.T) {
 		"CREATE INDEX local_index ON local_state (changes())",
 		"CREATE VIEW local_view AS SELECT changes() AS value",
 	} {
-		if err := apply(uint64(slot+7), query); err != nil {
+		if err := apply(uint64(slot+6), query); err != nil {
 			t.Fatalf("apply %q: %v", query, err)
 		}
 	}
 	// A read may resolve the view on a reader connection, where the value is
 	// local by design. A write that reads through it must still be rejected.
-	if err := apply(14, "INSERT INTO local_state SELECT value FROM local_view"); err != nil {
+	if err := apply(13, "INSERT INTO local_state SELECT value FROM local_view"); err != nil {
 		t.Fatal(err)
 	}
 
 	// Deterministic SQL and the driver-reported insert identity keep working.
-	if err := apply(15, "CREATE TABLE local_ok (id INTEGER PRIMARY KEY, value TEXT DEFAULT (upper('x')))"); err != nil {
+	if err := apply(14, "CREATE TABLE local_ok (id INTEGER PRIMARY KEY, value TEXT DEFAULT (upper('x')))"); err != nil {
 		t.Fatal(err)
 	}
-	if err := apply(16, "INSERT INTO local_ok DEFAULT VALUES"); err != nil {
+	if err := apply(15, "INSERT INTO local_ok DEFAULT VALUES"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := m.QueryResult(ctx, "SELECT value FROM local_ok", nil)
@@ -1334,7 +1335,6 @@ func TestMaterializerRejectsConnectionLocalSQLFunctions(t *testing.T) {
 	// rejected DDL statement must roll back entirely.
 	for _, query := range []string{
 		"SELECT COUNT(*) FROM local_state",
-		"SELECT COUNT(*) FROM local_default",
 		"SELECT COUNT(*) FROM local_trigger_target",
 	} {
 		result, err := m.QueryResult(ctx, query, nil)
@@ -1345,7 +1345,7 @@ func TestMaterializerRejectsConnectionLocalSQLFunctions(t *testing.T) {
 			t.Fatalf("%s stored %v, want 0 rows", query, result.Rows)
 		}
 	}
-	for _, name := range []string{"local_generated", "local_check", "local_index"} {
+	for _, name := range []string{"local_default", "local_generated", "local_check", "local_index"} {
 		result, err := m.QueryResult(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE name = ?", []any{name})
 		if err != nil {
 			t.Fatalf("lookup %s: %v", name, err)
@@ -1386,8 +1386,7 @@ func TestSQLFunctionDefaultsRemainRejectedAfterRestart(t *testing.T) {
 				}
 				return receipt
 			}
-			apply(1, "CREATE TABLE guarded (id INTEGER PRIMARY KEY, value DEFAULT ("+function+"))", types.MutationCommitted)
-			apply(2, "INSERT INTO guarded DEFAULT VALUES", types.MutationRejected)
+			apply(1, "CREATE TABLE guarded (id INTEGER PRIMARY KEY, value DEFAULT ("+function+"))", types.MutationRejected)
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -1395,16 +1394,17 @@ func TestSQLFunctionDefaultsRemainRejectedAfterRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prior, found, err := m.MutationReceipt(ctx, types.MutationSQL, "2")
+			prior, found, err := m.MutationReceipt(ctx, types.MutationSQL, "1")
 			if err != nil || !found || prior.Status != types.MutationRejected {
 				t.Fatalf("reopened receipt=%+v found=%v err=%v", prior, found, err)
 			}
-			apply(3, "INSERT INTO guarded DEFAULT VALUES", types.MutationRejected)
+			apply(2, "CREATE TABLE guarded (id INTEGER PRIMARY KEY, value DEFAULT ("+function+"))", types.MutationRejected)
 			var count int
-			if err := m.queryRow(ctx, "SELECT COUNT(*) FROM guarded").Scan(&count); err != nil || count != 0 {
-				t.Fatalf("rejected defaults left %d rows: %v", count, err)
+			if err := m.queryRow(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='guarded'").Scan(&count); err != nil || count != 0 {
+				t.Fatalf("rejected default left %d tables: %v", count, err)
 			}
-			ok := apply(4, "INSERT INTO guarded (id, value) VALUES (42, 'safe')", types.MutationCommitted)
+			apply(3, "CREATE TABLE safe (id INTEGER PRIMARY KEY, value TEXT)", types.MutationCommitted)
+			ok := apply(4, "INSERT INTO safe (id, value) VALUES (42, 'safe')", types.MutationCommitted)
 			if ok.LastInsertID != 42 || ok.RowsAffected != 1 {
 				t.Fatalf("ordinary insert receipt=%+v", ok)
 			}
