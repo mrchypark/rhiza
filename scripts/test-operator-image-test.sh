@@ -61,7 +61,7 @@ case "$1:$2" in
         printf '%b\000' "$machine" >> "$3"
         ;;
     start:*)
-        cat > "$MOCK_ROOT/runtime.sh"
+        case " $* " in *" -a "*) printf '  --namespace string\n' ;; esac
         [ "$MOCK_CASE" != runtime ] || exit 17
         ;;
     ps:-aq)
@@ -102,11 +102,12 @@ for arch in amd64 arm64; do
         esac
         if [ "$scenario" = success ]; then
             [ "$status" -eq 0 ] || { cat "$run/output"; exit 1; }
-            grep -q 'rhiza-operator --help' "$run/runtime.sh"
-            if grep -q 'rhiza-fencer' "$run/runtime.sh" "$run/calls"; then
+            if grep -q 'rhiza-fencer' "$run/calls"; then
                 echo 'normal operator smoke still requires a fencer' >&2; exit 1
             fi
-            grep -q 'rhiza-ha-init prepare-identity' "$run/runtime.sh"
+            grep -q -- '--entrypoint /usr/local/bin/rhiza-operator' "$run/calls"
+            grep -q -- '--entrypoint /usr/local/bin/rhiza-ha-init' "$run/calls"
+            grep -q -- 'prepare-identity' "$run/calls"
             grep -q -- '--network none --read-only' "$run/calls"
         else
             [ "$status" -ne 0 ] || { echo "unexpected pass: $arch/$scenario" >&2; exit 1; }
