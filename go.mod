@@ -1,6 +1,6 @@
 module github.com/mrchypark/rhiza
 
-go 1.27.4
+go 1.27.5
 
 // v0.9.0 was cached by module proxies from the wrong commit.
 retract v0.9.0
@@ -102,7 +102,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	golang.org/x/crypto v0.60.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
