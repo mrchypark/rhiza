@@ -346,6 +346,9 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 		if seal.Membership == nil {
 			return fmt.Errorf("managed checkpoint lacks historical membership proof")
 		}
+		if state := c.reconfiguration; state != nil && seal.Index >= state.freeze {
+			return fmt.Errorf("managed checkpoint decision is outside stable membership")
+		}
 		localMembership, err := c.checkpointMembershipAtLocked(seal.Index)
 		if err != nil {
 			if seal.Index <= c.tip {
@@ -358,9 +361,6 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 			if seal.ConfigID != c.clusterForSlotLocked(seal.Index+1).ConfigID {
 				return fmt.Errorf("managed checkpoint cut config differs from available local history")
 			}
-		}
-		if c.reconfiguration != nil {
-			return fmt.Errorf("managed checkpoint decision is outside stable membership")
 		}
 	} else if seal.Membership != nil {
 		return fmt.Errorf("fixed-membership checkpoint includes membership history")
