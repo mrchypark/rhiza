@@ -116,8 +116,10 @@ add_candidate go.opentelemetry.io/otel/sdk/metric/doc.go go.opentelemetry.io/ote
 printf 'ordinary documentation\n' > "$matching/vendor/docs/README.md"
 printf 'legal documentation\n' > "$matching/vendor/docs/legal.md"
 printf 'license notice\n' > "$matching/vendor/docs/LICENSE.md"
+printf '{"Initial":"fixture"}\n' > "$matching/vendor/docs/session.replay"
 printf 'package embedfixture\n//go:embed asset.md\nvar asset string\n' > "$matching/vendor/embed/embed.go"
 printf 'embedded bytes\n' > "$matching/vendor/embed/asset.md"
+printf '{"Initial":"embedded"}\n' > "$matching/vendor/embed/session.replay"
 printf '#!/bin/sh\n' > "$matching/vendor/golang.org/x/sys/unix/mkerrors.sh"
 printf '#!/bin/sh\n' > "$matching/vendor/golang.org/x/sys/unix/mkerrors-neighbor.sh"
 run_filter "$matching"
@@ -141,8 +143,10 @@ if grep -F 'Package storage provides an easy way' "$match_doc" >/dev/null; then
     exit 1
 fi
 [ ! -e "$matching/vendor/docs/README.md" ] || { echo 'FAIL ordinary Markdown was retained' >&2; exit 1; }
+[ ! -e "$matching/vendor/docs/session.replay" ] || { echo 'FAIL compiler-unread replay capture was retained' >&2; exit 1; }
 [ -f "$matching/vendor/docs/legal.md" ] && [ -f "$matching/vendor/docs/LICENSE.md" ] || { echo 'FAIL legal Markdown was removed' >&2; exit 1; }
 [ -f "$matching/vendor/embed/asset.md" ] || { echo 'FAIL go:embed input was removed' >&2; exit 1; }
+[ -f "$matching/vendor/embed/session.replay" ] || { echo 'FAIL embed-adjacent replay capture was removed' >&2; exit 1; }
 [ ! -e "$matching/vendor/golang.org/x/sys/unix/mkerrors.sh" ] || { echo 'FAIL exact generator was retained' >&2; exit 1; }
 [ -f "$matching/vendor/golang.org/x/sys/unix/mkerrors-neighbor.sh" ] || { echo 'FAIL neighboring script was removed' >&2; exit 1; }
 

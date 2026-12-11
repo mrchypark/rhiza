@@ -78,11 +78,12 @@ hash_files() {
 
 before=$(hash_files "$native_dir/go.mod" "$native_dir/go.sum")
 (cd "$native_dir" && GOWORK=off go mod vendor)
-# Markdown is compiler-unread here: this generated native tree has no
-# go:embed directive targeting Markdown. Preserve legal/notice Markdown names;
-# keep any Markdown in a package containing go:embed conservatively rather than
-# attempting to parse embed patterns. x/sys/unix/mkerrors.sh only regenerates
-# the already bundled syscall Go tables; native compilation never runs it.
+# Markdown and provider replay captures are compiler-unread here: this generated
+# native tree has no go:embed directive targeting them. Preserve legal/notice
+# Markdown names; keep any candidate in a package containing go:embed
+# conservatively rather than attempting to parse embed patterns.
+# x/sys/unix/mkerrors.sh only regenerates the already bundled syscall Go tables;
+# native compilation never runs it.
 # Apply the same conservative embed preservation to that exact generator.
 # BEGIN native-vendor compiler-unread input filter
 NATIVE_VENDOR=$native_dir/vendor
@@ -175,7 +176,7 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
             "$NATIVE_VENDOR/golang.org/x/sys/unix/mkerrors.sh") ;;
             *)
                 case "$base" in
-                    *.[mM][dD]) ;;
+                    *.[mM][dD]|*.replay) ;;
                     *) continue ;;
                 esac
                 ;;
@@ -212,7 +213,7 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
                 :
             else
                 rm_status=$?
-                echo "FAIL unable to remove compiler-unread Markdown $source" >&2
+                echo "FAIL unable to remove compiler-unread vendor input $source" >&2
                 exit "$rm_status"
             fi
         fi
