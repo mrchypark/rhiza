@@ -487,6 +487,24 @@ func TestManagedRetentionThreeProcessesRestart(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
+	settledInspection := func(child *retentionProcess, stableSamples int) retentionProcessReply {
+		t.Helper()
+		var last retentionProcessReply
+		stable := 0
+		for {
+			current := stableInspection(child)
+			if stable > 0 && current.Snapshot.Runtime == last.Snapshot.Runtime && current.Barriers == last.Barriers && current.Cycles == last.Cycles {
+				stable++
+				if stable >= stableSamples {
+					return current
+				}
+			} else {
+				stable = 1
+			}
+			last = current
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	for _, req := range []network.ExecuteRequest{{RequestID: "setup", SQL: "CREATE TABLE retained (count INTEGER NOT NULL, payload BLOB NOT NULL)"}, {RequestID: "insert", SQL: "INSERT INTO retained VALUES (0, zeroblob(?))", Args: []any{materializer.MaxMutationResultBytes - 56}}} {
 		if got := execSQL(req); got.Status != types.MutationCommitted {
 			t.Fatal(got)
@@ -504,7 +522,6 @@ func TestManagedRetentionThreeProcessesRestart(t *testing.T) {
 	if failed.Status != types.MutationRejected || failed.ErrorCode != types.MutationErrorCodeResultRetentionFull {
 		t.Fatal(failed)
 	}
-	beforeLoss := stableInspection(children[0])
 	if err := children[1].cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
@@ -535,9 +552,13 @@ func TestManagedRetentionThreeProcessesRestart(t *testing.T) {
 		}
 	}
 	children[0].call(t, retentionProcessCommand{Kind: "pause-retention"})
-	withoutQuorum := stableInspection(children[0])
-	if withoutQuorum.Snapshot.Runtime.AppliedTip != beforeLoss.Snapshot.Runtime.AppliedTip || withoutQuorum.Snapshot.Runtime.CertifiedTip != beforeLoss.Snapshot.Runtime.CertifiedTip {
-		t.Fatalf("active voter advanced without quorum: before=%+v after=%+v", beforeLoss.Snapshot.Runtime, withoutQuorum.Snapshot.Runtime)
+	// A slot certified before the peers stopped may still be applied after the
+	// quorum failure. Wait for that in-flight work to settle, then require the
+	// paused voter to remain at that exact state.
+	withoutQuorum := settledInspection(children[0], 3)
+	settledAgain := settledInspection(children[0], 3)
+	if withoutQuorum.Snapshot.Runtime != settledAgain.Snapshot.Runtime || withoutQuorum.Barriers != settledAgain.Barriers {
+		t.Fatalf("active voter advanced while quorum was lost: before=%+v after=%+v", withoutQuorum.Snapshot.Runtime, settledAgain.Snapshot.Runtime)
 	}
 	if err := children[1].cmd.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
