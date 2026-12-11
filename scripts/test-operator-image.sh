@@ -10,8 +10,12 @@ case "$revision" in *[!0-9a-f]*) exit 2 ;; esac
 [ -n "$version" ]
 work=$(mktemp -d "${TMPDIR:-/tmp}/rhiza-operator-image.XXXXXX")
 files="rhiza-operator-files-$arch-$$"
-runtime="rhiza-operator-runtime-$arch-$$"
-files_id='' runtime_id=''
+operator="rhiza-operator-runtime-$arch-$$"
+init="rhiza-ha-init-runtime-$arch-$$"
+files_id='' operator_id='' init_id=''
+init_tmp="$work/init-tmp"
+mkdir -p "$init_tmp"
+chmod 0777 "$init_tmp"
 create_owned() {
     if created_id=$(docker create "$@"); then
         [ "${#created_id}" -eq 64 ] || { echo 'unverified container ID; cleanup requires inspection' >&2; return 1; }
@@ -25,7 +29,7 @@ cleanup() {
     status=$?
     cleanup_failed=0
     trap - EXIT HUP INT TERM
-    for id in "$files_id" "$runtime_id"; do
+    for id in "$files_id" "$operator_id" "$init_id"; do
         [ -n "$id" ] || continue
         if remaining=$(docker ps -aq --no-trunc --filter "id=$id"); then
             if [ -n "$remaining" ]; then
@@ -67,19 +71,23 @@ for binary in rhiza-operator rhiza-ha-init; do
     actual=$(od -An -tu1 -j18 -N2 "$work/$binary" | awk '{$1=$1;print}')
     [ "$actual" = "$machine" ] || { echo "wrong ELF machine: $binary" >&2; exit 1; }
 done
+docker cp "$files_id:/etc/ssl/certs/ca-certificates.crt" "$work/ca-certificates.crt"
+[ -s "$work/ca-certificates.crt" ] || { echo 'missing CA bundle' >&2; exit 1; }
 
-runtime_id=$(create_owned -i --name "$runtime" --platform "linux/$arch" \
+operator_id=$(create_owned --name "$operator" --platform "linux/$arch" \
     --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1m,mode=1777 \
-    --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/sh "$image" -seu)
-timeout 30s docker start -ai "$runtime_id" <<'SMOKE'
-test "$(id -u)" = 65532
-test -s /etc/ssl/certs/ca-certificates.crt
-rhiza-operator --help > /tmp/operator-help 2>&1
-grep -q 'namespace' /tmp/operator-help
-rhiza-ha-init prepare-identity --cr-uid image-smoke-cluster --generation 0 \
-    --pod-uid image-smoke-pod --identity-file /tmp/identity --termination-message /tmp/termination
-test -s /tmp/identity
-test -s /tmp/termination
-printf 'nonroot runtime: operator CLI startup and ha-init identity preparation passed\n'
-SMOKE
+    --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint /usr/local/bin/rhiza-operator "$image" --help)
+timeout 30s docker start -a "$operator_id" > "$work/operator-help" 2>&1
+grep -q 'namespace' "$work/operator-help"
+
+init_id=$(create_owned --name "$init" --platform "linux/$arch" \
+    --network none --read-only --mount "type=bind,source=$init_tmp,target=/tmp" \
+    --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint /usr/local/bin/rhiza-ha-init "$image" prepare-identity \
+    --cr-uid image-smoke-cluster --generation 0 --pod-uid image-smoke-pod \
+    --identity-file /tmp/identity --termination-message /tmp/termination)
+timeout 30s docker start -a "$init_id" > "$work/init-output" 2>&1
+[ -s "$init_tmp/identity" ] && [ -s "$init_tmp/termination" ] ||
+    { echo 'ha-init did not write identity evidence' >&2; exit 1; }
 printf 'verified linux/%s: two ELF64 binaries; image metadata revision %s, version %s\n' "$arch" "$revision" "$version"

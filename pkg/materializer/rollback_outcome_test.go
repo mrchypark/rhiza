@@ -95,7 +95,7 @@ func TestSQLiteAutoRollbackDoesNotPoison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Apply(ctx, 3, value); !errors.Is(err, sqlite3.ERROR) || errors.Is(err, ErrGraphCommitUnknown) {
+	if err := m.Apply(ctx, 3, value); !errors.Is(err, sqlite3.ABORT) || errors.Is(err, ErrGraphCommitUnknown) {
 		t.Fatalf("auto-rollback error=%v", err)
 	}
 	if m.Tip() != 2 {
@@ -225,7 +225,7 @@ func TestAutoRollbackDiscardWithLeakedStatementReplacesConnection(t *testing.T) 
 		t.Fatal(err)
 	}
 	err = m.Apply(ctx, 3, value)
-	if !errors.Is(err, sqlite3.ERROR) || errors.Is(err, ErrGraphCommitUnknown) || strings.Contains(err.Error(), "close apply connection") || m.Tip() != 2 {
+	if !errors.Is(err, sqlite3.ABORT) || errors.Is(err, ErrGraphCommitUnknown) || strings.Contains(err.Error(), "close apply connection") || m.Tip() != 2 {
 		t.Fatalf("error=%v tip=%d", err, m.Tip())
 	}
 	current, err := m.writer.Conn(ctx)

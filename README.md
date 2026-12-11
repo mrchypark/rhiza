@@ -26,7 +26,7 @@ Old materializations, checkpoints, SQL history, and graph history are rejected; 
 peers are unsupported. Follow the [logical migration procedure](docs/sql-execution-policy.md)
 and preserve the old installation before changing binaries.
 
-Rhiza requires Go 1.27.4 or newer. `GOTOOLCHAIN=auto` is expected. SQLite uses
+Rhiza requires Go 1.27.5 or newer. `GOTOOLCHAIN=auto` is expected. SQLite uses
 [`ncruces/go-sqlite3`](https://github.com/ncruces/go-sqlite3), and Graph uses
 [`latticedb-go`](https://github.com/mrchypark/latticedb-go), both without cgo.
 
@@ -110,8 +110,8 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.30.3"` in your Cargo dependencies.
-Native builds support macOS and Linux GNU and require Rust, Go 1.27.4+, and a C
+Use `rhizadb = "0.30.4"` in your Cargo dependencies.
+Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer
 endpoint; use `Config::local()` to disable peer networking. SQL, KV, Graph, stream, and request-status access are documented in

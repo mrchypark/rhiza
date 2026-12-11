@@ -134,7 +134,7 @@ spec:
       spec:
         containers:
           - name: app
-            image: ghcr.io/mrchypark/rhiza-operator:v0.30.3
+            image: ghcr.io/mrchypark/rhiza-operator:v0.30.4
 ```
 
 In external mode, HPA, KEDA, or an operator uses the `RhizaCluster` scale

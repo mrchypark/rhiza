@@ -2,7 +2,7 @@
 
 `rhizadb` is a synchronous embedded SDK. It builds Rhiza's local Go C archive
 from the native source bundled in the crate, so consumer builds need Rust, Go
-1.27.4+, a C compiler, and a macOS or Linux GNU host (ARM64 or x86-64). The Go
+1.27.5+, a C compiler, and a macOS or Linux GNU host (ARM64 or x86-64). The Go
 dependency closure is vendored inside the crate, so the build resolves every
 module from the crate and needs no network access; no precompiled native archive
 is downloaded. Each release also attaches a stripped archive per supported
@@ -15,11 +15,11 @@ toolchains above.
 
 ```toml
 [dependencies]
-rhizadb = "0.30.3"
+rhizadb = "0.30.4"
 serde_json = "1"
 ```
 
-`rhizadb` 0.30.3 is the latest tagged release and includes the
+`rhizadb` 0.30.4 is the latest tagged release and includes the
 `execute_detailed` API described under [Managed SQL hosts](#managed-sql-hosts).
 
 For a repository checkout, use `rhizadb = { path = "sdk/rust" }`. Maintainers
@@ -64,7 +64,7 @@ its default `./rhiza-data`; the fix is in the same release.
 ## Migration from `rhizadb` 0.4
 
 Version 0.5 replaces the earlier Rust implementation with the Rhiza Go FFI
-bridge and therefore has no compatibility layer. It requires Go 1.27.4+ and a C
+bridge and therefore has no compatibility layer. It requires Go 1.27.5+ and a C
 toolchain at consumer build time. Update imports to `rhizadb`, create a
 `Config`, open `Db`, and use the request/response types in this crate.
 
@@ -94,7 +94,7 @@ For Local object-storage backup, the Rust facade passes documented Go config
 fields through `set_option`; it does not provide typed object-store builders.
 The engine streams backup history and can restore an empty `DataDir` during
 open. Use the same storage identity and ensure only one process owns the archive
-at a time. See the [Local backup and recovery contract](https://github.com/mrchypark/rhiza/blob/v0.30.3/docs/embedded-object-storage.md),
+at a time. See the [Local backup and recovery contract](https://github.com/mrchypark/rhiza/blob/v0.30.4/docs/embedded-object-storage.md),
 including durability, archive compatibility, and filesystem ownership limits.
 
 `execute` and other mutations return `MutationReceipt`; always call
@@ -326,15 +326,15 @@ target, verifies it against the published checksum, and writes it as
 `$RHIZA_NATIVE_LIB_DIR` or `./.rhiza-native`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mrchypark/rhiza/v0.30.3/sdk/rust/scripts/fetch-native.sh
-sh fetch-native.sh 0.30.3
+curl -fsSLO https://raw.githubusercontent.com/mrchypark/rhiza/v0.30.4/sdk/rust/scripts/fetch-native.sh
+sh fetch-native.sh 0.30.4
 export RHIZA_NATIVE_LIB_DIR="$(pwd)/.rhiza-native"
 ```
 
 For containers, pass the host target and destination explicitly:
 
 ```sh
-sh fetch-native.sh 0.30.3 x86_64-unknown-linux-gnu /opt/rhiza-native
+sh fetch-native.sh 0.30.4 x86_64-unknown-linux-gnu /opt/rhiza-native
 ```
 
 The same files can be fetched by hand: download

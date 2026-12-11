@@ -26,9 +26,15 @@ case "$1:$2" in
         printf '[{"Os":"linux","Architecture":"%s","Config":{"User":"%s","Labels":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s"}}}]\n' "$arch" "$user" "$revision" "$version"
         ;;
     create:*)
-        previous= name=
+        previous= name= mount_path=
         for value do
             [ "$previous" != --name ] || name=$value
+            case "$value" in
+                type=bind,source=*,target=/tmp)
+                    mount_path=${value#type=bind,source=}
+                    mount_path=${mount_path%,target=/tmp}
+                    ;;
+            esac
             previous=$value
         done
         case "$name" in
@@ -47,6 +53,9 @@ case "$1:$2" in
         esac
         touch "$MOCK_ROOT/container-$id"
         printf '%s\n' "$id" > "$MOCK_ROOT/name-$name"
+        if [ -n "$mount_path" ]; then
+            printf '%s\n' "$mount_path" > "$MOCK_ROOT/mount-$name"
+        fi
         printf '%s\n' "$id"
         ;;
     cp:*)
@@ -61,7 +70,16 @@ case "$1:$2" in
         printf '%b\000' "$machine" >> "$3"
         ;;
     start:*)
-        cat > "$MOCK_ROOT/runtime.sh"
+        case " $* " in *" -a "*) printf '  --namespace string\n' ;; esac
+        mount_path=
+        for mount_file in "$MOCK_ROOT"/mount-*; do
+            [ -f "$mount_file" ] || continue
+            IFS= read -r mount_path < "$mount_file"
+        done
+        if [ -n "$mount_path" ]; then
+            printf 'identity evidence\n' > "$mount_path/identity"
+            printf 'termination evidence\n' > "$mount_path/termination"
+        fi
         [ "$MOCK_CASE" != runtime ] || exit 17
         ;;
     ps:-aq)
@@ -102,11 +120,12 @@ for arch in amd64 arm64; do
         esac
         if [ "$scenario" = success ]; then
             [ "$status" -eq 0 ] || { cat "$run/output"; exit 1; }
-            grep -q 'rhiza-operator --help' "$run/runtime.sh"
-            if grep -q 'rhiza-fencer' "$run/runtime.sh" "$run/calls"; then
+            if grep -q 'rhiza-fencer' "$run/calls"; then
                 echo 'normal operator smoke still requires a fencer' >&2; exit 1
             fi
-            grep -q 'rhiza-ha-init prepare-identity' "$run/runtime.sh"
+            grep -q -- '--entrypoint /usr/local/bin/rhiza-operator' "$run/calls"
+            grep -q -- '--entrypoint /usr/local/bin/rhiza-ha-init' "$run/calls"
+            grep -q -- 'prepare-identity' "$run/calls"
             grep -q -- '--network none --read-only' "$run/calls"
         else
             [ "$status" -ne 0 ] || { echo "unexpected pass: $arch/$scenario" >&2; exit 1; }

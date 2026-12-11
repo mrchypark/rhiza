@@ -382,7 +382,7 @@ func openInternalRequestHosts(t *testing.T, outage *atomic.Bool, attempts *atomi
 		host, err := fixture.open(context.Background(), config)
 		if host != nil {
 			t.Cleanup(func() {
-				if err := host.Close(); err != nil {
+				if err := fixture.closeHost(host); err != nil {
 					t.Error(err)
 				}
 			})
