@@ -48,9 +48,9 @@ These retained-bootstrap-client canaries do not qualify arbitrary client-Pod
 loss or continuous Service availability. They do not wait for extra repair
 stabilization or reuse past repair completion certificates.
 
-The profile-reference and multi-namespace options below require v0.30.3 or
+The profile-reference and multi-namespace options below require v0.30.4 or
 later. The previously published v0.28.0 image predates these options.
-The manifests select v0.30.3 for the operator, profile `InitImage` and workload
+The manifests select v0.30.4 for the operator, profile `InitImage` and workload
 image. For an unreleased candidate, override all three with the same tested
 image.
 
@@ -121,7 +121,7 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the public v0.30.3 reference-host image.
+The example CR selects policy 9 and the public v0.30.4 reference-host image.
 The managed reconciler requires exactly one workload container, although the
 CRD admits a list of up to 64. Its image must provide `rhiza-ha-init`; arbitrary
 app command/env/ports are not supported.
