@@ -884,7 +884,8 @@ func encodeSQLResult(result types.SQLCommandResult) ([]byte, error) {
 		if result.Error != "" {
 			return nil, fmt.Errorf("SQL result error without statements")
 		}
-		return nil, nil
+		// sql_result is NOT NULL; an empty result must bind an empty blob, not NULL.
+		return []byte{}, nil
 	}
 	if len(result.Statements) > MaxSQLStatements {
 		return nil, fmt.Errorf("invalid statement count")
@@ -1121,7 +1122,12 @@ func insertReceiptsIfAbsent(ctx context.Context, tx *sql.Tx, prepared map[string
 	if len(receipts) == 1 {
 		pending := receipts[0]
 		receipt := pending.record.receipt
-		result, err := execPrepared(ctx, tx, prepared, `INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, request_id) DO NOTHING`, kind, pending.requestID, pending.record.fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied, pending.encodedResult)
+		encodedResult := pending.encodedResult
+		if encodedResult == nil {
+			// sql_result is NOT NULL; a rejected statement has no rows to encode.
+			encodedResult = []byte{}
+		}
+		result, err := execPrepared(ctx, tx, prepared, `INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, request_id) DO NOTHING`, kind, pending.requestID, pending.record.fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied, encodedResult)
 		if err != nil {
 			return false, err
 		}
@@ -1149,7 +1155,11 @@ func insertReceiptsIfAbsent(ctx context.Context, tx *sql.Tx, prepared map[string
 		}
 		query.WriteString(`(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		receipt := pending.record.receipt
-		args = append(args, kind, pending.requestID, pending.record.fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied, pending.encodedResult)
+		encodedResult := pending.encodedResult
+		if encodedResult == nil {
+			encodedResult = []byte{}
+		}
+		args = append(args, kind, pending.requestID, pending.record.fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied, encodedResult)
 	}
 	query.WriteString(` ON CONFLICT(kind, request_id) DO NOTHING`)
 	result, err := execPrepared(ctx, tx, prepared, query.String(), args...)
@@ -1833,6 +1843,11 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	default:
 		return fmt.Errorf("invalid KV operation %q", command.Operation)
 	}
+	value := command.Value
+	if value == nil {
+		// value is NOT NULL; nil must persist as an empty blob.
+		value = []byte{}
+	}
 	fingerprint, err := m.kvFingerprint(command)
 	if err != nil {
 		return err
@@ -1849,7 +1864,7 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	const upsert = `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`
 	switch command.Operation {
 	case "put":
-		_, err = execKV(ctx, tx, prepared, upsert, command.Key, command.Value, command.ExpiresAtUnixMS)
+		_, err = execKV(ctx, tx, prepared, upsert, command.Key, value, command.ExpiresAtUnixMS)
 	case "delete":
 		var affected sql.Result
 		affected, err = execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE key = ?`, command.Key)
@@ -1867,7 +1882,7 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 		}
 		receipt.Applied = exists == command.ExpectedExists && (!exists || bytes.Equal(current, command.Expected))
 		if receipt.Applied {
-			_, err = execKV(ctx, tx, prepared, upsert, command.Key, command.Value, command.ExpiresAtUnixMS)
+			_, err = execKV(ctx, tx, prepared, upsert, command.Key, value, command.ExpiresAtUnixMS)
 		}
 	}
 	if err != nil {
