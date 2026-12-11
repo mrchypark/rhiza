@@ -13,6 +13,9 @@ files="rhiza-operator-files-$arch-$$"
 operator="rhiza-operator-runtime-$arch-$$"
 init="rhiza-ha-init-runtime-$arch-$$"
 files_id='' operator_id='' init_id=''
+init_tmp="$work/init-tmp"
+mkdir -p "$init_tmp"
+chmod 0777 "$init_tmp"
 create_owned() {
     if created_id=$(docker create "$@"); then
         [ "${#created_id}" -eq 64 ] || { echo 'unverified container ID; cleanup requires inspection' >&2; return 1; }
@@ -79,14 +82,12 @@ timeout 30s docker start -a "$operator_id" > "$work/operator-help" 2>&1
 grep -q 'namespace' "$work/operator-help"
 
 init_id=$(create_owned --name "$init" --platform "linux/$arch" \
-    --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=1m,mode=1777 \
+    --network none --read-only --mount "type=bind,source=$init_tmp,target=/tmp" \
     --cap-drop ALL --security-opt no-new-privileges \
     --entrypoint /usr/local/bin/rhiza-ha-init "$image" prepare-identity \
     --cr-uid image-smoke-cluster --generation 0 --pod-uid image-smoke-pod \
     --identity-file /tmp/identity --termination-message /tmp/termination)
 timeout 30s docker start -a "$init_id" > "$work/init-output" 2>&1
-docker cp "$init_id:/tmp/identity" "$work/identity"
-docker cp "$init_id:/tmp/termination" "$work/termination"
-[ -s "$work/identity" ] && [ -s "$work/termination" ] ||
+[ -s "$init_tmp/identity" ] && [ -s "$init_tmp/termination" ] ||
     { echo 'ha-init did not write identity evidence' >&2; exit 1; }
 printf 'verified linux/%s: two ELF64 binaries; image metadata revision %s, version %s\n' "$arch" "$revision" "$version"
