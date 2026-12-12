@@ -1,6 +1,22 @@
 #!/bin/sh
 # shellcheck disable=SC2154,SC2034,SC2329,SC1091
 # Sourced by the driver in --self-test; no cluster/network execution.
+# Called below only in the parent fixture, not the isolated diagnostic child.
+autoscale_policy_window_selftest() {
+# Actual failed run: up at 09:50:39, reverse at 09:51:09. A 60-second
+# policy has not expired at reversal even though the five-voter oracle passed.
+jq -n '{status:{lastScaleTime:"2026-12-12T09:50:39Z"},spec:{behavior:{scaleUp:{policies:[{type:"Pods",value:1,periodSeconds:60}]},scaleDown:{policies:[{type:"Pods",value:1,periodSeconds:60}]}}}}' > "$scratch/policy-window"
+policy_last=$(jq -nr '"2026-12-12T09:50:39Z"|fromdateiso8601')
+[ "$(autoscale_policy_window_remaining "$scratch/policy-window" "$((policy_last+30))")" = 31 ]
+[ "$(autoscale_policy_window_remaining "$scratch/policy-window" "$((policy_last+60))")" = 1 ]
+[ "$(autoscale_policy_window_remaining "$scratch/policy-window" "$((policy_last+61))")" = 0 ]
+[ "$(autoscale_policy_window_remaining "$scratch/policy-window" "$((policy_last+120))")" = 0 ]
+for filter in 'del(.status.lastScaleTime)' '.status.lastScaleTime="invalid"' '.spec.behavior.scaleDown.policies[0].periodSeconds=0' '.spec.behavior.scaleDown.policies[0].value=2'; do
+  jq "$filter" "$scratch/policy-window" > "$scratch/bad-policy-window"
+  if autoscale_policy_window_remaining "$scratch/bad-policy-window" "$((policy_last+61))" >/dev/null 2>&1; then echo "accepted invalid policy window: $filter" >&2; exit 1; fi
+done
+if autoscale_policy_window_remaining "$scratch/policy-window" "$((policy_last-1))" >/dev/null 2>&1; then echo 'accepted future scale timestamp' >&2; exit 1; fi
+}
 for fixture_source in scripts/test-operator-autoscale.sh scripts/ha-operator-autoscale-phases.sh; do
   grep -F 'Retained-bootstrap-client canary only; no arbitrary client-loss or continuous Service availability qualification.' "$fixture_source" >/dev/null
 done
@@ -108,6 +124,7 @@ autoscale_capture_fixture_delay() {
   wait "$fixture_sleep"
 }
 if [ "${1-}" = --failure-capture-self-test ]; then fixture_calls=0; return 0; fi
+autoscale_policy_window_selftest
 autoscale_capture_fixture_setup
 export fixture_mode fixture_prefix
 for fixture_mode in success fetch-fail http-fail wrong-prefix oversized body-overrun budget-overrun log-fail delayed-kubectl delayed-xml; do
@@ -117,7 +134,10 @@ for fixture_mode in success fetch-fail http-fail wrong-prefix oversized body-ove
   fixture_start=$(date +%s)
   if autoscale_failure_capture 7 --failure-capture-self-test "$fixture_budget" > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then fixture_exit=0; else fixture_exit=$?; fi
   case "$fixture_mode" in
-    success) [ "$fixture_exit" = 0 ] && [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 4 ]; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-previous.log" >/dev/null ;;
+    success)
+      if [ "$fixture_exit" != 0 ]; then cat "$scratch/diagnostic.stderr" >&2; echo "successful diagnostic fixture failed: $fixture_exit" >&2; exit 1; fi
+      [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 4 ]
+      grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-previous.log" >/dev/null ;;
     fetch-fail) [ "$fixture_exit" = 42 ] ;;
     delayed-*)
       [ "$fixture_exit" = 124 ]; [ "$(( $(date +%s)-fixture_start ))" -le 5 ]

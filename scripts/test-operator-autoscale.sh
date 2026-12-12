@@ -15,6 +15,18 @@ autoscale_hpa_oracle() {
      else any(.metadata.ownerReferences[]?; .uid==$owner and .kind=="ScaledObject" and .controller==true) end)
   ' "$1" >/dev/null
 }
+autoscale_policy_window_remaining() {
+  # A recent scale-up can offset scale-down rate accounting. Expire its real
+  # policy window before reversing direction; do not infer it from phase start.
+  jq -er --argjson now "$2" '
+    (.status.lastScaleTime | fromdateiso8601) as $last |
+    [.spec.behavior.scaleUp.policies[], .spec.behavior.scaleDown.policies[]] as $policies |
+    if $last>$now or ($policies|length)==0 or
+      any($policies[]; .type!="Pods" or .value!=1 or
+        (.periodSeconds|type)!="number" or .periodSeconds<1 or .periodSeconds>1800)
+    then error("invalid autoscale policy window")
+    else ([0, ($last+($policies|map(.periodSeconds)|max)+1-$now)]|max) end' "$1"
+}
 autoscale_intermediate_oracle() {
   ai_prefix=$1 ai_goal=$2 ai_sequence=$3 ai_out=$4
   ai_ids=$(jq -er '.items[].metadata.uid' "$ai_prefix-pods.json" | while IFS= read -r ai_uid; do managed_functional_node_id "$ai_uid"; done | jq -Rsc 'split("\n")|map(select(length>0))|sort') || return 1
