@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -33,6 +34,27 @@ const (
 	repairResumeLeaveFrozenResume repairResumeStage = "leave_frozen_resume"
 	repairResumeLeaveMutation     repairResumeStage = "leave_mutation"
 )
+
+// Refine diagnostics only. Membership wraps failures at these boundaries;
+// never emit its raw message or use the label to decide whether to retry.
+func replicaLeaveFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	stage := repairResumeLeaveMutation
+	message := err.Error()
+	switch {
+	case strings.HasPrefix(message, "managed membership excluded-old read-index config="):
+		stage = "leave_excluded_read_index"
+	case strings.HasPrefix(message, "membership begin config="):
+		stage = "leave_begin"
+	case strings.HasPrefix(message, "membership finish config="):
+		stage = "leave_finish"
+	case strings.HasPrefix(message, "membership terminal completion:"), strings.HasPrefix(message, "managed REMOVE terminal completion:"):
+		stage = "leave_terminal_completion"
+	}
+	return repairResumeFailure(stage, err)
+}
 
 type replicaLeaveProof struct {
 	Step      operator.V1Alpha2ReplicaStep
@@ -411,7 +433,7 @@ func (h *Host) reconcileReplicaDown(ctx context.Context, a operator.V1Alpha2Admi
 	}
 	slices.Sort(proof.Survivors)
 	if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
-		return "membership-remove", err
+		return "membership-remove", replicaLeaveFailure(err)
 	}
 	return h.finishReplicaStepAfterRepair(ctx, step)
 }
@@ -494,7 +516,7 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 				return "resume-leave", repairResumeFailure(repairResumeLeaveFrozenResume, err)
 			}
 		} else if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
-			return "resume-leave", repairResumeFailure(repairResumeLeaveMutation, err)
+			return "resume-leave", replicaLeaveFailure(err)
 		}
 		return h.finishReplicaStepAfterRepair(ctx, step)
 	default:
@@ -626,7 +648,7 @@ func (h *Host) verifyReplicaLeaveBeforeRemove(ctx context.Context, record operat
 		return err
 	}
 	if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
-		return err
+		return repairResumeFailure("leave_final_survivors", err)
 	}
 	latest, err := h.live(ctx)
 	if err != nil {

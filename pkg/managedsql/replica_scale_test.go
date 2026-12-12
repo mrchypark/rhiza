@@ -1,6 +1,9 @@
 package managedsql
 
 import (
+	"fmt"
+	"log"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +12,30 @@ import (
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestReplicaLeaveDiagnosticsPreserveOriginalError(t *testing.T) {
+	previous := log.Writer()
+	defer log.SetOutput(previous)
+	for _, tc := range []struct{ prefix, stage string }{
+		{"managed membership excluded-old read-index config=7", "leave_excluded_read_index"},
+		{"membership begin config=7", "leave_begin"},
+		{"membership finish config=7", "leave_finish"},
+		{"membership terminal completion:", "leave_terminal_completion"},
+		{"managed REMOVE terminal completion:", "leave_terminal_completion"},
+		{"unclassified membership begin config=7", "leave_mutation"},
+	} {
+		var out repairDiagnosticCapture
+		log.SetOutput(&out)
+		err := fmt.Errorf("%s private-voter: %w", tc.prefix, quepaxa.ErrQuorumUnavailable)
+		if replicaLeaveFailure(err) != err {
+			t.Fatal("diagnostics replaced the original error")
+		}
+		line := out.String()
+		if !strings.Contains(line, "stage="+tc.stage+" cause=quorum_unavailable") || strings.Contains(line, "private-voter") {
+			t.Fatalf("invalid diagnostic for %s", tc.stage)
+		}
+	}
+}
 
 func TestFrozenReplicaLeaveRequiresExactRetainedTarget(t *testing.T) {
 	fresh := func() (node.ManagedRepairSnapshot, operator.V1Alpha2RepairRecord) {

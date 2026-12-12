@@ -281,6 +281,42 @@ func TestManagedExternalClosedLeaveResumeRequiresActualRecordedVictim(t *testing
 	}
 }
 
+func TestReplicaFiveToFourClosedLeaveWithOfflineFirstVoter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	configs, fixture := sqlClusterForProtocolVoters(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 5, true)
+	hosts := openManagedLeaveHosts(t, configs, fixture)
+	setManagedTarget(t, fixture, 4)
+	if err := fixture.closeHost(hosts[0]); err != nil {
+		t.Fatal(err)
+	}
+	a, err := operator.LoadV1Alpha2Admission(ctx, configs[1].Store, configs[1].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired := configs[0].Runtime.NodeID
+	record, err := hosts[1].beginLeave(ctx, a, LeaveVoterRequest{NodeID: retired}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A different survivor resumes the already closed intent. This covers
+	// membership consensus, not Kubernetes Pod observation.
+	if err := hosts[2].resumeLeave(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	for i, host := range hosts[1:] {
+		s, err := host.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+		if err != nil || s.PendingOK || s.Current.ConfigID != 2 || len(s.Current.Members) != 4 {
+			t.Fatalf("survivor %d: expected four voters and a completed transition, err=%v", i+1, err)
+		}
+		for _, m := range s.Current.Members {
+			if m.ID == retired {
+				t.Fatal("retired voter still present")
+			}
+		}
+	}
+}
+
 func TestManagedExternalClosedLeaveResumesFrozenRemoval(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux loopback aliases for authenticated common-port Pod endpoints")
