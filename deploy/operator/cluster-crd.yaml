@@ -165,8 +165,8 @@ spec:
                               x-kubernetes-validations:
                                 - rule: 'self.all(c, self.filter(d, d.name == c.name).size() == 1)'
                                   message: container names must be unique
-                                - rule: 'self.map(c, [c.name, c.image]) == oldSelf.map(c, [c.name, c.image])'
-                                  message: workload updates are unsupported
+                                - rule: 'self.map(c, c.name) == oldSelf.map(c, c.name)'
+                                  message: container identities are immutable
                                 - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
                                   message: peer-quic port is immutable after creation
                               items:
