@@ -1,7 +1,9 @@
-# Development example: replace the application image and install a matching
-# runtime Secret and operator build before applying. Not a released image.
+# Development example: build the operator, InitImage and embedded application
+# from the same candidate revision before applying. v0.30.4 cannot decode
+# EmbeddedRuntime. No released image is implied by this example.
 # The Secret key runtime.json uses the profile.example.json fields plus
 # "EmbeddedRuntime": true. Set ProfileSecretName to orders-runtime and use
+# the candidate operator image as InitImage instead of the v0.30.4 example tag.
 # private storage credentials and an admin token; do not commit secrets.
 apiVersion: rhiza.mrchypark.dev/v1alpha2
 kind: RhizaCluster
@@ -33,5 +35,5 @@ spec:
                 protocol: UDP
             readinessProbe:
               httpGet:
-                path: /ready
+                path: /readyz
                 port: 8080

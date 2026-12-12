@@ -11,12 +11,12 @@
 | --- | --- |
 | `rhiza-operator` | namespace의 초기화를 reconcile하고 설치된 private runtime profile과 Secret을 검증한다. generation 0 Deployment를 만들고 실제 Pod identity를 바탕으로 genesis와 bootstrap plan을 확정한다. 초기 bootstrap이 확정된 뒤에는 인증된 join과 replacement에 실행 중인 operator가 필요하지 않다. operator는 별도로 승인된 DR 경계를 위해 유지되지만 automatic DR executor는 없다. |
 | Kubernetes Deployment와 kubelet | 설정된 replica 수를 유지하고 컨테이너를 재시작한다. deployment tooling이 원하는 `voterCount`를 설정하고 Deployment를 직접 scale한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
-| 참조 managed host | background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
+| 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
 
 실제 경로는 [operator 진입점](../cmd/rhiza-operator/main.go),
 [초기화 reconciler](../pkg/operator/initializer_v1alpha2.go),
-[참조 host loop](../cmd/rhiza-ha-init/serve.go),
+[공통 managed runtime과 교체 loop](../pkg/managedruntime/runtime.go),
 [교체 coordinator](../pkg/managedsql/replacement.go)에서 확인할 수 있다.
 일반 요청마다 Kubernetes CR을 예약하고 완료하는 구조는 아니다.
 초기화·profile·membership·repair authority와 정상 요청의 엔진 실행 경로는 구분한다.
@@ -42,6 +42,10 @@ profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 �
 종단 간 복구 검증을 마쳤다는 뜻이 아니다. 애플리케이션과 Rhiza는 같은
 프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
 애플리케이션 이미지를 빌드할 때 현재 코드의 `pkg/managedruntime`을 포함해야 한다.
+operator 이미지와 profile의 `InitImage`도 같은 후보 revision에서 빌드해야 한다.
+`v0.30.4`의 profile 디코더는 `EmbeddedRuntime`을 지원하지 않으므로 기존 이미지
+태그를 그대로 사용하지 않는다. 독립 Go 모듈로 구성한
+[예제 앱과 빌드 안내](../examples/managed-embedded-app/README.md)를 참고한다.
 
 배포자는 각 `RhizaCluster`의 같은 namespace에 있는 private runtime profile에
 `EmbeddedRuntime: true`를 설정한다. operator는 앱 이미지와 command를 유지하고
