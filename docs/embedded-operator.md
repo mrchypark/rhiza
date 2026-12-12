@@ -80,6 +80,10 @@ if err := host.Migrate(ctx, schemaPlan); err != nil {
 나타내지 못한다. 요청별 타임아웃과 `commit_unknown` 처리도 앱이 담당한다.
 
 SQL 스키마를 사용하는 앱은 migration 성공 뒤에만 요청과 readiness를 열어야 한다.
+교체 learner는 peer/control 경로를 유지한 채 자기 repair 완료와 실제 voter 승격을
+기다린다. 그 뒤에도 기존 전체 admission을 통과해야 스키마를 실행할 수 있다.
+대기 중 repair 계획·handoff·권한이 달라지면 거부하며, 호출 context나 Host 종료로
+중단된다. 이 정상 승격 대기는 일반 오류나 미확정 제출을 재시도하는 기능이 아니다.
 같은 버전의 정의를 변경하지 않고 다음 버전을 추가한다. 여러 Pod의 동시 시작과
 재시작에서는 동일 계획을 재실행하며, 각 버전의 DDL과 ledger는 함께 커밋된다.
 전체 계획은 하나의 transaction이 아니므로 실패 이전 버전은 유지될 수 있다.

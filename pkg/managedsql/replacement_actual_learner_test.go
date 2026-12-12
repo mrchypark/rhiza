@@ -40,6 +40,12 @@ func TestReplaceVoterFreshInvocationCompletesActualAddThenRemove(t *testing.T) {
 }
 
 func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetainedRestart func(context.Context, *Host, Config, *Host) func(*Host), freshInvocation ...bool) {
+	runReplaceVoterWithStartup(t, beforeRetainedRestart, nil, false, freshInvocation...)
+}
+
+type learnerStartupFailureKey struct{}
+
+func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context.Context, *Host, Config, *Host) func(*Host), startup func(context.Context, *Host, Config) func(*Host), restartLearner bool, freshInvocation ...bool) {
 	freshCall := len(freshInvocation) == 1 && freshInvocation[0]
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
@@ -139,6 +145,9 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 	releaseListener := func() { releaseListenerOnce.Do(func() { close(listenerVerified) }) }
 	t.Cleanup(releaseListener)
 	writer.Kube.Client.Transport = repairGateTransport(func(request *http.Request) (*http.Response, error) {
+		if injected, ok := request.Context().Value(learnerStartupFailureKey{}).(error); ok {
+			return nil, injected
+		}
 		if request.Method == http.MethodGet && request.Context().Value(coordinatorStartupKey{}) == true && listenerGateArmed.Load() {
 			select {
 			case <-listenerVerified:
@@ -178,6 +187,26 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 			}
 		}
 		response, err := originalTransport.RoundTrip(request)
+		if mutation, ok := request.Context().Value(learnerStartupMutationKey{}).(*atomic.Bool); ok && mutation.Load() && err == nil && request.Method == http.MethodGet && strings.Contains(request.URL.Path, "/rhizaclusters/") {
+			defer response.Body.Close()
+			var object map[string]json.RawMessage
+			if err := json.NewDecoder(response.Body).Decode(&object); err != nil {
+				return nil, err
+			}
+			var status map[string]json.RawMessage
+			if err := json.Unmarshal(object["status"], &status); err != nil {
+				return nil, err
+			}
+			var changed operator.V1Alpha2RepairRecord
+			if err := json.Unmarshal(status["repair"], &changed); err != nil {
+				return nil, err
+			}
+			changed.Plan.OperationID += "-changed"
+			changed.PreparedHandoff.PlanDigest = changed.Plan.Digest()
+			status["repair"], _ = json.Marshal(changed)
+			object["status"], _ = json.Marshal(status)
+			return repairGateJSON(object), nil
+		}
 		if err != nil || !strings.Contains(request.URL.Path, "/pods/") {
 			return response, err
 		}
@@ -418,6 +447,17 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 	if err != nil {
 		t.Fatalf("open actual prepared learner: %v", err)
 	}
+	if restartLearner {
+		if err := learner.Close(); err != nil {
+			t.Fatal(err)
+		}
+		retainedCfg := learnerCfg
+		retainedCfg.Prepared = nil
+		learner, err = seed.open(ctx, retainedCfg)
+		if err != nil {
+			t.Fatalf("retained adopted learner before promotion: %v", err)
+		}
+	}
 	// Registration is published before the QUIC listener is opened. Keep only
 	// the coordinator's pre-ADD authority GET behind this startup handshake;
 	// main-thread origin/adoption GETs remain live and require no ADD to finish.
@@ -440,6 +480,21 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 	defer listenerPeer.Close()
 	if err := listenerPeer.VerifyLearner(ctx, learnerMember, quepaxa.Slot(handoff.PreparedSlot), preparedPrefix); err != nil {
 		t.Fatalf("learner listener handshake peer=%s endpoint=%s listener_open=true prefix_rpc_ok=false: %v", learnerMember.ID, learnerMember.PeerURL, err)
+	}
+	var verifyStartup func(*Host)
+	if startup != nil {
+		verifyStartup = startup(ctx, learner, learnerCfg)
+		if verifyStartup == nil {
+			// A close/cancellation-only probe ends before ADD; drain its
+			// coordinator explicitly rather than leaving it for server cleanup.
+			cancel()
+			select {
+			case <-coordination:
+			case <-time.After(time.Second):
+				t.Fatal("startup-only coordinator did not drain")
+			}
+			return
+		}
 	}
 	releaseListener()
 	waitConfig2ReadIndex := func(committed quepaxa.Cluster) {
@@ -574,6 +629,9 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 	if !ok || record.State != "Completed" || !reflect.DeepEqual(record.Plan, plan) || record.AddCompletion == nil || record.AddCompletion.ConfigID != plan.ExpectedConfigID+1 || record.Completion == nil || record.Completion.ConfigID != plan.ExpectedConfigID+2 || record.Completion.Slot <= record.AddCompletion.Slot {
 		t.Fatalf("actual repair not completed: %+v", record)
 	}
+	if verifyStartup != nil {
+		verifyStartup(learner)
+	}
 	afterOriginal, found, err := hosts[0].node.RetainedRequest(ctx, "sql", "repair-pending")
 	if err != nil || !found || afterOriginal.Slot != original.Slot || afterOriginal.Fingerprint != original.Fingerprint || afterOriginal.Receipt != original.Receipt || !bytes.Equal(afterOriginal.ExecutionItem, original.ExecutionItem) {
 		t.Fatalf("replacement changed uncertain SQL original: found=%t err=%v", found, err)
@@ -634,6 +692,9 @@ func runReplaceVoterCoordinatesActualPreparedLearner(t *testing.T, beforeRetaine
 	}
 	if err != nil {
 		t.Fatalf("same-Pod D restart from immutable origin after completion: %v", err)
+	}
+	if verifyStartup != nil {
+		verifyStartup(historical)
 	}
 	firstDRestart, err := historical.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 	if err != nil || firstDRestart.LocalWALIdentity != dSnapshot.LocalWALIdentity {
