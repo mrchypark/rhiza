@@ -751,8 +751,11 @@ if [ "${embedded_app-false}" = true ]; then
   jq -e '.items|length==3 and all(.[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-before-pods.json" >/dev/null
   # The application itself applies these migrations before opening /readyz:
   # v1 creates application_items(id, value); v2 adds note with an empty default.
-  # Capture the real ledger once, then require identical checksums on every
-  # old and replacement Pod. No schema is installed by this test driver.
+  # Inspect public schema effects and ACK data on every old and replacement
+  # Pod. The private _rhiza_ ledger is intentionally not exposed by Host.Query;
+  # exact ledger/checksum restoration is covered by the internal checkpoint
+  # restore regression, not this public-API Chaos qualification.
+  # No schema is installed by this test driver.
   schema_before_pod=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.name' "$logs/rollout-restart-before-pods.json")
   schema_before_uid=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.uid' "$logs/rollout-restart-before-pods.json")
   run_client_on_pod migration-write-before execute '{"request_id":"embedded-schema-before-rollout","sql":"INSERT INTO application_items (id, value, note) VALUES (1, '\''before-rollout'\'', '\''persisted-note'\'')"}' "$schema_before_pod" "$schema_before_uid"
@@ -762,14 +765,6 @@ if [ "${embedded_app-false}" = true ]; then
     schema_job="schema-$schema_phase-$schema_index-columns"
     run_client_on_pod "$schema_job" query '{"sql":"SELECT name, type, \"notnull\", pk FROM pragma_table_info('\''application_items'\'') ORDER BY cid","consistency":"local"}' "$schema_pod" "$schema_uid"
     managed_bootstrap_check "$schema_phase" schema_columns "$logs/$schema_job.json" '.rows==[["id","INTEGER",0,1],["value","TEXT",1,0],["note","TEXT",1,0]]'
-    schema_job="schema-$schema_phase-$schema_index-ledger"
-    run_client_on_pod "$schema_job" query '{"sql":"SELECT version, name, checksum FROM _rhiza_migrations ORDER BY version","consistency":"local"}' "$schema_pod" "$schema_uid"
-    managed_bootstrap_check "$schema_phase" schema_ledger "$logs/$schema_job.json" '(.rows|length)==2 and .rows[0][0:2]==[1,"create-application-items"] and .rows[1][0:2]==[2,"add-application-note"] and all(.rows[]; (.[2]|type)=="string" and (.[2]|test("^[0-9a-f]{64}$")))'
-    jq -S '.rows' "$logs/$schema_job.json" > "$logs/$schema_job-rows.json"
-    if [ "$schema_phase" = before ] && [ "$schema_index" -eq 1 ]; then
-      cp "$logs/$schema_job-rows.json" "$logs/schema-ledger-baseline.json"
-    fi
-    cmp "$logs/schema-ledger-baseline.json" "$logs/$schema_job-rows.json"
     schema_job="schema-$schema_phase-$schema_index-rows"
     run_client_on_pod "$schema_job" query '{"sql":"SELECT id, value, note FROM application_items ORDER BY id","consistency":"linearizable"}' "$schema_pod" "$schema_uid"
     managed_bootstrap_check "$schema_phase" schema_rows "$logs/$schema_job.json" "$schema_rows"
@@ -814,7 +809,7 @@ if [ "${embedded_app-false}" = true ]; then
   k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-settled-pods.json"
   jq -e --slurpfile after "$logs/rollout-restart-after.json" '.metadata.uid==$after[0].metadata.uid and .metadata.generation==$after[0].metadata.generation and .metadata.annotations["deployment.kubernetes.io/revision"]==$after[0].metadata.annotations["deployment.kubernetes.io/revision"] and .spec.template==$after[0].spec.template and .status.observedGeneration==.metadata.generation and .status.updatedReplicas==3 and .status.readyReplicas==3' "$logs/rollout-restart-settled.json" >/dev/null
   jq -e --slurpfile after "$logs/rollout-restart-pods.json" '([.items[].metadata.uid]|sort)==([$after[0].items[].metadata.uid]|sort) and all(.items[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-settled-pods.json" >/dev/null
-  printf '%s\n' 'PASS: actual embedded application ENTRYPOINT, two sequential Deployment Pod replacements, same-Pod restart, same-version Deployment rollout restart of all three Pods, stable reconciliation, NoPVC and per-Pod ACK readback' 'PASS: application startup schema v1/v2 and exact migration ledger survive restart on all three Pods, with new-column writes before and after rollout' > "$logs/result.txt"
+  printf '%s\n' 'PASS: actual embedded application ENTRYPOINT, two sequential Deployment Pod replacements, same-Pod restart, same-version Deployment rollout restart of all three Pods, stable reconciliation, NoPVC and per-Pod ACK readback' 'PASS: public application startup schema v1/v2 effects survive restart on all three Pods, with new-column writes before and after rollout' 'SCOPE: private migration ledger/checksum restoration is verified by internal checkpoint tests, not queried through the public API in this Chaos test' > "$logs/result.txt"
 else
   printf '%s\n' 'PASS: actual kubelet bootstrap, two sequential Deployment Pod replacements, separate same-Pod main restart preserving origin/adoption/voter identity, NoPVC and ACK readback' > "$logs/result.txt"
 fi

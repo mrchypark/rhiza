@@ -33,6 +33,8 @@ jobs:
           sh scripts/ci/ha-managed-kv-old-handoff.sh
       - name: API server admission contract
         run: sh scripts/test-ha-v1alpha2-contract.sh
+      - name: Actual migration admission history gap
+        run: go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrateWaitsForActualInitialRecorderGap$' -count=1 -timeout=60s
       - name: Preserve diagnostics
         if: always()
         uses: actions/upload-artifact@v4
