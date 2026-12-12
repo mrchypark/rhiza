@@ -58,8 +58,25 @@ func awaitPVC(dir, roster, output string) error {
 	if cfg.ObjStoreDir != "" || strings.EqualFold(strings.TrimSpace(cfg.ObjStoreProvider), rhiza.ObjectStoreProviderFilesystem) {
 		return errors.New("persistent voters require remote object storage or disk-only mode")
 	}
-	if (cfg.ObjStoreProvider != "" || cfg.ObjStoreBucket != "" || cfg.ObjStoreEndpoint != "") && os.Getenv("RHIZA_OBJSTORE_DURABILITY") == "" {
-		cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	// ConfigFromEnv fills tuning defaults even without a store. Check explicit
+	// inputs instead so a partial Secret never silently selects disk-only HA.
+	for _, entry := range os.Environ() {
+		key, value, _ := strings.Cut(entry, "=")
+		if !strings.HasPrefix(key, "RHIZA_OBJSTORE_") || value == "" {
+			continue
+		}
+		switch cfg.ObjStoreProvider {
+		case rhiza.ObjectStoreProviderS3, rhiza.ObjectStoreProviderGCS, rhiza.ObjectStoreProviderAzure:
+		default:
+			return errors.New("persistent object storage requires an explicit remote provider")
+		}
+		if strings.TrimSpace(cfg.ObjStoreBucket) == "" {
+			return errors.New("persistent object storage requires a bucket")
+		}
+		if os.Getenv("RHIZA_OBJSTORE_DURABILITY") == "" {
+			cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+		}
+		break
 	}
 	pod, service := os.Getenv("POD_NAME"), os.Getenv("RHIZA_PVC_SERVICE")
 	port := os.Getenv("RHIZA_PVC_PEER_PORT")

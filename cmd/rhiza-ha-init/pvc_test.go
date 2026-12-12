@@ -85,6 +85,24 @@ func TestPVCInit(t *testing.T) {
 			}
 		})
 	}
+	for key, value := range map[string]string{
+		"PREFIX": "archive", "ACCESS_KEY": "test-key", "SECRET_KEY": "test-secret",
+		"SERVICE_ACCOUNT": "test-service", "AZURE_CONNECTION_STRING": "test-connection",
+		"ENDPOINT": "localhost:9010", "PROVIDER": "s3", "BUCKET": "archive",
+		"DURABILITY": "async", "SYNC_INTERVAL": "1m", "INSECURE": "false",
+	} {
+		t.Run("incomplete-"+key, func(t *testing.T) {
+			t.Setenv("RHIZA_OBJSTORE_"+key, value)
+			target := filepath.Join(t.TempDir(), "config.json")
+			err := awaitPVC(dirs[0], roster, target)
+			if err == nil || !strings.Contains(err.Error(), "persistent object storage requires") {
+				t.Fatalf("expected incomplete storage rejection for %s", key)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatal("published handoff for incomplete object storage")
+			}
+		})
+	}
 	for _, provider := range []string{"s3", "gcs", "azure"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("RHIZA_OBJSTORE_PROVIDER", provider)
