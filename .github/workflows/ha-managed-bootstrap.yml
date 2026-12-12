@@ -145,7 +145,7 @@ jobs:
           - fixture: graph
             provider: azure
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -184,6 +184,10 @@ jobs:
           sh -n scripts/ha-managed-scale-qualification.sh
           sh scripts/ha-managed-scale-qualification.sh --self-test
           sh -n scripts/ha-managed-bucket-setup
+      - name: Test standalone embedded application module
+        if: matrix.fixture == 'internal' && matrix.provider == 's3'
+        working-directory: examples/managed-embedded-app
+        run: go test -mod=readonly ./...
       - name: Real managed bootstrap
         env:
           RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
@@ -191,6 +195,34 @@ jobs:
           RHIZA_MANAGED_FIXTURE_CASE: ${{ matrix.fixture }}
           RHIZA_MANAGED_FIXTURE_PROVIDER: ${{ matrix.provider }}
         run: sh scripts/test-ha-managed-bootstrap.sh
+      - name: Real in-process embedded application Chaos Mesh qualification
+        if: matrix.fixture == 'internal' && matrix.provider == 's3'
+        env:
+          RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
+          RHIZA_MANAGED_TEST_DOCKERFILE: Dockerfile.operator
+          RHIZA_MANAGED_FIXTURE_CASE: internal
+          RHIZA_MANAGED_FIXTURE_PROVIDER: s3
+          RHIZA_MANAGED_EMBEDDED_APP: 'true'
+        run: |
+          set -eu
+          export RUNNER_TEMP="$RUNNER_TEMP/embedded-app"
+          mkdir -p "$RUNNER_TEMP"
+          sh scripts/test-ha-managed-bootstrap.sh
+      - name: Collect embedded application non-secret diagnostics
+        if: always() && matrix.fixture == 'internal' && matrix.provider == 's3'
+        shell: sh
+        run: |
+          set -eu
+          # The driver keeps credentials and unfiltered runtime observations in
+          # its separate ha-managed-private directory. Collect only its existing
+          # non-secret diagnostic output, never the surrounding scratch tree.
+          source="$RUNNER_TEMP/embedded-app/ha-managed-bootstrap"
+          destination="$RUNNER_TEMP/ha-managed-bootstrap/embedded-app"
+          if [ -d "$source" ]; then
+            mkdir -p "$RUNNER_TEMP/ha-managed-bootstrap"
+            test ! -e "$destination"
+            mv "$source" "$destination"
+          fi
       - name: Preserve non-secret diagnostics
         if: always()
         uses: actions/upload-artifact@v4

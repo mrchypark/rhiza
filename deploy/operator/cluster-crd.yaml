@@ -165,16 +165,16 @@ spec:
                               x-kubernetes-validations:
                                 - rule: 'self.all(c, self.filter(d, d.name == c.name).size() == 1)'
                                   message: container names must be unique
-                                - rule: 'self.map(c, [c.name, c.image]) == oldSelf.map(c, [c.name, c.image])'
-                                  message: workload updates are unsupported
+                                - rule: 'self.map(c, c.name) == oldSelf.map(c, c.name)'
+                                  message: container identities are immutable
                                 - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
                                   message: peer-quic port is immutable after creation
                               items:
                                 type: object
                                 required: [name, image]
                                 x-kubernetes-validations:
-                                  - rule: '!has(self.env) && !has(self.envFrom) && !has(self.volumeDevices)'
-                                    message: container environment and volumeDevices are unsupported
+                                  - rule: '!has(self.envFrom) && !has(self.volumeDevices)'
+                                    message: container envFrom and volumeDevices are unsupported
                                 properties:
                                   name:
                                     type: string
@@ -185,6 +185,8 @@ spec:
                                       - rule: '!self.startsWith("rhiza-")'
                                         message: rhiza- container names are reserved
                                   image: {type: string, minLength: 1, maxLength: 2048, pattern: '[^\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]'}
+                                  command: {type: array, items: {type: string, minLength: 1, maxLength: 2048}}
+                                  args: {type: array, items: {type: string, maxLength: 8192}}
                                   resources:
                                     type: object
                                     properties:
@@ -203,6 +205,12 @@ spec:
                                   readinessProbe:
                                     type: object
                                     properties:
+                                      httpGet:
+                                        type: object
+                                        required: [port]
+                                        properties:
+                                          path: {type: string}
+                                          port: {type: integer, format: int32, minimum: 1, maximum: 65535}
                                       initialDelaySeconds: {type: integer, format: int32, minimum: 0}
                                       periodSeconds: {type: integer, format: int32, minimum: 1}
                                       timeoutSeconds: {type: integer, format: int32, minimum: 1}

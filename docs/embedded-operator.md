@@ -11,12 +11,12 @@
 | --- | --- |
 | `rhiza-operator` | namespace의 초기화를 reconcile하고 설치된 private runtime profile과 Secret을 검증한다. generation 0 Deployment를 만들고 실제 Pod identity를 바탕으로 genesis와 bootstrap plan을 확정한다. 초기 bootstrap이 확정된 뒤에는 인증된 join과 replacement에 실행 중인 operator가 필요하지 않다. operator는 별도로 승인된 DR 경계를 위해 유지되지만 automatic DR executor는 없다. |
 | Kubernetes Deployment와 kubelet | 설정된 replica 수를 유지하고 컨테이너를 재시작한다. deployment tooling이 원하는 `voterCount`를 설정하고 Deployment를 직접 scale한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
-| 참조 managed host | background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
+| 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
 
 실제 경로는 [operator 진입점](../cmd/rhiza-operator/main.go),
 [초기화 reconciler](../pkg/operator/initializer_v1alpha2.go),
-[참조 host loop](../cmd/rhiza-ha-init/serve.go),
+[공통 managed runtime과 교체 loop](../pkg/managedruntime/runtime.go),
 [교체 coordinator](../pkg/managedsql/replacement.go)에서 확인할 수 있다.
 일반 요청마다 Kubernetes CR을 예약하고 완료하는 구조는 아니다.
 초기화·profile·membership·repair authority와 정상 요청의 엔진 실행 경로는 구분한다.
@@ -35,6 +35,95 @@ managed Pod는 [고정 Pod/init 계약](../pkg/operator/bootstrap_members_v1alph
 ServiceAccount/RBAC, 공유 object store와 peer 네트워크가 준비되어야 한다.
 profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 가능한 managed DB가 아니다.
 사용자 애플리케이션이 이 참조 host와 같은 통합을 구현했다고 자동으로 가정하지 않는다.
+
+### Go 애플리케이션에 직접 내장하기
+
+다음은 **현재 개발 중인 기능**이다. 아직 릴리스나 실제 Kubernetes에서의
+종단 간 복구 검증을 마쳤다는 뜻이 아니다. 애플리케이션과 Rhiza는 같은
+프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
+애플리케이션 이미지를 빌드할 때 현재 코드의 `pkg/managedruntime`을 포함해야 한다.
+operator 이미지와 profile의 `InitImage`도 같은 후보 revision에서 빌드해야 한다.
+`v0.30.4`의 profile 디코더는 `EmbeddedRuntime`을 지원하지 않으므로 기존 이미지
+태그를 그대로 사용하지 않는다. 독립 Go 모듈로 구성한
+[예제 앱과 빌드 안내](../examples/managed-embedded-app/README.md)를 참고한다.
+
+배포자는 각 `RhizaCluster`의 같은 namespace에 있는 private runtime profile에
+`EmbeddedRuntime: true`를 설정한다. operator는 앱 이미지와 command를 유지하고
+init container, `emptyDir`, identity 환경 변수와 profile mount를 준비한다.
+예제는 [직접 임베딩 CR](../deploy/operator-managed/embedded-application.example.yaml)이다.
+이미지와 Secret은 설치 환경에 맞게 준비해야 한다. 클러스터별로 별도의 버킷 또는
+prefix와 인증을 사용하며, 같은 버킷을 쓸 경우에도 접근 권한은 스토리지 정책에서
+제어해야 한다. profile의 `Storage.admin_token`은 HTTP 사이드카 인증용으로 새로
+요구되는 값이 아니라 기존 managed peer/control 계약에서 여전히 필요하다.
+
+앱은 operator가 주입한 값을 사용해 런타임을 열고, 종료 시 닫는다.
+
+```go
+runtime, err := managedruntime.OpenFromEnvironment(ctx)
+if err != nil {
+    return err
+}
+defer runtime.Close()
+
+host := runtime.Host()
+// schemaPlan은 버전 1부터 순서대로 정의한 []managedsql.Migration이다.
+if err := host.Migrate(ctx, schemaPlan); err != nil {
+    return err
+}
+// host.Execute, host.Query 또는 managed KV/Graph API를 애플리케이션에서 호출한다.
+```
+
+여기서 `ctx`는 앱 수명 동안 유지해야 한다. 앱의 HTTP readiness 엔드포인트는
+자체 준비 상태뿐 아니라 `host.Ready(request.Context())`가 성공했을 때만 2xx를
+반환해야 한다. CR의 `readinessProbe.httpGet`은 그 엔드포인트를 가리킨다.
+런타임이 준비되기 전에 성공을 반환하면 Kubernetes의 Ready 표시가 실제 DB 준비를
+나타내지 못한다. 요청별 타임아웃과 `commit_unknown` 처리도 앱이 담당한다.
+
+SQL 스키마를 사용하는 앱은 migration 성공 뒤에만 요청과 readiness를 열어야 한다.
+처음 시작할 때는 최초 성공 catch-up 완료도 기다린다. 이후 readiness 저하나
+미확정 제출 결과를 이 시작 대기로 자동 재시도하지 않는다.
+교체 learner는 peer/control 경로를 유지한 채 자기 repair 완료와 실제 voter 승격을
+기다린다. 그 뒤에도 기존 전체 admission을 통과해야 스키마를 실행할 수 있다.
+대기 중 repair 계획·handoff·권한이 달라지면 거부하며, 호출 context나 Host 종료로
+중단된다. 이 정상 승격 대기는 일반 오류나 미확정 제출을 재시도하는 기능이 아니다.
+같은 버전의 정의를 변경하지 않고 다음 버전을 추가한다. 여러 Pod의 동시 시작과
+재시작에서는 동일 계획을 재실행하며, 각 버전의 DDL과 ledger는 함께 커밋된다.
+전체 계획은 하나의 transaction이 아니므로 실패 이전 버전은 유지될 수 있다.
+동시 시작 중 다른 Pod의 기록 이력이 인증된 이력보다 앞서거나 검사 도중 같은
+identity의 인증·적용 이력이 전진하면 제출 전에 전체 admission을 다시 확인하며
+기다린다. 호출 context나 Host 종료로 중단되며, 기한 없는 context에는
+고정 대기 상한이 없다. 미확정 제출이나 권한 오류를 이 대기로 재시도하지 않는다.
+미확정 결과는 실패 확정으로 간주하지 않는다. 구체적인 두 버전 계획과 종료 처리는
+[예제 시작 코드](../examples/managed-embedded-app/main.go)를 참고한다.
+
+### 같은 버전으로 Kubernetes restart 실행하기
+
+오퍼레이터는 `maxSurge: 0`, `maxUnavailable: 1`로 한 Pod씩 교체한다.
+기존 voter 하나가 내려간 뒤 살아 있는 quorum이 새 learner를 승인하고 복구한다.
+새 Pod를 먼저 추가한 뒤 기존 Pod를 내리는 전략은 이 교체 경로와 맞지 않는다.
+
+앱·operator·InitImage 버전을 바꾸지 않은 상태에서, CR의 정확한 UID를 소유한
+Deployment 하나를 찾아 restart한다. 현재 선택한 Kubernetes context에서 실행한다.
+아래 예시는 `jq`를 사용하며 소유 Deployment가 없거나 둘 이상이면 중단한다.
+
+```sh
+namespace=orders
+cluster=orders
+cluster_uid=$(kubectl -n "$namespace" get rhizacluster "$cluster" -o jsonpath='{.metadata.uid}')
+test -n "$cluster_uid" || exit 1
+deployment=$(kubectl -n "$namespace" get deployments -o json |
+  jq -er --arg uid "$cluster_uid" '[.items[] | select(any(.metadata.ownerReferences[]?; .apiVersion=="rhiza.mrchypark.dev/v1alpha2" and .kind=="RhizaCluster" and .uid==$uid and .controller==true))] | select(length==1) | .[0].metadata.name') || exit 1
+kubectl -n "$namespace" rollout restart "deployment/$deployment"
+kubectl -n "$namespace" rollout status "deployment/$deployment" --timeout=300s
+```
+
+Pod가 교체되면 빈 `emptyDir`에서 learner 복구와 스키마 확인을 거쳐 준비된다.
+rollout 완료 뒤 앱의 선형화 읽기로 기존 성공 쓰기를 확인한다. 이 절차는 정상
+quorum을 유지한 같은 버전 restart이며, 버전 간 무중단 업그레이드나 전체 quorum
+소실 복구를 보장하는 절차가 아니다.
+
+정상 quorum의 Pod 교체는 인증된 learner 복구 경로를 사용한다. 전체 quorum이
+소실된 경우의 자동 재해 복구 executor는 제공하지 않는다.
 
 ### CR로 새 배포를 시작하는 순서
 
@@ -80,7 +169,7 @@ quorum이 살아 있으면 참조 host가 gate를 통과한 새 ID와 새 WAL의
   record가 유지되는 동안 같은 ID로만 재시도한다. 새 Pod는 Host가 실제 WAL과 admission을
   검증한 add-only QuePaxa 전환이 기록되기 전까지 identity gate에서 대기한다.
 - 정상 managed HA는 명시적 append-only profile 9(SQL/KV) 또는 10(Graph)을 사용한다. 7/8 실행이나 자동 old-WAL migration은 지원하지 않는다.
-- public managed Host는 BeforeAck durability를 요구한다. HA object data는 append-only이며 online delete GC를 제공하지 않는다.
+- managed Host는 BeforeAck와 Async durability를 지원한다. Async는 복원 시 아직 게시되지 않은 쓰기가 빠질 수 있다. HA object data는 append-only이며 online delete GC를 제공하지 않는다.
 - initializer는 Recreate 전략을 강제하거나 peer/client Service를 자동 관리하지 않는다. rollout, 접근 경로와 Service 구성은 배포에서 별도로 결정한다.
 - 별도 상시 fencer Deployment나 외부 lease 서비스는 정상 quorum 교체의 필수 구성 요소가 아니다. Recreate나 Pod 삭제 응답은 partition 중 이전 프로세스의 종료 증거가 아니다.
 

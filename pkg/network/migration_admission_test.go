@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -73,7 +74,9 @@ func TestMigrationAdmissionIsSingleUseDuringConcurrentSubmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := MigrationRequest{RequestID: strings.Repeat("b", 64), Version: 1, Name: "once", Checksum: strings.Repeat("b", 64), Statements: statements}
+	digest := types.MigrationChecksum(types.Migration{Version: 1, Name: "once", Statements: statements})
+	checksum := hex.EncodeToString(digest[:])
+	req := MigrationRequest{RequestID: checksum, Version: 1, Name: "once", Checksum: checksum, Statements: statements}
 	done := make(chan error, 1)
 	go func() {
 		_, err := server.MigrateAdmitted(context.Background(), req, admission)

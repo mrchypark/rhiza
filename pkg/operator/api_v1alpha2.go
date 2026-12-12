@@ -75,6 +75,14 @@ type V1Alpha2Container struct {
 	Ports          []V1Alpha2ContainerPort `json:"ports,omitempty"`
 	ReadinessProbe *V1Alpha2Probe          `json:"readinessProbe,omitempty"`
 	VolumeMounts   []V1Alpha2VolumeMount   `json:"volumeMounts,omitempty"`
+	Command        []string                `json:"command,omitempty"`
+	Args           []string                `json:"args,omitempty"`
+	Env            []V1Alpha2EnvVar        `json:"env,omitempty"`
+}
+type V1Alpha2EnvVar struct {
+	Name      string          `json:"name"`
+	Value     *string         `json:"value,omitempty"`
+	ValueFrom json.RawMessage `json:"valueFrom,omitempty"`
 }
 type V1Alpha2VolumeMount struct {
 	Name             string `json:"name"`
@@ -91,11 +99,16 @@ type V1Alpha2ContainerPort struct {
 }
 
 type V1Alpha2Probe struct {
-	InitialDelaySeconds *int32 `json:"initialDelaySeconds,omitempty"`
-	PeriodSeconds       *int32 `json:"periodSeconds,omitempty"`
-	TimeoutSeconds      *int32 `json:"timeoutSeconds,omitempty"`
-	SuccessThreshold    *int32 `json:"successThreshold,omitempty"`
-	FailureThreshold    *int32 `json:"failureThreshold,omitempty"`
+	HTTPGet             *V1Alpha2HTTPGet `json:"httpGet,omitempty"`
+	InitialDelaySeconds *int32           `json:"initialDelaySeconds,omitempty"`
+	PeriodSeconds       *int32           `json:"periodSeconds,omitempty"`
+	TimeoutSeconds      *int32           `json:"timeoutSeconds,omitempty"`
+	SuccessThreshold    *int32           `json:"successThreshold,omitempty"`
+	FailureThreshold    *int32           `json:"failureThreshold,omitempty"`
+}
+type V1Alpha2HTTPGet struct {
+	Path string `json:"path,omitempty"`
+	Port int32  `json:"port"`
 }
 
 type V1Alpha2Recovery struct {
@@ -118,6 +131,7 @@ type V1Alpha2Target struct {
 }
 
 var v1alpha2Name = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+var v1alpha2EnvName = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
 
 // Match Go's Unicode whitespace set explicitly so admission can use the same rule.
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
@@ -289,6 +303,9 @@ func validateV1Alpha2Container(c V1Alpha2Container, volumes map[string]bool) err
 		return fmt.Errorf("http and peer-quic container ports must differ")
 	}
 	if p := c.ReadinessProbe; p != nil {
+		if p.HTTPGet != nil && (p.HTTPGet.Port < 1 || p.HTTPGet.Port > 65535 || (p.HTTPGet.Path != "" && !strings.HasPrefix(p.HTTPGet.Path, "/"))) {
+			return fmt.Errorf("invalid readinessProbe httpGet")
+		}
 		if p.InitialDelaySeconds != nil && *p.InitialDelaySeconds < 0 {
 			return fmt.Errorf("invalid readinessProbe initialDelaySeconds")
 		}
@@ -323,7 +340,65 @@ func validateV1Alpha2Container(c V1Alpha2Container, volumes map[string]bool) err
 			return fmt.Errorf("reserved volumeMount mountPath %q", m.MountPath)
 		}
 	}
+	if err := validateV1Alpha2Env(c.Env); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateV1Alpha2Env(env []V1Alpha2EnvVar) error {
+	if len(env) > 64 {
+		return fmt.Errorf("container env exceeds 64 entries")
+	}
+	seen := map[string]bool{}
+	for _, e := range env {
+		if e.Name == "" || len(e.Name) > 253 || !v1alpha2EnvName.MatchString(e.Name) || seen[e.Name] {
+			return fmt.Errorf("invalid or duplicate container env name")
+		}
+		switch e.Name {
+		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID":
+			return fmt.Errorf("reserved container env name %q", e.Name)
+		}
+		seen[e.Name] = true
+		if e.Value != nil && len(e.ValueFrom) > 0 {
+			return fmt.Errorf("container env must set value or valueFrom")
+		}
+		if e.Value != nil && len(*e.Value) > 8192 {
+			return fmt.Errorf("container env value is too large")
+		}
+		if len(e.ValueFrom) == 0 {
+			continue
+		}
+		var source map[string]json.RawMessage
+		if decodeV1Alpha2(e.ValueFrom, &source) != nil || len(source) != 1 {
+			return fmt.Errorf("invalid container env valueFrom")
+		}
+		for key, raw := range source {
+			switch key {
+			case "secretKeyRef", "configMapKeyRef":
+				var ref struct {
+					Name     string
+					Key      string
+					Optional *bool
+				}
+				if json.Unmarshal(raw, &ref) != nil || ref.Name == "" || len(ref.Name) > 253 || !v1alpha2Name.MatchString(ref.Name) || ref.Key == "" || len(ref.Key) > 253 {
+					return fmt.Errorf("invalid container env %s", key)
+				}
+			case "fieldRef":
+				var ref struct {
+					APIVersion string
+					FieldPath  string
+				}
+				if json.Unmarshal(raw, &ref) != nil || ref.FieldPath == "" || len(ref.FieldPath) > 253 || ref.APIVersion != "" && ref.APIVersion != "v1" {
+					return fmt.Errorf("invalid container env fieldRef")
+				}
+			default:
+				return fmt.Errorf("unsupported container env source")
+			}
+		}
+	}
+	return nil
+
 }
 
 func isReservedMountPath(cleaned string) bool {

@@ -661,7 +661,17 @@ func (n *Node) observeCatchUp(err error) {
 		localtesthooks.Hit("node:catchup:before-ready:node=" + string(n.config.NodeID))
 	}
 	n.ready.Store(true)
+	n.markInitialCatchUpComplete()
 	localtesthooks.Hit("node:catchup:after-ready:node=" + string(n.config.NodeID))
+}
+
+// Only actual successful catch-up (or the singleton open path) publishes this
+// one-shot fact. A later compacted wake or shutdown may clear ready without
+// turning a foreground failure into another initial-startup wait.
+func (n *Node) markInitialCatchUpComplete() {
+	if n.initialCatchUpDone != nil {
+		n.initialCatchUpOnce.Do(func() { close(n.initialCatchUpDone) })
+	}
 }
 
 func hasUsablePeerSuffix(applied quepaxa.Slot, successes, quorum int, best *network.DecisionsResponse) bool {

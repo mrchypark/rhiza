@@ -18,8 +18,20 @@ import (
 )
 
 const (
-	replicaStepTTL     = 15 * time.Second
-	replicaStepRenewal = 10 * time.Second
+	replicaStepTTL                                  = 15 * time.Second
+	replicaStepRenewal                              = 10 * time.Second
+	repairResumeLeaveSnapshot     repairResumeStage = "leave_snapshot"
+	repairResumeLeaveTerminal     repairResumeStage = "leave_terminal"
+	repairResumeLeaveConfig       repairResumeStage = "leave_config"
+	repairResumeLeaveDeployment   repairResumeStage = "leave_deployment"
+	repairResumeLeavePods         repairResumeStage = "leave_pods"
+	repairResumeLeaveVictim       repairResumeStage = "leave_victim"
+	repairResumeLeaveFrozenTarget repairResumeStage = "leave_frozen_target"
+	repairResumeLeaveHealth       repairResumeStage = "leave_health"
+	repairResumeLeaveAuthority    repairResumeStage = "leave_authority"
+	repairResumeLeaveIntent       repairResumeStage = "leave_intent"
+	repairResumeLeaveFrozenResume repairResumeStage = "leave_frozen_resume"
+	repairResumeLeaveMutation     repairResumeStage = "leave_mutation"
 )
 
 type replicaLeaveProof struct {
@@ -429,31 +441,31 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 	case operator.V1Alpha2RepairLeave:
 		snapshot, err := h.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeaveSnapshot, err)
 		}
 		if snapshot.Current.ConfigID == uint(step.ConfigID+1) {
 			if err := h.resumeLeave(ctx, record); err != nil {
-				return "resume-leave-terminal", err
+				return "resume-leave-terminal", repairResumeFailure(repairResumeLeaveTerminal, err)
 			}
 			return h.finishReplicaStepAfterRepair(ctx, step)
 		}
 		if snapshot.Current.ConfigID != uint(step.ConfigID) {
-			return "resume-leave", fmt.Errorf("closed leave membership is neither its source nor target")
+			return "resume-leave", repairResumeFailure(repairResumeLeaveConfig, fmt.Errorf("closed leave membership is neither its source nor target"))
 		}
 		observation, err := h.observeReplicaDeployment(ctx)
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeaveDeployment, err)
 		}
 		if observation.DesiredReplicas != step.To || observation.ObservedReplicas != step.To || observation.UpdatedReplicas != step.To {
 			return "waiting-deployment", nil
 		}
 		pods, err := h.observePods(ctx)
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeavePods, err)
 		}
 		missing, survivors, err := replicaDownRemoval(snapshot.Current, pods)
 		if err != nil || missing.ID != record.Plan.OldNodeID {
-			return "resume-leave", errors.Join(fmt.Errorf("closed leave victim is not the single actual removed voter"), err)
+			return "resume-leave", repairResumeFailure(repairResumeLeaveVictim, errors.Join(fmt.Errorf("closed leave victim is not the single actual removed voter"), err))
 		}
 		proof := replicaLeaveProof{Step: step, Cluster: snapshot.Current, Missing: missing.ID, Repair: &record}
 		for _, pod := range survivors {
@@ -462,27 +474,27 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 		slices.Sort(proof.Survivors)
 		if snapshot.PendingOK {
 			if !frozenReplicaLeaveMatches(snapshot, record) {
-				return "resume-leave", fmt.Errorf("frozen leave target differs from the exact closed repair")
+				return "resume-leave", repairResumeFailure(repairResumeLeaveFrozenTarget, fmt.Errorf("frozen leave target differs from the exact closed repair"))
 			}
 		} else if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
-			return "resume-leave-health", err
+			return "resume-leave-health", repairResumeFailure(repairResumeLeaveHealth, err)
 		}
 		latest, err := h.live(ctx)
 		if err != nil {
-			return "authority", err
+			return "authority", repairResumeFailure(repairResumeLeaveAuthority, err)
 		}
 		current, ok := latest.Repair()
 		if !ok || !reflect.DeepEqual(current.Plan, record.Plan) || current.State != "Closed" || replicaDecisionBlockedWith(latest, &record.Plan) {
-			return "frozen", fmt.Errorf("closed leave changed before survivor-certified mutation")
+			return "frozen", repairResumeFailure(repairResumeLeaveIntent, fmt.Errorf("closed leave changed before survivor-certified mutation"))
 		}
 		// The exact durable freeze already owns this REMOVE; a fresh ReadIndex
 		// health proof cannot succeed until its terminal has been completed.
 		if snapshot.PendingOK {
 			if err := h.resumeLeave(ctx, current); err != nil {
-				return "resume-leave", err
+				return "resume-leave", repairResumeFailure(repairResumeLeaveFrozenResume, err)
 			}
 		} else if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeaveMutation, err)
 		}
 		return h.finishReplicaStepAfterRepair(ctx, step)
 	default:

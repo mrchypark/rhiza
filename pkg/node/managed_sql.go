@@ -43,6 +43,64 @@ type ManagedPeerLearnChecker interface {
 	ValidateManagedPeerLearn(context.Context, ManagedStartupIdentity) error
 }
 
+type managedInitialCatchUpChecker interface {
+	ValidateManagedInitialCatchUp(context.Context, ManagedStartupIdentity) error
+}
+
+// WaitForManagedInitialCatchUp waits only for this runtime's first successful
+// catch-up, with its peer/control workers left running. When it actually waits,
+// it checks runtime and live startup authority before and after that wait.
+// An already-completed signal checks runtime/cancellation and leaves authority
+// to ordinary admission; it does not repeat fresh-bootstrap validation.
+// It does not perform application admission or reinterpret later readiness
+// failures: the caller must still use the ordinary request path afterward.
+func (n *Node) WaitForManagedInitialCatchUp(ctx context.Context) error {
+	_, ctx, release, err := n.borrowInternalApplication(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if n.initialCatchUpDone == nil || n.managedStartup.Checker == nil {
+		return fmt.Errorf("managed initial catch-up signal unavailable")
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	waited := false
+	checkAuthority := func() error {
+		checker, ok := n.managedStartup.Checker.(managedInitialCatchUpChecker)
+		if !ok {
+			return fmt.Errorf("managed initial catch-up authority checker unavailable")
+		}
+		return checker.ValidateManagedInitialCatchUp(ctx, n.managedStartup.Identity)
+	}
+	for {
+		if _, err := n.checkInternalApplicationRuntime(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-n.initialCatchUpDone:
+			if waited {
+				if err := checkAuthority(); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		default:
+		}
+		if err := checkAuthority(); err != nil {
+			return err
+		}
+		waited = true
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.initialCatchUpDone:
+			// Recheck the runtime and authority before returning to admission.
+		case <-ticker.C:
+		}
+	}
+}
+
 func (n *Node) managedLearnReady() bool {
 	// Client catch-up readiness is separate from accepting a certified peer
 	// decision: the latter can be needed to resolve a recorded slot. Keep the
@@ -405,7 +463,7 @@ func managedEvidenceRuntimeDiagnostic(reason string, before, after ManagedRuntim
 	switch reason {
 	case "unresolved_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s recorded=%d certified=%d applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip)
-	case "snapshot_changed":
+	case "snapshot_changed", "initial_cut_progress", "initial_cut_authority", "initial_cut_anchor_or_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s before_recorded=%d before_certified=%d before_applied=%d after_recorded=%d after_certified=%d after_applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip, after.RecorderTip, after.CertifiedTip, after.AppliedTip)
 	default:
 		return ""
@@ -436,6 +494,16 @@ func (n *Node) initialAdmissionCutCurrent(cut managedInitialAdmissionCut, state 
 	return state.WALIdentity == cut.state.WALIdentity && state.ExistingRegisteredWAL == cut.state.ExistingRegisteredWAL &&
 		state.CertifiedTip == cut.state.CertifiedTip && state.AppliedTip == cut.state.AppliedTip &&
 		state.RecorderTip >= cut.state.RecorderTip && floor == cut.floor && root == cut.root && hasRoot == cut.hasRoot && ok && prefix == cut.prefix
+}
+
+// A later certified/applied observation is not admission evidence. Only an
+// unchanged original anchor and monotonic progress permit a full new check.
+func (n *Node) initialAdmissionProgress(cut managedInitialAdmissionCut, before, after ManagedRuntimeState) bool {
+	return n.initialAdmissionCutCurrent(cut, before) &&
+		(after.CertifiedTip > before.CertifiedTip || after.AppliedTip > before.AppliedTip) &&
+		before.WALIdentity == after.WALIdentity && before.ExistingRegisteredWAL == after.ExistingRegisteredWAL &&
+		before.CertifiedTip <= after.CertifiedTip && before.AppliedTip <= after.AppliedTip &&
+		before.RecorderTip <= after.RecorderTip && before.AppliedTip <= before.CertifiedTip && after.AppliedTip <= after.CertifiedTip
 }
 
 // ValidateManagedInitialAdmission checks the caller's already-resolved initial
@@ -473,8 +541,17 @@ func (n *Node) ValidateManagedInitialAdmission(ctx context.Context, identity Man
 	if err != nil {
 		return err
 	}
-	if runtime.WALIdentity != state.WALIdentity || !n.initialAdmissionCutCurrent(cut, current) || binding != n.internalApplication.Load() || binding.identity != identity || binding.lifetime == nil || binding.lifetime.Err() != nil || !n.core.IsVoter() {
-		return fmt.Errorf("initial admission runtime cut changed")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runtime.WALIdentity != state.WALIdentity || binding != n.internalApplication.Load() || binding.identity != identity || binding.lifetime == nil || binding.lifetime.Err() != nil || !n.core.IsVoter() {
+		return logManagedEvidenceRuntimeFailure("initial_cut_authority", runtime, current, fmt.Errorf("initial admission authority changed"))
+	}
+	if !n.initialAdmissionCutCurrent(cut, current) {
+		if n.initialAdmissionProgress(cut, runtime, current) {
+			return logManagedEvidenceRuntimeFailure("initial_cut_progress", runtime, current, ErrManagedAdmissionSnapshotChanged)
+		}
+		return logManagedEvidenceRuntimeFailure("initial_cut_anchor_or_history", runtime, current, fmt.Errorf("initial admission runtime cut changed"))
 	}
 	return ctx.Err()
 }
@@ -484,12 +561,14 @@ func (n *Node) inspectManagedApplication(ctx context.Context, fresh, localRead b
 }
 
 func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localRead bool, initial *managedInitialAdmissionCut) (digest [32]byte, empty bool, runtime ManagedRuntimeState, resultErr error) {
+	var binding *internalApplicationBinding
 	if n.internalApplicationProfile() {
-		_, scoped, release, err := n.borrowInternalApplication(ctx)
+		borrowed, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {
 			return [32]byte{}, false, ManagedRuntimeState{}, err
 		}
 		defer release()
+		binding = borrowed
 		ctx = scoped
 	}
 	// Keep one certified-prefix/adoption check for both evidence domains.
@@ -532,6 +611,20 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		resolved = n.initialAdmissionCutCurrent(*initial, before)
 	}
 	if !resolved {
+		if initial != nil && !fresh && !localRead {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
+			identityMatches := binding != nil && binding == n.internalApplication.Load() && binding.identity == n.managedStartup.Identity &&
+				binding.lifetime != nil && binding.lifetime.Err() == nil && n.core.IsVoter() &&
+				before.WALIdentity == initial.state.WALIdentity && before.ExistingRegisteredWAL == initial.state.ExistingRegisteredWAL
+			anchorMatches := n.initialAdmissionCutCurrent(*initial, initial.state)
+			progress := identityMatches && n.initialAdmissionProgress(*initial, initial.state, before)
+			log.Printf("MANAGED_INITIAL_INSPECTION_CHANGE before_cut_progress=%t anchor_matches=%t identity_matches=%t", progress, anchorMatches, identityMatches)
+			if progress {
+				return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", initial.state, before, ErrManagedAdmissionSnapshotChanged))
+			}
+		}
 		return fail(logManagedEvidenceRuntimeFailure("unresolved_history", before, ManagedRuntimeState{}, fmt.Errorf("managed host requires registered, resolved history")))
 	}
 	from := floor + 1
@@ -595,6 +688,9 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		unchanged = n.initialAdmissionCutCurrent(*initial, before) && n.initialAdmissionCutCurrent(*initial, after)
 	}
 	if !unchanged {
+		if initial != nil && !fresh && !localRead && n.initialAdmissionProgress(*initial, before, after) {
+			return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, ErrManagedAdmissionSnapshotChanged))
+		}
 		return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, fmt.Errorf("history changed during application inspection")))
 	}
 	return digest, empty, before, nil
@@ -682,7 +778,7 @@ func (n *Node) ResolveManagedSQL(ctx context.Context, req network.ExecuteRequest
 		if err != nil {
 			return network.ResolveExecuteResult{State: network.ResolveExecuteUnknownOrExpired, Durability: network.ResolveExecuteDurabilityUnknown}, err
 		}
-		fingerprint, err := types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements})
+		fingerprint, err := types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements, Migration: req.Migration})
 		if err != nil {
 			return network.ResolveExecuteResult{}, err
 		}

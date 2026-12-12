@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -15,14 +16,69 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
-func captureManagedDiagnostic(t *testing.T) *bytes.Buffer {
+// Background peer RPCs use the same logger while tests inspect or reset it.
+// Logger serializes writes, but direct buffer reads/resets need the same lock.
+type managedDiagnosticCapture struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (c *managedDiagnosticCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buffer.Write(p)
+}
+
+func (c *managedDiagnosticCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buffer.String()
+}
+
+func (c *managedDiagnosticCapture) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.buffer.Reset()
+}
+
+func captureManagedDiagnostic(t *testing.T) *managedDiagnosticCapture {
 	t.Helper()
 	writer, flags := log.Writer(), log.Flags()
-	var output bytes.Buffer
+	var output managedDiagnosticCapture
 	log.SetOutput(&output)
 	log.SetFlags(0)
 	t.Cleanup(func() { log.SetOutput(writer); log.SetFlags(flags) })
 	return &output
+}
+
+func TestManagedDiagnosticCaptureConcurrentWriteStringReset(t *testing.T) {
+	var output managedDiagnosticCapture
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for _, operation := range []func(){
+		func() {
+			if n, err := output.Write([]byte("fixed diagnostic\n")); err != nil || n != len("fixed diagnostic\n") {
+				t.Errorf("capture write: n=%d err=%v", n, err)
+			}
+		},
+		func() { _ = output.String() },
+		output.Reset,
+	} {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			for range 1000 {
+				operation()
+			}
+		}()
+	}
+	close(start)
+	workers.Wait()
+	output.Reset()
+	if n, err := output.Write([]byte("final diagnostic\n")); err != nil || n != len("final diagnostic\n") || output.String() != "final diagnostic\n" {
+		t.Fatalf("capture failed after concurrent operations: n=%d err=%v log=%q", n, err, output.String())
+	}
 }
 
 func TestManagedOperationDiagnosticSanitizedAndResponseUnchanged(t *testing.T) {
@@ -74,8 +130,9 @@ func TestManagedHandlerOperationDiagnosticsPreserveLocalReads(t *testing.T) {
 	} {
 		output.Reset()
 		code, body := managedHTTPPost(t, server, tc.route, tc.body)
-		if code != http.StatusServiceUnavailable || string(body) != "operation unavailable\n" || !strings.Contains(output.String(), tc.want) || strings.Contains(output.String(), "private-") || strings.Contains(output.String(), "PRIVATE_SQL") {
-			t.Fatalf("route %s: HTTP %d %q log=%q", tc.route, code, body, output.String())
+		line := output.String()
+		if code != http.StatusServiceUnavailable || string(body) != "operation unavailable\n" || !strings.Contains(line, tc.want) || strings.Contains(line, "private-") || strings.Contains(line, "PRIVATE_SQL") {
+			t.Fatalf("route %s: HTTP %d %q log=%q", tc.route, code, body, line)
 		}
 	}
 	if code, body := managedHTTPPost(t, server, "/query", managedsql.QueryRequest{SQL: "SELECT 1", Consistency: "local"}); code != http.StatusOK || !bytes.Contains(body, []byte(`"rows":[[1]]`)) {

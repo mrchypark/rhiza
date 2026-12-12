@@ -248,7 +248,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 	}
 	var depSpec map[string]json.RawMessage
 	_ = json.Unmarshal(deployment["spec"], &depSpec)
-	depSpec["strategy"] = mustManagedJSON(map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}})
+	depSpec["strategy"] = mustManagedJSON(managedRolloutStrategy())
 	var tpl map[string]json.RawMessage
 	_ = json.Unmarshal(depSpec["template"], &tpl)
 	tpl["spec"] = upgradeCapturedPodSpec(tpl["spec"])

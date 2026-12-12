@@ -238,8 +238,8 @@ func TestHAContractSchemas(t *testing.T) {
 				t.Fatal("containers must be nonempty and unique")
 			}
 			containerRules := containers["x-kubernetes-validations"].([]any)
-			if containerRules[1].(map[string]any)["rule"] != "self.map(c, [c.name, c.image]) == oldSelf.map(c, [c.name, c.image])" {
-				t.Fatal("missing bounded workload transition rule")
+			if containerRules[1].(map[string]any)["rule"] != "self.map(c, c.name) == oldSelf.map(c, c.name)" {
+				t.Fatal("container names must remain immutable while image updates are allowed")
 			}
 			item := containers["items"].(map[string]any)
 			itemProps := item["properties"].(map[string]any)

@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -147,6 +148,20 @@ func TestManagedCandidateSpecUsesExactImagePullDefault(t *testing.T) {
 		if managedCandidateSpecMatches(mustManagedJSON(actual), mustManagedJSON(expected)) {
 			t.Fatalf("accepted injected imagePullPolicy for %q", image)
 		}
+	}
+}
+
+func TestManagedEmbeddedCandidateAcceptsObservedAPIDefaults(t *testing.T) {
+	// Sanitized from the failed embedded-app Kind Deployment. Kubernetes
+	// fills HTTP probe defaults before the initializer reads its candidate.
+	expected := json.RawMessage(`{"template":{"metadata":{},"spec":{"containers":[{"name":"app","image":"example/app:1","readinessProbe":{"httpGet":{"path":"/readyz","port":8080}},"env":[{"name":"APP_NAMESPACE","valueFrom":{"fieldRef":{"fieldPath":"metadata.namespace"}}}]}],"initContainers":[]}}}`)
+	actual := json.RawMessage(`{"template":{"metadata":{},"spec":{"containers":[{"name":"app","image":"example/app:1","readinessProbe":{"failureThreshold":3,"httpGet":{"path":"/readyz","port":8080,"scheme":"HTTP"},"periodSeconds":10,"successThreshold":1,"timeoutSeconds":1},"env":[{"name":"APP_NAMESPACE","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.namespace"}}}]}],"initContainers":[]}}}`)
+	if !managedCandidateSpecMatches(actual, expected) {
+		t.Fatal("rejected observed API defaults in embedded candidate")
+	}
+	changed := bytes.Replace(actual, []byte(`"port":8080`), []byte(`"port":8081`), 1)
+	if managedCandidateSpecMatches(changed, expected) {
+		t.Fatal("accepted different readiness endpoint")
 	}
 }
 

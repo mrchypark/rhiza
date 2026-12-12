@@ -189,7 +189,9 @@ func TestSQLApplicationEvidenceRejectsApplicationHistory(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "migration":
-				value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "migration", Statements: []types.SQLStatement{{SQL: `CREATE TABLE migration_data (id INTEGER)`}}, Migration: &types.SQLMigration{Version: 1, Name: "first", Checksum: strings.Repeat("a", 64)}}})
+				statements := []types.SQLStatement{{SQL: `CREATE TABLE migration_data (id INTEGER)`}}
+				digest := types.MigrationChecksum(types.Migration{Version: 1, Name: "first", Statements: statements})
+				value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "migration", Statements: statements, Migration: &types.SQLMigration{Version: 1, Name: "first", Checksum: hex.EncodeToString(digest[:])}}})
 				if err != nil {
 					t.Fatal(err)
 				}

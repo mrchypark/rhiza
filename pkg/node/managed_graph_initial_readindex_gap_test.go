@@ -424,8 +424,8 @@ func TestManagedGraphInitialAdmissionRejectsNewOrdinaryRecorderGapAfterFixedTarg
 	resume()
 	select {
 	case err := <-completed:
-		if err == nil {
-			t.Fatal("fixed-target wait incorrectly admitted new ordinary recorder gap")
+		if !errors.Is(err, ErrManagedAdmissionHistoryPending) {
+			t.Fatalf("fixed-target wait must report unadmitted recorded history, got %v", err)
 		}
 	case <-ctx.Done():
 		t.Fatal("initial admission did not reject the ordinary recorder gap")

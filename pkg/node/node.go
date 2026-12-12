@@ -66,6 +66,8 @@ type Node struct {
 	localRestoreSuffixPending    bool
 	recoveryPhases               nodeRecoveryPhases
 	ready                        atomic.Bool
+	initialCatchUpDone           chan struct{}
+	initialCatchUpOnce           sync.Once
 	membershipMu                 sync.Mutex
 	opened                       atomic.Bool
 	cancel                       context.CancelFunc
@@ -128,6 +130,7 @@ type nodeRecoveryPhases struct {
 func New(config *types.ExecutionConfig) *Node {
 	n := &Node{
 		managedGraphInitialRootDone: make(chan struct{}),
+		initialCatchUpDone:          make(chan struct{}),
 		config:                      config,
 	}
 	n.checkpointValidation.Store(newCheckpointValidationLifetime())
@@ -1473,6 +1476,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if len(cluster.Members) == 1 {
 		n.ready.Store(true)
+		n.markInitialCatchUpComplete()
 	} else {
 		n.wg.Add(1)
 		go func() {

@@ -1,0 +1,39 @@
+# Development example: build the operator, InitImage and embedded application
+# from the same candidate revision before applying. v0.30.4 cannot decode
+# EmbeddedRuntime. No released image is implied by this example.
+# The Secret key runtime.json uses the profile.example.json fields plus
+# "EmbeddedRuntime": true. Set ProfileSecretName to orders-runtime and use
+# the candidate operator image as InitImage instead of the v0.30.4 example tag.
+# private storage credentials and an admin token; do not commit secrets.
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: orders
+  namespace: orders
+spec:
+  logicalID: orders
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: orders-runtime
+    key: runtime.json
+  voterCount: 3
+  automaticRecovery: "OFF"
+  deletionPolicy: Orphan
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: orders
+            image: example.invalid/orders:replace-with-embedded-build
+            ports:
+              - name: http
+                containerPort: 8080
+                protocol: TCP
+              - name: peer-quic
+                containerPort: 9000
+                protocol: UDP
+            readinessProbe:
+              httpGet:
+                path: /readyz
+                port: 8080

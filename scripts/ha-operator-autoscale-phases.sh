@@ -160,6 +160,23 @@ wait_phase() {
     sleep 1
   done
 }
+wait_scale_up_policy_window() {
+  policy_deadline=$(( $(date +%s) + 1805 ))
+  while :; do
+    snapshot_state
+    jq '.items[0]' "$prefix-hpa.json" > "$prefix-controller.json"
+    [ "$(jq -r '.metadata.uid' "$prefix-controller.json")" = "$hpa_uid" ]
+    autoscale_hpa_oracle "$prefix-controller.json" 5 "$owner"
+    checkpoint "$controller-up-5-policy-window" 5 add
+    policy_now=$(date +%s)
+    policy_remaining=$(autoscale_policy_window_remaining "$prefix-controller.json" "$policy_now") || return 1
+    printf '%s\t%s\t%s\n' "$policy_now" "$(jq -r '.status.lastScaleTime' "$prefix-controller.json")" "$policy_remaining" >> "$logs/$controller-up-policy-window.tsv"
+    [ "$policy_remaining" -gt 0 ] || return 0
+    [ "$policy_now" -lt "$policy_deadline" ] || return 1
+    # Short polling also preserves identity, roster and readiness evidence.
+    sleep 1
+  done
+}
 threshold_patch() {
   patch_kind=$1 patch_name=$2 patch_path=$3 patch_value=$4
   k -n "$namespace" get "$patch_kind" "$patch_name" -o json > "$logs/$phase-before-patch.json"
@@ -195,7 +212,8 @@ managed_initial_ack_oracle "$logs/create.json" create_ack
 client_end
 commit_readback bootstrap
 autoscale_start_watch
-# One-step HPA rate limiting keeps each intermediate roster observable; Rhiza still certifies every step.
+# Expire the preceding scale-up policy window before reversing direction so
+# net rate accounting cannot permit a two-Pod downscale. Keep exact roster gates.
 jq -n '{scaleUp:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]},scaleDown:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]}}' > "$logs/behavior.json"
 for controller in hpa keda; do
   mark_phase "$controller-metrics"
@@ -232,6 +250,7 @@ for controller in hpa keda; do
   up_at=$(date -u +%FT%TZ)
   if [ "$controller" = hpa ]; then threshold_patch hpa "$hpa_name" /spec/metrics/0/resource/target/averageValue "$low"; else threshold_patch scaledobject keda-memory /spec/triggers/0/metadata/value "$low"; fi
   wait_phase 5 "$controller-up-5" add
+  wait_scale_up_policy_window
   mark_phase "$controller-down-3"
   down_at=$(date -u +%FT%TZ)
   if [ "$controller" = hpa ]; then threshold_patch hpa "$hpa_name" /spec/metrics/0/resource/target/averageValue "$high"; else threshold_patch scaledobject keda-memory /spec/triggers/0/metadata/value "$high"; fi

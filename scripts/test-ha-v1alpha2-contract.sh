@@ -182,9 +182,9 @@ reject cluster-logical 'logicalID is immutable' patch rhizacluster cluster -n "$
 ok cluster-voters-grow-to-5 patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":5}}'
 reject cluster-voters-decrease-too-far 'voterCount may decrease by at most one per update' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":3}}'
 ok cluster-voters-decrease-one patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":4}}'
-reject cluster-container-name 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"other","image":"example.invalid/app"}]}}}}}'
-reject cluster-container-image 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
-reject cluster-container-list 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
+reject cluster-container-name 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"other","image":"example.invalid/app"}]}}}}}'
+ok cluster-container-image patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
+reject cluster-container-list 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
 ok cluster-status patch rhizacluster cluster -n "$namespace" --subresource=status --type=merge -p '{"status":{"authority":{"everApplicationReserved":false,"opaque":"keep"}}}'
 ok cluster-metadata patch rhizacluster cluster -n "$namespace" --type=merge -p '{"metadata":{"labels":{"test":"updated"}}}'
 ok cluster-authority get rhizacluster cluster -n "$namespace" -o jsonpath='{.status.authority.opaque}'
@@ -234,7 +234,7 @@ reject target-typo 'spec.target.typo' create --validate=strict --dry-run=server 
 cluster_json unknown 3 '' | sed 's/"containers":/"securityContext":{},"containers":/' > "$logs/security-context.json"
 reject security-context 'spec.workload.podTemplate.spec.securityContext' create --validate=strict --dry-run=server -f "$logs/security-context.json"
 cluster_json command 3 '' | sed 's/"image":"example.invalid\/app"/"image":"example.invalid\/app","command":["x"]/' > "$logs/command.json"
-reject command 'spec.workload.podTemplate.spec.containers[0].command' create --validate=strict --dry-run=server -f "$logs/command.json"
+ok command create --validate=strict --dry-run=server -f "$logs/command.json"
 if k get --raw "/apis/rhiza.mrchypark.dev/v1alpha1" > "$logs/v1alpha1.txt" 2>&1; then
   echo 'unexpected v1alpha1 endpoint' >&2; exit 1
 fi

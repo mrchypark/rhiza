@@ -449,6 +449,10 @@ printf '%s' "$admin" > "$private/admin.token"
 fixture_gcs_credentials=/dev/null
 if [ "$fixture_provider" = gcs ]; then fixture_gcs_credentials=$private/gcs-emulator.json; fi
 jq -n --arg image "$image" --rawfile admin "$private/admin.token" --rawfile gcs "$fixture_gcs_credentials" --arg provider "$fixture_provider" --arg bucket "$bucket" --arg root "ci-$nonce" --arg protocol "$fixture_protocol" --arg evidence "$fixture_evidence" '{InitImage:$image,PeerPort:9090,EvidenceFormat:$evidence,ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:$provider,objstore_bucket:$bucket,objstore_prefix:$root,objstore_durability:"before-ack"}} | .Storage += (if $provider=="s3" then {objstore_endpoint:"floci:4566",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:"rhiza-local-test",objstore_secret_key:"rhiza-local-test"} elif $provider=="gcs" then {objstore_insecure:false,objstore_service_account:$gcs} else {objstore_insecure:false,objstore_azure_storage_account:"rhizatest",objstore_azure_connection_string:("DefaultEndpointsProtocol=http;AccountName=rhizatest;AccountKey="+("rhiza-local-test-key-only-32bytes!"|@base64)+";BlobEndpoint=http://floci:4577/rhizatest;")} end) | if $protocol=="" then . else .ApplicationProtocol=$protocol end' > "$private/runtime.json"
+if [ "${embedded_app-false}" = true ]; then
+  jq '.EmbeddedRuntime=true' "$private/runtime.json" > "$private/runtime.embedded.json"
+  mv "$private/runtime.embedded.json" "$private/runtime.json"
+fi
 if [ "$fixture_family" = graph ]; then
   # This exercises the real policy10 product worker, not a test-only publisher.
   jq '.Storage.checkpoint_interval=1000000000 | .Storage.checkpoint_tail_bytes=1' "$private/runtime.json" > "$private/runtime.graph.json"
@@ -478,7 +482,7 @@ else
 fi
 k -n "$namespace" get deployments -o json > "$logs/before-cr-deployments.json"
 jq -e 'all(.items[]; .metadata.name!="" and .metadata.name!="sql" and (.metadata.labels["rhiza.mrchypark.dev/cluster-uid"] // "")=="")' "$logs/before-cr-deployments.json" >/dev/null
-jq -n --arg image "$image" --arg protocol "$fixture_protocol" --arg published "${published_install_only-false}" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"managed-ci",genesisIntent:"Create",voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}} | if $protocol=="" then . else .spec.applicationProtocol=$protocol end | if $published=="true" then . else .spec.runtimeProfileRef={name:"runtime",key:"runtime.json"} end' > "$logs/requested-cluster.json"
+jq -n --arg image "$image" --arg app_image "${app_image-}" --arg embedded "${embedded_app-false}" --arg protocol "$fixture_protocol" --arg published "${published_install_only-false}" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"managed-ci",genesisIntent:"Create",voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}} | if $embedded=="true" then .spec.workload.podTemplate.spec.containers[0] |= (.image=$app_image | .ports=[{name:"http",containerPort:8080,protocol:"TCP"},{name:"peer-quic",containerPort:9090,protocol:"UDP"}] | .readinessProbe={httpGet:{path:"/readyz",port:8080}}) else . end | if $protocol=="" then . else .spec.applicationProtocol=$protocol end | if $published=="true" then . else .spec.runtimeProfileRef={name:"runtime",key:"runtime.json"} end' > "$logs/requested-cluster.json"
 jq -e 'has("status")|not' "$logs/requested-cluster.json" >/dev/null
 if [ "${managed_manual_proof-}" = direct-host ]; then
   create_direct_cluster "$logs/requested-cluster.json"
@@ -503,6 +507,10 @@ jq -e '.status.bootstrapPlan.reconfiguration==true' "$logs/committed.json" >/dev
 jq -e --arg protocol "$fixture_protocol" --arg evidence "$fixture_evidence" '(.status.applicationInit.plan.applicationProtocol // "")==$protocol and .status.applicationInit.plan.evidenceFormat==$evidence and .status.bootstrapPlan.evidenceFormat==$evidence' "$logs/committed.json" >/dev/null
 sh scripts/ha-managed-bucket-setup oracle-plan "$logs/gated-pods.json" "$logs/committed.json"
 k -n "$namespace" get pods -l "$selector" -o json > "$logs/ready-pods.json"
+if [ "${embedded_app-false}" = true ]; then
+  # No sidecar or rewritten command: the image ENTRYPOINT is the application.
+  jq -e --arg app "$app_image" '.items|length==3 and all(.[]; (.spec.containers|length)==1 and .spec.containers[0].name=="sql" and .spec.containers[0].image==$app and ((.spec.containers[0].command // [])|length)==0 and ((.spec.containers[0].args // [])|length)==0 and .spec.containers[0].readinessProbe.httpGet.path=="/readyz")' "$logs/ready-pods.json" >/dev/null
+fi
 # Test-owned route only: this does not qualify operator-managed Service ownership.
 jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"bootstrap-client",labels:{"rhiza-ci-owner":"harness"}},spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid},ports:[{port:8080,targetPort:8080}]}}' | k -n "$namespace" create -f -
 attempt=0
@@ -516,9 +524,10 @@ jq -e '.metadata.ownerReferences==null and .metadata.labels["rhiza-ci-owner"]=="
 # No automatic POST retry: an uncertain mutation must not become a new execution.
 run_client() {
   job=$1 route=$2 body=$3
+  client_host=${4-bootstrap-client.$namespace.svc.cluster.local}
   printf '%s\n' "$body" > "$private/request.body"
   k -n "$namespace" create secret generic "request-$job" --from-file="config=$private/curl.conf" --from-file="body=$private/request.body" || return $?
-  client_created=$(jq -n --arg job "$job" --arg route "http://bootstrap-client.$namespace.svc.cluster.local:8080/$route" --arg ready "http://bootstrap-client.$namespace.svc.cluster.local:8080/readyz" '{apiVersion:"batch/v1",kind:"Job",metadata:{name:$job,labels:{"rhiza-ci-owner":"harness"}},spec:{backoffLimit:0,activeDeadlineSeconds:90,template:{spec:{restartPolicy:"Never",automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532,runAsNonRoot:true},containers:[{name:"client",image:"curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6",command:["curl"],args:["--silent","--show-error","--fail-with-body","--write-out","\nRHIZA_HTTP_CODE=%{http_code}\n","--max-time","60","--noproxy","*","--config","/request/config","--header","Content-Type: application/json","--data-binary","@/request/body",$route],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},volumeMounts:[{name:"request",mountPath:"/request",readOnly:true}]}],volumes:[{name:"request",secret:{secretName:("request-"+$job),defaultMode:288}}]}}}}
+  client_created=$(jq -n --arg job "$job" --arg route "http://$client_host:8080/$route" --arg ready "http://$client_host:8080/readyz" '{apiVersion:"batch/v1",kind:"Job",metadata:{name:$job,labels:{"rhiza-ci-owner":"harness"}},spec:{backoffLimit:0,activeDeadlineSeconds:90,template:{spec:{restartPolicy:"Never",automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532,runAsNonRoot:true},containers:[{name:"client",image:"curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6",command:["curl"],args:["--silent","--show-error","--fail-with-body","--write-out","\nRHIZA_HTTP_CODE=%{http_code}\n","--max-time","60","--noproxy","*","--config","/request/config","--header","Content-Type: application/json","--data-binary","@/request/body",$route],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},volumeMounts:[{name:"request",mountPath:"/request",readOnly:true}]}],volumes:[{name:"request",secret:{secretName:("request-"+$job),defaultMode:288}}]}}}}
     | .spec.template.spec.initContainers=[(.spec.template.spec.containers[0] | .name="ready" | .args=["--silent","--show-error","--fail","--output","/dev/null","--write-out","RHIZA_READY_HTTP_CODE=%{http_code}\n","--connect-timeout","2","--max-time","2","--retry","15","--retry-delay","1","--retry-max-time","15","--retry-connrefused","--noproxy","*","--config","/request/config",$ready])]' | k -n "$namespace" create -f - -o json) || return $?
   client_job_uid=$(printf '%s\n' "$client_created" | jq -er '.metadata.uid | select(type=="string" and length>0)') || return 1
   printf '%s\n' "$client_created" | jq '{apiVersion,kind,metadata:{name:.metadata.name,namespace:.metadata.namespace,uid:.metadata.uid},spec:{backoffLimit:.spec.backoffLimit,activeDeadlineSeconds:.spec.activeDeadlineSeconds},status}' > "$logs/$job-job.json"
@@ -534,6 +543,17 @@ run_client() {
   case "$client_http_code" in 2[0-9][0-9]) ;; *) return 1 ;; esac
   sed '/^RHIZA_HTTP_CODE=[0-9][0-9][0-9]$/d' "$client_raw" > "$logs/$job.json"
   jq -e . "$logs/$job.json" >/dev/null
+}
+
+# Pin reads to the exact replacement's current Pod IP and verify identity
+# before and after the client job; the ClusterIP could route to a survivor.
+run_client_on_pod() {
+  pod_job=$1 pod_route=$2 pod_body=$3 pod_name=$4 pod_uid=$5
+  k -n "$namespace" get pod "$pod_name" -o json > "$logs/$pod_job-target-before.json"
+  pod_ip=$(jq -er --arg uid "$pod_uid" --arg cluster "$uid" 'select(.metadata.uid==$uid and .metadata.deletionTimestamp==null and .metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$cluster and any(.status.conditions[]?; .type=="Ready" and .status=="True")) | .status.podIP | select(type=="string" and test("^[0-9.]+$"))' "$logs/$pod_job-target-before.json") || return 1
+  run_client "$pod_job" "$pod_route" "$pod_body" "$pod_ip" || return $?
+  k -n "$namespace" get pod "$pod_name" -o json > "$logs/$pod_job-target-after.json"
+  jq -e --arg uid "$pod_uid" --arg ip "$pod_ip" '(.metadata.uid==$uid and .metadata.deletionTimestamp==null and .status.podIP==$ip and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/$pod_job-target-after.json" >/dev/null
 }
 
 run_client create-sql execute '{"request_id":"bootstrap-create","sql":"CREATE TABLE bootstrap_ci (id INTEGER PRIMARY KEY, value TEXT)"}'
@@ -557,7 +577,7 @@ if [ -n "${functional_scenario-}" ]; then
   managed_functional_qualification "$functional_scenario"
   return $?
 fi
-if [ "$fixture_case" != legacy ] && [ "${managed_manual_proof-}" != vcluster ]; then
+if [ "$fixture_case" != legacy ] && [ "${managed_manual_proof-}" != vcluster ] && [ "${embedded_app-false}" != true ]; then
   producer_uid=$(jq -er '.status.bootstrapPlan.members|sort_by(.member.node_id)|.[0].podUID' "$logs/committed.json")
   producer_pod=$(jq -er --arg uid "$producer_uid" '.items[]|select(.metadata.uid==$uid)|.metadata.name' "$logs/ready-pods.json")
   k -n "$namespace" logs "$producer_pod" -c sql > "$logs/rust-mixed-prefault.log"
@@ -587,7 +607,7 @@ cmp "$logs/immutable-before.json" "$logs/immutable-after.json"
 # process or outstanding object-store request has physically terminated.
 old_pod=$(jq -r '.items|sort_by(.metadata.name)|.[0].metadata.name' "$logs/ready-pods.json")
 old_uid=$(jq -r --arg name "$old_pod" '.items[]|select(.metadata.name==$name)|.metadata.uid' "$logs/ready-pods.json")
-if [ "$fixture_case" != legacy ] && [ "${managed_manual_proof-}" != vcluster ]; then
+if [ "$fixture_case" != legacy ] && [ "${managed_manual_proof-}" != vcluster ] && [ "${embedded_app-false}" != true ]; then
   old_pod=$producer_pod old_uid=$producer_uid
   k -n "$namespace" get pod "$old_pod" -o json > "$logs/rust-mixed-producer-before.json"
   jq -e --arg uid "$producer_uid" '.metadata.uid==$uid and any(.status.containerStatuses[]; .name=="sql" and .ready==true and .restartCount==0)' "$logs/rust-mixed-producer-before.json" >/dev/null
@@ -607,7 +627,7 @@ done
 k -n "$namespace" wait --for=condition=Ready pod -l "$selector" --timeout=180s
 k -n "$namespace" get pods -l "$selector" -o json > "$logs/replacement-pods.json"
 jq -e --arg old "$old_uid" '.items|length==3 and all(.[]; .metadata.uid!=$old and ([.status.initContainerStatuses[]?|select(.state.terminated.exitCode==0)]|length)==2 and all(.spec.volumes[]?; has("persistentVolumeClaim")|not))' "$logs/replacement-pods.json" >/dev/null
-run_client query-after-replacement query '{"sql":"SELECT id, value FROM bootstrap_ci"}'
+run_client query-after-replacement query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}'
 managed_bootstrap_check first_replacement query_rows "$logs/query-after-replacement.json" '.rows==[[1,"real-kubelet"]]'
 jq -S '.status|{bootstrapPlan,genesis,plan:.applicationInit.plan}' "$logs/replacement-status.json" > "$logs/immutable-replacement.json"
 cmp "$logs/immutable-before.json" "$logs/immutable-replacement.json"
@@ -615,6 +635,12 @@ replacement_uid=$(jq -er '.status.repair.plan.replacement.podUID' "$logs/replace
 replacement_pod=$(jq -er --arg uid "$replacement_uid" '.items[]|select(.metadata.uid==$uid)|.metadata.name' "$logs/replacement-pods.json")
 jq -e --slurpfile initial "$logs/committed.json" '.status.repair.plan as $p | ([$initial[0].status.bootstrapPlan.members[].member.node_id]|index($p.replacement.nodeID))==null and ($p.finalVoterIDs|sort)==(([$initial[0].status.bootstrapPlan.members[].member.node_id]|map(select(.!=$p.oldNodeID)))+[$p.replacement.nodeID]|sort)' "$logs/replacement-status.json" >/dev/null
 jq -e --arg uid "$replacement_uid" '[.items[]|select(.metadata.uid==$uid)]|length==1 and any(.[0].status.containerStatuses[]; .name=="sql" and .ready==true and .restartCount==0)' "$logs/replacement-pods.json" >/dev/null || { printf '%s\n' 'MANAGED_BOOTSTRAP_ORACLE_FAILURE phase=first_replacement check=restart_zero artifact=replacement-pods.json' >&2; return 1; }
+if [ "${embedded_app-false}" = true ]; then
+  run_client_on_pod first-local query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"local"}' "$replacement_pod" "$replacement_uid"
+  managed_bootstrap_check first_replacement target_local "$logs/first-local.json" '.rows==[[1,"real-kubelet"]]'
+  run_client_on_pod first-linearizable query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}' "$replacement_pod" "$replacement_uid"
+  managed_bootstrap_check first_replacement target_linearizable "$logs/first-linearizable.json" '.rows==[[1,"real-kubelet"]]'
+fi
 managed_replacement_ffi_contract "$replacement_pod" "$replacement_uid" first-replacement
 
 # Replacing a second fresh Pod proves sequential voter repair, not only a
@@ -638,8 +664,14 @@ jq -e --arg original_old "$old_node" --slurpfile previous "$logs/replacement-sta
 second_replacement_pod=$(jq -er --arg uid "$second_replacement_uid" '.items[]|select(.metadata.uid==$uid)|.metadata.name' "$logs/replacement-second-pods.json")
 jq -e --arg uid "$second_replacement_uid" '[.items[]|select(.metadata.uid==$uid)]|length==1 and any(.[0].status.containerStatuses[]; .name=="sql" and .ready==true and .restartCount==0)' "$logs/replacement-second-pods.json" >/dev/null || { printf '%s\n' 'MANAGED_BOOTSTRAP_ORACLE_FAILURE phase=second_replacement check=restart_zero artifact=replacement-second-pods.json' >&2; return 1; }
 managed_replacement_ffi_contract "$second_replacement_pod" "$second_replacement_uid" second-replacement
-run_client query-after-second-replacement query '{"sql":"SELECT id, value FROM bootstrap_ci"}'
+run_client query-after-second-replacement query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}'
 managed_bootstrap_check second_replacement query_rows "$logs/query-after-second-replacement.json" '.rows==[[1,"real-kubelet"]]'
+if [ "${embedded_app-false}" = true ]; then
+  run_client_on_pod second-local query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"local"}' "$second_replacement_pod" "$second_replacement_uid"
+  managed_bootstrap_check second_replacement target_local "$logs/second-local.json" '.rows==[[1,"real-kubelet"]]'
+  run_client_on_pod second-linearizable query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}' "$second_replacement_pod" "$second_replacement_uid"
+  managed_bootstrap_check second_replacement target_linearizable "$logs/second-linearizable.json" '.rows==[[1,"real-kubelet"]]'
+fi
 jq -S '.status|{bootstrapPlan,genesis,plan:.applicationInit.plan}' "$logs/replacement-second-status.json" > "$logs/immutable-second-replacement.json"
 cmp "$logs/immutable-before.json" "$logs/immutable-second-replacement.json"
 jq -S '.status.repair' "$logs/replacement-second-status.json" > "$logs/repair-proof-before-restart.json"
@@ -652,7 +684,9 @@ if [ "${RHIZA_MANAGED_TEST_DOCKERFILE-}" = Dockerfile.managed-ffi-contract ]; th
   # A failed test must not become a pass through kubelet retries/new request IDs.
   [ "$restart_before" = 0 ] || { echo 'FFI contract initial main restarted; retain first failure' >&2; return 1; }
 fi
-k -n "$namespace" exec "$replacement_pod" -c sql -- sha256sum /var/lib/rhiza/repair.json /var/lib/rhiza/data/prepared-adoption.json /var/lib/rhiza/data/qlog/voter-identity.json > "$logs/restart-identity-before.txt"
+if [ "${embedded_app-false}" != true ]; then
+  k -n "$namespace" exec "$replacement_pod" -c sql -- sha256sum /var/lib/rhiza/repair.json /var/lib/rhiza/data/prepared-adoption.json /var/lib/rhiza/data/qlog/voter-identity.json > "$logs/restart-identity-before.txt"
+fi
 # The application handles TERM; kubelet restarts main without replacing the
 # Pod or rerunning its completed initContainers and keeps the same emptyDir.
 managed_container_fault "$replacement_pod" "$replacement_uid"
@@ -686,15 +720,99 @@ if [ "${RHIZA_MANAGED_TEST_DOCKERFILE-}" = Dockerfile.managed-ffi-contract ]; th
     grep -Fx 'PASS: managed Rust FFI SQL contract' "$logs/go-ffi-contract-restart.log" >/dev/null
   fi
 fi
-k -n "$namespace" exec "$replacement_pod" -c sql -- sha256sum /var/lib/rhiza/repair.json /var/lib/rhiza/data/prepared-adoption.json /var/lib/rhiza/data/qlog/voter-identity.json > "$logs/restart-identity-after.txt"
-managed_same_pod_identity_oracle "$logs/restart-identity-before.txt" "$logs/restart-identity-after.txt"
-run_client query-after-restart query '{"sql":"SELECT id, value FROM bootstrap_ci"}'
+if [ "${embedded_app-false}" != true ]; then
+  k -n "$namespace" exec "$replacement_pod" -c sql -- sha256sum /var/lib/rhiza/repair.json /var/lib/rhiza/data/prepared-adoption.json /var/lib/rhiza/data/qlog/voter-identity.json > "$logs/restart-identity-after.txt"
+  managed_same_pod_identity_oracle "$logs/restart-identity-before.txt" "$logs/restart-identity-after.txt"
+else
+  printf '%s\n' 'GAP: distroless app has no sha256sum; same-Pod emptyDir file identity hashes not observed' >> "$logs/result-gaps.txt"
+fi
+run_client query-after-restart query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}'
 managed_bootstrap_check same_pod_restart query_rows "$logs/query-after-restart.json" '.rows==[[1,"real-kubelet"]]'
+if [ "${embedded_app-false}" = true ]; then
+  run_client_on_pod restart-local query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"local"}' "$replacement_pod" "$replacement_uid"
+  managed_bootstrap_check same_pod_restart target_local "$logs/restart-local.json" '.rows==[[1,"real-kubelet"]]'
+  run_client_on_pod restart-linearizable query '{"sql":"SELECT id, value FROM bootstrap_ci","consistency":"linearizable"}' "$replacement_pod" "$replacement_uid"
+  managed_bootstrap_check same_pod_restart target_linearizable "$logs/restart-linearizable.json" '.rows==[[1,"real-kubelet"]]'
+  run_client_on_pod insert-after-restart execute '{"request_id":"embedded-post-restart","sql":"INSERT INTO bootstrap_ci VALUES (2, '\''after-restart'\'')"}' "$replacement_pod" "$replacement_uid"
+  managed_initial_ack_oracle "$logs/insert-after-restart.json" insert_ack
+  run_client_on_pod query-final-embedded query '{"sql":"SELECT id, value FROM bootstrap_ci ORDER BY id","consistency":"linearizable"}' "$replacement_pod" "$replacement_uid"
+  managed_bootstrap_check embedded_final query_rows "$logs/query-final-embedded.json" '.rows==[[1,"real-kubelet"],[2,"after-restart"]]'
+fi
 k -n "$namespace" get rhizacluster sql -o json > "$logs/restart-final-status.json"
 managed_completed_repair_oracle "$logs/restart-final-status.json" "$first_replacement_uid" "$first_replacement_node" "$first_operation"
 jq -S '.status.repair' "$logs/restart-final-status.json" > "$logs/repair-proof-after-restart.json"
 cmp "$logs/repair-proof-before-restart.json" "$logs/repair-proof-after-restart.json"
-printf '%s\n' 'PASS: actual kubelet bootstrap, two sequential Deployment Pod replacements, separate same-Pod main restart preserving origin/adoption/voter identity, NoPVC and ACK readback' > "$logs/result.txt"
+if [ "${embedded_app-false}" = true ]; then
+  # A Deployment restart exercises a new ReplicaSet and three fresh emptyDirs,
+  # unlike the single-container restart above. Keep the image unchanged.
+  k -n "$namespace" get deployments -l "$selector" -o json > "$logs/rollout-restart-before.json"
+  rollout_deployment=$(jq -er --arg uid "$uid" 'select((.items|length)==1) | .items[0] | select(any(.metadata.ownerReferences[]?; .kind=="RhizaCluster" and .uid==$uid and .controller==true)) | .metadata.name' "$logs/rollout-restart-before.json")
+  k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-before-pods.json"
+  jq -e '.items|length==3 and all(.[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-before-pods.json" >/dev/null
+  # The application itself applies these migrations before opening /readyz:
+  # v1 creates application_items(id, value); v2 adds note with an empty default.
+  # Inspect public schema effects and ACK data on every old and replacement
+  # Pod. The private _rhiza_ ledger is intentionally not exposed by Host.Query;
+  # exact ledger/checksum restoration is covered by the internal checkpoint
+  # restore regression, not this public-API Chaos qualification.
+  # No schema is installed by this test driver.
+  schema_before_pod=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.name' "$logs/rollout-restart-before-pods.json")
+  schema_before_uid=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.uid' "$logs/rollout-restart-before-pods.json")
+  run_client_on_pod migration-write-before execute '{"request_id":"embedded-schema-before-rollout","sql":"INSERT INTO application_items (id, value, note) VALUES (1, '\''before-rollout'\'', '\''persisted-note'\'')"}' "$schema_before_pod" "$schema_before_uid"
+  managed_initial_ack_oracle "$logs/migration-write-before.json" insert_ack
+  embedded_schema_check_on_pod() {
+    schema_phase=$1 schema_index=$2 schema_pod=$3 schema_uid=$4 schema_rows=$5
+    schema_job="schema-$schema_phase-$schema_index-columns"
+    run_client_on_pod "$schema_job" query '{"sql":"SELECT name, type, \"notnull\", pk FROM pragma_table_info('\''application_items'\'') ORDER BY cid","consistency":"local"}' "$schema_pod" "$schema_uid"
+    managed_bootstrap_check "$schema_phase" schema_columns "$logs/$schema_job.json" '.rows==[["id","INTEGER",0,1],["value","TEXT",1,0],["note","TEXT",1,0]]'
+    schema_job="schema-$schema_phase-$schema_index-rows"
+    run_client_on_pod "$schema_job" query '{"sql":"SELECT id, value, note FROM application_items ORDER BY id","consistency":"linearizable"}' "$schema_pod" "$schema_uid"
+    managed_bootstrap_check "$schema_phase" schema_rows "$logs/$schema_job.json" "$schema_rows"
+  }
+  jq -r '.items|sort_by(.metadata.name)|.[]|[.metadata.name,.metadata.uid]|@tsv' "$logs/rollout-restart-before-pods.json" > "$logs/rollout-restart-before-targets.tsv"
+  schema_index=0
+  while IFS="$(printf '\t')" read -r schema_pod schema_uid; do
+    schema_index=$((schema_index+1))
+    embedded_schema_check_on_pod before "$schema_index" "$schema_pod" "$schema_uid" '.rows==[[1,"before-rollout","persisted-note"]]'
+  done < "$logs/rollout-restart-before-targets.tsv"
+  [ "$schema_index" -eq 3 ]
+  k -n "$namespace" rollout restart "deployment/$rollout_deployment" > "$logs/rollout-restart-command.txt"
+  k -n "$namespace" rollout status "deployment/$rollout_deployment" --timeout=300s > "$logs/rollout-restart-wait.txt"
+  attempt=0
+  until k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-pods.json" &&
+    jq -e --arg image "$app_image" --slurpfile before "$logs/rollout-restart-before-pods.json" '([$before[0].items[].metadata.uid]) as $old | .items|length==3 and all(.[]; .metadata.deletionTimestamp==null and (.metadata.uid as $id | ($old|index($id))==null) and (.spec.containers|length)==1 and .spec.containers[0].image==$image and any(.status.conditions[]?; .type=="Ready" and .status=="True") and ([.status.initContainerStatuses[]?|select(.state.terminated.exitCode==0)]|length)==2)' "$logs/rollout-restart-pods.json" >/dev/null; do
+    attempt=$((attempt+1)); [ "$attempt" -lt 60 ] || return 1; sleep 1
+  done
+  k -n "$namespace" get deployment "$rollout_deployment" -o json > "$logs/rollout-restart-after.json"
+  jq -e --arg image "$app_image" --slurpfile before "$logs/rollout-restart-before.json" '.metadata.uid==$before[0].items[0].metadata.uid and .metadata.generation>$before[0].items[0].metadata.generation and .status.observedGeneration==.metadata.generation and .status.updatedReplicas==3 and .status.readyReplicas==3 and .spec.template.spec.containers[0].image==$image and (.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]|type=="string" and length>0)' "$logs/rollout-restart-after.json" >/dev/null
+  schema_after_pod=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.name' "$logs/rollout-restart-pods.json")
+  schema_after_uid=$(jq -er '.items|sort_by(.metadata.name)|.[0].metadata.uid' "$logs/rollout-restart-pods.json")
+  run_client_on_pod migration-write-after execute '{"request_id":"embedded-schema-after-rollout","sql":"INSERT INTO application_items (id, value, note) VALUES (2, '\''after-rollout'\'', '\''new-note'\'')"}' "$schema_after_pod" "$schema_after_uid"
+  managed_initial_ack_oracle "$logs/migration-write-after.json" insert_ack
+  rollout_index=0
+  jq -r '.items|sort_by(.metadata.name)|.[]|[.metadata.name,.metadata.uid]|@tsv' "$logs/rollout-restart-pods.json" > "$logs/rollout-restart-targets.tsv"
+  while IFS="$(printf '\t')" read -r rollout_pod rollout_uid; do
+    rollout_index=$((rollout_index+1))
+    for rollout_consistency in local linearizable; do
+      rollout_job="rollout-$rollout_index-$rollout_consistency"
+      rollout_body=$(jq -nc --arg consistency "$rollout_consistency" '{sql:"SELECT id, value FROM bootstrap_ci ORDER BY id",consistency:$consistency}')
+      run_client_on_pod "$rollout_job" query "$rollout_body" "$rollout_pod" "$rollout_uid"
+      managed_bootstrap_check rollout_restart "$rollout_job" "$logs/$rollout_job.json" '.rows==[[1,"real-kubelet"],[2,"after-restart"]]'
+    done
+    embedded_schema_check_on_pod after "$rollout_index" "$rollout_pod" "$rollout_uid" '.rows==[[1,"before-rollout","persisted-note"],[2,"after-rollout","new-note"]]'
+  done < "$logs/rollout-restart-targets.tsv"
+  [ "$rollout_index" -eq 3 ]
+  # The operator reconciles every ten seconds. Observe two full intervals so
+  # removing the restart annotation cannot silently cause another rollout.
+  sleep 25
+  k -n "$namespace" get deployment "$rollout_deployment" -o json > "$logs/rollout-restart-settled.json"
+  k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-settled-pods.json"
+  jq -e --slurpfile after "$logs/rollout-restart-after.json" '.metadata.uid==$after[0].metadata.uid and .metadata.generation==$after[0].metadata.generation and .metadata.annotations["deployment.kubernetes.io/revision"]==$after[0].metadata.annotations["deployment.kubernetes.io/revision"] and .spec.template==$after[0].spec.template and .status.observedGeneration==.metadata.generation and .status.updatedReplicas==3 and .status.readyReplicas==3' "$logs/rollout-restart-settled.json" >/dev/null
+  jq -e --slurpfile after "$logs/rollout-restart-pods.json" '([.items[].metadata.uid]|sort)==([$after[0].items[].metadata.uid]|sort) and all(.items[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-settled-pods.json" >/dev/null
+  printf '%s\n' 'PASS: actual embedded application ENTRYPOINT, two sequential Deployment Pod replacements, same-Pod restart, same-version Deployment rollout restart of all three Pods, stable reconciliation, NoPVC and per-Pod ACK readback' 'PASS: public application startup schema v1/v2 effects survive restart on all three Pods, with new-column writes before and after rollout' 'SCOPE: private migration ledger/checksum restoration is verified by internal checkpoint tests, not queried through the public API in this Chaos test' > "$logs/result.txt"
+else
+  printf '%s\n' 'PASS: actual kubelet bootstrap, two sequential Deployment Pod replacements, separate same-Pod main restart preserving origin/adoption/voter identity, NoPVC and ACK readback' > "$logs/result.txt"
+fi
 if [ "${managed_chaos_verified-0}" = 1 ]; then
   printf '%s\n' 'PASS: scoped Chaos Mesh pod-kill and container-kill injection, runtime effects and one-shot deletion verified' >> "$logs/result.txt"
 else

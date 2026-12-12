@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -255,8 +256,16 @@ func TestManagedExternalClosedLeaveResumeRequiresActualRecordedVictim(t *testing
 		t.Fatal(err)
 	}
 	installReplicaObservation(t, configs[0].Store, configs[0].Ref, replicaObservedPods(configs[:3], configs[0].Runtime.Members), 3)
+	var diagnostic repairDiagnosticCapture
+	previousWriter := log.Writer()
+	log.SetOutput(&diagnostic)
+	t.Cleanup(func() { log.SetOutput(previousWriter) })
 	if stage, err := hosts[0].ReconcileExternalReplicas(ctx); err == nil || !strings.Contains(err.Error(), "single actual removed voter") {
 		t.Fatalf("wrong actual victim resumed closed intent: stage=%s err=%v", stage, err)
+	}
+	diagnosticSnapshot := diagnostic.String()
+	if !strings.Contains(diagnosticSnapshot, "MANAGED_REPAIR_RESUME_FAILURE stage=leave_victim cause=other") || strings.Contains(diagnosticSnapshot, string(configs[2].Runtime.NodeID)) {
+		t.Fatalf("closed leave failure lacks safe exact-stage diagnostic: %q", diagnosticSnapshot)
 	}
 	after, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
 	if err != nil {
@@ -318,21 +327,47 @@ func TestManagedExternalClosedLeaveResumesFrozenRemoval(t *testing.T) {
 }
 
 func frozenExternalLeaveFixture(t *testing.T, ctx context.Context) ([]Config, *sqlStatusFixture, []*Host, operator.V1Alpha2RepairRecord) {
+	return frozenExternalLeaveFixtureSize(t, ctx, 4)
+}
+
+func TestManagedExternalTenVoterClosedLeaveResumesFrozenRemoval(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux loopback aliases for authenticated common-port Pod endpoints")
+	}
+	// This bounds the removal/reconciliation calls below, not fixture opening:
+	// openManagedLeaveHosts uses its existing per-host readiness deadlines.
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	configs, _, hosts, _ := frozenExternalLeaveFixtureSize(t, ctx, 10)
+	if stage, err := hosts[0].ReconcileExternalReplicas(ctx); err != nil || stage != "completed" {
+		t.Fatalf("resume exact ten-to-nine frozen leave: stage=%s err=%v", stage, err)
+	}
+	latest, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, ok := latest.Repair()
+	if !ok || record.State != "Completed" || record.Completion == nil || len(record.Completion.FinalVoterIDs) != 9 {
+		t.Fatal("ten-to-nine leave lacks exact completed nine-voter evidence")
+	}
+}
+
+func frozenExternalLeaveFixtureSize(t *testing.T, ctx context.Context, count int) ([]Config, *sqlStatusFixture, []*Host, operator.V1Alpha2RepairRecord) {
 	t.Helper()
 	port := "0"
-	configs, fixture := sqlClusterWithPeerReservation(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 4, true, func(f *sqlStatusFixture, id types.NodeID, i int) string {
+	configs, fixture := sqlClusterWithPeerReservation(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, count, true, func(f *sqlStatusFixture, id types.NodeID, i int) string {
 		addr := f.reservePeerAt(t, id, net.JoinHostPort(fmt.Sprintf("127.0.0.%d", i+1), port))
 		_, port, _ = net.SplitHostPort(addr)
 		return addr
 	})
 	hosts := openManagedLeaveHosts(t, configs, fixture)
-	setManagedReplicas(t, fixture, 3)
+	setManagedReplicas(t, fixture, count-1)
 	store := configs[0].Store
 	a, err := operator.LoadV1Alpha2Admission(ctx, store, configs[0].Ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	step := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "host-test-rv", ConfigID: 1, From: 4, To: 3, ExpiresAt: time.Now().Add(time.Minute)}
+	step := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "host-test-rv", ConfigID: 1, From: int32(count), To: int32(count - 1), ExpiresAt: time.Now().Add(time.Minute)}
 	if _, _, err := operator.CommitV1Alpha2ReplicaStep(ctx, store, a, a.Authority(), step); err != nil {
 		t.Fatal(err)
 	}
@@ -340,14 +375,14 @@ func frozenExternalLeaveFixture(t *testing.T, ctx context.Context) ([]Config, *s
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, err := hosts[0].beginLeave(ctx, a, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}, 3)
+	record, err := hosts[0].beginLeave(ctx, a, LeaveVoterRequest{NodeID: configs[count-1].Runtime.NodeID}, count-1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.closeHost(hosts[3]); err != nil {
+	if err := fixture.closeHost(hosts[count-1]); err != nil {
 		t.Fatal(err)
 	}
-	installReplicaObservation(t, store, configs[0].Ref, replicaObservedPods(configs[:3], configs[0].Runtime.Members), 3)
+	installReplicaObservation(t, store, configs[0].Ref, replicaObservedPods(configs[:count-1], configs[0].Runtime.Members), count-1)
 	interrupted, interrupt := context.WithCancel(ctx)
 	defer interrupt()
 	kube := *store.Kube

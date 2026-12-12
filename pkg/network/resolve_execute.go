@@ -38,7 +38,7 @@ func (s *Server) ResolveExecute(ctx context.Context, req ExecuteRequest) (Resolv
 	if err := ctx.Err(); err != nil {
 		return ResolveExecuteResult{}, err
 	}
-	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements}
+	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements, Migration: req.Migration}
 	if _, err := mutationCharge(command); err != nil {
 		return ResolveExecuteResult{}, err
 	}
