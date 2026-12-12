@@ -191,7 +191,8 @@ func ApplyV1Alpha2PodTemplate(podSpec map[string]any, tpl V1Alpha2PodTemplate) e
 }
 
 // ApplyV1Alpha2PodTemplateMetadata merges user podTemplate.metadata labels and
-// annotations onto a Pod template metadata map while preserving system labels.
+// annotations onto a Pod template metadata map while preserving system labels
+// and kubectl's restart marker. Removing that marker would trigger another rollout.
 func ApplyV1Alpha2PodTemplateMetadata(meta map[string]any, tpl V1Alpha2PodTemplate) error {
 	if meta == nil {
 		return fmt.Errorf("nil pod template metadata")
@@ -222,14 +223,28 @@ func ApplyV1Alpha2PodTemplateMetadata(meta map[string]any, tpl V1Alpha2PodTempla
 		}
 	}
 	meta["labels"] = mergedLabels
-	if tpl.Metadata != nil && len(tpl.Metadata.Annotations) > 0 {
-		ann := make(map[string]string, len(tpl.Metadata.Annotations))
+	ann := map[string]string{}
+	switch existing := meta["annotations"].(type) {
+	case map[string]string:
+		if value, ok := existing[kubectlRestartedAtAnnotation]; ok {
+			ann[kubectlRestartedAtAnnotation] = value
+		}
+	case map[string]any:
+		if value, ok := existing[kubectlRestartedAtAnnotation].(string); ok {
+			ann[kubectlRestartedAtAnnotation] = value
+		}
+	}
+	if tpl.Metadata != nil {
 		for k, v := range tpl.Metadata.Annotations {
 			if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
 				return fmt.Errorf("reserved pod annotation key %q", k)
 			}
-			ann[k] = v
+			if _, preserved := ann[k]; !preserved {
+				ann[k] = v
+			}
 		}
+	}
+	if len(ann) > 0 {
 		meta["annotations"] = ann
 	} else {
 		delete(meta, "annotations")

@@ -286,6 +286,8 @@ func normalizeAuxVolumeJSON(raw json.RawMessage) json.RawMessage {
 	return b
 }
 
+const kubectlRestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
+
 func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
 	liveLabels := map[string]string{}
 	var liveAnn map[string]string
@@ -295,14 +297,24 @@ func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
 				liveLabels[k] = v
 			}
 		}
-		liveAnn = live.Annotations
+		liveAnn = rolloutIndependentAnnotations(live.Annotations)
 	}
 	var wantLabels, wantAnn map[string]string
 	if want != nil {
 		wantLabels = want.Labels
-		wantAnn = want.Annotations
+		wantAnn = rolloutIndependentAnnotations(want.Annotations)
 	}
 	return stringMapEqual(liveLabels, wantLabels) && stringMapEqual(liveAnn, wantAnn)
+}
+
+func rolloutIndependentAnnotations(annotations map[string]string) map[string]string {
+	result := make(map[string]string, len(annotations))
+	for key, value := range annotations {
+		if key != kubectlRestartedAtAnnotation {
+			result[key] = value
+		}
+	}
+	return result
 }
 
 func stringMapEqual(a, b map[string]string) bool {

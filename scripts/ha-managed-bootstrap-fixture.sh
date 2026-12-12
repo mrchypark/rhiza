@@ -743,7 +743,41 @@ managed_completed_repair_oracle "$logs/restart-final-status.json" "$first_replac
 jq -S '.status.repair' "$logs/restart-final-status.json" > "$logs/repair-proof-after-restart.json"
 cmp "$logs/repair-proof-before-restart.json" "$logs/repair-proof-after-restart.json"
 if [ "${embedded_app-false}" = true ]; then
-  printf '%s\n' 'PASS: actual embedded application ENTRYPOINT, two sequential Deployment Pod replacements, same-Pod restart, NoPVC and ACK readback' > "$logs/result.txt"
+  # A Deployment restart exercises a new ReplicaSet and three fresh emptyDirs,
+  # unlike the single-container restart above. Keep the image unchanged.
+  k -n "$namespace" get deployments -l "$selector" -o json > "$logs/rollout-restart-before.json"
+  rollout_deployment=$(jq -er --arg uid "$uid" 'select((.items|length)==1) | .items[0] | select(any(.metadata.ownerReferences[]?; .kind=="RhizaCluster" and .uid==$uid and .controller==true)) | .metadata.name' "$logs/rollout-restart-before.json")
+  k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-before-pods.json"
+  jq -e '.items|length==3 and all(.[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-before-pods.json" >/dev/null
+  k -n "$namespace" rollout restart "deployment/$rollout_deployment" > "$logs/rollout-restart-command.txt"
+  k -n "$namespace" rollout status "deployment/$rollout_deployment" --timeout=300s > "$logs/rollout-restart-wait.txt"
+  attempt=0
+  until k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-pods.json" &&
+    jq -e --arg image "$app_image" --slurpfile before "$logs/rollout-restart-before-pods.json" '([$before[0].items[].metadata.uid]) as $old | .items|length==3 and all(.[]; .metadata.deletionTimestamp==null and (.metadata.uid as $id | ($old|index($id))==null) and (.spec.containers|length)==1 and .spec.containers[0].image==$image and any(.status.conditions[]?; .type=="Ready" and .status=="True") and ([.status.initContainerStatuses[]?|select(.state.terminated.exitCode==0)]|length)==2)' "$logs/rollout-restart-pods.json" >/dev/null; do
+    attempt=$((attempt+1)); [ "$attempt" -lt 60 ] || return 1; sleep 1
+  done
+  k -n "$namespace" get deployment "$rollout_deployment" -o json > "$logs/rollout-restart-after.json"
+  jq -e --arg image "$app_image" --slurpfile before "$logs/rollout-restart-before.json" '.metadata.uid==$before[0].items[0].metadata.uid and .metadata.generation>$before[0].items[0].metadata.generation and .status.observedGeneration==.metadata.generation and .status.updatedReplicas==3 and .status.readyReplicas==3 and .spec.template.spec.containers[0].image==$image and (.spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]|type=="string" and length>0)' "$logs/rollout-restart-after.json" >/dev/null
+  rollout_index=0
+  jq -r '.items|sort_by(.metadata.name)|.[]|[.metadata.name,.metadata.uid]|@tsv' "$logs/rollout-restart-pods.json" > "$logs/rollout-restart-targets.tsv"
+  while IFS="$(printf '\t')" read -r rollout_pod rollout_uid; do
+    rollout_index=$((rollout_index+1))
+    for rollout_consistency in local linearizable; do
+      rollout_job="rollout-$rollout_index-$rollout_consistency"
+      rollout_body=$(jq -nc --arg consistency "$rollout_consistency" '{sql:"SELECT id, value FROM bootstrap_ci ORDER BY id",consistency:$consistency}')
+      run_client_on_pod "$rollout_job" query "$rollout_body" "$rollout_pod" "$rollout_uid"
+      managed_bootstrap_check rollout_restart "$rollout_job" "$logs/$rollout_job.json" '.rows==[[1,"real-kubelet"],[2,"after-restart"]]'
+    done
+  done < "$logs/rollout-restart-targets.tsv"
+  [ "$rollout_index" -eq 3 ]
+  # The operator reconciles every ten seconds. Observe two full intervals so
+  # removing the restart annotation cannot silently cause another rollout.
+  sleep 25
+  k -n "$namespace" get deployment "$rollout_deployment" -o json > "$logs/rollout-restart-settled.json"
+  k -n "$namespace" get pods -l "$selector" -o json > "$logs/rollout-restart-settled-pods.json"
+  jq -e --slurpfile after "$logs/rollout-restart-after.json" '.metadata.uid==$after[0].metadata.uid and .metadata.generation==$after[0].metadata.generation and .metadata.annotations["deployment.kubernetes.io/revision"]==$after[0].metadata.annotations["deployment.kubernetes.io/revision"] and .spec.template==$after[0].spec.template and .status.observedGeneration==.metadata.generation and .status.updatedReplicas==3 and .status.readyReplicas==3' "$logs/rollout-restart-settled.json" >/dev/null
+  jq -e --slurpfile after "$logs/rollout-restart-pods.json" '([.items[].metadata.uid]|sort)==([$after[0].items[].metadata.uid]|sort) and all(.items[]; .metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))' "$logs/rollout-restart-settled-pods.json" >/dev/null
+  printf '%s\n' 'PASS: actual embedded application ENTRYPOINT, two sequential Deployment Pod replacements, same-Pod restart, same-version Deployment rollout restart of all three Pods, stable reconciliation, NoPVC and per-Pod ACK readback' > "$logs/result.txt"
 else
   printf '%s\n' 'PASS: actual kubelet bootstrap, two sequential Deployment Pod replacements, separate same-Pod main restart preserving origin/adoption/voter identity, NoPVC and ACK readback' > "$logs/result.txt"
 fi
