@@ -44,6 +44,12 @@ type PreparedStartupConfig struct {
 
 var ErrPreparedWriteAdmissionUnavailable = errors.New("prepared startup write admission is unavailable")
 
+// ErrManagedAdmissionHistoryPending reports that initial admission observed a
+// newer recorded value beyond its certified/applied prefix. No application
+// request has been submitted by this admission check. Callers may wait and
+// repeat the complete admission check, never treat this observation as authority.
+var ErrManagedAdmissionHistoryPending = errors.New("managed runtime has unapplied or unresolved history")
+
 const managedRepairOriginMaxBytes = (128 << 10) + 4096
 
 // Prepared adoption is local recovery metadata, not a replicated value. Its
@@ -1228,6 +1234,10 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 	if historyIncomplete {
 		if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			logManagedGraphHistoryRefused("initial", uint64(target), state)
+		}
+		if ownedCut == nil && state.RecorderTip > state.CertifiedTip {
+			log.Printf("MANAGED_INITIAL_ADMISSION_HISTORY_REFUSED phase=final_state owned=%d read_index=%d target=%d recorded=%d certified=%d applied=%d", ownedBarrier, readIndexTarget, target, state.RecorderTip, state.CertifiedTip, state.AppliedTip)
+			return ErrManagedAdmissionHistoryPending
 		}
 		return refuseHistory("final_state", state)
 	}

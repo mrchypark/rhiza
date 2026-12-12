@@ -3,11 +3,14 @@ package managedsql
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/node"
 )
 
 // Migration is the same ordered schema definition used by the embedded DB.
@@ -32,6 +35,13 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 			return fmt.Errorf("%w: %v", network.ErrInvalidRequest, err)
 		}
 	}
+	if len(migrations) > 0 {
+		operationCtx, release := h.internalRequestContext(ctx)
+		defer release()
+		if err := waitMigrationAdmission(operationCtx, h.ensureInitialRequestAdmission); err != nil {
+			return &SQLNotSubmittedError{Stage: SQLStageAdmission, Cause: err}
+		}
+	}
 	for _, migration := range migrations {
 		digest := types.MigrationChecksum(migration)
 		checksum := hex.EncodeToString(digest[:])
@@ -48,4 +58,27 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 		}
 	}
 	return nil
+}
+
+// Concurrent startup migrations may advance the recorder while another Host
+// establishes initial admission. Wait only for this typed, pre-submission
+// observation; every attempt rechecks quorum, history and live authority.
+// UNKNOWN outcomes and all other errors are returned, never retried here.
+func waitMigrationAdmission(ctx context.Context, admit func(context.Context) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := admit(ctx)
+		if !errors.Is(err, node.ErrManagedAdmissionHistoryPending) {
+			return err
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }

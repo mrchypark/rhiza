@@ -11,8 +11,8 @@ import (
 )
 
 // ReconcileV1Alpha2ManagedImageUpgrade applies one workload image generation
-// only while membership is idle. The Deployment creates one surging Pod; the
-// existing managed replacement loop performs the certified ADD-first handoff.
+// only while membership is idle. The Deployment retires one Pod at a time;
+// the surviving quorum admits and restores its replacement before the next Pod.
 func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
 	store := &V1Alpha2StatusStore{Kube: kube}
 	snapshot, err := store.Load(ctx, ref)

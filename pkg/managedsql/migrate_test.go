@@ -12,7 +12,44 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/node"
 )
+
+func TestMigrationAdmissionWaitsOnlyForRecordedHistory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	calls := 0
+	err := waitMigrationAdmission(ctx, func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return node.ErrManagedAdmissionHistoryPending
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("history wait did not recheck admission: calls=%d err=%v", calls, err)
+	}
+	for _, terminal := range []error{network.ErrCommitUnknown, ErrSQLRecoveryRequired, network.ErrNotReady, errors.New("authority changed")} {
+		calls = 0
+		err := waitMigrationAdmission(ctx, func(context.Context) error { calls++; return terminal })
+		if !errors.Is(err, terminal) || calls != 1 {
+			t.Fatalf("retried non-history outcome %v: calls=%d err=%v", terminal, calls, err)
+		}
+	}
+}
+
+func TestMigrationAdmissionPendingWaitHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	err := waitMigrationAdmission(ctx, func(context.Context) error {
+		calls++
+		cancel()
+		return node.ErrManagedAdmissionHistoryPending
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled history wait: calls=%d err=%v", calls, err)
+	}
+}
 
 func TestManagedMigrationChecksOrdinaryChargeBeforePreparation(t *testing.T) {
 	plan := []Migration{{Version: 1, Name: "oversized", Statements: []types.SQLStatement{{SQL: strings.Repeat("x", 2<<20)}}}}
