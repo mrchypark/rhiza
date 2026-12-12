@@ -208,13 +208,21 @@ jobs:
           export RUNNER_TEMP="$RUNNER_TEMP/embedded-app"
           mkdir -p "$RUNNER_TEMP"
           sh scripts/test-ha-managed-bootstrap.sh
-      - name: Preserve embedded application Chaos evidence
+      - name: Collect embedded application non-secret diagnostics
         if: always() && matrix.fixture == 'internal' && matrix.provider == 's3'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ha-managed-embedded-app-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/embedded-app/ha-managed-bootstrap
-          if-no-files-found: warn
+        shell: sh
+        run: |
+          set -eu
+          # The driver keeps credentials and unfiltered runtime observations in
+          # its separate ha-managed-private directory. Collect only its existing
+          # non-secret diagnostic output, never the surrounding scratch tree.
+          source="$RUNNER_TEMP/embedded-app/ha-managed-bootstrap"
+          destination="$RUNNER_TEMP/ha-managed-bootstrap/embedded-app"
+          if [ -d "$source" ]; then
+            mkdir -p "$RUNNER_TEMP/ha-managed-bootstrap"
+            test ! -e "$destination"
+            mv "$source" "$destination"
+          fi
       - name: Preserve non-secret diagnostics
         if: always()
         uses: actions/upload-artifact@v4

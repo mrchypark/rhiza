@@ -385,7 +385,19 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 		if json.Unmarshal(expectedPod[key], &want) != nil || !normalizeManagedResourceContainers(containers, want) {
 			return false
 		}
-		for _, c := range containers {
+		for i, c := range containers {
+			// Compare HTTP probe and environment defaults exactly as bootstrap
+			// Pod validation does. The API server materializes these defaults
+			// on the Deployment before any Pod can finish initialization.
+			if key == "containers" {
+				var probe map[string]json.RawMessage
+				if json.Unmarshal(want[i]["readinessProbe"], &probe) == nil && len(probe["httpGet"]) > 0 && embeddedReadinessJSONEqual(c["readinessProbe"], want[i]["readinessProbe"]) {
+					c["readinessProbe"] = want[i]["readinessProbe"]
+				}
+				if embeddedEnvironmentJSONEqual(c["env"], want[i]["env"]) {
+					c["env"] = want[i]["env"]
+				}
+			}
 			defaults := map[string]string{"resources": "{}"}
 			if key == "containers" {
 				defaults["terminationMessagePath"] = `"/dev/termination-log"`
