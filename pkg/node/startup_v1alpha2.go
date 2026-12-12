@@ -121,6 +121,12 @@ func (n *Node) borrowInternalApplication(ctx context.Context) (*internalApplicat
 		b.mu.Unlock()
 		return nil, ctx, nil, fmt.Errorf("internal application is closing")
 	}
+	// AfterFunc schedules cancellation asynchronously, even for a lifetime
+	// that has already ended. Reject it before admitting a new borrower.
+	if err := b.lifetime.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, ctx, nil, err
+	}
 	b.active.Add(1)
 	b.mu.Unlock()
 	op, cancel := context.WithCancel(ctx)

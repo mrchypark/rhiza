@@ -46,6 +46,23 @@ func TestInternalApplicationRequiresActualRuntime(t *testing.T) {
 	}
 }
 
+func TestInternalApplicationRejectsBorrowAfterLifetimeCancellation(t *testing.T) {
+	n := New(&types.ExecutionConfig{})
+	n.managedStartup = &ManagedStartupConfig{expectedPolicy: sqlpolicy.ManagedRequestMaterializationPolicy}
+	lifetime, cancel := context.WithCancel(t.Context())
+	n.internalApplication.Store(&internalApplicationBinding{lifetime: lifetime, cancel: cancel})
+	cancel()
+
+	_, _, release, err := n.borrowInternalApplication(t.Context())
+	if release != nil {
+		release()
+		t.Fatal("borrowed a runtime whose lifetime had already ended")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("borrow error = %v, want context.Canceled", err)
+	}
+}
+
 func TestInternalApplicationShutdownDrainsBorrowedResources(t *testing.T) {
 	// This private lifetime test uses actual WAL/SQLite objects but does not
 	// claim consensus, bootstrap permission or successful application admission.
