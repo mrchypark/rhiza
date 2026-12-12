@@ -54,6 +54,8 @@ func newPeerQUICConfig(maxIdleTimeout time.Duration) *quic.Config {
 var errPeerRejected = errors.New("peer rejected request")
 var errTransportClosed = errors.New("peer transport is closed")
 
+var peerDiagnosticPoolSequence atomic.Uint64
+
 type peerConfigurationLagError struct{}
 
 func (peerConfigurationLagError) Error() string          { return "peer configuration lags certified request" }
@@ -92,14 +94,62 @@ type Transport struct {
 	quic       *quic.Config
 	peers      map[quepaxa.NodeID]*peerConnection
 
-	resolverMu   sync.RWMutex
-	resolver     clusterResolver
-	bound        atomic.Bool
-	dynamicMu    sync.Mutex
-	dynamic      map[uint]*Transport
-	dynamicCount atomic.Int32
-	closed       bool
-	retired      atomic.Bool
+	resolverMu              sync.RWMutex
+	resolver                clusterResolver
+	bound                   atomic.Bool
+	dynamicMu               sync.Mutex
+	dynamic                 map[uint]*Transport
+	dynamicCount            atomic.Int32
+	closed                  bool
+	retired                 atomic.Bool
+	connectionOwner         *Transport
+	connectionsCreated      atomic.Uint64
+	connectionsReused       atomic.Uint64
+	connectionsClosed       atomic.Uint64
+	connectionsLive         atomic.Int64
+	connectionRequests      atomic.Int64
+	connectionFailureLogged atomic.Bool
+	connectionPoolID        atomic.Uint64
+}
+
+// Counts describe one configuration pool. Lifecycle/failure logs are fixed-field
+// and never include peer IDs, endpoints, credentials, or remote error text.
+func (t *Transport) logConnectionCounts(event string) {
+	id := t.connectionPoolID.Load()
+	if id == 0 {
+		t.connectionPoolID.CompareAndSwap(0, peerDiagnosticPoolSequence.Add(1))
+		id = t.connectionPoolID.Load()
+	}
+	owner := t.connectionOwner
+	if owner == nil {
+		owner = t
+	}
+	current := owner.configID
+	if core := owner.resolverSnapshot(); core != nil {
+		current = core.ConfigID()
+	}
+	role := "historical"
+	switch {
+	case t.retired.Load():
+		role = "retired"
+	case t.configID == current:
+		role = "current"
+	case current > 0 && t.configID == current-1:
+		role = "previous"
+	}
+	log.Printf("PEER_POOL_CONNECTIONS event=%s pool=%d bound=%t config=%d current_config=%d role=%s live=%d active_requests=%d created=%d reused=%d closed=%d", event, id, owner.bound.Load(), t.configID, current, role, t.connectionsLive.Load(), t.connectionRequests.Load(), t.connectionsCreated.Load(), t.connectionsReused.Load(), t.connectionsClosed.Load())
+}
+
+func (t *Transport) observeCreatedConnection(conn *quic.Conn) {
+	t.connectionsCreated.Add(1)
+	t.connectionsLive.Add(1)
+	context.AfterFunc(conn.Context(), func() {
+		t.connectionsClosed.Add(1)
+		remaining := t.connectionsLive.Add(-1)
+		if remaining == 0 && t.retired.Load() {
+			t.logConnectionCounts("retired_drained")
+		}
+	})
 }
 
 // ManagedPeerProfile binds a new append-only peer protocol to the common
@@ -374,6 +424,7 @@ func (t *Transport) newConfigurationTransport(config quepaxa.Cluster) (*Transpor
 		return nil, err
 	}
 	peer.adminToken = t.adminToken
+	peer.connectionOwner = t
 	if peer.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		if err := peer.ValidateManagedGraphWireBudget(); err != nil {
 			return nil, err
@@ -581,6 +632,9 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 			peer.conn = nil
 			return nil, diagnostic, err
 		}
+		t.observeCreatedConnection(peer.conn)
+	} else {
+		t.connectionsReused.Add(1)
 	}
 	phase = "handshake"
 	select {
@@ -590,6 +644,7 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 	}
 	conn = peer.conn
 	peer.active[conn]++
+	t.connectionRequests.Add(1)
 	return conn, diagnostic, nil
 }
 
@@ -617,7 +672,11 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
 	defer func() {
 		if err == nil {
+			t.connectionFailureLogged.Store(false)
 			return
+		}
+		if t.connectionFailureLogged.CompareAndSwap(false, true) {
+			t.logConnectionCounts("rpc_failure")
 		}
 		diagnostic := observation
 		diagnostic.Phase = "response-code"
@@ -800,6 +859,7 @@ func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {
 }
 
 func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
+	t.connectionRequests.Add(-1)
 	peer := t.peers[to]
 	peer.mu.Lock()
 	peer.active[conn]--
@@ -821,6 +881,9 @@ func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
 func (t *Transport) retire() {
 	if !t.retired.CompareAndSwap(false, true) {
 		return
+	}
+	if t.connectionsLive.Load() != 0 {
+		t.logConnectionCounts("retire")
 	}
 	t.dynamicMu.Lock()
 	children := make([]*Transport, 0, len(t.dynamic))

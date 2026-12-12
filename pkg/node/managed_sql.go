@@ -405,7 +405,7 @@ func managedEvidenceRuntimeDiagnostic(reason string, before, after ManagedRuntim
 	switch reason {
 	case "unresolved_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s recorded=%d certified=%d applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip)
-	case "snapshot_changed":
+	case "snapshot_changed", "initial_cut_progress", "initial_cut_authority", "initial_cut_anchor_or_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s before_recorded=%d before_certified=%d before_applied=%d after_recorded=%d after_certified=%d after_applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip, after.RecorderTip, after.CertifiedTip, after.AppliedTip)
 	default:
 		return ""
@@ -436,6 +436,16 @@ func (n *Node) initialAdmissionCutCurrent(cut managedInitialAdmissionCut, state 
 	return state.WALIdentity == cut.state.WALIdentity && state.ExistingRegisteredWAL == cut.state.ExistingRegisteredWAL &&
 		state.CertifiedTip == cut.state.CertifiedTip && state.AppliedTip == cut.state.AppliedTip &&
 		state.RecorderTip >= cut.state.RecorderTip && floor == cut.floor && root == cut.root && hasRoot == cut.hasRoot && ok && prefix == cut.prefix
+}
+
+// A later certified/applied observation is not admission evidence. Only an
+// unchanged original anchor and monotonic progress permit a full new check.
+func (n *Node) initialAdmissionProgress(cut managedInitialAdmissionCut, before, after ManagedRuntimeState) bool {
+	return n.initialAdmissionCutCurrent(cut, before) &&
+		(after.CertifiedTip > before.CertifiedTip || after.AppliedTip > before.AppliedTip) &&
+		before.WALIdentity == after.WALIdentity && before.ExistingRegisteredWAL == after.ExistingRegisteredWAL &&
+		before.CertifiedTip <= after.CertifiedTip && before.AppliedTip <= after.AppliedTip &&
+		before.RecorderTip <= after.RecorderTip && before.AppliedTip <= before.CertifiedTip && after.AppliedTip <= after.CertifiedTip
 }
 
 // ValidateManagedInitialAdmission checks the caller's already-resolved initial
@@ -473,8 +483,17 @@ func (n *Node) ValidateManagedInitialAdmission(ctx context.Context, identity Man
 	if err != nil {
 		return err
 	}
-	if runtime.WALIdentity != state.WALIdentity || !n.initialAdmissionCutCurrent(cut, current) || binding != n.internalApplication.Load() || binding.identity != identity || binding.lifetime == nil || binding.lifetime.Err() != nil || !n.core.IsVoter() {
-		return fmt.Errorf("initial admission runtime cut changed")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runtime.WALIdentity != state.WALIdentity || binding != n.internalApplication.Load() || binding.identity != identity || binding.lifetime == nil || binding.lifetime.Err() != nil || !n.core.IsVoter() {
+		return logManagedEvidenceRuntimeFailure("initial_cut_authority", runtime, current, fmt.Errorf("initial admission authority changed"))
+	}
+	if !n.initialAdmissionCutCurrent(cut, current) {
+		if n.initialAdmissionProgress(cut, runtime, current) {
+			return logManagedEvidenceRuntimeFailure("initial_cut_progress", runtime, current, ErrManagedAdmissionSnapshotChanged)
+		}
+		return logManagedEvidenceRuntimeFailure("initial_cut_anchor_or_history", runtime, current, fmt.Errorf("initial admission runtime cut changed"))
 	}
 	return ctx.Err()
 }
@@ -595,11 +614,7 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		unchanged = n.initialAdmissionCutCurrent(*initial, before) && n.initialAdmissionCutCurrent(*initial, after)
 	}
 	if !unchanged {
-		if initial != nil && !fresh && !localRead && n.initialAdmissionCutCurrent(*initial, before) &&
-			(after.CertifiedTip > before.CertifiedTip || after.AppliedTip > before.AppliedTip) &&
-			before.WALIdentity == after.WALIdentity && before.ExistingRegisteredWAL == after.ExistingRegisteredWAL &&
-			before.CertifiedTip <= after.CertifiedTip && before.AppliedTip <= after.AppliedTip &&
-			before.RecorderTip <= after.RecorderTip && before.AppliedTip <= before.CertifiedTip && after.AppliedTip <= after.CertifiedTip {
+		if initial != nil && !fresh && !localRead && n.initialAdmissionProgress(*initial, before, after) {
 			return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, ErrManagedAdmissionSnapshotChanged))
 		}
 		return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, fmt.Errorf("history changed during application inspection")))

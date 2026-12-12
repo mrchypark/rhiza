@@ -28,6 +28,17 @@ type migrationAdmissionGapKey struct{}
 // runtime observations. Migration must restart admission, not submit using the
 // stale inspection, and eventually produce exactly one migration receipt.
 func TestManagedMigrateRechecksActualInitialSnapshotProgress(t *testing.T) {
+	runManagedMigrateInitialProgress(t, 3)
+}
+
+// The inspector can complete coherently and consensus can still advance before
+// the final live-cut check. This must restart full admission before submitting.
+func TestManagedMigrateRechecksActualFinalCutProgress(t *testing.T) {
+	runManagedMigrateInitialProgress(t, 4)
+}
+
+func runManagedMigrateInitialProgress(t *testing.T, progressSample int32) {
+	t.Helper()
 	pauseCertifiedRecoveryBackground(t)
 	var outage atomic.Bool
 	var attempts atomic.Int64
@@ -82,9 +93,8 @@ func TestManagedMigrateRechecksActualInitialSnapshotProgress(t *testing.T) {
 		if observed.Value(migrationAdmissionGapKey{}) != marker || authorityChecks.Load() != 1 {
 			return
 		}
-		// The first observation validates the runtime, the second captures
-		// the inspector's before state, and the third captures its after.
-		if samples.Add(1) != 3 {
+		// Runtime validation, inspector before/after, then final live-cut.
+		if samples.Add(1) != progressSample {
 			return
 		}
 		delivered.Add(1)
