@@ -7,8 +7,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +23,119 @@ import (
 )
 
 type migrationAdmissionGapKey struct{}
+
+// Deliver a real certified control slot between the initial inspector's two
+// runtime observations. Migration must restart admission, not submit using the
+// stale inspection, and eventually produce exactly one migration receipt.
+func TestManagedMigrateRechecksActualInitialSnapshotProgress(t *testing.T) {
+	pauseCertifiedRecoveryBackground(t)
+	var outage atomic.Bool
+	var attempts atomic.Int64
+	configs, hosts, _ := openInternalRequestHosts(t, &outage, &attempts)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cluster := quepaxa.Cluster{ConfigID: 1, Members: configs[0].Runtime.Members}
+	client, err := network.NewTransportForManagedProfile(configs[1].Runtime.ClusterID, configs[1].Runtime.NodeID, &cluster, configs[1].Runtime.PeerToken, network.ManagedPeerProfile{ApplicationProtocol: configs[1].Plan.ApplicationProtocol, BootstrapPlanDigest: configs[1].Plan.BootstrapPlanDigest, Generation: int64(configs[1].Plan.Generation)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var nonce [types.ReadBarrierNonceSize]byte
+	nonce[0] = 202
+	value := types.EncodeReadBarrier(nonce)
+	proposal := quepaxa.Proposal{ProposerID: configs[1].Runtime.NodeID, Hash: sha256.Sum256(value), Value: value}
+	var summaries []quepaxa.Summary
+	var authorityChecks, samples atomic.Int32
+	var hookErr error
+	var delivered sync.WaitGroup
+	accepted := make(chan struct{})
+	var acceptedOnce sync.Once
+	marker := &struct{}{}
+	restoreAuthority := localtesthooks.Set(func(event string) {
+		if strings.HasPrefix(event, fmt.Sprintf("network:learned:phase=accept-complete:node=%s:", configs[0].Runtime.NodeID)) {
+			acceptedOnce.Do(func() { close(accepted) })
+		}
+		if strings.HasPrefix(event, fmt.Sprintf("network:learned:phase=apply-start:node=%s:", configs[2].Runtime.NodeID)) {
+			select {
+			case <-accepted:
+			case <-ctx.Done():
+			}
+		}
+		if event != "managed-host:initial-authority:before-evidence" || authorityChecks.Add(1) != 1 {
+			return
+		}
+		for _, step := range []quepaxa.Step{5, 6} {
+			for _, member := range cluster.Members {
+				summary, err := client.SendRecord(ctx, member.ID, quepaxa.RecordRequest{Slot: 1, Step: step, ConfigID: 1, Proposal: proposal})
+				if err != nil {
+					hookErr = err
+					return
+				}
+				if step == 6 {
+					summaries = append(summaries, summary)
+				}
+			}
+		}
+	})
+	defer restoreAuthority()
+	restoreState := localtesthooks.SetManagedRuntimeStateContext(func(observed context.Context) {
+		if observed.Value(migrationAdmissionGapKey{}) != marker || authorityChecks.Load() != 1 {
+			return
+		}
+		// The first observation validates the runtime, the second captures
+		// the inspector's before state, and the third captures its after.
+		if samples.Add(1) != 3 {
+			return
+		}
+		delivered.Add(1)
+		go func() {
+			defer delivered.Done()
+			_ = client.SendDecision(ctx, quepaxa.Decision{ConfigID: 1, Slot: 1, Step: 6, Proposal: proposal, Summaries: summaries})
+		}()
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			state, err := hosts[0].node.ManagedState()
+			if err != nil {
+				hookErr = err
+				return
+			}
+			if state.CertifiedTip == 1 {
+				return
+			}
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				hookErr = ctx.Err()
+				return
+			}
+		}
+	})
+	defer restoreState()
+	defer func() { cancel(); delivered.Wait() }()
+	plan := []Migration{{Version: 1, Name: "startup-snapshot", Statements: []types.SQLStatement{{SQL: "CREATE TABLE migration_snapshot(id INTEGER PRIMARY KEY)"}}}}
+	err = hosts[0].Migrate(context.WithValue(ctx, migrationAdmissionGapKey{}, marker), plan)
+	if err != nil || hookErr != nil {
+		t.Fatalf("migration after actual snapshot progress: err=%v hook=%v checks=%d samples=%d", err, hookErr, authorityChecks.Load(), samples.Load())
+	}
+	if authorityChecks.Load() < 2 {
+		t.Fatalf("initial authority was not fully checked again: %d", authorityChecks.Load())
+	}
+	digest := types.MigrationChecksum(plan[0])
+	id := hex.EncodeToString(digest[:])
+	original, found, err := hosts[0].node.RetainedRequest(ctx, "sql", id)
+	if err != nil || !found || original.Receipt.Status != types.MutationCommitted || original.Slot != 2 {
+		t.Fatalf("expected exactly control then migration: found=%v slot=%d receipt=%+v err=%v", found, original.Slot, original.Receipt, err)
+	}
+	state, err := hosts[0].node.ManagedState()
+	if err != nil || state.RecorderTip != 2 || state.CertifiedTip != 2 || state.AppliedTip != 2 {
+		t.Fatalf("unexpected final history: %+v %v", state, err)
+	}
+	rows, err := hosts[0].Query(ctx, QueryRequest{SQL: "SELECT COUNT(*) FROM migration_snapshot", Consistency: "linearizable"})
+	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || rows.Rows[0][0] != int64(0) {
+		t.Fatalf("migration schema unusable: %+v %v", rows, err)
+	}
+}
 
 // The second marked runtime sample is AdmitManaged's final observation after
 // its fixed ReadIndex target. Record a real later proposal there, without a

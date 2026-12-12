@@ -5,13 +5,66 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestManagedInitialSnapshotAnchorChangeIsNotRetryableProgress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n, _, _ := newKVWrapperFixture(t)
+	if _, err := n.ExecuteManagedKV(ctx, "put", network.KVMutationRequest{RequestID: "anchor-original", Key: "anchor-key", Value: []byte("original")}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := n.ManagedState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"prefix", "root", "floor"} {
+		t.Run(field, func(t *testing.T) {
+			cut := managedInitialAdmissionCut{state: state}
+			cut.floor, cut.root, cut.hasRoot = n.core.RecoveryRoot()
+			var ok bool
+			cut.prefix, ok = n.core.PrefixHash(quepaxa.Slot(state.CertifiedTip))
+			if !ok {
+				t.Fatal("actual prefix missing")
+			}
+			samples := 0
+			marker := &struct{}{}
+			restore := localtesthooks.SetManagedRuntimeStateContext(func(observed context.Context) {
+				if observed.Value(migrationCutAnchorKey{}) != marker {
+					return
+				}
+				samples++
+				if samples != 3 {
+					return
+				}
+				switch field {
+				case "prefix":
+					cut.prefix[0] ^= 1
+				case "root":
+					cut.root[0] ^= 1
+				case "floor":
+					cut.floor++
+				}
+			})
+			defer restore()
+			_, _, _, err := n.inspectManagedApplicationAtCut(context.WithValue(ctx, migrationCutAnchorKey{}, marker), false, false, &cut)
+			if samples < 3 || err == nil || errors.Is(err, ErrManagedAdmissionSnapshotChanged) {
+				t.Fatalf("anchor change became retryable progress: samples=%d err=%v", samples, err)
+			}
+		})
+	}
+}
+
+type migrationCutAnchorKey struct{}
 
 func TestManagedInitialAdmissionCutAllowsOnlyLaterRecorderProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

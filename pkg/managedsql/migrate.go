@@ -60,9 +60,9 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 	return nil
 }
 
-// Concurrent startup migrations may advance the recorder while another Host
-// establishes initial admission. Wait only for this typed, pre-submission
-// observation; every attempt rechecks quorum, history and live authority.
+// Concurrent startup migrations may advance recorded or certified history while
+// another Host establishes initial admission. Wait only for these typed,
+// pre-submission observations; every attempt rechecks quorum, history and live authority.
 // UNKNOWN outcomes and all other errors are returned, never retried here.
 func waitMigrationAdmission(ctx context.Context, admit func(context.Context) error) error {
 	for {
@@ -70,7 +70,7 @@ func waitMigrationAdmission(ctx context.Context, admit func(context.Context) err
 			return err
 		}
 		err := admit(ctx)
-		if !errors.Is(err, node.ErrManagedAdmissionHistoryPending) {
+		if !errors.Is(err, node.ErrManagedAdmissionHistoryPending) && !errors.Is(err, node.ErrManagedAdmissionSnapshotChanged) {
 			return err
 		}
 		timer := time.NewTimer(20 * time.Millisecond)

@@ -29,7 +29,18 @@ func TestMigrationAdmissionWaitsOnlyForRecordedHistory(t *testing.T) {
 	if err != nil || calls != 2 {
 		t.Fatalf("history wait did not recheck admission: calls=%d err=%v", calls, err)
 	}
-	for _, terminal := range []error{network.ErrCommitUnknown, ErrSQLRecoveryRequired, network.ErrNotReady, errors.New("authority changed")} {
+	calls = 0
+	err = waitMigrationAdmission(ctx, func(context.Context) error {
+		calls++
+		if calls == 1 {
+			return node.ErrManagedAdmissionSnapshotChanged
+		}
+		return nil
+	})
+	if err != nil || calls != 2 {
+		t.Fatalf("snapshot change did not recheck admission: calls=%d err=%v", calls, err)
+	}
+	for _, terminal := range []error{network.ErrCommitUnknown, ErrSQLRecoveryRequired, network.ErrNotReady, errors.New("authority changed"), errors.New("history changed during application inspection")} {
 		calls = 0
 		err := waitMigrationAdmission(ctx, func(context.Context) error { calls++; return terminal })
 		if !errors.Is(err, terminal) || calls != 1 {

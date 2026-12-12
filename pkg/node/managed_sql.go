@@ -595,6 +595,13 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		unchanged = n.initialAdmissionCutCurrent(*initial, before) && n.initialAdmissionCutCurrent(*initial, after)
 	}
 	if !unchanged {
+		if initial != nil && !fresh && !localRead && n.initialAdmissionCutCurrent(*initial, before) &&
+			(after.CertifiedTip > before.CertifiedTip || after.AppliedTip > before.AppliedTip) &&
+			before.WALIdentity == after.WALIdentity && before.ExistingRegisteredWAL == after.ExistingRegisteredWAL &&
+			before.CertifiedTip <= after.CertifiedTip && before.AppliedTip <= after.AppliedTip &&
+			before.RecorderTip <= after.RecorderTip && before.AppliedTip <= before.CertifiedTip && after.AppliedTip <= after.CertifiedTip {
+			return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, ErrManagedAdmissionSnapshotChanged))
+		}
 		return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, fmt.Errorf("history changed during application inspection")))
 	}
 	return digest, empty, before, nil

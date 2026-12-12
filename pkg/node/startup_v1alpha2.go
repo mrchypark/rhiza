@@ -50,6 +50,11 @@ var ErrPreparedWriteAdmissionUnavailable = errors.New("prepared startup write ad
 // repeat the complete admission check, never treat this observation as authority.
 var ErrManagedAdmissionHistoryPending = errors.New("managed runtime has unapplied or unresolved history")
 
+// ErrManagedAdmissionSnapshotChanged rejects an initial admission whose
+// application inspection raced with forward history progress. It is not
+// evidence of admission: the complete initial check must run again.
+var ErrManagedAdmissionSnapshotChanged = errors.New("history changed during application inspection")
+
 const managedRepairOriginMaxBytes = (128 << 10) + 4096
 
 // Prepared adoption is local recovery metadata, not a replicated value. Its
