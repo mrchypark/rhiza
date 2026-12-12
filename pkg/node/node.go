@@ -140,7 +140,7 @@ func New(config *types.ExecutionConfig) *Node {
 func validateObjectStoreConfig(config *types.ExecutionConfig) (bool, error) {
 	configured := config.ObjStoreProvider != "" || config.ObjStoreEndpoint != "" || config.ObjStoreBucket != "" || config.ObjStoreDir != ""
 	provider := objectstore.Provider(config.ObjStoreProvider)
-	if len(config.Members) > 1 && configured {
+	if len(config.Members) > 1 && (configured || config.ObjStoreAzureConnectionString != "") {
 		if provider == "" || provider == objectstore.ProviderFilesystem || config.ObjStoreDir != "" {
 			return false, fmt.Errorf("multi-node clusters require explicit shared object storage")
 		}
@@ -154,7 +154,7 @@ func validateObjectStoreConfig(config *types.ExecutionConfig) (bool, error) {
 	if provider != "" {
 		if err := objectstore.ValidateConfig(objectstore.Config{
 			Provider: provider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket, Insecure: config.ObjStoreInsecure,
-			AzureStorageAccount: config.ObjStoreAzureStorageAccount,
+			AzureStorageAccount: config.ObjStoreAzureStorageAccount, AzureConnectionString: config.ObjStoreAzureConnectionString,
 		}); err != nil {
 			return false, err
 		}

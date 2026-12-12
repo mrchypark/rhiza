@@ -12,6 +12,30 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
+func TestPersistentVoterAzureConnectionString(t *testing.T) {
+	cfg := types.ExecutionConfig{
+		Members:          []types.NodeConfig{{ID: "a"}, {ID: "b"}, {ID: "c"}},
+		ObjStoreProvider: "azure", ObjStoreBucket: "container",
+		ObjStoreAzureConnectionString: "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=dGVzdA==",
+	}
+	if configured, err := validateObjectStoreConfig(&cfg); err != nil || !configured {
+		t.Errorf("connection string without separate account rejected: %v", err)
+	}
+	cfg.ObjStoreInsecure = true
+	if _, err := validateObjectStoreConfig(&cfg); err == nil {
+		t.Error("accepted insecure Azure configuration")
+	}
+	cfg.ObjStoreInsecure = false
+	cfg.ObjStoreBucket = ""
+	if _, err := validateObjectStoreConfig(&cfg); err == nil {
+		t.Error("accepted missing Azure container")
+	}
+	cfg.ObjStoreProvider = ""
+	if _, err := validateObjectStoreConfig(&cfg); err == nil {
+		t.Error("silently selected disk-only mode for an incomplete Azure configuration")
+	}
+}
+
 func TestPersistentVoterRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()

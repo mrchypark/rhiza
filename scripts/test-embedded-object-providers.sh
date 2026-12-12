@@ -149,6 +149,11 @@ if ! grep -E '^Test[[:alnum:]_]+$' "$run_dir/selected-tests.txt" >/dev/null; the
  exit 1
 fi
 cat "$run_dir/selected-tests.txt"
+pvc_test=TestEmbeddedObjectStoragePersistentVoters
+if [ "$retention_required" -ne 1 ] && [ -z "${RHIZA_EMBEDDED_TEST_PATTERN:-}" ] && ! grep -Fxq "$pvc_test" "$run_dir/selected-tests.txt"; then
+ echo "Missing required PVC voter provider test: $pvc_test" >&2
+ exit 1
+fi
 failed=0
 for provider in $providers; do
  case "$provider" in
@@ -178,6 +183,10 @@ for provider in $providers; do
  if [ "$(docker wait "$test_id")" -ne 0 ]; then failed=1; fi
  docker logs "$test_id" >"$run_dir/$provider-tests.log" 2>&1
  cat "$run_dir/$provider-tests.log"
+ if grep -Fxq "$pvc_test" "$run_dir/selected-tests.txt" && ! grep -Fq -- "--- PASS: $pvc_test (" "$run_dir/$provider-tests.log"; then
+  echo "$provider: PVC voter remote startup, checkpoint and restart did not PASS" >&2
+  failed=1
+ fi
  if [ "$retention_required" -eq 1 ]; then
   if ! retention_verify_log "$run_dir/$provider-tests.log"; then
    echo 'required managed retention process test did not PASS without SKIP' >&2
