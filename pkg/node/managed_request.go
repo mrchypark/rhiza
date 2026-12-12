@@ -245,7 +245,7 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 			return fail(fmt.Errorf("stored SQL original is unavailable"))
 		}
 		c := original.SQL
-		resolved, err := n.server.ResolveExecute(ctx, network.ExecuteRequest{RequestID: c.RequestID, SQL: c.SQL, Args: c.Args, WantRows: c.WantRows, RequireOne: c.RequireOne, Statements: c.Statements})
+		resolved, err := n.server.ResolveExecute(ctx, network.ExecuteRequest{RequestID: c.RequestID, SQL: c.SQL, Args: c.Args, WantRows: c.WantRows, RequireOne: c.RequireOne, Statements: c.Statements, Migration: c.Migration})
 		if err != nil || resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || *resolved.Receipt != original.Receipt {
 			return fail(errors.Join(fmt.Errorf("original SQL result is not durably confirmed"), err))
 		}

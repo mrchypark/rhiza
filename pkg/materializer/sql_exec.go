@@ -16,6 +16,15 @@ import (
 )
 
 func ValidateSQLCommand(command types.SQLCommand) error {
+	return validateSQLCommand(command, true)
+}
+
+// ValidateMigrationDefinition validates a migration before checksum hashing.
+func ValidateMigrationDefinition(migration types.Migration) error {
+	return validateSQLCommand(types.SQLCommand{Statements: migration.Statements, Migration: &types.SQLMigration{Version: migration.Version, Name: migration.Name, Checksum: strings.Repeat("0", 64)}}, false)
+}
+
+func validateSQLCommand(command types.SQLCommand, verifyChecksum bool) error {
 	if len(command.RequestID) > types.MaxRequestIDBytes {
 		return fmt.Errorf("request_id must not exceed %d bytes", types.MaxRequestIDBytes)
 	}
@@ -122,6 +131,12 @@ func ValidateSQLCommand(command types.SQLCommand) error {
 		switch keyword {
 		case "PRAGMA", "ATTACH", "DETACH", "VACUUM", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE":
 			return fmt.Errorf("%s is not allowed on the replicated write API", keyword)
+		}
+	}
+	if migration := command.Migration; migration != nil && verifyChecksum {
+		digest := types.MigrationChecksum(types.Migration{Version: migration.Version, Name: migration.Name, Statements: command.Statements})
+		if migration.Checksum != hex.EncodeToString(digest[:]) {
+			return fmt.Errorf("migration checksum differs from definition")
 		}
 	}
 	return nil

@@ -38,7 +38,7 @@ func validatedSQLCommand(req ExecuteRequest) (types.SQLCommand, []byte, error) {
 	if req.RequestID == "" {
 		return types.SQLCommand{}, nil, fmt.Errorf("%w: request_id is required", ErrInvalidRequest)
 	}
-	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements}
+	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements, Migration: req.Migration}
 	encoded, err := validateEncodeSQLCommand(command)
 	return command, encoded, err
 }
@@ -154,7 +154,7 @@ func (s *Server) execute(ctx context.Context, req ExecuteRequest, oneStatement b
 	if err := ctx.Err(); err != nil {
 		return ExecuteResponse{}, err
 	}
-	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements}
+	command := types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements, Migration: req.Migration}
 	charge, err := mutationCharge(command)
 	if err != nil {
 		return ExecuteResponse{}, err
@@ -210,6 +210,17 @@ func (s *Server) Migrate(ctx context.Context, req MigrationRequest) (ExecuteResp
 	return s.MigrateAdmitted(ctx, req, admission)
 }
 
+// ValidateMigrationInput checks the ordinary mutation charge before callers
+// hash or encode a migration. It does not reserve capacity or submit work.
+func ValidateMigrationInput(version int64, name string, statements []types.SQLStatement) error {
+	_, err := migrationInputCharge(version, name, statements)
+	return err
+}
+
+func migrationInputCharge(version int64, name string, statements []types.SQLStatement) (int, error) {
+	return mutationCharge(types.SQLCommand{RequestID: strings.Repeat("0", 64), Statements: statements, Migration: &types.SQLMigration{Version: version, Name: name, Checksum: strings.Repeat("0", 64)}})
+}
+
 // AdmitMigration reserves bounded capacity before the embedded wrapper
 // computes a checksum or validates/encodes caller-owned statements.
 func (s *Server) AdmitMigration(ctx context.Context, version int64, name string, statements []types.SQLStatement) (*MigrationAdmission, error) {
@@ -222,8 +233,7 @@ func (s *Server) AdmitMigration(ctx context.Context, version int64, name string,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	command := types.SQLCommand{RequestID: strings.Repeat("0", 64), Statements: statements, Migration: &types.SQLMigration{Version: version, Name: name, Checksum: strings.Repeat("0", 64)}}
-	charge, err := mutationCharge(command)
+	charge, err := migrationInputCharge(version, name, statements)
 	if err != nil {
 		return nil, err
 	}

@@ -97,7 +97,7 @@ func (h requestRecoveryHint) matches(fingerprint [32]byte, canonicalSlot uint64)
 func originalFingerprint(p applicationOriginal) ([32]byte, error) {
 	if p.kind == "sql" {
 		r := p.sql
-		return types.SQLFingerprint(types.SQLCommand{RequestID: r.RequestID, SQL: r.SQL, Args: r.Args, WantRows: r.WantRows, RequireOne: r.RequireOne, Statements: r.Statements})
+		return types.SQLFingerprint(types.SQLCommand{RequestID: r.RequestID, SQL: r.SQL, Args: r.Args, WantRows: r.WantRows, RequireOne: r.RequireOne, Statements: r.Statements, Migration: r.Migration})
 	}
 	if p.kind == "kv" {
 		return types.ManagedKVFingerprint(p.kv)

@@ -249,9 +249,19 @@ func inspectApplicationTransaction(ctx context.Context, tx *sql.Tx, stateTip, mi
 				return SQLApplicationState{}, fmt.Errorf("invalid internal schema %q", o.Name)
 			}
 			delete(internal, o.Name)
-			continue
+			if o.Name != "_rhiza_migrations" || !originalsProtocol(protocol) {
+				continue
+			}
+			var migrationCount int64
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM _rhiza_migrations`).Scan(&migrationCount); err != nil {
+				rows.Close()
+				return state, err
+			}
+			if migrationCount == 0 {
+				continue
+			}
 		}
-		if strings.HasPrefix(strings.ToLower(o.Name), "_rhiza_") {
+		if strings.HasPrefix(strings.ToLower(o.Name), "_rhiza_") && o.Name != "_rhiza_migrations" {
 			rows.Close()
 			return SQLApplicationState{}, fmt.Errorf("unknown internal schema %q", o.Name)
 		}

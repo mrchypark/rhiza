@@ -14,14 +14,29 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 )
 
 type database interface {
+	Migrate(context.Context, []managedsql.Migration) error
 	Ready(context.Context) error
 	Execute(context.Context, managedsql.ExecuteRequest) (managedsql.ExecuteResponse, error)
 	Query(context.Context, managedsql.QueryRequest) (managedsql.QueryResponse, error)
+}
+
+// Initialize schema before opening the application listener. Concurrent Pod
+// starts submit the same definitions through Rhiza's atomic migration ledger.
+func application(ctx context.Context, db database) (http.Handler, error) {
+	plan := []managedsql.Migration{
+		{Version: 1, Name: "create-application-items", Statements: []rhiza.SQLStatement{{SQL: "CREATE TABLE application_items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"}}},
+		{Version: 2, Name: "add-application-note", Statements: []rhiza.SQLStatement{{SQL: "ALTER TABLE application_items ADD COLUMN note TEXT NOT NULL DEFAULT ''"}}},
+	}
+	if err := db.Migrate(ctx, plan); err != nil {
+		return nil, err
+	}
+	return handler(db), nil
 }
 
 func handler(db database) http.Handler {
@@ -79,15 +94,19 @@ func writeResult(w http.ResponseWriter, value any, err error) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func run() error {
+func run() (resultErr error) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	runtime, err := managedruntime.OpenFromEnvironment(ctx)
 	if err != nil {
 		return err
 	}
-	defer runtime.Close()
-	server := &http.Server{Addr: ":8080", Handler: handler(runtime.Host()), ReadHeaderTimeout: 5 * time.Second}
+	defer func() { resultErr = errors.Join(resultErr, runtime.Close()) }()
+	applicationHandler, err := application(ctx, runtime.Host())
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Addr: ":8080", Handler: applicationHandler, ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()
 	select {

@@ -5,6 +5,18 @@
 사이드카를 추가하지 않는다. 이 예제는 개발 중인 API를 사용하며 해당 기능을 포함한
 Rhiza 빌드가 필요하다.
 
+앱은 HTTP listener를 열기 전에 `Host.Migrate`로 두 스키마 변경을 적용한다.
+첫 버전은 `application_items` 테이블을 만들고 두 번째 버전은 `note` 컬럼을
+추가한다. 여러 Pod가 동시에 시작해도 같은 버전·이름·내용은 한 번만 적용되며,
+재시작은 이미 적용된 계획을 다시 확인한다. 같은 버전의 정의를 바꾸지 말고 새
+버전을 목록 끝에 추가한다. 각 버전의 DDL과 migration ledger는 원자적으로
+커밋되지만 전체 계획은 하나의 transaction이 아니므로 실패 전에 적용한 버전은
+유지된다. 결과 미확정 오류를 포함해 migration에 실패하면 앱은 요청을 받지 않는다.
+
+정상 시작 뒤 `/readyz`는 매번 `Host.Ready`를 확인한다. 시작 context는 앱의
+수명 context이며, 짧은 startup timeout을 열려 있는 엔진의 수명에 연결하지 않는다.
+SIGTERM 시 HTTP 요청을 정리한 다음 관리형 runtime을 닫고 종료 오류도 반환한다.
+
 이 디렉터리는 루트와 분리된 독립 Go 모듈이다. `go.mod`의 `require`는 기존
 버전을 가리키지만 아직 출시되지 않은 `managedruntime`을 사용하기 때문에 개발용
 `replace`가 실제 체크아웃 루트를 가리킨다. 기능이 릴리스되면 실제 릴리스 버전으로
@@ -29,11 +41,9 @@ runtime profile Secret에서 제공하며 앱 이미지에 넣지 않는다. 구
 ```sh
 curl -f http://localhost:8080/readyz
 curl -f -X POST http://localhost:8080/execute -H 'Content-Type: application/json' \
-  -d '{"request_id":"example-schema-1","sql":"CREATE TABLE IF NOT EXISTS example (id INTEGER PRIMARY KEY, value TEXT)"}'
-curl -f -X POST http://localhost:8080/execute -H 'Content-Type: application/json' \
-  -d '{"request_id":"example-write-1","sql":"INSERT INTO example (id, value) VALUES (?, ?)","args":[1,"hello"]}'
+  -d '{"request_id":"example-write-1","sql":"INSERT INTO application_items (id, value, note) VALUES (?, ?, ?)","args":[1,"hello","schema-v2"]}'
 curl -f -X POST http://localhost:8080/query -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT id, value FROM example","consistency":"linearizable"}'
+  -d '{"sql":"SELECT id, value, note FROM application_items","consistency":"linearizable"}'
 ```
 
 요청 ID는 논리 쓰기마다 고유해야 한다. 503은 실패 확정이 아닌 미확정 결과일 수

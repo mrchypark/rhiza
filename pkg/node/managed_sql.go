@@ -682,7 +682,7 @@ func (n *Node) ResolveManagedSQL(ctx context.Context, req network.ExecuteRequest
 		if err != nil {
 			return network.ResolveExecuteResult{State: network.ResolveExecuteUnknownOrExpired, Durability: network.ResolveExecuteDurabilityUnknown}, err
 		}
-		fingerprint, err := types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements})
+		fingerprint, err := types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements, Migration: req.Migration})
 		if err != nil {
 			return network.ResolveExecuteResult{}, err
 		}
