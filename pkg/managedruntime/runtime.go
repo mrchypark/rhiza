@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -163,6 +164,7 @@ func requestFromEnvironment() (RuntimeRequest, error) {
 // RunReplacementLoop reconciles managed membership until ctx is cancelled.
 // The caller must wait for it to return before closing host.
 func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
+	ctx = localtesthooks.WithManagedControlLoop(ctx)
 	last := ""
 	for {
 		if ctx.Err() != nil {
