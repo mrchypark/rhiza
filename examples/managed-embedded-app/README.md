@@ -50,5 +50,11 @@ curl -f -X POST http://localhost:8080/query -H 'Content-Type: application/json' 
 있다. 같은 요청을 재시도할 때는 원래 ID와 payload를 보존하고 실제 애플리케이션은
 Rhiza의 요청 상태 및 미확정 복구 계약을 적용해야 한다.
 
+같은 이미지의 전체 Pod를 다시 시작할 때는
+[소유 Deployment 조회와 rollout restart 절차](../../docs/embedded-operator.md#같은-버전으로-kubernetes-restart-실행하기)를 따른다.
+CR의 UID로 대상 Deployment를 확인한 뒤 `kubectl rollout restart`와
+`kubectl rollout status`를 실행한다. 앱은 새 Pod에서 같은 migration 계획을
+확인한 후 요청을 받는다. 버전 간 무중단 롤링 업그레이드는 이 예제의 검증 범위가 아니다.
+
 **보안:** 이 예제는 인증 없이 임의 SQL을 받는다. 격리된 테스트에만 사용하고 외부에
 공개하거나 운영용 애플리케이션으로 사용하지 않는다.

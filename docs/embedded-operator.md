@@ -66,6 +66,10 @@ if err != nil {
 defer runtime.Close()
 
 host := runtime.Host()
+// schemaPlan은 버전 1부터 순서대로 정의한 []managedsql.Migration이다.
+if err := host.Migrate(ctx, schemaPlan); err != nil {
+    return err
+}
 // host.Execute, host.Query 또는 managed KV/Graph API를 애플리케이션에서 호출한다.
 ```
 
@@ -74,6 +78,35 @@ host := runtime.Host()
 반환해야 한다. CR의 `readinessProbe.httpGet`은 그 엔드포인트를 가리킨다.
 런타임이 준비되기 전에 성공을 반환하면 Kubernetes의 Ready 표시가 실제 DB 준비를
 나타내지 못한다. 요청별 타임아웃과 `commit_unknown` 처리도 앱이 담당한다.
+
+SQL 스키마를 사용하는 앱은 migration 성공 뒤에만 요청과 readiness를 열어야 한다.
+같은 버전의 정의를 변경하지 않고 다음 버전을 추가한다. 여러 Pod의 동시 시작과
+재시작에서는 동일 계획을 재실행하며, 각 버전의 DDL과 ledger는 함께 커밋된다.
+전체 계획은 하나의 transaction이 아니므로 실패 이전 버전은 유지될 수 있다.
+미확정 결과는 실패 확정으로 간주하지 않는다. 구체적인 두 버전 계획과 종료 처리는
+[예제 시작 코드](../examples/managed-embedded-app/main.go)를 참고한다.
+
+### 같은 버전으로 Kubernetes restart 실행하기
+
+앱·operator·InitImage 버전을 바꾸지 않은 상태에서, CR의 정확한 UID를 소유한
+Deployment 하나를 찾아 restart한다. 현재 선택한 Kubernetes context에서 실행한다.
+아래 예시는 `jq`를 사용하며 소유 Deployment가 없거나 둘 이상이면 중단한다.
+
+```sh
+namespace=orders
+cluster=orders
+cluster_uid=$(kubectl -n "$namespace" get rhizacluster "$cluster" -o jsonpath='{.metadata.uid}')
+test -n "$cluster_uid" || exit 1
+deployment=$(kubectl -n "$namespace" get deployments -o json |
+  jq -er --arg uid "$cluster_uid" '[.items[] | select(any(.metadata.ownerReferences[]?; .apiVersion=="rhiza.mrchypark.dev/v1alpha2" and .kind=="RhizaCluster" and .uid==$uid and .controller==true))] | select(length==1) | .[0].metadata.name') || exit 1
+kubectl -n "$namespace" rollout restart "deployment/$deployment"
+kubectl -n "$namespace" rollout status "deployment/$deployment" --timeout=300s
+```
+
+Pod가 교체되면 빈 `emptyDir`에서 learner 복구와 스키마 확인을 거쳐 준비된다.
+rollout 완료 뒤 앱의 선형화 읽기로 기존 성공 쓰기를 확인한다. 이 절차는 정상
+quorum을 유지한 같은 버전 restart이며, 버전 간 무중단 업그레이드나 전체 quorum
+소실 복구를 보장하는 절차가 아니다.
 
 정상 quorum의 Pod 교체는 인증된 learner 복구 경로를 사용한다. 전체 quorum이
 소실된 경우의 자동 재해 복구 executor는 제공하지 않는다.
