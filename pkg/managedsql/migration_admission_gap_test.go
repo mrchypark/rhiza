@@ -157,7 +157,7 @@ func runManagedMigrateInitialProgress(t *testing.T, progressSample int32) {
 	}
 }
 
-// The second marked runtime sample is AdmitManaged's final observation after
+// After the startup guard, the second admission runtime sample is AdmitManaged's final observation after
 // its fixed ReadIndex target. Record a real later proposal there, without a
 // certificate. The next admission attempt is held before observing that gap
 // while the test proves the migration itself was never submitted.
@@ -168,6 +168,12 @@ func TestManagedMigrateWaitsForActualInitialRecorderGap(t *testing.T) {
 	configs, hosts, _ := openInternalRequestHosts(t, &outage, &attempts)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	// Keep this test's recorder injection in initial application admission,
+	// not the separate first-catch-up wait. Migrate still performs one marked
+	// runtime check of that already-completed startup signal before admission.
+	if err := hosts[0].node.WaitForManagedInitialCatchUp(ctx); err != nil {
+		t.Fatal("initial catch-up before recorder-gap injection", err)
+	}
 	cluster := quepaxa.Cluster{ConfigID: 1, Members: configs[0].Runtime.Members}
 	client, err := network.NewTransportForManagedProfile(configs[1].Runtime.ClusterID, configs[1].Runtime.NodeID, &cluster, configs[1].Runtime.PeerToken, network.ManagedPeerProfile{ApplicationProtocol: configs[1].Plan.ApplicationProtocol, BootstrapPlanDigest: configs[1].Plan.BootstrapPlanDigest, Generation: int64(configs[1].Plan.Generation)})
 	if err != nil {
@@ -188,14 +194,14 @@ func TestManagedMigrateWaitsForActualInitialRecorderGap(t *testing.T) {
 			return
 		}
 		switch sample.Add(1) {
-		case 2:
+		case 3:
 			for _, member := range cluster.Members {
 				_, hookErr = client.SendRecord(ctx, member.ID, quepaxa.RecordRequest{Slot: slot, Step: 5, ConfigID: 1, Proposal: proposal})
 				if hookErr != nil {
 					return
 				}
 			}
-		case 3:
+		case 4:
 			close(observedRetry)
 			select {
 			case <-release:

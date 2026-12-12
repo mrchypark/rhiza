@@ -779,6 +779,12 @@ func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context
 		t.Fatalf("roll current repair record from D to E: observation=%s err=%v", observation, err)
 	}
 	eClosedVersion := eClosed.ResourceVersion()
+	var resumedCatchup <-chan struct{}
+	var releaseResumedCatchup func()
+	if startup != nil {
+		resumedCatchup, _, releaseResumedCatchup, _ = holdReplacementBeforeReady(t, ctx, historicalCfg.Runtime.NodeID)
+		defer releaseResumedCatchup()
+	}
 	historicalE, err := seed.open(ctx, historicalCfg)
 	if historicalE != nil {
 		t.Cleanup(func() {
@@ -793,6 +799,37 @@ func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context
 	secondDRestart, err := historicalE.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 	if err != nil || secondDRestart.LocalWALIdentity != dSnapshot.LocalWALIdentity {
 		t.Fatalf("same-Pod D restart under E changed its durable WAL nonce: before=%q after=%q err=%v", dSnapshot.LocalWALIdentity, secondDRestart.LocalWALIdentity, err)
+	}
+	if startup != nil {
+		select {
+		case <-resumedCatchup:
+		case <-ctx.Done():
+			t.Fatal("retained D did not reach actual first-catch-up boundary under later E", ctx.Err())
+		}
+		if historicalE.node.StartupCaughtUp() {
+			t.Fatal("retained promoted D's raw catch-up was not held")
+		}
+		migrating := make(chan error, 1)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			migrating <- historicalE.Migrate(ctx, []Migration{{Version: 1, Name: "later-repair-gate", Statements: []types.SQLStatement{{SQL: "CREATE TABLE must_not_open_during_e(id INTEGER)"}}}})
+		}()
+		defer func() { cancel(); releaseResumedCatchup(); <-finished }()
+		select {
+		case err := <-migrating:
+			t.Fatalf("retained promoted D rejected a later repair as an origin mismatch before catch-up: %v", err)
+		case <-time.After(60 * time.Millisecond):
+		}
+		releaseResumedCatchup()
+		select {
+		case err := <-migrating:
+			if err == nil || !errors.Is(err, ErrSQLNotSubmitted) || !strings.Contains(err.Error(), "closed repair") {
+				t.Fatalf("later E must still be refused by ordinary application admission: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("retained D did not reach ordinary later-repair admission", ctx.Err())
+		}
 	}
 	if err := historicalE.Ready(ctx); err == nil || !strings.Contains(err.Error(), "initial admission has pending control or closed repair") {
 		t.Fatalf("same-Pod D restart under closed E repair was not held NotReady: %v", err)

@@ -43,6 +43,64 @@ type ManagedPeerLearnChecker interface {
 	ValidateManagedPeerLearn(context.Context, ManagedStartupIdentity) error
 }
 
+type managedInitialCatchUpChecker interface {
+	ValidateManagedInitialCatchUp(context.Context, ManagedStartupIdentity) error
+}
+
+// WaitForManagedInitialCatchUp waits only for this runtime's first successful
+// catch-up, with its peer/control workers left running. When it actually waits,
+// it checks runtime and live startup authority before and after that wait.
+// An already-completed signal checks runtime/cancellation and leaves authority
+// to ordinary admission; it does not repeat fresh-bootstrap validation.
+// It does not perform application admission or reinterpret later readiness
+// failures: the caller must still use the ordinary request path afterward.
+func (n *Node) WaitForManagedInitialCatchUp(ctx context.Context) error {
+	_, ctx, release, err := n.borrowInternalApplication(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if n.initialCatchUpDone == nil || n.managedStartup.Checker == nil {
+		return fmt.Errorf("managed initial catch-up signal unavailable")
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	waited := false
+	checkAuthority := func() error {
+		checker, ok := n.managedStartup.Checker.(managedInitialCatchUpChecker)
+		if !ok {
+			return fmt.Errorf("managed initial catch-up authority checker unavailable")
+		}
+		return checker.ValidateManagedInitialCatchUp(ctx, n.managedStartup.Identity)
+	}
+	for {
+		if _, err := n.checkInternalApplicationRuntime(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-n.initialCatchUpDone:
+			if waited {
+				if err := checkAuthority(); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		default:
+		}
+		if err := checkAuthority(); err != nil {
+			return err
+		}
+		waited = true
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.initialCatchUpDone:
+			// Recheck the runtime and authority before returning to admission.
+		case <-ticker.C:
+		}
+	}
+}
+
 func (n *Node) managedLearnReady() bool {
 	// Client catch-up readiness is separate from accepting a certified peer
 	// decision: the latter can be needed to resolve a recorded slot. Keep the

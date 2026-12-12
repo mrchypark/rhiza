@@ -41,7 +41,7 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 	if len(migrations) > 0 {
 		operationCtx, release := h.internalRequestContext(ctx)
 		defer release()
-		if err := h.waitMigrationLearnerStartup(operationCtx); err != nil {
+		if err := h.waitMigrationStartup(operationCtx); err != nil {
 			return &SQLNotSubmittedError{Stage: SQLStageAdmission, Cause: err}
 		}
 		if err := waitMigrationAdmission(operationCtx, h.ensureInitialRequestAdmission); err != nil {
@@ -71,29 +71,32 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 // A repair observation only delays startup: it never replaces the ordinary
 // quorum/live admission below. An older promoted Pod's later repair is not its
 // startup operation and is left to that unchanged admission gate.
-func (h *Host) waitMigrationLearnerStartup(ctx context.Context) error {
-	if h.cfg.Runtime.Learner == nil || h.initialAdmitted.Load() {
-		return nil
+func (h *Host) waitMigrationStartup(ctx context.Context) error {
+	if h.cfg.Runtime.Learner != nil && !h.initialAdmitted.Load() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if err := h.node.WaitForManagedLearnerPromotion(ctx); err != nil {
+				return err
+			}
+			pending, err := h.migrationLearnerRepairPending(ctx, h.identity, h.cfg.Prepared == nil)
+			if err != nil {
+				return err
+			}
+			if !pending {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
 	}
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if err := h.node.WaitForManagedLearnerPromotion(ctx); err != nil {
-			return err
-		}
-		pending, err := h.migrationLearnerRepairPending(ctx, h.identity, h.cfg.Prepared == nil)
-		if err != nil {
-			return err
-		}
-		if !pending {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
+	if h.internalRequests() {
+		return h.node.WaitForManagedInitialCatchUp(ctx)
 	}
+	return nil
 }
 
 // ValidateManagedLearnerStartup is the Node's pre-promotion startup checker.
@@ -102,6 +105,38 @@ func (h *Host) waitMigrationLearnerStartup(ctx context.Context) error {
 func (h *Host) ValidateManagedLearnerStartup(ctx context.Context, identity node.ManagedStartupIdentity) error {
 	_, err := h.migrationLearnerRepairPending(ctx, identity, false)
 	return err
+}
+
+// ValidateManagedInitialCatchUp rechecks live startup authority without
+// repeating the already-verified empty-source/bootstrap preflight. Peers may
+// legitimately start the application's history while this original catches up.
+// Fresh/pre-promotion learners retain the exact repair-origin check; retained
+// runtimes may defer a later repair only after the actual promotion gate.
+func (h *Host) ValidateManagedInitialCatchUp(ctx context.Context, identity node.ManagedStartupIdentity) error {
+	if identity != h.identity {
+		return fmt.Errorf("initial catch-up execution identity changed")
+	}
+	if h.cfg.Runtime.Learner != nil {
+		if h.cfg.Prepared == nil {
+			// Reuse the actual durable voter/adoption gate, not a startup flag
+			// or the later repair's status. Only that promoted retained runtime
+			// may leave a different repair to ordinary application admission.
+			if err := h.node.WaitForManagedLearnerPromotion(ctx); err != nil {
+				return err
+			}
+			_, err := h.migrationLearnerRepairPending(ctx, identity, true)
+			return err
+		}
+		return h.ValidateManagedLearnerStartup(ctx, identity)
+	}
+	a, err := h.live(ctx)
+	if err != nil {
+		return err
+	}
+	if _, pending := a.Pending(); pending || a.SQLReservationsClosed() {
+		return fmt.Errorf("initial catch-up has pending control or closed repair")
+	}
+	return ctx.Err()
 }
 
 func (h *Host) migrationLearnerRepairPending(ctx context.Context, identity node.ManagedStartupIdentity, retainedPromoted bool) (bool, error) {

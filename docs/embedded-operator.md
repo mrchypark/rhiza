@@ -80,6 +80,8 @@ if err := host.Migrate(ctx, schemaPlan); err != nil {
 나타내지 못한다. 요청별 타임아웃과 `commit_unknown` 처리도 앱이 담당한다.
 
 SQL 스키마를 사용하는 앱은 migration 성공 뒤에만 요청과 readiness를 열어야 한다.
+처음 시작할 때는 최초 성공 catch-up 완료도 기다린다. 이후 readiness 저하나
+미확정 제출 결과를 이 시작 대기로 자동 재시도하지 않는다.
 교체 learner는 peer/control 경로를 유지한 채 자기 repair 완료와 실제 voter 승격을
 기다린다. 그 뒤에도 기존 전체 admission을 통과해야 스키마를 실행할 수 있다.
 대기 중 repair 계획·handoff·권한이 달라지면 거부하며, 호출 context나 Host 종료로
