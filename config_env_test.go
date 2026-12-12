@@ -6,6 +6,35 @@ import (
 	"time"
 )
 
+func TestConfigFromEnvLocal(t *testing.T) {
+	for _, key := range []string{"RHIZA_OBJSTORE_PROVIDER", "RHIZA_OBJSTORE_BUCKET", "RHIZA_OBJSTORE_ENDPOINT", "RHIZA_OBJSTORE_DIR", "RHIZA_FILESYSTEM_DIR", "RHIZA_OBJSTORE_DURABILITY", "RHIZA_BIND_ADDR", "RHIZA_PEER_ADDR"} {
+		t.Setenv(key, "")
+	}
+	for _, mode := range []string{"", "false"} {
+		t.Setenv("RHIZA_LOCAL", mode)
+		cfg, err := ConfigFromEnv()
+		if err != nil || cfg.Local || cfg.BindAddr != "127.0.0.1:8080" || cfg.PeerAddr != "127.0.0.1:9090" || cfg.ObjStoreDurability != ObjectStoreDurabilityAsync {
+			t.Fatalf("non-local defaults for %q: %v", mode, err)
+		}
+	}
+	t.Setenv("RHIZA_LOCAL", "true")
+	cfg, err := ConfigFromEnv()
+	if err != nil || !cfg.Local || cfg.BindAddr != "" || cfg.PeerAddr != "" || cfg.ObjStoreDurability != ObjectStoreDurabilityAsync {
+		t.Fatalf("local defaults: %v", err)
+	}
+	t.Setenv("RHIZA_OBJSTORE_DIR", "/archive")
+	cfg, err = ConfigFromEnv()
+	if err != nil || cfg.ObjStoreDurability != ObjectStoreDurabilityBeforeAck {
+		t.Fatalf("local backup defaults: %v", err)
+	}
+	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "async")
+	t.Setenv("RHIZA_PEER_ADDR", ":9090")
+	cfg, err = ConfigFromEnv()
+	if err != nil || cfg.ObjStoreDurability != ObjectStoreDurabilityAsync || cfg.PeerAddr != ":9090" {
+		t.Fatalf("explicit settings not retained: %v", err)
+	}
+}
+
 func TestConfigFromEnvParsesOperatorEnvironment(t *testing.T) {
 	for key, value := range map[string]string{
 		"RHIZA_CLUSTER_ID": "recovered", "RHIZA_NODE_ID": "rhiza-r-1", "RHIZA_DATA_DIR": "/data/rhiza",
@@ -46,6 +75,7 @@ func TestConfigFromEnvParsesOperatorEnvironment(t *testing.T) {
 
 func TestConfigFromEnvRejectsInvalidInput(t *testing.T) {
 	for _, test := range []struct{ key, value string }{
+		{"RHIZA_LOCAL", "invalid"},
 		{"RHIZA_CLUSTER_MEMBERS", `[{"node_id":"n1","unknown":true}]`},
 		{"RHIZA_CHECKPOINT_INTERVAL", "-1s"},
 		{"RHIZA_CHECKPOINT_RETAIN_COUNT", "-1"},

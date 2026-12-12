@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -94,15 +95,83 @@ func writeResult(w http.ResponseWriter, value any, err error) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+type directDB struct{ *rhiza.DB }
+
+func (db directDB) Ready(ctx context.Context) error {
+	if !db.DB.Ready() {
+		return errors.New("initial catch-up incomplete")
+	}
+	return ctx.Err()
+}
+
+func directConfig(path string) (rhiza.Config, error) {
+	if path == "" {
+		return rhiza.ConfigFromEnv()
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return rhiza.Config{}, err
+	}
+	defer file.Close()
+	var cfg rhiza.Config
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF ||
+		cfg.Local || cfg.NodeID == "" || cfg.ClusterID == "" || cfg.DataDir == "" || len(cfg.Members) < 3 {
+		return rhiza.Config{}, errors.New("invalid PVC voter configuration")
+	}
+	return cfg, nil
+}
+
+func openDatabase(ctx context.Context) (database, func() error, error) {
+	path, configured := os.LookupEnv("RHIZA_PVC_CONFIG")
+	switch os.Getenv("RHIZA_APP_MODE") {
+	case "", "managed":
+		if configured {
+			return nil, nil, errors.New("RHIZA_PVC_CONFIG requires direct mode")
+		}
+		rt, err := managedruntime.OpenFromEnvironment(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rt.Host(), rt.Close, nil
+	case "direct":
+		if configured && path == "" {
+			return nil, nil, errors.New("empty RHIZA_PVC_CONFIG")
+		}
+	default:
+		return nil, nil, errors.New("invalid RHIZA_APP_MODE")
+	}
+	cfg, err := directConfig(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	db, err := rhiza.Open(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Keep peers reachable while waiting; never retry an uncertain migration.
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for !db.Ready() {
+		select {
+		case <-ctx.Done():
+			return nil, nil, errors.Join(ctx.Err(), db.Close())
+		case <-ticker.C:
+		}
+	}
+	return directDB{db}, db.Close, nil
+}
+
 func run() (resultErr error) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	runtime, err := managedruntime.OpenFromEnvironment(ctx)
+	db, closeDB, err := openDatabase(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { resultErr = errors.Join(resultErr, runtime.Close()) }()
-	applicationHandler, err := application(ctx, runtime.Host())
+	defer func() { resultErr = errors.Join(resultErr, closeDB()) }()
+	applicationHandler, err := application(ctx, db)
 	if err != nil {
 		return err
 	}

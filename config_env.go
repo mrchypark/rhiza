@@ -15,6 +15,10 @@ import (
 // rhiza server binary. It is suitable for embedded hosts managed by the
 // recovery operator, which updates those variables between generations.
 func ConfigFromEnv() (Config, error) {
+	local, err := parseConfigEnvBool("RHIZA_LOCAL")
+	if err != nil {
+		return Config{}, err
+	}
 	var members []Member
 	if raw := os.Getenv("RHIZA_CLUSTER_MEMBERS"); raw != "" {
 		if err := decodeConfigEnvJSON(raw, &members); err != nil {
@@ -92,10 +96,20 @@ func ConfigFromEnv() (Config, error) {
 		return Config{}, err
 	}
 
+	bindDefault, peerDefault := "127.0.0.1:8080", "127.0.0.1:9090"
+	durabilityDefault := ObjectStoreDurabilityAsync
+	if local {
+		// Keep explicit listener settings visible to Open's conflict checks.
+		bindDefault, peerDefault = "", ""
+		if objStoreDir != "" || os.Getenv("RHIZA_OBJSTORE_PROVIDER") != "" || os.Getenv("RHIZA_OBJSTORE_BUCKET") != "" || os.Getenv("RHIZA_OBJSTORE_ENDPOINT") != "" {
+			durabilityDefault = ObjectStoreDurabilityBeforeAck
+		}
+	}
 	return Config{
+		Local:     local,
 		ClusterID: configEnvOrDefault("RHIZA_CLUSTER_ID", "cluster-a"), NodeID: nodeID,
-		DataDir: configEnvOrDefault("RHIZA_DATA_DIR", "./rhiza-data"), BindAddr: configEnvOrDefault("RHIZA_BIND_ADDR", "127.0.0.1:8080"),
-		PeerAddr: configEnvOrDefault("RHIZA_PEER_ADDR", "127.0.0.1:9090"), AdminToken: os.Getenv("RHIZA_ADMIN_TOKEN"), PeerToken: peerToken, Members: members, EnableReconfiguration: enableReconfiguration, Learner: learner,
+		DataDir: configEnvOrDefault("RHIZA_DATA_DIR", "./rhiza-data"), BindAddr: configEnvOrDefault("RHIZA_BIND_ADDR", bindDefault),
+		PeerAddr: configEnvOrDefault("RHIZA_PEER_ADDR", peerDefault), AdminToken: os.Getenv("RHIZA_ADMIN_TOKEN"), PeerToken: peerToken, Members: members, EnableReconfiguration: enableReconfiguration, Learner: learner,
 		ObjStoreProvider: os.Getenv("RHIZA_OBJSTORE_PROVIDER"), ObjStoreDir: objStoreDir, ObjStorePrefix: os.Getenv("RHIZA_OBJSTORE_PREFIX"),
 		ObjStoreEndpoint: os.Getenv("RHIZA_OBJSTORE_ENDPOINT"), ObjStoreBucket: os.Getenv("RHIZA_OBJSTORE_BUCKET"), ObjStoreRegion: os.Getenv("RHIZA_OBJSTORE_REGION"),
 		ObjStoreInsecure: objStoreInsecure, ObjStoreRetries: objStoreRetries, ObjStoreAccessKey: os.Getenv("RHIZA_OBJSTORE_ACCESS_KEY"),
@@ -104,7 +118,7 @@ func ConfigFromEnv() (Config, error) {
 		ObjStoreAzureClientID: os.Getenv("RHIZA_OBJSTORE_AZURE_CLIENT_ID"), ObjStoreAzureClientSecret: os.Getenv("RHIZA_OBJSTORE_AZURE_CLIENT_SECRET"),
 		ObjStoreAzureStorageAccount: os.Getenv("RHIZA_OBJSTORE_AZURE_STORAGE_ACCOUNT"), ObjStoreAzureStorageAccountKey: os.Getenv("RHIZA_OBJSTORE_AZURE_STORAGE_ACCOUNT_KEY"),
 		ObjStoreAzureConnectionString: os.Getenv("RHIZA_OBJSTORE_AZURE_CONNECTION_STRING"), ObjStoreAzureUserAssignedID: os.Getenv("RHIZA_OBJSTORE_AZURE_USER_ASSIGNED_ID"),
-		ObjStoreDurability: ObjectStoreDurability(configEnvOrDefault("RHIZA_OBJSTORE_DURABILITY", "async")), ObjStoreSyncInterval: objStoreSyncInterval,
+		ObjStoreDurability: ObjectStoreDurability(configEnvOrDefault("RHIZA_OBJSTORE_DURABILITY", string(durabilityDefault))), ObjStoreSyncInterval: objStoreSyncInterval,
 		ObjStoreBatchDelay: objStoreBatchDelay, ObjStoreGCInterval: objStoreGCInterval, ObjStoreGCGracePeriod: objStoreGCGracePeriod,
 		CheckpointInterval: checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
 		MaxConcurrentReads: maxConcurrentReads, MaxLongPollReads: maxLongPollReads,

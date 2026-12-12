@@ -28,6 +28,7 @@ type V1Alpha2Cluster struct {
 }
 
 type V1Alpha2ClusterSpec struct {
+	PersistentVolume            *V1Alpha2PersistentVolume  `json:"persistentVolume,omitempty"`
 	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef `json:"runtimeProfileRef,omitempty"`
 	ApplicationProtocol         string                     `json:"applicationProtocol,omitempty"`
 	GenesisIntent               *string                    `json:"genesisIntent,omitempty"`
@@ -38,6 +39,12 @@ type V1Alpha2ClusterSpec struct {
 	AutomaticRecovery           string                     `json:"automaticRecovery,omitempty"`
 	ProvisionalRetentionSeconds *int64                     `json:"provisionalRetentionSeconds,omitempty"`
 	DeletionPolicy              string                     `json:"deletionPolicy,omitempty"`
+}
+
+// V1Alpha2PersistentVolume requests one retained claim per fixed voter.
+type V1Alpha2PersistentVolume struct {
+	Size             string `json:"size"`
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // Runtime profiles are Secret references local to the RhizaCluster namespace.
@@ -137,6 +144,11 @@ var v1alpha2EnvName = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
 
 func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
+	if c.Spec.PersistentVolume != nil {
+		if err := validatePVCSpec(c.Spec); err != nil {
+			return err
+		}
+	}
 	if ref := c.Spec.RuntimeProfileRef; ref != nil {
 		if !validV1Alpha2ProfileSecretName(ref.Name) || !validRuntimeProfileKey(runtimeProfileKey(ref)) {
 			return fmt.Errorf("invalid same-namespace runtime profile Secret reference")
@@ -443,6 +455,9 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 	}
 	if err := validateV1Alpha2MetadataUpdate(old.Metadata, next.Metadata); err != nil {
 		return err
+	}
+	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(old.Spec, next.Spec) {
+		return fmt.Errorf("persistent voter configuration is immutable")
 	}
 	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || next.Spec.VoterCount < old.Spec.VoterCount-1 || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (old.Spec.Replicas != nil) != (next.Spec.Replicas != nil) {
 		return fmt.Errorf("unsupported cluster identity or workload update")

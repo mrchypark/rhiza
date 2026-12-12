@@ -139,6 +139,9 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
+	if c.Spec.PersistentVolume != nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
+	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("installed application protocol differs from cluster")
 	}
@@ -512,6 +515,9 @@ func ReconcileV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, ref 
 	c, err := DecodeV1Alpha2Cluster(b)
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("invalid cluster: %w", err)
+	}
+	if c.Spec.PersistentVolume != nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
 	}
 	var name, ns, uid, rv string
 	_ = json.Unmarshal(c.Metadata["name"], &name)

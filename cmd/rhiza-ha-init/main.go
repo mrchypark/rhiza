@@ -36,6 +36,12 @@ func ensureWritableTempDir(fallbackParent string) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "prepare-pvc" {
+		return preparePVC("/data/rhiza", "/dev/termination-log")
+	}
+	if len(args) == 1 && args[0] == "await-pvc" {
+		return awaitPVC("/data/rhiza", "/roster/roster.json", "/handoff/config.json")
+	}
 	ensureWritableTempDir(operator.V1Alpha2BootstrapDataDir)
 	if len(args) > 0 && args[0] == "serve-managed-sql" {
 		return runServe(args[1:])

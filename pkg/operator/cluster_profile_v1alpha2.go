@@ -49,6 +49,10 @@ func ParseV1Alpha2WatchNamespaces(raw, ownNamespace string) ([]string, error) {
 
 // LoadV1Alpha2ClusterRuntimeProfile never falls back to another cluster's credentials.
 func LoadV1Alpha2ClusterRuntimeProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef) (V1Alpha2RuntimeProfile, error) {
+	return loadClusterProfile(ctx, kube, ref, nil)
+}
+
+func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, persistent *V1Alpha2Cluster) (V1Alpha2RuntimeProfile, error) {
 	var empty V1Alpha2RuntimeProfile
 	base, err := (&V1Alpha2StatusStore{Kube: kube}).path(ref)
 	if err != nil {
@@ -76,6 +80,7 @@ func LoadV1Alpha2ClusterRuntimeProfile(ctx context.Context, kube *Kubernetes, re
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 		Data             map[string][]byte
+		Immutable        bool
 	}
 	if err := kube.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/secrets/"+profileRef.Name, &secret); err != nil {
 		return empty, fmt.Errorf("cluster runtime profile Secret unavailable")
@@ -83,7 +88,15 @@ func LoadV1Alpha2ClusterRuntimeProfile(ctx context.Context, kube *Kubernetes, re
 	if secret.APIVersion != "v1" || secret.Kind != "Secret" || secret.Metadata.Name != profileRef.Name || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.ResourceVersion == "" || secret.Metadata.DeletionTimestamp != nil {
 		return empty, fmt.Errorf("cluster runtime profile requires a live same-namespace Secret")
 	}
-	profile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[runtimeProfileKey(profileRef)]))
+	data := secret.Data[runtimeProfileKey(profileRef)]
+	if cluster.Spec.PersistentVolume != nil {
+		if persistent == nil || !secret.Immutable || len(secret.Data["RHIZA_PVC_PEER_TOKEN"]) < 32 {
+			return empty, fmt.Errorf("persistent voters require namespaced initialization and an immutable Secret")
+		}
+		*persistent = cluster
+		return decodePVCProfile(data, profileRef.Name)
+	}
+	profile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(data))
 	if err != nil || profile.ProfileSecretName != profileRef.Name || profile.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
 		return empty, fmt.Errorf("cluster runtime profile Secret identity or contents mismatch")
 	}
@@ -116,9 +129,13 @@ func initializeV1Alpha2Namespaces(ctx context.Context, kube *Kubernetes, namespa
 		err := initializeV1Alpha2ListWith(ctx, &listing, func(ref V1Alpha2ClusterRef) error {
 			scoped := *kube
 			scoped.Namespace = ref.Namespace
-			profile, err := LoadV1Alpha2ClusterRuntimeProfile(ctx, &scoped, ref)
+			var persistent V1Alpha2Cluster
+			profile, err := loadClusterProfile(ctx, &scoped, ref, &persistent)
 			if err != nil {
 				return err
+			}
+			if persistent.Spec.PersistentVolume != nil {
+				return reconcilePVC(ctx, &scoped, ref, persistent, profile)
 			}
 			return reconcileV1Alpha2ManagedCluster(ctx, &scoped, ref, profile)
 		})

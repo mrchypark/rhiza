@@ -345,8 +345,14 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && !objectStoreConfigured {
 		return fmt.Errorf("before-ack durability requires object storage")
 	}
-	if len(n.config.Members) > 1 && !objectStoreConfigured {
-		return fmt.Errorf("multi-node clusters require shared object storage")
+	diskOnly := len(n.config.Members) > 1 && !objectStoreConfigured
+	if diskOnly {
+		if enroll || n.managedStartup != nil || n.config.EnableReconfiguration || n.config.Learner != nil {
+			return fmt.Errorf("managed or reconfigurable clusters require shared object storage")
+		}
+		if err := validatePersistentRoster(n.config); err != nil {
+			return err
+		}
 	}
 	if n.config.MaxWALBytes < 0 {
 		return fmt.Errorf("max WAL bytes must not be negative")
@@ -404,6 +410,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	localVoter, err := loadVoterIdentity(n.config)
 	if err != nil {
 		return err
+	}
+	if diskOnly && (localVoter.identity == nil || localVoter.identity.Nonce != string(n.config.NodeID)) {
+		return fmt.Errorf("%w: original persistent voter registration required", ErrVoterStateLost)
 	}
 	if n.managedStartup != nil {
 		n.managedStartup.existingRegisteredWAL = localVoter.identity != nil && localVoter.identity.Registered
@@ -633,7 +642,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return recovery.ErrArchiveSealed
 		}
 	}
-	if !objectStoreConfigured && !n.config.Local {
+	if diskOnly {
+		if err := bindPersistentRoster(n.config, n.wal, localVoter); err != nil {
+			return err
+		}
+	} else if !objectStoreConfigured && !n.config.Local {
 		if err := ensureVoterIdentity(ctx, n.config, nil, n.wal, localVoter, enroll); err != nil {
 			return err
 		}

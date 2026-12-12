@@ -52,11 +52,21 @@ spec:
               message: non-opted clusters cannot gain a replica step
             - rule: '!has(self.spec.replicas) || (has(self.status) && has(self.status.genesis)) || self.spec.replicas == self.spec.voterCount'
               message: initial replicas must equal voterCount
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.persistentRoster) || (has(self.status) && has(self.status.persistentRoster) && self.status.persistentRoster == oldSelf.status.persistentRoster && has(self.status.persistentClaims) && self.status.persistentClaims == oldSelf.status.persistentClaims)'
+              message: persistent voter roster cannot be changed or removed
+            - rule: '!has(self.status) || (has(self.status.persistentClaims) == has(self.status.persistentRoster) && (!has(self.status.persistentClaims) || size(self.status.persistentClaims) == self.spec.voterCount))'
+              message: persistent roster must bind every voter claim
+            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.status.genesis) && !has(self.status.authority))'
+              message: persistent roster requires dedicated storage without managed authority
           properties:
             spec:
               type: object
               required: [logicalID, voterCount, workload]
               x-kubernetes-validations:
+                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || self == oldSelf)'
+                  message: persistent voter configuration is immutable
+                - rule: '!has(self.persistentVolume) || (has(self.genesisIntent) && has(self.runtimeProfileRef) && !has(self.applicationProtocol) && !has(self.replicas) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
+                  message: persistent voters require one embedded app, fixed membership and recovery OFF
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
                 - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'
@@ -74,6 +84,12 @@ spec:
               properties:
                 applicationProtocol: {type: string, maxLength: 64, enum: [rhiza-managed-request-append-only/v1, rhiza-managed-request-graph-append-only/v1]}
                 genesisIntent: {type: string, maxLength: 6, enum: [Create]}
+                persistentVolume:
+                  type: object
+                  required: [size]
+                  properties:
+                    size: {type: string, maxLength: 8, pattern: '^[1-9][0-9]{0,5}(Mi|Gi|Ti)$'}
+                    storageClassName: {type: string, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'}
                 runtimeProfileRef:
                   type: object
                   required: [name]
@@ -321,6 +337,12 @@ spec:
                 - rule: '!has(self.applicationInit) || (self.applicationInit.plan.clusterUID == self.genesis.ownerUID && self.applicationInit.plan.intentHash == self.genesis.intentHash && self.applicationInit.plan.deploymentUID == self.genesis.deploymentUID && self.applicationInit.plan.storageID == self.genesis.storageID)'
                   message: initialization assignment must match genesis
               properties:
+                persistentRoster: {type: string, minLength: 1, maxLength: 8192}
+                persistentClaims:
+                  type: array
+                  minItems: 3
+                  maxItems: 64
+                  items: {type: string, minLength: 1, maxLength: 128}
                 replicas: {type: integer, format: int32, minimum: 0, maximum: 64}
                 selector:
                   type: string
