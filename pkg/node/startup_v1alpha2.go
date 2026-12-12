@@ -103,6 +103,10 @@ type internalApplicationBinding struct {
 	material *materializer.Materializer
 }
 
+// A canceled caller has not started resolution. An expired runtime instead
+// prevents resolution of a previously submitted request.
+var errInternalApplicationExpired = errors.New("internal application lifetime ended")
+
 // Borrowing is scoped to one operation, not permission to skip its runtime
 // checks. Closing cancels borrowers and drains them before objects are closed.
 func (n *Node) borrowInternalApplication(ctx context.Context) (*internalApplicationBinding, context.Context, func(), error) {
@@ -125,7 +129,7 @@ func (n *Node) borrowInternalApplication(ctx context.Context) (*internalApplicat
 	// that has already ended. Reject it before admitting a new borrower.
 	if err := b.lifetime.Err(); err != nil {
 		b.mu.Unlock()
-		return nil, ctx, nil, err
+		return nil, ctx, nil, fmt.Errorf("%w: %w", errInternalApplicationExpired, err)
 	}
 	b.active.Add(1)
 	b.mu.Unlock()

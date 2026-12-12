@@ -764,6 +764,9 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 func (n *Node) ResolveManagedSQL(ctx context.Context, req network.ExecuteRequest) (network.ResolveExecuteResult, error) {
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
+		if errors.Is(err, errInternalApplicationExpired) {
+			return network.ResolveExecuteResult{State: network.ResolveExecuteUnknownOrExpired, Durability: network.ResolveExecuteDurabilityUnknown}, &network.CommitUnknownError{RequestID: req.RequestID, Cause: err}
+		}
 		if err != nil {
 			return network.ResolveExecuteResult{}, err
 		}
