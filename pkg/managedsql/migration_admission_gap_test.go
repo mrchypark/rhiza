@@ -24,6 +24,16 @@ import (
 
 type migrationAdmissionGapKey struct{}
 
+// Consensus may progress after the fixed cut is captured but before inspection
+// begins. The stale cut must cause full admission to restart before submission.
+func TestManagedMigrateRechecksActualInspectionStartProgress(t *testing.T) {
+	runManagedMigrateInitialProgress(t, 2)
+}
+
+func TestManagedMigrateRechecksActualBeforeInspectionReplayProgress(t *testing.T) {
+	runManagedMigrateInitialProgress(t, 1)
+}
+
 // Deliver a real certified control slot between the initial inspector's two
 // runtime observations. Migration must restart admission, not submit using the
 // stale inspection, and eventually produce exactly one migration receipt.

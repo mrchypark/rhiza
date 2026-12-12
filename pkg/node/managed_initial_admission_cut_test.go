@@ -66,6 +66,61 @@ func TestManagedInitialSnapshotAnchorChangeIsNotRetryableProgress(t *testing.T) 
 
 type migrationCutAnchorKey struct{}
 
+func TestManagedInitialInspectionStartChangesDoNotRetry(t *testing.T) {
+	for _, field := range []string{"prefix", "root", "floor", "has-root", "wal", "registered", "canceled", "binding"} {
+		t.Run(field, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			n, _, _ := newKVWrapperFixture(t)
+			state, err := n.ManagedState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut := managedInitialAdmissionCut{state: state}
+			cut.floor, cut.root, cut.hasRoot = n.core.RecoveryRoot()
+			if _, err := n.ExecuteManagedKV(ctx, "put", network.KVMutationRequest{RequestID: "start-progress", Key: "start-progress", Value: []byte("original")}); err != nil {
+				t.Fatal(err)
+			}
+			binding := n.internalApplication.Load()
+			defer n.internalApplication.Store(binding)
+			marker := &struct{}{}
+			samples := 0
+			restore := localtesthooks.SetManagedRuntimeStateContext(func(observed context.Context) {
+				if observed.Value(migrationCutAnchorKey{}) != marker {
+					return
+				}
+				samples++
+				if samples != 2 {
+					return
+				}
+				switch field {
+				case "prefix":
+					cut.prefix[0] ^= 1
+				case "root":
+					cut.root[0] ^= 1
+				case "floor":
+					cut.floor++
+				case "has-root":
+					cut.hasRoot = !cut.hasRoot
+				case "wal":
+					cut.state.WALIdentity = "different"
+				case "registered":
+					cut.state.ExistingRegisteredWAL = !cut.state.ExistingRegisteredWAL
+				case "canceled":
+					cancel()
+				case "binding":
+					n.internalApplication.Store(nil)
+				}
+			})
+			defer restore()
+			_, _, _, err = n.inspectManagedApplicationAtCut(context.WithValue(ctx, migrationCutAnchorKey{}, marker), false, false, &cut)
+			if samples < 2 || err == nil || errors.Is(err, ErrManagedAdmissionSnapshotChanged) {
+				t.Fatalf("invalid inspection start became retryable: samples=%d err=%v", samples, err)
+			}
+		})
+	}
+}
+
 func TestManagedInitialAdmissionCutAllowsOnlyLaterRecorderProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

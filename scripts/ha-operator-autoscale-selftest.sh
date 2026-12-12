@@ -53,18 +53,30 @@ storage_forward_pid=$!
 register_owned_pid "$storage_forward_pid" sleep
 printf 'test-only-config\n' > "$private/s3.curl"
 fixture_prefix="cluster/clusters/$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')/generations/0/assignments/aa/rhiza-c-$(printf '%064d' 0)"
-jq -n --arg prefix "$fixture_prefix" '{status:{repair:{preparedHandoff:{sourcePrefix:$prefix}}}}' > "$logs/snapshot-99999-cr.json"
-jq -n '{items:[{metadata:{name:"learner-pod"},status:{containerStatuses:[{name:"sql",ready:false,restartCount:1}]}}]}' > "$logs/snapshot-99999-pods.json"
+jq -n --arg prefix "$fixture_prefix" --arg uid "$uid" '{metadata:{uid:$uid},status:{repair:{preparedHandoff:{sourcePrefix:$prefix}}}}' > "$logs/snapshot-99999-cr.json"
+jq -n --arg uid "$uid" --arg ns "$namespace" '{items:[{metadata:{name:"learner-pod",uid:"owned-pod",namespace:$ns,labels:{"rhiza.mrchypark.dev/cluster-uid":$uid}},spec:{containers:[{name:"sql"}]},status:{containerStatuses:[{name:"sql",ready:false,restartCount:1}]}}]}' > "$logs/snapshot-99999-pods.json"
 }
 kubectl() {
   [ "$fixture_mode" != delayed-kubectl ] || autoscale_capture_fixture_delay
   [ "$1 $2 $3 $4" = "--kubeconfig $private/kubeconfig --context $context" ] || return 99
   case "$5" in --request-timeout=[123]s) ;; *) return 99 ;; esac
-  [ "$6 $7 $8 $9" = "-n $namespace logs learner-pod" ] || return 99
+  if [ "$6 $7 $8 $9 ${11-} ${12-}" = "-n $namespace get pod -o json" ]; then
+    if [ "$fixture_mode" = uid-drift ] && [ -e "$logs/failure-capture/log-requested" ]; then
+      jq -e --arg pod "${10}" '.items[]|select(.metadata.name==$pod)|.metadata.uid="replacement-uid"' "$logs/snapshot-99999-pods.json"
+      return
+    fi
+    jq -e --arg pod "${10}" '.items[]|select(.metadata.name==$pod)' "$logs/snapshot-99999-pods.json"
+    return
+  fi
+  [ "$6 $7 $8" = "-n $namespace logs" ] || return 99
+  jq -e --arg pod "$9" 'any(.items[];.metadata.name==$pod)' "$logs/snapshot-99999-pods.json" >/dev/null || return 99
   [ "${10} ${11} ${12} ${13}" = '-c sql --tail=200 --limit-bytes=65536' ] || return 99
   case "$#:${14-}" in 13:|14:--previous) ;; *) return 99 ;; esac
+  if [ "$fixture_mode" = uid-drift ]; then : > "$logs/failure-capture/log-requested"; fi
+  if [ "$fixture_mode" = leave-no-handoff ] && [ "${14-}" = --previous ]; then return 1; fi
   [ "$fixture_mode" != log-fail ] || return 42
   printf 'bounded SQL diagnostic\n'
+  [ "$fixture_mode" != interrupted-logs ] || autoscale_capture_fixture_delay
 }
 curl() {
   fixture_output='' fixture_url='' fixture_headers=''
@@ -127,22 +139,51 @@ if [ "${1-}" = --failure-capture-self-test ]; then fixture_calls=0; return 0; fi
 autoscale_policy_window_selftest
 autoscale_capture_fixture_setup
 export fixture_mode fixture_prefix
-for fixture_mode in success fetch-fail http-fail wrong-prefix oversized body-overrun budget-overrun log-fail delayed-kubectl delayed-xml; do
+for fixture_mode in success leave-no-handoff uid-drift interrupted-logs fetch-fail http-fail wrong-prefix oversized body-overrun budget-overrun log-fail delayed-kubectl delayed-xml; do
   fixture_calls=0
   fixture_budget=45
-  case "$fixture_mode" in delayed-*) fixture_budget=1 ;; esac
+  case "$fixture_mode" in delayed-*|interrupted-logs) fixture_budget=1 ;; esac
   fixture_start=$(date +%s)
+  if [ "$fixture_mode" = leave-no-handoff ]; then
+    jq -n --arg uid "$uid" '{metadata:{uid:$uid},status:{appliedVoterCount:5,replicas:4,repair:{state:"Closed",plan:{sequence:"leave",expectedConfigID:3}}}}' > "$logs/snapshot-99999-cr.json"
+    jq -n --arg uid "$uid" --arg ns "$namespace" '{items:[range(1;5)|{metadata:{name:("owned-pod-"+tostring),uid:("pod-uid-"+tostring),namespace:$ns,labels:{"rhiza.mrchypark.dev/cluster-uid":$uid}},spec:{containers:[{name:"sql"}]},status:{containerStatuses:[{name:"sql",ready:true,restartCount:0}]}}]}' > "$logs/snapshot-99999-pods.json"
+  else
+    jq -n --arg prefix "$fixture_prefix" --arg uid "$uid" '{metadata:{uid:$uid},status:{repair:{preparedHandoff:{sourcePrefix:$prefix}}}}' > "$logs/snapshot-99999-cr.json"
+    jq -n --arg uid "$uid" --arg ns "$namespace" '{items:[{metadata:{name:"learner-pod",uid:"owned-pod",namespace:$ns,labels:{"rhiza.mrchypark.dev/cluster-uid":$uid}},spec:{containers:[{name:"sql"}]},status:{containerStatuses:[{name:"sql",ready:false,restartCount:1}]}}]}' > "$logs/snapshot-99999-pods.json"
+  fi
   if autoscale_failure_capture 7 --failure-capture-self-test "$fixture_budget" > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then fixture_exit=0; else fixture_exit=$?; fi
   case "$fixture_mode" in
     success)
       if [ "$fixture_exit" != 0 ]; then cat "$scratch/diagnostic.stderr" >&2; echo "successful diagnostic fixture failed: $fixture_exit" >&2; exit 1; fi
       [ "$(wc -l < "$logs/failure-capture/index.tsv" | tr -d ' ')" = 4 ]
-      grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/sql-previous.log" >/dev/null ;;
+      grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/learner-pod-sql-current.log" >/dev/null; grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/learner-pod-sql-previous.log" >/dev/null ;;
+    leave-no-handoff)
+      [ "$fixture_exit" = 0 ]
+      [ "$(wc -l < "$logs/failure-capture/pod-targets.tsv" | tr -d ' ')" = 4 ]
+      [ "$(grep -c 'SKIP_previous_unavailable_restart_zero' "$logs/failure-capture/pod-logs-status.tsv")" = 4 ]
+      for fixture_pod in 1 2 3 4; do
+        grep -Fx 'bounded SQL diagnostic' "$logs/failure-capture/owned-pod-$fixture_pod-sql-current.log" >/dev/null
+        [ "$(cat "$logs/failure-capture/owned-pod-$fixture_pod-sql-previous.exit")" = 1 ]
+      done
+      grep -F 'SKIP: no preparedHandoff sourcePrefix' "$logs/failure-capture/archive-status.txt" >/dev/null
+      grep -Fx stage=scope_unavailable "$logs/failure-capture/archive-result.txt" >/dev/null
+      [ ! -e "$logs/failure-capture/list.time" ] && [ ! -e "$logs/failure-capture/index.tsv" ] ;;
     fetch-fail) [ "$fixture_exit" = 42 ] ;;
-    delayed-*)
+    uid-drift)
+      [ "$fixture_exit" = 1 ]
+      [ ! -e "$logs/failure-capture/learner-pod-sql-current.log" ]
+      [ ! -e "$logs/failure-capture/learner-pod-sql-previous.log" ]
+      grep -F INVALID "$logs/failure-capture/learner-pod-logs-invalid.txt" >/dev/null
+      grep -F INVALID_identity_after_logs "$logs/failure-capture/pod-logs-status.tsv" >/dev/null
+      [ "$(cat "$logs/failure-capture/learner-pod-sql-current.exit")" = 0 ] ;;
+    delayed-*|interrupted-logs)
       [ "$fixture_exit" = 124 ]; [ "$(( $(date +%s)-fixture_start ))" -le 5 ]
       ! kill -0 "$(cat "$logs/failure-capture/delayed.pid")" 2>/dev/null
-      kill -0 "$storage_forward_pid" ;;
+      kill -0 "$storage_forward_pid"
+      if [ "$fixture_mode" = interrupted-logs ]; then
+        [ ! -e "$logs/failure-capture/learner-pod-sql-current.log" ]
+        [ ! -e "$logs/failure-capture/learner-pod-sql-previous.log" ]
+      fi ;;
     *) [ "$fixture_exit" = 1 ] ;;
   esac
   case "$fixture_mode" in fetch-fail|http-fail) [ ! -e "$logs/failure-capture/list.body" ] ;; esac
@@ -154,18 +195,24 @@ for fixture_mode in success fetch-fail http-fail wrong-prefix oversized body-ove
       [ "$(find "$logs/failure-capture" -name '*.body' ! -name list.body -exec wc -c {} \; | awk '{sum+=$1} END{print sum}')" = 16777208 ] ;;
   esac
   grep -Fx original_exit=7 "$logs/failure-capture/result.txt" >/dev/null
+  [ ! -e "$private/autoscale-log-current.pending" ]
+  [ ! -e "$private/autoscale-log-previous.pending" ]
   grep -Fx "diagnostic_exit=$fixture_exit" "$logs/failure-capture/result.txt" >/dev/null
   [ "$(cleanup_result 7 "$fixture_exit")" = 7 ]
   printf 'capture_fixture=%s diagnostic_exit=%s original_exit=7 elapsed_seconds=%s\n' "$fixture_mode" "$fixture_exit" "$(( $(date +%s)-fixture_start ))"
   rm -f "$logs/failure-capture"/*
   rmdir "$logs/failure-capture"
 done
-unset fixture_mode fixture_prefix
 stop_owned_pid "$storage_forward_pid"
-if autoscale_failure_capture 7 > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then exit 1; else [ "$?" = 2 ]; fi
+fixture_mode=success
+if autoscale_failure_capture 7 --failure-capture-self-test > "$scratch/diagnostic.stdout" 2> "$scratch/diagnostic.stderr"; then exit 1; else [ "$?" = 2 ]; fi
 [ ! -e "$logs/failure-capture/list.time" ]
+grep -Fx 'pod_logs_exit=0' "$logs/failure-capture/stages.txt" >/dev/null
+grep -Fx 'archive_exit=2' "$logs/failure-capture/stages.txt" >/dev/null
+grep -Fx 'stage=storage_auth' "$logs/failure-capture/archive-result.txt" >/dev/null
 rm -f "$logs/failure-capture"/*
 rmdir "$logs/failure-capture"
+unset fixture_mode fixture_prefix
 diag_deadline=0 fixture_calls=0
 if autoscale_diagnostic_get scope "$scratch/expired-diagnostic" 1024; then exit 1; else [ "$?" = 124 ]; fi
 [ "$fixture_calls" = 0 ]

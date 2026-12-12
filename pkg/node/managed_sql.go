@@ -503,12 +503,14 @@ func (n *Node) inspectManagedApplication(ctx context.Context, fresh, localRead b
 }
 
 func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localRead bool, initial *managedInitialAdmissionCut) (digest [32]byte, empty bool, runtime ManagedRuntimeState, resultErr error) {
+	var binding *internalApplicationBinding
 	if n.internalApplicationProfile() {
-		_, scoped, release, err := n.borrowInternalApplication(ctx)
+		borrowed, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {
 			return [32]byte{}, false, ManagedRuntimeState{}, err
 		}
 		defer release()
+		binding = borrowed
 		ctx = scoped
 	}
 	// Keep one certified-prefix/adoption check for both evidence domains.
@@ -551,6 +553,20 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		resolved = n.initialAdmissionCutCurrent(*initial, before)
 	}
 	if !resolved {
+		if initial != nil && !fresh && !localRead {
+			if err := ctx.Err(); err != nil {
+				return fail(err)
+			}
+			identityMatches := binding != nil && binding == n.internalApplication.Load() && binding.identity == n.managedStartup.Identity &&
+				binding.lifetime != nil && binding.lifetime.Err() == nil && n.core.IsVoter() &&
+				before.WALIdentity == initial.state.WALIdentity && before.ExistingRegisteredWAL == initial.state.ExistingRegisteredWAL
+			anchorMatches := n.initialAdmissionCutCurrent(*initial, initial.state)
+			progress := identityMatches && n.initialAdmissionProgress(*initial, initial.state, before)
+			log.Printf("MANAGED_INITIAL_INSPECTION_CHANGE before_cut_progress=%t anchor_matches=%t identity_matches=%t", progress, anchorMatches, identityMatches)
+			if progress {
+				return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", initial.state, before, ErrManagedAdmissionSnapshotChanged))
+			}
+		}
 		return fail(logManagedEvidenceRuntimeFailure("unresolved_history", before, ManagedRuntimeState{}, fmt.Errorf("managed host requires registered, resolved history")))
 	}
 	from := floor + 1

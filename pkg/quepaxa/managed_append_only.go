@@ -333,6 +333,13 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 	if decisionCluster.ConfigID != candidate.ConfigID || !c.voterForClusterLocked(decisionCluster) {
 		return fmt.Errorf("managed checkpoint decision slot is outside current voter membership")
 	}
+	// The seal carries membership proof only through its data cut. A later
+	// configuration cannot certify that seal as a self-contained recovery base.
+	// Compare the candidate's actual decision epoch, not today's current epoch:
+	// historical certificates from the original epoch remain valid.
+	if seal.ConfigID != candidate.ConfigID {
+		return fmt.Errorf("managed checkpoint cut and decision configurations differ")
+	}
 	if !c.reconfigEnabled && seal.ConfigID != c.clusterForSlotLocked(seal.Index+1).ConfigID {
 		return fmt.Errorf("managed checkpoint cut config differs from local history")
 	}

@@ -86,30 +86,41 @@ autoscale_failure_capture() {
   diag_dir="$logs/failure-capture"
   (umask 077; mkdir "$diag_dir") || return 1
   if timeout --signal=KILL "${3-45}" env logs="$logs" private="$private" nonce="$nonce" bucket="${bucket-}" storage_forward_pid="${storage_forward_pid-}" storage_port="${storage_port-}" uid="$uid" namespace="$namespace" context="$context" sh "$0" "${2---failure-capture}"; then diag_exit=0; else diag_exit=$?; fi
+  # The watchdog can kill a collector before its EXIT trap. Remove only its
+  # two unpublished private buffers; never publish an unchecked partial log.
+  rm -f "$private/autoscale-log-current.pending" "$private/autoscale-log-previous.pending" || return 1
   # GNU timeout reports SIGKILL as 137; keep the diagnostic timeout distinct from the test failure.
   [ "$diag_exit" != 137 ] || diag_exit=124
   printf 'original_exit=%s\ndiagnostic_exit=%s\nbudget_seconds=%s\n' "$1" "$diag_exit" "${3-45}" > "$diag_dir/result.txt"
   return "$diag_exit"
 }
-autoscale_failure_capture_body() (
-  umask 077
-  diag_dir="$logs/failure-capture"
-  diag_deadline=$(( $(date +%s) + 45 ))
+autoscale_failure_capture_archive() (
+  diag_stage=storage_auth diag_rc=0
+  trap 'diag_rc=$?; printf "stage=%s\nexit=%s\n" "$diag_stage" "$diag_rc" > "$diag_dir/archive-result.txt"; exit "$diag_rc"' EXIT
+  diag_prefix=$(jq -er '.status.repair.preparedHandoff.sourcePrefix // empty' "$diag_source") || {
+    printf '%s\n' 'SKIP: no preparedHandoff sourcePrefix; archive scope unproven; no list or object requests performed' > "$diag_dir/archive-status.txt"
+    diag_stage=scope_unavailable
+    exit 0
+  }
+  diag_stage=scope_validation
+  diag_uid_hex=$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')
+  if ! printf '%s\n' "$diag_prefix" | grep -Eq "^cluster/clusters/$diag_uid_hex/generations/0/assignments/[a-f0-9]+/rhiza-c-[a-f0-9]{64}$"; then
+    printf '%s\n' 'SKIP: archive sourcePrefix does not prove the owned scope; no list or object requests performed' > "$diag_dir/archive-status.txt"
+    diag_stage=scope_rejected
+    exit 0
+  fi
+  diag_stage=storage_auth
   [ -s "$private/s3.curl" ] && [ "${bucket-}" = "autoscale-$nonce" ] || exit 2
   [ -n "${storage_forward_pid-}" ] && kill -0 "$storage_forward_pid" 2>/dev/null || exit 2
   ps -p "$storage_forward_pid" -o pid=,ppid=,lstart=,comm= > "$diag_dir/forward.identity" || exit 2
   cmp "$logs/process-$storage_forward_pid.identity" "$diag_dir/forward.identity" >/dev/null || exit 2
   case "${storage_port-}" in ''|*[!0-9]*) exit 2 ;; esac
   [ "$storage_port" -ge 1 ] && [ "$storage_port" -le 65535 ] || exit 2
-  diag_source=''
-  for diag_cr in "$logs"/snapshot-*-cr.json; do [ ! -f "$diag_cr" ] || diag_source=$diag_cr; done
-  [ -n "$diag_source" ] || exit 2
-  diag_prefix=$(jq -er '.status.repair.preparedHandoff.sourcePrefix' "$diag_source") || exit 2
-  diag_uid_hex=$(printf '%s' "$uid" | od -An -tx1 | tr -d ' \n')
-  printf '%s\n' "$diag_prefix" | grep -Eq "^cluster/clusters/$diag_uid_hex/generations/0/assignments/[a-f0-9]+/rhiza-c-[a-f0-9]{64}$" || exit 2
   printf '%s\n' "$diag_prefix" > "$diag_dir/source-prefix.txt"
   diag_query=$(printf '%s/' "$diag_prefix" | jq -sRr @uri)
+  diag_stage=archive_list
   autoscale_diagnostic_get "?list-type=2&max-keys=128&prefix=$diag_query" "$diag_dir/list" 262144 || exit $?
+  diag_stage=archive_list_parse
   yq -p=xml -o=json '.' "$diag_dir/list.body" > "$diag_dir/list.json" || exit 1
   jq -e --arg prefix "$diag_prefix/" '
     .ListBucketResult as $b | ($b.Contents//[]|if type=="array" then . else [.] end) as $objects |
@@ -122,6 +133,7 @@ autoscale_failure_capture_body() (
     end' "$diag_dir/list.json" > "$diag_dir/objects.json" || exit 1
   jq -r '.[].Key' "$diag_dir/objects.json" > "$diag_dir/keys.txt" || exit 1
   diag_bytes=0
+  diag_stage=archive_objects
   while IFS= read -r diag_object; do
     diag_digest=$(printf '%s' "$diag_object" | shasum -a 256 | awk '{print $1}')
     diag_limit=$((16777216-diag_bytes))
@@ -132,24 +144,77 @@ autoscale_failure_capture_body() (
     [ "$diag_bytes" -le 16777216 ] || exit 1
     printf '%s\t%s\n' "$diag_digest" "$diag_object" >> "$diag_dir/index.tsv"
   done < "$diag_dir/keys.txt"
+  printf '%s\n' 'PASS: bounded archive observation completed' > "$diag_dir/archive-status.txt"
+)
+autoscale_diagnostic_pod_identity() {
+  diag_remaining=$((diag_deadline-$(date +%s)))
+  [ "$diag_remaining" -gt 0 ] || return 124
+  [ "$diag_remaining" -le 3 ] || diag_remaining=3
+  kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout="${diag_remaining}s" -n "$namespace" get pod "$diag_pod" -o json 2>/dev/null |
+    jq -es --arg uid "$diag_pod_uid" --arg cluster "$uid" --arg ns "$namespace" 'length==1 and (.[0]|.metadata.uid==$uid and .metadata.namespace==$ns and .metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$cluster and any(.spec.containers[]?;.name=="sql"))' >/dev/null 2>&1
+}
+autoscale_failure_capture_logs() (
+  diag_stage=pod_scope diag_rc=0
+  trap 'diag_rc=$?; rm -f "$private/autoscale-log-current.pending" "$private/autoscale-log-previous.pending" || diag_rc=1; printf "stage=%s\nexit=%s\n" "$diag_stage" "$diag_rc" > "$diag_dir/pod-logs-result.txt"; exit "$diag_rc"' EXIT
   diag_pods=${diag_source%-cr.json}-pods.json
-  if [ -f "$diag_pods" ]; then
-    diag_pod=$(jq -r '[.items[]|select(any(.status.containerStatuses[]?;.name=="sql" and (.ready==false or .restartCount>0)))|.metadata.name]|sort|first//empty' "$diag_pods") || exit 1
-    if [ -n "$diag_pod" ]; then
-      printf '%s\n' "$diag_pod" | grep -Eq '^[a-z0-9][a-z0-9.-]*$' || exit 1
-      diag_log_failure=0
+  [ -f "$diag_pods" ] || exit 2
+  jq -er --arg uid "$uid" --arg ns "$namespace" '
+    [.items[]|select(.metadata.namespace==$ns and .metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$uid and any(.spec.containers[]?;.name=="sql"))] |
+    if length<1 or length>5 then error("missing or oversized owned Pod set") else
+      .[] | [.metadata.name,.metadata.uid,([.status.containerStatuses[]?|select(.name=="sql")|.restartCount]|first // 0)] | @tsv end' "$diag_pods" > "$diag_dir/pod-targets.tsv" || exit 2
+  diag_log_failure=0
+  while IFS="$(printf '\t')" read -r diag_pod diag_pod_uid diag_restarts; do
+      printf '%s\n' "$diag_pod" | grep -Eq '^[a-z0-9][a-z0-9.-]*$' || exit 2
+      diag_stage=pod_identity
+      if ! autoscale_diagnostic_pod_identity; then
+        printf '%s\tidentity\tFAIL\n' "$diag_pod" >> "$diag_dir/pod-logs-status.tsv"
+        diag_log_failure=1
+        continue
+      fi
       for diag_version in current previous; do
+        diag_stage="pod_logs_$diag_version"
         diag_remaining=$((diag_deadline-$(date +%s)))
         [ "$diag_remaining" -gt 0 ] || exit 124
         [ "$diag_remaining" -le 3 ] || diag_remaining=3
         set --
         [ "$diag_version" != previous ] || set -- --previous
-        if kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout="${diag_remaining}s" -n "$namespace" logs "$diag_pod" -c sql --tail=200 --limit-bytes=65536 "$@" > "$diag_dir/sql-$diag_version.log" 2> "$diag_dir/sql-$diag_version.stderr"; then diag_log_exit=0; else diag_log_exit=$?; diag_log_failure=1; fi
-        printf '%s\n' "$diag_log_exit" > "$diag_dir/sql-$diag_version.exit"
+        # Controlled CI fixture logs only. The byte limit is not a guarantee
+        # that arbitrary application output is secret-free. Drop raw CLI errors.
+        diag_pending="$private/autoscale-log-$diag_version.pending"
+        if kubectl --kubeconfig "$private/kubeconfig" --context "$context" --request-timeout="${diag_remaining}s" -n "$namespace" logs "$diag_pod" -c sql --tail=200 --limit-bytes=65536 "$@" > "$diag_pending" 2>/dev/null; then diag_log_exit=0; diag_log_status=PASS; else
+          diag_log_exit=$?; diag_log_status=FAIL
+          if [ "$diag_version" = previous ] && [ "$diag_restarts" = 0 ]; then diag_log_status=SKIP_previous_unavailable_restart_zero; else diag_log_failure=1; fi
+        fi
+        printf '%s\n' "$diag_log_exit" > "$diag_dir/$diag_pod-sql-$diag_version.exit"
+        if ! autoscale_diagnostic_pod_identity; then
+          rm -f "$private/autoscale-log-current.pending" "$private/autoscale-log-previous.pending"
+          rm -f "$diag_dir/$diag_pod-sql-current.log" "$diag_dir/$diag_pod-sql-previous.log"
+          printf '%s\n' 'INVALID: exact Pod identity could not be revalidated after name-based logs; collected output discarded' > "$diag_dir/$diag_pod-logs-invalid.txt"
+          printf '%s\t%s\tINVALID_identity_after_logs\n' "$diag_pod" "$diag_version" >> "$diag_dir/pod-logs-status.tsv"
+          diag_log_failure=1
+          break
+        fi
+        mv "$diag_pending" "$diag_dir/$diag_pod-sql-$diag_version.log" || exit 1
+        printf '%s\t%s\t%s\n' "$diag_pod" "$diag_version" "$diag_log_status" >> "$diag_dir/pod-logs-status.tsv"
       done
-      [ "$diag_log_failure" = 0 ] || exit 1
-    fi
+  done < "$diag_dir/pod-targets.tsv"
+  [ "$diag_log_failure" = 0 ] || exit 1
+)
+autoscale_failure_capture_body() (
+  umask 077
+  diag_dir="$logs/failure-capture"
+  diag_deadline=$(( $(date +%s) + 45 ))
+  diag_source=''
+  for diag_cr in "$logs"/snapshot-*-cr.json; do [ ! -f "$diag_cr" ] || diag_source=$diag_cr; done
+  if [ -z "$diag_source" ] || ! jq -e --arg uid "$uid" '.metadata.uid==$uid' "$diag_source" >/dev/null; then
+    printf '%s\n' 'FAIL: cluster identity snapshot unavailable; neither logs nor archive collected' > "$diag_dir/scope-status.txt"
+    exit 2
   fi
+  if autoscale_failure_capture_logs; then diag_logs_exit=0; else diag_logs_exit=$?; fi
+  if autoscale_failure_capture_archive; then diag_archive_exit=0; else diag_archive_exit=$?; fi
+  printf 'pod_logs_exit=%s\narchive_exit=%s\n' "$diag_logs_exit" "$diag_archive_exit" > "$diag_dir/stages.txt"
+  [ "$diag_logs_exit" = 0 ] || exit "$diag_logs_exit"
+  exit "$diag_archive_exit"
 )
 autoscale_expected_rows() {
   jq -se 'if length==11 and map(.[0])==[range(1;12)] and (map(.[1])|unique|length)==11 then . else error("expected eleven distinct committed phase rows in ID order") end' "$1"
