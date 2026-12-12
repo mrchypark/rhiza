@@ -89,6 +89,15 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			mounts = append(mounts, mountObj)
 		}
 		entry := map[string]any{"name": c.Name, "image": c.Image, "resources": res, "securityContext": V1Alpha2ManagedContainerSecurity(), "volumeMounts": mounts}
+		if len(c.Command) > 0 {
+			entry["command"] = append([]string{}, c.Command...)
+		}
+		if len(c.Args) > 0 {
+			entry["args"] = append([]string{}, c.Args...)
+		}
+		if len(c.Env) > 0 {
+			entry["env"] = v1alpha2ContainerEnv(c.Env)
+		}
 		if len(c.Ports) > 0 {
 			ports := make([]map[string]any, 0, len(c.Ports))
 			for _, p := range c.Ports {
@@ -108,6 +117,24 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
 	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "terminationGracePeriodSeconds": int64(30), "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+}
+
+func v1alpha2ContainerEnv(env []V1Alpha2EnvVar) []any {
+	out := make([]any, 0, len(env))
+	for _, e := range env {
+		entry := map[string]any{"name": e.Name}
+		if e.Value != nil {
+			entry["value"] = *e.Value
+		}
+		if len(e.ValueFrom) > 0 {
+			var parsed any
+			if json.Unmarshal(e.ValueFrom, &parsed) == nil {
+				entry["valueFrom"] = parsed
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // ApplyV1Alpha2PodTemplate applies optional auxiliary volumes and pod-level
@@ -226,6 +253,9 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	if len(containers) != 1 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
 		return nil, fmt.Errorf("managed SQL requires one container and a valid profile Secret name")
 	}
+	if !profile.EmbeddedRuntime && (len(containers[0].Command) > 0 || len(containers[0].Args) > 0 || len(containers[0].Env) > 0) {
+		return nil, fmt.Errorf("reference host does not support application command, args, or environment")
+	}
 	pod, err := V1Alpha2ManagedPodSpec(profile.InitImage, ref.UID, containers, ref.Name)
 	if err != nil {
 		return nil, err
@@ -247,32 +277,44 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		return nil, fmt.Errorf("container http port %d conflicts with runtime profile peerPort %d", httpPort, profile.PeerPort)
 	}
 	main := pod["containers"].([]map[string]any)[0]
-	main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
-	main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
-	probeCmd := []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}
-	if httpPort != 8080 {
-		probeCmd = append(probeCmd, "--listen", fmt.Sprintf("http://127.0.0.1:%d/readyz", httpPort))
+	if profile.EmbeddedRuntime {
+		// True embedding: keep the application image, command, args and probe.
+		// The app opens the managed runtime in-process via pkg/managedruntime.
+		if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil {
+			return nil, fmt.Errorf("embedded runtime requires an application HTTP readiness probe")
+		}
+		main["readinessProbe"] = c.ReadinessProbe
+		injected := append([]any{}, init[0]["env"].([]any)...)
+		injected = append(injected, map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
+		main["env"] = append(injected, v1alpha2ContainerEnv(c.Env)...)
+	} else {
+		main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
+		main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
+		probeCmd := []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}
+		if httpPort != 8080 {
+			probeCmd = append(probeCmd, "--listen", fmt.Sprintf("http://127.0.0.1:%d/readyz", httpPort))
+		}
+		probe := map[string]any{"exec": map[string]any{"command": probeCmd}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
+		if p := c.ReadinessProbe; p != nil {
+			if p.InitialDelaySeconds != nil {
+				probe["initialDelaySeconds"] = *p.InitialDelaySeconds
+			}
+			if p.PeriodSeconds != nil {
+				probe["periodSeconds"] = *p.PeriodSeconds
+			}
+			if p.TimeoutSeconds != nil {
+				probe["timeoutSeconds"] = *p.TimeoutSeconds
+			}
+			if p.SuccessThreshold != nil {
+				probe["successThreshold"] = *p.SuccessThreshold
+			}
+			if p.FailureThreshold != nil {
+				probe["failureThreshold"] = *p.FailureThreshold
+			}
+		}
+		main["readinessProbe"] = probe
+		main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	}
-	probe := map[string]any{"exec": map[string]any{"command": probeCmd}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
-	if p := c.ReadinessProbe; p != nil {
-		if p.InitialDelaySeconds != nil {
-			probe["initialDelaySeconds"] = *p.InitialDelaySeconds
-		}
-		if p.PeriodSeconds != nil {
-			probe["periodSeconds"] = *p.PeriodSeconds
-		}
-		if p.TimeoutSeconds != nil {
-			probe["timeoutSeconds"] = *p.TimeoutSeconds
-		}
-		if p.SuccessThreshold != nil {
-			probe["successThreshold"] = *p.SuccessThreshold
-		}
-		if p.FailureThreshold != nil {
-			probe["failureThreshold"] = *p.FailureThreshold
-		}
-	}
-	main["readinessProbe"] = probe
-	main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
 	pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "secret": map[string]any{"secretName": profile.ProfileSecretName, "defaultMode": 0440, "items": []any{map[string]any{"key": key, "path": V1Alpha2ManagedRuntimeProfileKey}}}})
@@ -673,7 +715,22 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 					return nil, fmt.Errorf("managed bootstrap must not have a liveness probe")
 				}
 				for key, raw := range map[string]json.RawMessage{"command": c.Command, "args": c.Args, "env": c.Env, "securityContext": c.SecurityContext, "readinessProbe": c.ReadinessProbe} {
+					if len(raw) == 0 && expectedMain[key] == nil {
+						continue
+					}
 					want, _ := json.Marshal(expectedMain[key])
+					if key == "env" && len(profiles) > 0 && profiles[0].EmbeddedRuntime {
+						if !embeddedEnvironmentJSONEqual(raw, want) {
+							return nil, fmt.Errorf("invalid managed main contract")
+						}
+						continue
+					}
+					if key == "readinessProbe" && len(profiles) > 0 && profiles[0].EmbeddedRuntime {
+						if !embeddedReadinessJSONEqual(raw, want) {
+							return nil, fmt.Errorf("invalid managed main contract")
+						}
+						continue
+					}
 					if !sameJSON(raw, want) {
 						return nil, fmt.Errorf("invalid managed main contract")
 					}
@@ -748,6 +805,72 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		return strings.Compare(string(members[i].Member.ID), string(members[j].Member.ID)) < 0
 	})
 	return members, nil
+}
+
+// Kubernetes defaults fieldRef.apiVersion to v1 when it is omitted.
+func normalizeEmbeddedEnvValueFrom(value any) {
+	source, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	field, ok := source["fieldRef"].(map[string]any)
+	if !ok {
+		return
+	}
+	if _, ok := field["apiVersion"]; !ok || field["apiVersion"] == "" {
+		field["apiVersion"] = "v1"
+	}
+}
+
+func embeddedEnvironmentJSONEqual(actual, expected json.RawMessage) bool {
+	normalize := func(raw json.RawMessage) ([]byte, error) {
+		var env []map[string]any
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return nil, err
+		}
+		for _, entry := range env {
+			if _, hasSource := entry["valueFrom"]; !hasSource {
+				if _, hasValue := entry["value"]; !hasValue {
+					entry["value"] = ""
+				}
+			}
+			normalizeEmbeddedEnvValueFrom(entry["valueFrom"])
+		}
+		return json.Marshal(env)
+	}
+	a, errA := normalize(actual)
+	b, errB := normalize(expected)
+	return errA == nil && errB == nil && sameJSON(a, b)
+}
+
+func embeddedReadinessJSONEqual(actual, expected json.RawMessage) bool {
+	normalize := func(raw json.RawMessage) ([]byte, error) {
+		var probe map[string]any
+		if err := json.Unmarshal(raw, &probe); err != nil || probe == nil {
+			return nil, fmt.Errorf("invalid probe")
+		}
+		for key, value := range map[string]any{"initialDelaySeconds": float64(0), "periodSeconds": float64(10), "timeoutSeconds": float64(1), "successThreshold": float64(1), "failureThreshold": float64(3)} {
+			if _, ok := probe[key]; !ok {
+				probe[key] = value
+			}
+		}
+		httpGet, ok := probe["httpGet"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("missing httpGet")
+		}
+		for key, value := range map[string]any{"path": "/", "scheme": "HTTP"} {
+			if _, ok := httpGet[key]; !ok || httpGet[key] == "" {
+				httpGet[key] = value
+			}
+		}
+		if httpGet["host"] == "" {
+			delete(httpGet, "host")
+		}
+		return json.Marshal(probe)
+	}
+	a, errA := normalize(actual)
+	b, errB := normalize(expected)
+	return errA == nil && errB == nil && sameJSON(a, b)
 }
 
 // V1Alpha2BootstrapMember binds a public bootstrap identity to its actual Pod.

@@ -19,7 +19,7 @@ if [ "${1-}" = --install-mode-self-test ]; then
   exit 0
 fi
 cleanup_managed_private() {
-  rm -f "$private/runtime.json" "$private/kubeconfig" "$private/curl.conf" "$private/request.body" "$private/admin.token" "$private/runtime-before.json" "$private/runtime-after.json" "$private/chaos-chart.yaml" "$private/chaos-render.jsonl" "$private/chaos-failure.json" "$private/gcs-emulator.json" "$private/managed-install.jsonl" "$private/functional-load.sh" "$private/functional-load-job.json" "$private/functional-stage" "$private/functional-probe.body" "$private/functional-readback.body" || return 1
+  rm -f "$private/runtime.json" "$private/runtime.embedded.json" "$private/kubeconfig" "$private/curl.conf" "$private/request.body" "$private/admin.token" "$private/runtime-before.json" "$private/runtime-after.json" "$private/chaos-chart.yaml" "$private/chaos-render.jsonl" "$private/chaos-failure.json" "$private/gcs-emulator.json" "$private/managed-install.jsonl" "$private/functional-load.sh" "$private/functional-load-job.json" "$private/functional-stage" "$private/functional-probe.body" "$private/functional-readback.body" || return 1
   rmdir "$private"
 }
 managed_private_cleanup_self_test() (
@@ -153,6 +153,12 @@ if [ "${1-}" = --pod-fault-proof-self-test ]; then
 fi
 published_install_only=${RHIZA_MANAGED_PUBLISHED_INSTALL_ONLY-false}
 functional_scenario=${RHIZA_MANAGED_FUNCTIONAL_SCENARIO-}
+embedded_app=${RHIZA_MANAGED_EMBEDDED_APP-false}
+case "$embedded_app" in
+  false) ;;
+  true) [ "$published_install_only" = false ] && [ -z "$functional_scenario" ] && [ "${RHIZA_MANAGED_FIXTURE_CASE-internal}" = internal ] || { echo 'embedded fixture requires internal unpublished bootstrap without functional scenario' >&2; exit 1; } ;;
+  *) echo 'invalid RHIZA_MANAGED_EMBEDDED_APP' >&2; exit 1 ;;
+esac
 case "$functional_scenario" in
   ''|scale-up|quorum|external-scale|external-high) ;;
   *) echo 'invalid RHIZA_MANAGED_FUNCTIONAL_SCENARIO' >&2; exit 1 ;;
@@ -170,12 +176,14 @@ nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 cluster="ha-managed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$nonce"
 namespace=managed-bootstrap
 image="rhiza-managed:$GITHUB_SHA-$nonce"
+app_image="rhiza-embedded-app:$GITHUB_SHA-$nonce"
 if [ "$published_install_only" = true ]; then
   image=ghcr.io/mrchypark/rhiza-operator@sha256:2f7752353aa8796a074cf8cf3d91102f206d30cc0628cfd5fff4fcd37e555f40
 fi
 kubeconfig="$private/kubeconfig"
 owned=0
 built=0
+app_built=0
 fault_name=
 release="rhiza-kind-chaos-$nonce"
 control=managed-chaos-control
@@ -348,6 +356,10 @@ cleanup() {
     docker image rm "$image" > "$logs/image-cleanup.txt" 2>&1 || result=1
     if docker image inspect "$image" >/dev/null 2>&1; then result=1; fi
   fi
+  if [ "$app_built" = 1 ]; then
+    docker image rm "$app_image" > "$logs/app-image-cleanup.txt" 2>&1 || result=1
+    if docker image inspect "$app_image" >/dev/null 2>&1; then result=1; fi
+  fi
   cleanup_managed_private || result=1
   printf '%s\n' "$result" > "$logs/driver.exit"
   exit "$result"
@@ -362,6 +374,13 @@ if [ "$published_install_only" = false ]; then
   built=1
   docker build -f "${RHIZA_MANAGED_TEST_DOCKERFILE:-Dockerfile.operator}" -t "$image" . > "$logs/build.txt" 2>&1
   kind load docker-image --name "$cluster" "$image" > "$logs/load.txt" 2>&1
+  if [ "$embedded_app" = true ]; then
+    docker build -f examples/managed-embedded-app/Dockerfile -t "$app_image" . > "$logs/app-build.txt" 2>&1
+    app_built=1
+    docker image inspect "$app_image" > "$logs/app-image.json"
+    jq -e 'length==1 and .[0].Config.Entrypoint==["/managed-embedded-app"]' "$logs/app-image.json" >/dev/null
+    kind load docker-image --name "$cluster" "$app_image" > "$logs/app-load.txt" 2>&1
+  fi
 fi
 k create namespace "$namespace"
 chaos_namespace_uid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')

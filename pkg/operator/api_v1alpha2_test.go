@@ -280,8 +280,7 @@ func TestPhase1StrictDecode(t *testing.T) {
 		}
 	}
 	for _, input := range []string{
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"rhiza-data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}` ,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image","env":[{"name":"X","value":"x"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"rhiza-data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}`,
 		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"initContainers":[{"name":"init","image":"image"}]}}}}}`,
 	} {
 		if _, err := DecodeV1Alpha2Cluster([]byte(input)); err == nil {
@@ -340,9 +339,9 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 		t.Fatal("expected peer-quic port mutation on update to fail")
 	}
 
-	// Custom readinessProbe handler (exec/httpGet) is rejected by strict decoder.
-	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err == nil {
-		t.Fatal("expected custom readinessProbe handler to be rejected")
+	// HTTP readiness is supported for applications embedding the runtime.
+	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err != nil {
+		t.Fatalf("expected HTTP readiness probe: %v", err)
 	}
 
 	// V1Alpha2ManagedSQLPodSpec wires --listen, resources, ports, and readinessProbe timing.

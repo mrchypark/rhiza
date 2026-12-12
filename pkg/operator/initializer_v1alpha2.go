@@ -31,6 +31,7 @@ type V1Alpha2RuntimeProfile struct {
 	EvidenceFormat      string
 	Storage             types.ExecutionConfig
 	ProfileSecretName   string
+	EmbeddedRuntime     bool `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.

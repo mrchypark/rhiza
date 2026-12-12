@@ -36,6 +36,44 @@ ServiceAccount/RBAC, 공유 object store와 peer 네트워크가 준비되어야
 profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 가능한 managed DB가 아니다.
 사용자 애플리케이션이 이 참조 host와 같은 통합을 구현했다고 자동으로 가정하지 않는다.
 
+### Go 애플리케이션에 직접 내장하기
+
+다음은 **현재 개발 중인 기능**이다. 아직 릴리스나 실제 Kubernetes에서의
+종단 간 복구 검증을 마쳤다는 뜻이 아니다. 애플리케이션과 Rhiza는 같은
+프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
+애플리케이션 이미지를 빌드할 때 현재 코드의 `pkg/managedruntime`을 포함해야 한다.
+
+배포자는 각 `RhizaCluster`의 같은 namespace에 있는 private runtime profile에
+`EmbeddedRuntime: true`를 설정한다. operator는 앱 이미지와 command를 유지하고
+init container, `emptyDir`, identity 환경 변수와 profile mount를 준비한다.
+예제는 [직접 임베딩 CR](../deploy/operator-managed/embedded-application.example.yaml)이다.
+이미지와 Secret은 설치 환경에 맞게 준비해야 한다. 클러스터별로 별도의 버킷 또는
+prefix와 인증을 사용하며, 같은 버킷을 쓸 경우에도 접근 권한은 스토리지 정책에서
+제어해야 한다. profile의 `Storage.admin_token`은 HTTP 사이드카 인증용으로 새로
+요구되는 값이 아니라 기존 managed peer/control 계약에서 여전히 필요하다.
+
+앱은 operator가 주입한 값을 사용해 런타임을 열고, 종료 시 닫는다.
+
+```go
+runtime, err := managedruntime.OpenFromEnvironment(ctx)
+if err != nil {
+    return err
+}
+defer runtime.Close()
+
+host := runtime.Host()
+// host.Execute, host.Query 또는 managed KV/Graph API를 애플리케이션에서 호출한다.
+```
+
+여기서 `ctx`는 앱 수명 동안 유지해야 한다. 앱의 HTTP readiness 엔드포인트는
+자체 준비 상태뿐 아니라 `host.Ready(request.Context())`가 성공했을 때만 2xx를
+반환해야 한다. CR의 `readinessProbe.httpGet`은 그 엔드포인트를 가리킨다.
+런타임이 준비되기 전에 성공을 반환하면 Kubernetes의 Ready 표시가 실제 DB 준비를
+나타내지 못한다. 요청별 타임아웃과 `commit_unknown` 처리도 앱이 담당한다.
+
+정상 quorum의 Pod 교체는 인증된 learner 복구 경로를 사용한다. 전체 quorum이
+소실된 경우의 자동 재해 복구 executor는 제공하지 않는다.
+
 ### CR로 새 배포를 시작하는 순서
 
 CR에서 managed Deployment를 만드는 경로는 이미 구현되어 있다. 다만 기본
@@ -80,7 +118,7 @@ quorum이 살아 있으면 참조 host가 gate를 통과한 새 ID와 새 WAL의
   record가 유지되는 동안 같은 ID로만 재시도한다. 새 Pod는 Host가 실제 WAL과 admission을
   검증한 add-only QuePaxa 전환이 기록되기 전까지 identity gate에서 대기한다.
 - 정상 managed HA는 명시적 append-only profile 9(SQL/KV) 또는 10(Graph)을 사용한다. 7/8 실행이나 자동 old-WAL migration은 지원하지 않는다.
-- public managed Host는 BeforeAck durability를 요구한다. HA object data는 append-only이며 online delete GC를 제공하지 않는다.
+- managed Host는 BeforeAck와 Async durability를 지원한다. Async는 복원 시 아직 게시되지 않은 쓰기가 빠질 수 있다. HA object data는 append-only이며 online delete GC를 제공하지 않는다.
 - initializer는 Recreate 전략을 강제하거나 peer/client Service를 자동 관리하지 않는다. rollout, 접근 경로와 Service 구성은 배포에서 별도로 결정한다.
 - 별도 상시 fencer Deployment나 외부 lease 서비스는 정상 quorum 교체의 필수 구성 요소가 아니다. Recreate나 Pod 삭제 응답은 partition 중 이전 프로세스의 종료 증거가 아니다.
 

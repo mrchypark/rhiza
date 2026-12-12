@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -93,8 +94,11 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		changed = changed || c.Image != want.Image ||
 			!containerResourcesEqual(c.Resources, want.Resources) ||
 			!normalizedPortsEqual(c.Ports, want.Ports) ||
-			!normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe) ||
+			(!profile.EmbeddedRuntime && !normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)) ||
 			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
+		if profile.EmbeddedRuntime {
+			changed = changed || !slices.Equal(c.Command, want.Command) || !slices.Equal(c.Args, want.Args) || !embeddedEnvEqual(c.Env, want.Env) || !embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
+		}
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||
@@ -147,6 +151,78 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return fmt.Errorf("managed image upgrade readback mismatch")
 	}
 	return nil
+}
+
+func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
+	var app []V1Alpha2EnvVar
+	for _, e := range live {
+		switch e.Name {
+		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID":
+			continue
+		}
+		app = append(app, e)
+	}
+	if len(app) != len(want) {
+		return false
+	}
+	for i := range app {
+		if app[i].Name != want[i].Name || !embeddedEnvValueEqual(app[i], want[i]) || !embeddedEnvValueFromEqual(app[i].ValueFrom, want[i].ValueFrom) {
+			return false
+		}
+	}
+	return true
+}
+
+func embeddedEnvValueEqual(a, b V1Alpha2EnvVar) bool {
+	if len(a.ValueFrom) == 0 && len(b.ValueFrom) == 0 {
+		value := func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		}
+		return value(a.Value) == value(b.Value)
+	}
+	return reflect.DeepEqual(a.Value, b.Value)
+}
+
+func embeddedEnvValueFromEqual(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == 0 && len(b) == 0
+	}
+	normalize := func(raw json.RawMessage) ([]byte, error) {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		normalizeEmbeddedEnvValueFrom(value)
+		return json.Marshal(value)
+	}
+	left, errA := normalize(a)
+	right, errB := normalize(b)
+	return errA == nil && errB == nil && sameJSON(left, right)
+}
+
+func embeddedProbeEqual(live, want *V1Alpha2Probe) bool {
+	if live == nil || want == nil {
+		return live == nil && want == nil
+	}
+	if live.HTTPGet == nil || want.HTTPGet == nil {
+		return live.HTTPGet == nil && want.HTTPGet == nil && normalizedProbeEqual(live, want)
+	}
+	path := func(p string) string {
+		if p == "" {
+			return "/"
+		}
+		return p
+	}
+	def := func(v *int32, d int32) int32 {
+		if v == nil {
+			return d
+		}
+		return *v
+	}
+	return live.HTTPGet.Port == want.HTTPGet.Port && path(live.HTTPGet.Path) == path(want.HTTPGet.Path) && def(live.InitialDelaySeconds, 0) == def(want.InitialDelaySeconds, 0) && def(live.PeriodSeconds, 10) == def(want.PeriodSeconds, 10) && def(live.TimeoutSeconds, 1) == def(want.TimeoutSeconds, 1) && def(live.SuccessThreshold, 1) == def(want.SuccessThreshold, 1) && def(live.FailureThreshold, 3) == def(want.FailureThreshold, 3)
 }
 
 func isReservedPodVolume(name string) bool {
