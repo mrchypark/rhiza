@@ -238,7 +238,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err := ApplyV1Alpha2PodTemplateMetadata(templateMeta, c.Spec.Workload.PodTemplate); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}, "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
+	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": managedRolloutStrategy(), "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
 	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments"
 	var created map[string]json.RawMessage
 	postErr := kube.Post(ctx, base, desired, &created)
@@ -323,7 +323,7 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 			}
 		}
 	}
-	strip(spec, map[string]string{"progressDeadlineSeconds": "600", "revisionHistoryLimit": "10", "strategy": `{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}}`})
+	strip(spec, map[string]string{"progressDeadlineSeconds": "600", "revisionHistoryLimit": "10"})
 	var template map[string]json.RawMessage
 	if json.Unmarshal(spec["template"], &template) != nil {
 		return false

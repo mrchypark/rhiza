@@ -88,6 +88,10 @@ SQL 스키마를 사용하는 앱은 migration 성공 뒤에만 요청과 readin
 
 ### 같은 버전으로 Kubernetes restart 실행하기
 
+오퍼레이터는 `maxSurge: 0`, `maxUnavailable: 1`로 한 Pod씩 교체한다.
+기존 voter 하나가 내려간 뒤 살아 있는 quorum이 새 learner를 승인하고 복구한다.
+새 Pod를 먼저 추가한 뒤 기존 Pod를 내리는 전략은 이 교체 경로와 맞지 않는다.
+
 앱·operator·InitImage 버전을 바꾸지 않은 상태에서, CR의 정확한 UID를 소유한
 Deployment 하나를 찾아 restart한다. 현재 선택한 Kubernetes context에서 실행한다.
 아래 예시는 `jq`를 사용하며 소유 Deployment가 없거나 둘 이상이면 중단한다.

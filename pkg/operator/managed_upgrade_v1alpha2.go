@@ -53,7 +53,8 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 		Spec             struct {
-			Replicas *int32 `json:"replicas"`
+			Replicas *int32          `json:"replicas"`
+			Strategy json.RawMessage `json:"strategy"`
 			Template struct {
 				Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
 				Spec     struct {
@@ -84,7 +85,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if len(dep.Spec.Template.Spec.Containers) != len(cluster.Spec.Workload.PodTemplate.Spec.Containers) {
 		return fmt.Errorf("managed image upgrade container set changed")
 	}
-	changed := false
+	changed := !managedRolloutStrategyMatches(dep.Spec.Strategy)
 	wantTpl := cluster.Spec.Workload.PodTemplate
 	for i, c := range dep.Spec.Template.Spec.Containers {
 		want := wantTpl.Spec.Containers[i]
@@ -124,7 +125,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return fmt.Errorf("invalid managed image upgrade Deployment")
 	}
 	spec := asObject(next["spec"])
-	spec["strategy"] = map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}
+	spec["strategy"] = managedRolloutStrategy()
 	tpl := asObject(spec["template"])
 	tplMeta := asObject(tpl["metadata"])
 	if tplMeta == nil {
@@ -147,10 +148,22 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	writtenMeta, _ := json.Marshal(written["metadata"])
 	var wm v1alpha2BootstrapMetadata
 	var writtenSpec map[string]json.RawMessage
-	if json.Unmarshal(writtenMeta, &wm) != nil || wm.UID != dep.Metadata.UID || wm.ResourceVersion == dep.Metadata.ResourceVersion || json.Unmarshal(written["spec"], &writtenSpec) != nil || !sameJSON(writtenSpec["strategy"], json.RawMessage(`{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}`)) {
+	if json.Unmarshal(writtenMeta, &wm) != nil || wm.UID != dep.Metadata.UID || wm.ResourceVersion == dep.Metadata.ResourceVersion || json.Unmarshal(written["spec"], &writtenSpec) != nil || !managedRolloutStrategyMatches(writtenSpec["strategy"]) {
 		return fmt.Errorf("managed image upgrade readback mismatch")
 	}
 	return nil
+}
+
+// A new learner can replace a voter only after that voter is absent. A surge
+// Pod would wait for admission while Kubernetes waits for it to become Ready.
+// Remove one Pod first, retaining quorum while its replacement catches up.
+func managedRolloutStrategy() map[string]any {
+	return map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 0, "maxUnavailable": 1}}
+}
+
+func managedRolloutStrategyMatches(raw json.RawMessage) bool {
+	expected, _ := json.Marshal(managedRolloutStrategy())
+	return sameJSON(raw, expected)
 }
 
 func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
