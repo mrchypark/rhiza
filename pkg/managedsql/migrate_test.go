@@ -127,23 +127,42 @@ func TestManagedMigrateUsesAtomicLedger(t *testing.T) {
 }
 
 func TestManagedMigrationUnknownRecoversRetainedOriginal(t *testing.T) {
+	plan := []Migration{{Version: 1, Name: "unknown", Statements: []types.SQLStatement{{SQL: "CREATE TABLE unknown_migration(id INTEGER PRIMARY KEY)"}}}}
+	digest := types.MigrationChecksum(plan[0])
+	id := hex.EncodeToString(digest[:])
 	var outage, armed atomic.Bool
 	var attempts atomic.Int64
+	var target atomic.Pointer[Host]
 	entered, release := make(chan string, 8), make(chan struct{})
 	var releaseOnce sync.Once
 	_, hosts, _ := openInternalRequestHosts(t, &outage, &attempts, func(source *sqlWireControl) {
 		source.putReady, source.putRelease = entered, release
 		source.putSuffix, source.putEnabled = "archive/head.bin", &armed
+		// Do not block an initial-admission/control HEAD. Only hold publication
+		// once the migration's own committed receipt proves that Apply happened.
+		source.putGate = func(ctx context.Context, _ string) bool {
+			host := target.Load()
+			if host == nil {
+				return false
+			}
+			status, err := host.node.RequestStatusManaged(ctx, network.RequestStatusRequest{Kind: "sql", RequestID: id})
+			return err == nil && status.Receipt != nil && status.Receipt.Status == types.MutationCommitted
+		}
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	for _, host := range hosts {
 		awaitPublicInternalReady(t, ctx, host)
 	}
+	// Ready proves local startup, not initial request admission. Finish the
+	// public admission/read barrier before injecting a post-Apply outage.
+	for _, host := range hosts {
+		if _, err := host.Query(ctx, QueryRequest{SQL: "SELECT 1", Consistency: "linearizable"}); err != nil {
+			t.Fatalf("initial request admission: %v", err)
+		}
+	}
+	target.Store(hosts[0])
 	operationCtx, stopOperation := context.WithCancel(ctx)
-	plan := []Migration{{Version: 1, Name: "unknown", Statements: []types.SQLStatement{{SQL: "CREATE TABLE unknown_migration(id INTEGER PRIMARY KEY)"}}}}
-	digest := types.MigrationChecksum(plan[0])
-	id := hex.EncodeToString(digest[:])
 	done := make(chan error, 1)
 	var caller sync.WaitGroup
 	t.Cleanup(func() { armed.Store(false); releaseOnce.Do(func() { close(release) }); stopOperation(); caller.Wait() })
