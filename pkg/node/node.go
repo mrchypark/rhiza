@@ -779,7 +779,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		localtesthooks.Hit("node:managed-graph-startup:core_open")
 	}
 	coreConfig := quepaxa.Config{
-		NodeID: n.config.NodeID, Cluster: *cluster, WAL: wal, Transport: coreTransport, LocalMode: n.config.Local,
+		ProtectDiskWAL: diskOnly,
+		NodeID:         n.config.NodeID, Cluster: *cluster, WAL: wal, Transport: coreTransport, LocalMode: n.config.Local,
 		EnableReconfiguration:    n.config.EnableReconfiguration,
 		ReconfigurationAdmission: n.verifyMembershipAdmission,
 		VerifyMembershipAnchor:   n.verifyMembershipAnchor,

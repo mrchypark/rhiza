@@ -1,14 +1,17 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/qlog"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -36,9 +39,8 @@ func TestPersistentVoterAzureConnectionString(t *testing.T) {
 	}
 }
 
-func TestPersistentVoterRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+func persistentVoterConfigs(t *testing.T) []types.ExecutionConfig {
+	t.Helper()
 	members := make([]quepaxa.Member, 3)
 	configs := make([]types.ExecutionConfig, 3)
 	ids := make([]types.NodeID, 3)
@@ -77,6 +79,14 @@ func TestPersistentVoterRestart(t *testing.T) {
 		configs[i].Members = members
 		configs[i].PeerToken = token
 	}
+	return configs
+}
+
+func TestPersistentVoterRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	configs := persistentVoterConfigs(t)
+	members := configs[0].Members
 	conflict := configs[0]
 	conflict.Members = members[:2]
 	if err := validatePersistentRoster(&conflict); err == nil {
@@ -129,4 +139,104 @@ func TestPersistentVoterRestart(t *testing.T) {
 	}
 	start(2)
 	wait()
+}
+
+func TestPersistentVoterWALPressure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	configs := persistentVoterConfigs(t)
+	var nodes []*Node
+	stop := func() {
+		for _, n := range nodes {
+			if err := n.Shutdown(); err != nil {
+				t.Error(err)
+			}
+		}
+		nodes = nil
+	}
+	defer stop()
+	start := func() {
+		t.Helper()
+		for i := range configs {
+			configs[i].MaxWALBytes = 256 << 10
+			n := New(&configs[i])
+			if err := n.Open(ctx); err != nil {
+				t.Fatal(err)
+			}
+			nodes = append(nodes, n)
+		}
+		for _, n := range nodes {
+			for !n.Ready() {
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		}
+	}
+	start()
+	value := bytes.Repeat([]byte("a"), 16384)
+	put := func(i int) error {
+		key := fmt.Sprintf("pressure-%d", i)
+		_, err := nodes[0].server.KVPut(ctx, network.KVMutationRequest{RequestID: key, Key: key, Value: value})
+		return err
+	}
+	const acked = 4
+	for i := range acked {
+		if err := put(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range nodes {
+		for n.material.Tip() < acked {
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	stop()
+	start()
+	verify := func(count int) {
+		t.Helper()
+		for _, n := range nodes {
+			for i := range count {
+				key := fmt.Sprintf("pressure-%d", i)
+				got, err := n.server.KVGet(ctx, network.KVGetRequest{Key: key, Consistency: "local"})
+				if err != nil || !got.Found || !bytes.Equal(got.Value, value) {
+					t.Fatalf("reopen %s: found=%v err=%v", key, got.Found, err)
+				}
+			}
+		}
+	}
+	verify(acked)
+	// No remote archive or certified disk checkpoint exists. Capacity pressure
+	// cannot authorize trimming any part of the previously certified prefix.
+	for i := acked; i < 32; i++ {
+		err := put(i)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, qlog.ErrCapacity) || errors.Is(err, network.ErrCommitUnknown) {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		for j, n := range nodes {
+			c := n.wal.Capacity()
+			if c.Limit != 256<<10 || c.Used > c.Limit || n.core.CompactionFloor() != 0 {
+				t.Fatalf("voter %d: capacity=%+v floor=%d", j, c, n.core.CompactionFloor())
+			}
+			for slot := quepaxa.Slot(1); slot <= acked; slot++ {
+				if _, ok := n.core.CertifiedValue(slot); !ok {
+					t.Fatalf("voter %d lost certified slot %d", j, slot)
+				}
+			}
+		}
+		stop()
+		start()
+		verify(i)
+		return
+	}
+	t.Fatal("did not reach WAL limit")
 }

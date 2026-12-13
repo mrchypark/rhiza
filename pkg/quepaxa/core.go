@@ -77,6 +77,7 @@ type Core struct {
 	observer                bool
 	learner                 bool
 	localMode               bool
+	diskWAL                 *diskWALBudget
 	localCost               localCostModel
 	localUnloggedCount      uint64
 	localExecutionOwner     chan struct{}
@@ -594,7 +595,10 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 				}
 			}
 		}
-		slot, reused := c.reserveSlot()
+		slot, reused, err := c.reserveSlot(offeredHash, len(value))
+		if err != nil {
+			return 0, nil, err
+		}
 		if c.reconfigEnabled && slot > c.Tip()+16 {
 			if err := c.recoverThroughOwned(ctx, slot-16); err != nil {
 				c.releaseSlot(slot)
@@ -673,6 +677,11 @@ func (c *Core) stageValue(hash ValueHash, value []byte) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.diskWAL != nil && c.values[hash] == nil {
+		if err := c.diskWAL.admit(c.wal, len(value), true); err != nil {
+			return err
+		}
+	}
 	return c.stageValueLocked(hash, value)
 }
 
@@ -1134,11 +1143,34 @@ func (c *Core) decisionByValue(hash ValueHash, value []byte) (Decision, bool) {
 	return decision, err == nil
 }
 
-func (c *Core) reserveSlot() (Slot, bool) {
+func (c *Core) reserveSlot(hash ValueHash, size int) (Slot, bool, error) {
 	c.slotMu.Lock()
 	defer c.slotMu.Unlock()
+	if c.diskWAL != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		b := c.diskWAL
+		stage := c.values[hash] == nil
+		if err := b.admit(c.wal, size, stage); err != nil {
+			return 0, false, err
+		}
+		slot, reused := c.reserveSlotLocked()
+		if _, recorded := b.pending[slot]; !recorded {
+			res := b.reserve(slot, size, 0)
+			if stage {
+				res.stage = b.header + int64(size)
+			}
+			b.pending[slot] = res
+		}
+		return slot, reused, nil
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	slot, reused := c.reserveSlotLocked()
+	return slot, reused, nil
+}
+
+func (c *Core) reserveSlotLocked() (Slot, bool) {
 	for len(c.vacant) > 0 {
 		slot := c.vacant[0]
 		if slot > c.floor {
@@ -1440,6 +1472,13 @@ func (c *Core) releaseSlot(slot Slot) {
 	}
 	c.slotMu.Lock()
 	defer c.slotMu.Unlock()
+	if c.diskWAL != nil {
+		c.mu.Lock()
+		if _, recorded := c.recorders[slot]; !recorded && !c.isDecidedLocked(slot) {
+			delete(c.diskWAL.pending, slot)
+		}
+		c.mu.Unlock()
+	}
 	c.mu.RLock()
 	compacted := slot <= c.floor
 	decided := c.isDecidedLocked(slot)
@@ -1931,8 +1970,12 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 		if err := c.checkValue(request.Proposal.Value); err != nil {
 			return Summary{}, err
 		}
-		if err := c.stageValue(request.Proposal.Hash, request.Proposal.Value); err != nil {
-			return Summary{}, err
+		if c.diskWAL == nil {
+			if err := c.stageValue(request.Proposal.Hash, request.Proposal.Value); err != nil {
+				return Summary{}, err
+			}
+		} else if sha256.Sum256(request.Proposal.Value) != request.Proposal.Hash {
+			return Summary{}, fmt.Errorf("proposal hash mismatch")
 		}
 	}
 	if !c.reconfigEnabled && len(request.Proposal.Value) == 0 {
@@ -2083,6 +2126,26 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 			return Summary{}, loadErr
 		}
 		exactCertified := exists && len(request.Proposal.Value) != 0 && decided.Hash == request.Proposal.Hash && bytes.Equal(decided.Value, request.Proposal.Value)
+		if c.diskWAL != nil && !exists && len(request.Proposal.Value) != 0 {
+			// Stage the peer value and admit its recorder vote under the same
+			// lock. A second slot must not spend the first slot's decision room.
+			if c.values[request.Proposal.Hash] == nil {
+				size := len(request.Proposal.Value)
+				largest := max(size, c.diskISRSizeLocked(c.recorders[request.Slot]))
+				need := c.diskWAL.reserve(request.Slot, largest, 0).bytes() + c.diskWAL.header + int64(size)
+				if err := c.diskWAL.check(c.wal, request.Slot, need); err != nil {
+					c.mu.Unlock()
+					return Summary{}, err
+				}
+			}
+			if err := c.stageValueLocked(request.Proposal.Hash, request.Proposal.Value); err != nil {
+				c.mu.Unlock()
+				return Summary{}, err
+			}
+			if _, checkpoint, err := DecodeCheckpointSeal(request.Proposal.Value); !checkpoint && err == nil {
+				break
+			}
+		}
 		if managedCandidate != nil {
 			if err := c.checkManagedCheckpointRecordEligibilityLocked(*managedCandidate); err != nil {
 				c.mu.Unlock()
@@ -2184,9 +2247,20 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 		summary.ReconfigurationID = request.ReconfigurationID
 	}
 	payload := encodeRecorderEntry(request.Slot, next, c.reconfigEnabled)
+	var reserve diskSlotReserve
+	if c.diskWAL != nil {
+		reserve = c.diskWAL.reserve(request.Slot, c.diskISRSizeLocked(next), int64(len(payload))+c.diskWAL.header)
+		if err := c.diskWAL.check(c.wal, request.Slot, reserve.bytes()+int64(len(payload))+c.diskWAL.header); err != nil {
+			c.mu.Unlock()
+			return Summary{}, err
+		}
+	}
 	if err := c.wal.Append(qlog.Entry{Slot: uint64(request.Slot), Hash: request.Proposal.Hash, Type: qlog.EntryReceipt, Payload: payload}); err != nil {
 		c.mu.Unlock()
 		return Summary{}, err
+	}
+	if c.diskWAL != nil {
+		c.diskWAL.pending[request.Slot] = reserve
 	}
 	c.recorders[request.Slot] = next
 	c.mu.Unlock()
@@ -3175,9 +3249,17 @@ func (c *Core) appendDecision(value DecidedValue) error {
 	if err != nil {
 		return err
 	}
+	if c.diskWAL != nil {
+		if err := c.diskWAL.check(c.wal, value.Slot, int64(len(entry.Payload))+c.diskWAL.header); err != nil {
+			return err
+		}
+	}
 	loc, err := c.wal.AppendAt(entry)
 	if err != nil {
 		return err
+	}
+	if c.diskWAL != nil {
+		delete(c.diskWAL.pending, value.Slot)
 	}
 	if c.decisionLocs == nil {
 		c.decisionLocs = make(map[Slot]qlog.EntryLocation)

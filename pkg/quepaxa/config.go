@@ -21,6 +21,9 @@ type Config struct {
 	// Recorder mutations are reserved for Core's owner-held proposal/recovery
 	// path; use a non-Local Core for externally supplied recorder state.
 	LocalMode bool
+	// ProtectDiskWAL reserves room for decision records on fixed voters
+	// without an archive. It does not compact or extend the WAL.
+	ProtectDiskWAL bool
 	// WAL must be open for the Core's lifetime; the caller retains ownership.
 	// With LocalMode, the caller must configure a finite positive hard byte
 	// limit before New and must not append, compact, change that limit, bind, or
@@ -88,6 +91,9 @@ func newCoreFromConfig(config Config, observer, learner, localReadOnlyInspection
 	}
 	if config.WAL == nil {
 		return nil, fmt.Errorf("%w: WAL is required", ErrInvalidConfig)
+	}
+	if config.ProtectDiskWAL && (config.LocalMode || observer || learner || config.EnableReconfiguration || config.ManagedAppendOnly != nil || config.WAL.Capacity().Limit <= 0) {
+		return nil, fmt.Errorf("%w: disk WAL protection requires fixed voters and a finite WAL limit", ErrInvalidConfig)
 	}
 	if config.WAL.ReadOnly() && !observer && !localReadOnlyInspection {
 		return nil, fmt.Errorf("%w: read-only WAL is only supported for observers", ErrInvalidConfig)
@@ -199,6 +205,11 @@ func newCoreFromConfig(config Config, observer, learner, localReadOnlyInspection
 	core.retiredIDs = make(map[NodeID]struct{})
 	if err := core.recover(); err != nil {
 		return nil, fmt.Errorf("recover QuePaxa: %w", err)
+	}
+	if config.ProtectDiskWAL {
+		if err := core.initDiskWAL(); err != nil {
+			return nil, err
+		}
 	}
 	if config.EnableReconfiguration && !core.reconfigWAL {
 		if observer && config.WAL.ReadOnly() {
