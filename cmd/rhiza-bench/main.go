@@ -69,6 +69,7 @@ func main() {
 	faultControlFile := flag.String("fault-control-file", "", "optional owned file for loopback fault overlap control URL")
 	faultPID := flag.Int("fault-pid", 0, "fixed owned fault target PID, bound before requests (Linux pidfd required)")
 	faultStart := flag.String("fault-start-time", "", "Linux target start-time ticks captured by the owning parent")
+	faultNextSend := flag.Bool("fault-next-send", false, "arm one fault on the next logical request's first successful send")
 	flag.Parse()
 	if *requests < 1 || *concurrency < 1 || *concurrency > *requests || *commitUnknownRetries < 0 {
 		fmt.Fprintln(os.Stderr, "invalid request count, concurrency, or commit-unknown retry count")
@@ -126,6 +127,9 @@ func main() {
 		}
 		defer target.close()
 		progress = &faultProgress{active: make(map[int]*requestInterval), signal: target.signal, epoch: time.Now()}
+		if *faultNextSend {
+			progress.sendWait = 250 * time.Millisecond
+		}
 		var nonce [16]byte
 		if _, err := rand.Read(nonce[:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -390,6 +394,8 @@ func validateInsertReceipt(payload string, body []byte) error {
 // Only fault lanes enable this coordinator. Retain only the current requests
 // and one bounded fault snapshot, never the complete benchmark history.
 type faultProgress struct {
+	sendWait              time.Duration
+	nextSend              atomic.Pointer[chan struct{}]
 	latestRerouteNS       atomic.Int64
 	mu                    sync.Mutex
 	token                 string
@@ -451,8 +457,16 @@ func (p *faultProgress) traceRequest(ctx context.Context, id int) (context.Conte
 	p.mu.Unlock()
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 		if info.Err == nil && interval.finished.Load() == nil {
+			armed := p.nextSend.Load()
 			now := time.Now()
-			interval.sent.CompareAndSwap(nil, &now) // first send across same-ID retries
+			if interval.sent.CompareAndSwap(nil, &now) && armed != nil {
+				// Notify the control handler only. Never hold the HTTP writer
+				// or response completion while the handler signals the peer.
+				select {
+				case *armed <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}})
 	return ctx, func(at time.Time) {
@@ -464,10 +478,33 @@ func (p *faultProgress) traceRequest(ctx context.Context, id int) (context.Conte
 }
 
 func (p *faultProgress) inject() error {
+	return p.injectContext(context.Background())
+}
+
+func (p *faultProgress) injectContext(ctx context.Context) error {
 	p.mu.Lock()
-	if p.attempted {
+	if p.attempted || p.nextSend.Load() != nil {
 		p.mu.Unlock()
 		return errors.New("fault already attempted")
+	}
+	if p.sendWait > 0 {
+		wait, cancel := context.WithTimeout(ctx, p.sendWait)
+		defer cancel()
+		ready := make(chan struct{}, 1)
+		p.nextSend.Store(&ready)
+		p.mu.Unlock()
+		select {
+		case <-ready:
+		case <-wait.Done():
+		}
+		p.mu.Lock()
+		p.nextSend.Store(nil)
+		if err := wait.Err(); err != nil {
+			p.attempted = true
+			p.reason = "no_fresh_send_before_cancel_or_timeout"
+			p.mu.Unlock()
+			return err
+		}
 	}
 	p.attempted = true
 	for _, interval := range p.active {
@@ -555,7 +592,7 @@ func (p *faultProgress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fault body forbidden", http.StatusBadRequest)
 		return
 	}
-	if err := p.inject(); err != nil {
+	if err := p.injectContext(r.Context()); err != nil {
 		fmt.Fprintln(os.Stderr, "fault coordinator refusal:", p.window().Reason)
 		http.Error(w, "fault not qualified: target or request window unavailable", http.StatusConflict)
 		return

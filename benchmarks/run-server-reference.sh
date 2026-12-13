@@ -471,6 +471,7 @@ if [[ $failed_node != none ]]; then
 	read -ra process_fields <<< "${process_stat##*) }"
 	[[ ${process_fields[19]:-} =~ ^[0-9]+$ ]] || { printf 'fault target start identity unavailable\n' >&2; exit 1; }
 	control_args=(-fault-control-file "$run_dir/fault-control.url" -fault-pid "$failed_pid" -fault-start-time "${process_fields[19]}")
+	if [[ -n ${RHIZA_WITNESS_READER:-} ]]; then control_args+=(-fault-next-send); fi
 fi
 if [[ $profile == graph ]]; then
 	bench_path=/graph/execute
@@ -507,7 +508,7 @@ overlap='null'
 fault_exit_status=null
 if [[ $failed_node != none ]]; then
 	sleep "$fault_after"
-	# Bounded control startup only; never wait/retry for an in-flight request.
+	# Bounded control startup only. The SQL witness client arms once below.
 	for _ in {1..100}; do
 		[[ -s $run_dir/fault-control.url ]] && break
 		kill -0 "$bench_pid" 2>/dev/null || break

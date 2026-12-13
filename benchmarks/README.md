@@ -84,6 +84,13 @@ Bash-status check, not an exact kernel wait-cause attestation: explicit `exit
 137` and termination by SIGKILL can both produce 137. The waited PID handle and
 its pidfile are cleared before any failure cleanup can signal it again.
 
+In the HA SQL witness matrix only, the single control POST arms the handler
+for up to 250 ms. The next successful first send of a logical request notifies
+the handler without waiting for it. Neither retries of an existing ID nor
+failed sends trigger it. Timeout leaves the sample unqualified; no second
+attempt is made. This moves the trigger toward the start of a fresh request
+without shortening the measured syscall interval or holding responses.
+
 Only current logical requests and one concurrency-bounded fault snapshot are
 retained. After requests complete, qualification requires a witness with
 `sent <= signal_before` and `finished >= signal_after`. Completion is timestamped
