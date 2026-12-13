@@ -444,7 +444,7 @@ func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, 
 		// A retained ordinal may be reused, but a foreign or terminating claim
 		// must not be mounted by the newly created Pod.
 		pod := name + "-" + strconv.Itoa(int(step.From))
-		if err := readManagedClaim(ctx, store.Kube, ref, pod, *volume); err != nil && !apiNotFound(err) {
+		if _, err := readManagedClaim(ctx, store.Kube, ref, pod, *volume); err != nil && !apiNotFound(err) {
 			return fmt.Errorf("check next ordinal before scaling: %w", err)
 		}
 		if !step.ExpiresAt.After(time.Now()) {
