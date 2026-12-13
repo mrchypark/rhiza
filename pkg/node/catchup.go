@@ -51,7 +51,21 @@ func (n *Node) catchUpArchive(ctx context.Context) error {
 			return err
 		}
 	}
-	return n.replayLocalDecisions(ctx)
+	_, err := n.replayCatchUp(ctx)
+	return err
+}
+
+// A failed live install can leave the durable WAL floor ahead of the
+// materializer. No peer suffix can fill that local gap. Resume via the
+// pinned archive only after replay has released replayMu; the restore's
+// own suffix replay must never recursively start another restore.
+func (n *Node) replayCatchUp(ctx context.Context) (quepaxa.Slot, error) {
+	from, err := n.replayLocalDecisionsFrom(ctx)
+	if errors.Is(err, quepaxa.ErrCompacted) && n.archive != nil && n.managedStartup == nil &&
+		quepaxa.Slot(n.material.Tip()) < n.core.CompactionFloor() {
+		return from, n.restoreArchiveCatchUp(ctx)
+	}
+	return from, err
 }
 
 func archiveRecoveryRequired(localTip, archiveBase quepaxa.Slot) bool {
@@ -178,17 +192,8 @@ func (n *Node) restoreArchiveCatchUp(ctx context.Context) (resultErr error) {
 		return checkRenewFailure(err)
 	}
 	defer resume()
-	if n.core.Tip() < seal.Index {
-		if err := n.core.RestoreCheckpointBase(workCtx, seal, baseDecision); err != nil {
-			return err
-		}
-	} else if prefix, ok := n.core.PrefixHash(seal.Index); !ok || prefix != seal.PrefixHash {
-		return fmt.Errorf("local consensus prefix does not match checkpoint recovery base")
-	}
-	if n.material.Tip() < uint64(seal.Index) {
-		if err := n.material.RestoreCheckpoint(workCtx, materialFiles); err != nil {
-			return err
-		}
+	if err := n.installArchiveBase(workCtx, seal, baseDecision, materialFiles); err != nil {
+		return fmt.Errorf("install archive checkpoint at slot %d: %w", seal.Index, err)
 	}
 	for n.core.Tip() < snapshot.Tip() {
 		values, _, err := snapshot.DecisionsFrom(workCtx, n.core.Tip()+1, 256)
@@ -245,7 +250,29 @@ func (n *Node) restoreArchiveCatchUp(ctx context.Context) (resultErr error) {
 	return nil
 }
 
-// Start opens the embedded engine and serves the optional public HTTP adapter.
+func (n *Node) installArchiveBase(ctx context.Context, seal quepaxa.CheckpointSeal, decision quepaxa.DecidedValue, files []materializer.CheckpointFile) error {
+	n.compactionMu.Lock()
+	defer n.compactionMu.Unlock()
+	n.replayMu.Lock()
+	defer n.replayMu.Unlock()
+	if n.core.Tip() < seal.Index {
+		if err := n.core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
+			return err
+		}
+	} else if n.material.Tip() < uint64(seal.Index) {
+		// The WAL already advanced. Revalidate the certificate, floor root,
+		// lineage and prefix without replacing the WAL or losing its suffix.
+		if err := n.core.ValidateCheckpointBase(ctx, seal, decision); err != nil {
+			return err
+		}
+	} else if prefix, ok := n.core.PrefixHash(seal.Index); !ok || prefix != seal.PrefixHash {
+		return fmt.Errorf("local consensus prefix does not match checkpoint recovery base")
+	}
+	if n.material.Tip() < uint64(seal.Index) {
+		return n.material.RestoreCheckpoint(ctx, files)
+	}
+	return nil
+}
 
 func quarantineSQLite(path string) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -683,7 +710,7 @@ func hasUsablePeerSuffix(applied quepaxa.Slot, successes, quorum int, best *netw
 
 func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, cluster *quepaxa.Cluster) error {
 	for {
-		if err := n.replayLocalDecisions(ctx); err != nil {
+		if _, err := n.replayCatchUp(ctx); err != nil {
 			return err
 		}
 		applied := quepaxa.Slot(n.material.Tip())
@@ -803,7 +830,7 @@ func (n *Node) catchUpPeer(ctx context.Context, transport *network.Transport, so
 	for {
 		stage, from, remoteTip, remoteTipKnown = "local-replay", quepaxa.Slot(n.material.Tip())+1, 0, false
 		localtesthooks.Hit("node:catchup-peer:phase=before-local-replay:node=" + string(n.config.NodeID))
-		if replayFrom, err := n.replayLocalDecisionsFrom(ctx); err != nil {
+		if replayFrom, err := n.replayCatchUp(ctx); err != nil {
 			from = replayFrom
 			return err
 		}
