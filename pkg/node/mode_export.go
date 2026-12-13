@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -45,6 +47,60 @@ type ModeExport struct {
 	nodes    []*Node
 	cuts     []ModeCut
 	manifest modeManifest
+	voter    *ModeVoterReceipt
+}
+
+// ModeVoterReceipt binds a stopped voter's checkpoint to a caller-supplied
+// operation and pod identity. It is not a cluster-wide fencing certificate.
+type ModeVoterReceipt struct {
+	Operation      string   `json:"operation"`
+	PodUID         string   `json:"podUID"`
+	NodeID         string   `json:"nodeID"`
+	ClusterID      string   `json:"clusterID"`
+	Local          bool     `json:"local"`
+	Members        []string `json:"members"`
+	Tip            uint64   `json:"tip"`
+	Prefix         string   `json:"prefix"`
+	ManifestSHA256 string   `json:"manifestSHA256"`
+}
+
+func (n *Node) modeSource() (quepaxa.Cluster, quepaxa.NodeID, bool, string, error) {
+	if n == nil {
+		return quepaxa.Cluster{}, "", false, "", errors.New("nil mode export source")
+	}
+	n.shutdownMu.Lock()
+	defer n.shutdownMu.Unlock()
+	if !n.opened.Load() || !n.ready.Load() || n.managedStartup != nil || n.config.EnableReconfiguration || n.config.Learner != nil || !n.core.IsVoter() {
+		return quepaxa.Cluster{}, "", false, "", errors.New("mode export requires open ready fixed voters")
+	}
+	return n.core.CurrentCluster(), n.config.NodeID, n.config.Local, string(n.config.ClusterID), nil
+}
+
+// PrepareModeVoterExport captures one voter identity from its live fixed
+// configuration. This plan deliberately cannot certify cluster-wide agreement.
+func PrepareModeVoterExport(n *Node, operation, podUID string) (*ModeExport, error) {
+	roster, id, local, cluster, err := n.modeSource()
+	if err != nil {
+		return nil, err
+	}
+	members := make([]string, len(roster.Members))
+	for i, m := range roster.Members {
+		members[i] = string(m.ID)
+	}
+	slices.Sort(members)
+	for _, s := range append(members, operation, podUID, cluster, string(id)) {
+		if s == "" || !utf8.ValidString(s) || strings.TrimSpace(s) != s || strings.ContainsAny(s, "\x00\r\n") {
+			return nil, errors.New("invalid mode export receipt identity")
+		}
+	}
+	if !slices.Contains(members, string(id)) || (local && len(members) != 1) {
+		return nil, errors.New("invalid mode export voter roster")
+	}
+	return &ModeExport{
+		nodes: []*Node{n}, cuts: make([]ModeCut, 1),
+		manifest: modeManifest{Format: modeFormat, Local: local},
+		voter:    &ModeVoterReceipt{Operation: operation, PodUID: podUID, NodeID: string(id), ClusterID: cluster, Local: local, Members: members},
+	}, nil
 }
 
 // PrepareModeExport checks the actual open consensus configuration rather
@@ -58,17 +114,10 @@ func PrepareModeExport(nodes []*Node) (*ModeExport, error) {
 	var roster quepaxa.Cluster
 	seen := make(map[quepaxa.NodeID]bool)
 	for i, n := range nodes {
-		if n == nil {
-			return nil, errors.New("nil mode export source")
+		current, id, local, name, err := n.modeSource()
+		if err != nil {
+			return nil, err
 		}
-		n.shutdownMu.Lock()
-		if !n.opened.Load() || !n.ready.Load() || n.managedStartup != nil || n.config.EnableReconfiguration || n.config.Learner != nil || !n.core.IsVoter() {
-			n.shutdownMu.Unlock()
-			return nil, errors.New("mode export requires open ready fixed voters")
-		}
-		current := n.core.CurrentCluster()
-		id, local, name := n.config.NodeID, n.config.Local, string(n.config.ClusterID)
-		n.shutdownMu.Unlock()
 		if i == 0 {
 			roster, cluster = current, name
 			plan.manifest = modeManifest{Format: modeFormat, Local: local}
@@ -122,6 +171,12 @@ func (p *ModeExport) Shutdown(ctx context.Context, i int, stage string) error {
 		if i != 0 {
 			return nil
 		}
+		if p.voter != nil {
+			stage = filepath.Join(stage, "checkpoint")
+			if err := os.Mkdir(stage, 0700); err != nil {
+				return err
+			}
+		}
 		files, index, cleanup, err := n.material.CheckpointFilesAt(ctx)
 		if err != nil {
 			return err
@@ -151,6 +206,10 @@ func (p *ModeExport) Shutdown(ctx context.Context, i int, stage string) error {
 
 // Seal writes a checksummed descriptor only after all voters closed cleanly.
 func (p *ModeExport) Seal(ctx context.Context, stage string) error {
+	bundle := stage
+	if p.voter != nil {
+		stage = filepath.Join(bundle, "checkpoint")
+	}
 	for _, cut := range p.cuts {
 		if cut != p.cuts[0] {
 			return errors.New("mode export voters disagree on final tip or prefix")
@@ -168,8 +227,28 @@ func (p *ModeExport) Seal(ctx context.Context, stage string) error {
 	if err := syncLocalDir(stage); err != nil {
 		return err
 	}
-	_, _, _, err = ReadModeCheckpoint(ctx, stage)
-	return err
+	local, _, cut, err := ReadModeCheckpoint(ctx, stage)
+	if err != nil {
+		return err
+	}
+	if local != p.manifest.Local || cut != p.manifest.Cut {
+		return errors.New("sealed mode checkpoint differs from source")
+	}
+	if p.voter == nil {
+		return nil
+	}
+	digest := sha256.Sum256(append(sum[:], data...))
+	p.voter.ManifestSHA256 = hex.EncodeToString(digest[:])
+	p.voter.Tip = cut.Tip
+	p.voter.Prefix = hex.EncodeToString(cut.Prefix[:])
+	receipt, err := json.Marshal(p.voter)
+	if err != nil {
+		return err
+	}
+	if err := writeSyncedExclusive(filepath.Join(bundle, "receipt.json"), receipt); err != nil {
+		return err
+	}
+	return syncLocalDir(bundle)
 }
 
 // ReadModeCheckpoint verifies a private, offline checkpoint. The owner must

@@ -19,7 +19,7 @@ import (
 //
 // Once shutdown starts, cancellation or an export failure still closes all
 // supplied DBs. Do not use a checkpoint unless this call returns nil.
-func CloseForTransition(ctx context.Context, dir string, dbs ...*DB) (resultErr error) {
+func CloseForTransition(ctx context.Context, dir string, dbs ...*DB) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -34,6 +34,10 @@ func CloseForTransition(ctx context.Context, dir string, dbs ...*DB) (resultErr 
 	if err != nil {
 		return err
 	}
+	return closeModeExport(ctx, dir, plan, dbs)
+}
+
+func closeModeExport(ctx context.Context, dir string, plan *node.ModeExport, dbs []*DB) (resultErr error) {
 	dir = filepath.Clean(dir)
 	if _, err := os.Lstat(dir); err == nil {
 		return errors.New("mode export destination already exists")
@@ -71,6 +75,9 @@ func CloseForTransition(ctx context.Context, dir string, dbs ...*DB) (resultErr 
 	}
 	if err := plan.Seal(ctx, stage); err != nil {
 		return fmt.Errorf("seal mode export: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := os.Rename(stage, dir); err != nil {
 		return err
