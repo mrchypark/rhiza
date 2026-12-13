@@ -149,7 +149,7 @@ type Manager struct {
 	configID     uint
 	mu           sync.Mutex
 	transitionMu sync.Mutex
-	extents      []Extent
+	extents      []Extent // Immutable once installed: loadHead retains snapshots outside mu.
 	cache        map[extentObject]Extent
 	cacheLRU     []extentObject
 	cacheMu      sync.Mutex
@@ -241,7 +241,7 @@ func (m *Manager) loadLocked(ctx context.Context, verified map[extentObject]Exte
 
 func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent, fixed bool) error {
 	m.mu.Lock()
-	oldExtents, oldHead, oldCAS := slices.Clone(m.extents), m.head, m.headCAS
+	oldExtents, oldHead, oldCAS := m.extents, m.head, m.headCAS
 	m.mu.Unlock()
 	name := m.key("archive/head.bin")
 	attributes, headData, unchanged, err := m.readStableObject(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize)
@@ -1064,7 +1064,8 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepaxa.Slot) error {
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
-		tip, head, refs, headCAS := m.tip, m.head, slices.Clone(m.extents), m.headCAS
+		// Append only after publication; Clip prevents reuse of the shared backing array.
+		tip, head, refs, headCAS := m.tip, m.head, slices.Clip(m.extents), m.headCAS
 		m.mu.Unlock()
 		if head.Sealed {
 			return ErrArchiveSealed

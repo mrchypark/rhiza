@@ -92,8 +92,42 @@ func TestArchiveLoadRetriesHeadAppendWithoutRereadingExtents(t *testing.T) {
 	}
 }
 
+func TestArchiveLoadOverlappingSnapshots(t *testing.T) {
+	ctx, bucket, core, writer := newSealableArchive(t)
+	defer writer.Close()
+	hook := &archiveLoadHookBucket{Bucket: bucket, gets: map[string]int{}}
+	reader := NewManager(hook, "cluster", 1)
+	defer reader.Close()
+	if err := reader.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := reader.extents
+	if len(old) != 1 || old[0].End != 1 {
+		t.Fatal("expected one installed extent")
+	}
+	if _, _, err := core.Propose(ctx, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	// Install a newer snapshot between the outer load's capture and first HEAD.
+	hook.onAttributes = func(string) error {
+		hook.onAttributes = nil
+		return reader.Load(ctx)
+	}
+	if err := reader.loadLocked(ctx, make(map[extentObject]Extent)); !errors.Is(err, errArchiveStateChanged) {
+		t.Fatalf("stale load returned %v, want retry", err)
+	}
+	version, ok := reader.HeadVersion()
+	want, _ := writer.HeadVersion()
+	if !ok || version != want || reader.Tip() != 2 || len(reader.extents) != 2 || old[0].End != 1 {
+		t.Fatal("overlapping load changed the retained snapshot or lost the newer head")
+	}
+}
+
 func TestArchiveLoadFailurePreservesInstalledState(t *testing.T) {
-	for _, mode := range []string{"churn", "cancellation", "corruption"} {
+	for _, mode := range []string{"churn", "cancellation", "corruption", "first-head"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, bucket, core, writer := newSealableArchive(t)
 			defer writer.Close()
@@ -134,7 +168,9 @@ func TestArchiveLoadFailurePreservesInstalledState(t *testing.T) {
 				}
 				return nil
 			}
-			if mode != "churn" {
+			if mode == "first-head" {
+				hook.onAttributes = func(string) error { return io.ErrUnexpectedEOF }
+			} else if mode != "churn" {
 				hook.onAttributes = nil
 				blocks := 0
 				hook.onGet = func(name string) error {
@@ -154,6 +190,9 @@ func TestArchiveLoadFailurePreservesInstalledState(t *testing.T) {
 				}
 			}
 			err := reader.Load(loadCtx)
+			if mode == "first-head" && !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("first HEAD error = %v", err)
+			}
 			if err == nil {
 				t.Fatal("unstable or invalid archive was accepted")
 			}
