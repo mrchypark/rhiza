@@ -16,6 +16,10 @@ on:
         description: SQL writes and linearizable reads, healthy and each voter killed in turn
         type: boolean
         default: false
+      async_comparison:
+        description: Fixed three-voter disk-only vs baseline and candidate Async (SQL, KV, Graph and SQL n0 fault)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.sql_fault_matrix && '["sql","sql-n0","sql-n1","sql-n2"]' || '["all"]') }}
+        scenario: ${{ fromJSON(inputs.async_comparison && '["sql","kv","graph","sql-n0"]' || inputs.sql_fault_matrix && '["sql","sql-n0","sql-n1","sql-n2"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -49,7 +53,7 @@ jobs:
         shell: sh
         run: |
           sh benchmarks/sample-voter-rss_test.sh
-          go test -run '^TestPostWriteReadContract$' ./benchmarks
+          go test -run '^Test(PostWriteReadContract|AsyncRosterBinding)$' ./benchmarks
           bash benchmarks/run-server-reference_test.sh
       - name: Compare three-voter service, CPU and RSS
         shell: bash
@@ -57,6 +61,7 @@ jobs:
           BASELINE_SHA: ${{ inputs.baseline_sha || '0217ea6a4ca614401d6dedd1a5652e29a0ee919b' }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
           SQL_FAULT_MATRIX: ${{ inputs.sql_fault_matrix || false }}
+          ASYNC_COMPARISON: ${{ inputs.async_comparison || false }}
           SCENARIO: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
@@ -94,15 +99,27 @@ jobs:
           for sha in "$BASELINE_SHA" "$CANDIDATE_SHA"; do [[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 2; done
           work=$(mktemp -d "$RUNNER_TEMP/rhiza-ha-rss.XXXXXXXX")
           scenarios=(sql kv graph)
+          modes=(before-ack async)
           expected_samples=36
-          if [[ $SQL_FAULT_MATRIX == true ]]; then
+          if [[ $ASYNC_COMPARISON == true ]]; then
+            [[ $SQL_FAULT_MATRIX == false && $SCENARIO =~ ^(sql|sql-n0|kv|graph)$ ]] || exit 2
+            scenarios=("$SCENARIO")
+            modes=(async)
+            expected_samples=9
+            go test -c -o "$work/roster-driver" ./benchmarks
+            export RHIZA_BENCH_ROSTER_DRIVER="$work/roster-driver"
+          elif [[ $SQL_FAULT_MATRIX == true ]]; then
             [[ $SCENARIO =~ ^sql(-n[012])?$ ]] || exit 2
             scenarios=("$SCENARIO")
             expected_samples=12
-            go test -c -o "$work/read-driver" ./benchmarks
+          fi
+          if [[ $SQL_FAULT_MATRIX == true || $SCENARIO == sql-n0 ]]; then
             go test -c -o "$work/witness-reader" ./pkg/quepaxa
             "$work/witness-reader" -test.run '^TestBenchmarkWitnessUsesReceiptSlot$'
             export RHIZA_WITNESS_READER="$work/witness-reader"
+          fi
+          if [[ $SQL_FAULT_MATRIX == true ]]; then
+            go test -c -o "$work/read-driver" ./benchmarks
             export RHIZA_POST_WRITE_READ_DRIVER="$work/read-driver"
           fi
           {
@@ -115,6 +132,9 @@ jobs:
             free -b
             df -h "$RUNNER_TEMP"
             printf 'requests=2000\nconcurrency=4\npairs=3\nsync_interval=100ms\ncheckpoint_interval=0\n'
+            if [[ $ASYNC_COMPARISON == true ]]; then
+              printf 'disk=candidate without object storage, no drain; base and candidate use S3; all three use prepared WAL identities in sorted order\n'
+            fi
             printf 'scenarios=%s; three-voter HTTP/QUIC; 2000 requests do not exercise the 65536-slot receipt expiry window\n' "${scenarios[*]}"
             printf 'fault=SQL suffixed scenarios kill the named peer during writes, not necessarily the slot leader; resources and object calls exclude that peer even before SIGKILL. SQL fault matrix reads follow verification and drain.\n'
             printf 'sql_fault_matrix_reads=2000 linearizable point reads each, 1 worker then 8 workers; survivor object counters per phase include background work\n'
@@ -122,7 +142,7 @@ jobs:
             printf 'drain=voter-reported archive tip reaches last successful receipt; direct object readback/restore is not performed\n'
             printf 'provider=VersityGW sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499; disposable local loopback bucket; not production cloud\n'
           } > "$out/environment.txt"
-          sha256sum benchmarks/run-server-reference.sh benchmarks/sample-voter-rss.sh benchmarks/service_read_driver_test.go > "$out/harness.sha256"
+          sha256sum benchmarks/run-server-reference.sh benchmarks/sample-voter-rss.sh benchmarks/service_read_driver_test.go benchmarks/async_roster_test.go > "$out/harness.sha256"
           for lane in base candidate; do
             if [[ $lane == base ]]; then sha=$BASELINE_SHA; else sha=$CANDIDATE_SHA; fi
             git fetch --no-tags origin "$sha"
@@ -144,28 +164,41 @@ jobs:
             target=n1
             if [[ $scenario == sql-* ]]; then failed=${scenario#sql-}; fi
             if [[ $failed == n1 ]]; then target=n2; fi
-            for mode in before-ack async; do
+            for mode in "${modes[@]}"; do
               for pair in 1 2 3; do
                 if (( pair % 2 )); then lanes='base candidate'; else lanes='candidate base'; fi
+                if [[ $ASYNC_COMPARISON == true ]]; then
+                  case $pair in
+                    1) lanes='disk base candidate' ;;
+                    2) lanes='base candidate disk' ;;
+                    3) lanes='candidate disk base' ;;
+                  esac
+                fi
                 for lane in $lanes; do
+                  revision=$lane
+                  store=s3
+                  if [[ $lane == disk ]]; then revision=candidate; store=disk; fi
                   name="$scenario-$mode-$lane-$pair"
                   printf '%s\t%s\n' "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$out/order.tsv"
                   sample_exit=0
                   RHIZA_HA_RESOURCE=1 RHIZA_SERVER_BENCH_PROFILE="$profile" RHIZA_SERVER_BENCH_DURABILITY="$mode" \
                     RHIZA_SERVER_BENCH_FAILED_NODE="$failed" RHIZA_SERVER_BENCH_TARGET_NODE="$target" RHIZA_SERVER_BENCH_FAULT_AFTER=0.25 \
                     RHIZA_SERVER_BENCH_REQUESTS=2000 RHIZA_SERVER_BENCH_CONCURRENCY=4 RHIZA_SERVER_BENCH_SYNC_INTERVAL=100ms \
-                    RHIZA_SERVICE_SERVER_BIN="$out/$lane-server" \
-                    timeout --signal=TERM --kill-after=15s 300s bash benchmarks/run-server-reference.sh "$work/$lane" "$out/$name.json" \
+                    RHIZA_SERVICE_SERVER_BIN="$out/$revision-server" RHIZA_SERVER_BENCH_STORE="$store" \
+                    timeout --signal=TERM --kill-after=15s 300s bash benchmarks/run-server-reference.sh "$work/$revision" "$out/$name.json" \
                     > "$out/$name.log" 2>&1 || sample_exit=$?
                   printf '%s\n' "$sample_exit" > "$out/$name.exit"
                   [[ $sample_exit == 0 ]] || exit "$sample_exit"
                   grep -qx 0 "$out/$name-cleanup.exit"
-                  jq -e --arg failed "$failed" --argjson matrix "$SQL_FAULT_MATRIX" '
-                    .result.errors == 0 and .result.successes == 2000 and .publication.reported_archive_tip >= .publication.receipt_tip and
+                  jq -e --arg failed "$failed" --arg store "$store" --argjson matrix "$SQL_FAULT_MATRIX" '
+                    .result.errors == 0 and .result.successes == 2000 and .store_mode == $store and
+                    (if $store=="disk" then .publication==null and .object_store_delta=={}
+                     else .publication.receipt_tip>0 and .publication.reported_archive_tip >= .publication.receipt_tip and .object_store_delta.http_requests>0 end) and
                     .failed_node == $failed and (.object_metric_nodes == (["n0","n1","n2"] - [$failed])) and
                     (if $failed != "none" then .fault_exit_status==137 and .fault_overlap.overlap==true and
-                      .witness.failed==$failed and .witness.request_id==("bench-"+(.fault_overlap.WitnessRequestID|tostring)) and
-                      .witness.recorders>=2 and .witness.failed_preferred==(.witness.preferred==$failed)
+                      .witness.failed==.failed_voter_id and (if $matrix then .failed_voter_id==$failed else (.failed_voter_id|test("^[0-9a-f]{64}$")) end) and
+                      .witness.request_id==("bench-"+(.fault_overlap.WitnessRequestID|tostring)) and
+                      .witness.recorders>=2 and .witness.failed_preferred==(.witness.preferred==.failed_voter_id)
                     else true end) and
                     (if $matrix then .resources.reads.workers==1 and .resources.reads.successes==2000 and
                       .resources.parallel_reads.workers==8 and .resources.parallel_reads.successes==2000 and (.resources.phases|length==4) and
@@ -175,14 +208,14 @@ jobs:
               done
             done
           done
-          jq -c 'select(.result != null) | {sample:input_filename,profile,durability_mode,failed_node,target_node,witness,object_metric_nodes,result,resources,publication,object_workload_delta,object_post_workload_delta}' \
+          jq -c 'select(.result != null) | {sample:input_filename,profile,durability_mode,store_mode,failed_node,failed_voter_id,target_node,witness,object_metric_nodes,result,resources,publication,object_workload_delta,object_post_workload_delta}' \
             "$out"/*-[123].json | jq -s . > "$out/summary.json"
           jq -e --argjson expected "$expected_samples" 'length == $expected' "$out/summary.json" >/dev/null
       - name: Preserve raw measurements even on first failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ha-rss-performance-${{ github.run_id }}${{ inputs.sql_fault_matrix && format('-{0}', matrix.scenario) || '' }}
+          name: ha-rss-performance-${{ github.run_id }}${{ (inputs.sql_fault_matrix || inputs.async_comparison) && format('-{0}', matrix.scenario) || '' }}
           path: ${{ runner.temp }}/ha-rss-performance
           if-no-files-found: error
           retention-days: 30

@@ -70,6 +70,18 @@ that application-failure count. A run fails when the count is nonzero, or when
 a fault-injection request exceeds the configurable 1,500 ms maximum latency
 gate (`RHIZA_SERVER_BENCH_MAX_FAULT_LATENCY_MS`).
 
+The HA process RSS workflow's optional `async_comparison` input compares
+fixed three-voter clusters with prepared WAL identities. Supply exact
+`baseline_sha` and `candidate_sha` values; leave `sql_fault_matrix` off.
+Each SQL, KV, Graph, and SQL n0-loss job rotates three lanes on one runner:
+candidate disk-only (no gateway), baseline Async and candidate Async (both
+100 ms sync, pinned VersityGW). Each lane runs three times. The disk control
+checks the disabled-store response on all voters and zero archive tip at the
+surviving ingress. It reports empty object counters, not estimated traffic.
+The two S3 lanes wait for the ingress archive tip to cover every receipt.
+Use writes plus verification/drain for call totals, not throughput alone.
+The HTTP counters exclude a killed voter throughout its fault scenario.
+
 Fault lanes are Linux-only and require a kernel pidfd. Before requests start,
 the parent verifies its running child and captures its `/proc` start-time ticks;
 the client checks the same birth/parent identity and pins it with `PidfdOpen`.

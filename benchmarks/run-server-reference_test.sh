@@ -5,6 +5,24 @@ here=$(cd "$(dirname "$0")" && pwd)
 # server, Docker or benchmark invocation occurs in this test.
 source "$here/run-server-reference.sh"
 (
+	store_mode=disk
+	base_http_port=8000
+	metric_nodes=(n0 n1 n2)
+	curl() {
+		case "$fault:${!#}" in
+			wrong:*:8001/*) printf '{"code":"not_found"}\n404' ;;
+			enabled:*:8000/*) printf '{"http_requests":0}\n200' ;;
+			missing:*:8002/*) return 7 ;;
+			*) printf '{"code":"object_store_disabled"}\n404' ;;
+		esac
+	}
+	for fault in wrong enabled missing; do
+		if object_stats >/dev/null; then echo "accepted unverified disk-only voter: $fault" >&2; exit 1; fi
+	done
+	fault=none
+	[[ $(object_stats) == '{}' ]]
+)
+(
 	base_http_port=8000
 	failed_node=none
 	metric_nodes=(n0 n1 n2)
