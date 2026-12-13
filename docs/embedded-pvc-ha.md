@@ -1,7 +1,7 @@
 # 같은 임베디드 앱에서 Local·NoPVC·PVC 선택하기
 
 [예제 앱](../examples/managed-embedded-app/main.go)은 Rhiza를 같은 Go 프로세스에서 연다.
-한 번 빌드한 앱 이미지를 아래 다섯 구성에 사용할 수 있다. 데이터베이스 사이드카는 없다.
+한 번 빌드한 앱 이미지를 Local 또는 세 가지 HA 방식으로 실행한다. 데이터베이스 사이드카는 없다.
 이 문서는 개발 중인 기능을 설명한다. **앱·오퍼레이터·init 이미지·CRD는 같은 소스 리비전으로 준비한다.**
 기존 이미지의 태그만 바꾸거나 임의의 임베디드 앱에 환경 변수만 추가하면 된다는 의미는 아니다.
 앱에 예제의 두 시작 경로가 있어야 한다.
@@ -11,8 +11,8 @@
 | Local | `direct` + `RHIZA_LOCAL=true` | 단일 프로세스의 데이터 디렉터리 |
 | Local + 백업 | 위 설정 + 앱의 `RHIZA_OBJSTORE_*` | 로컬 디스크와 게시된 백업 |
 | 관리형 NoPVC HA | 기본 `managed`, CR에 `persistentVolume` 없음 | Deployment의 임시 디스크와 필수 공유 오브젝트 스토리지 |
-| PVC HA | CR에 `persistentVolume` 지정 | StatefulSet의 voter별 영구 디스크 |
-| PVC HA + 아카이브 | 위 CR + Secret의 `RHIZA_OBJSTORE_*` | voter별 영구 디스크와 게시된 공유 이력 |
+| 관리형 PVC HA | `managed`, CR에 `persistentVolume`·`replicas`·`applicationProtocol` 지정 | StatefulSet의 voter별 영구 디스크와 필수 공유 오브젝트 스토리지 |
+| 고정 PVC HA | `direct`, CR에 `persistentVolume`만 지정하고 `replicas`·`applicationProtocol` 생략 | StatefulSet의 voter별 영구 디스크. Secret의 `RHIZA_OBJSTORE_*`로 아카이브 선택 가능 |
 
 이 선택은 **새 배포의 시작 설정**이다. 실행 중인 클러스터의 저장 방식을 바꾸거나 기존 디스크를 다른 클러스터로 옮기는 마이그레이션 절차가 아니다.
 
@@ -37,9 +37,51 @@ env:
 `RHIZA_PVC_CONFIG`를 설정하지 않는다. 관리형 프로필은 `EmbeddedRuntime: true`,
 `Storage`의 공유 저장소·인증·admin token과 `before-ack`를 사용한다.
 앱은 `managedruntime.OpenFromEnvironment`로 열며, 정상 쿼럼에서 새 디스크의
-교체 후보를 처리하는 관리형 루프가 있다. 아래 PVC 전용 프로필을 사용하지 않는다.
+교체 후보를 처리하는 관리형 루프가 있다. 고정 PVC 전용 프로필을 사용하지 않는다.
 
-## PVC HA 배포
+## 관리형 PVC HA 배포
+
+[임베디드 앱 CR](../deploy/operator-managed/embedded-application.example.yaml)을 복사해
+새 클러스터의 `spec`에 다음 값을 넣는다. 예제의 `workload`는 유지하고 앱 이미지를 교체한다.
+
+```yaml
+spec:
+  logicalID: orders
+  genesisIntent: Create
+  voterCount: 3
+  replicas: 3
+  persistentVolume:
+    size: 10Gi
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef: {name: orders-runtime, key: runtime.json}
+  automaticRecovery: "OFF"
+  deletionPolicy: Orphan
+```
+
+- **프로필:** NoPVC와 같은 [관리형 프로필](../deploy/operator-managed/profile.example.json)에
+  `EmbeddedRuntime: true`를 추가한다. `ProfileSecretName`은 `orders-runtime`,
+  `ApplicationProtocol`은 CR과 동일하게, `PeerPort`는 앱의 UDP 포트와 맞춘다.
+  `InitImage`를 교체하고 `Storage`에 전용 prefix·인증·admin token과
+  `enable_reconfiguration: true`를 설정한다. 고정 PVC의 `RHIZA_PVC_CONFIG`는 사용하지 않는다.
+- **권한:** [대상 네임스페이스 예제](../deploy/operator-managed/target-namespace.example.yaml)의
+  Host Role 두 곳에서 `resourceNames: [database]`를 `[orders]`로 바꾼다.
+  관리형 기본 권한에 [관리형 PVC RBAC](../deploy/operator-managed/managed-pvc-rbac.example.yaml)를
+  추가하고 두 파일의 대상 네임스페이스와 ServiceAccount를 실제 배포와 맞춘다.
+  Host와 오퍼레이터는 StatefulSet·PVC·Service를 조회한다. StatefulSet 생성과
+  `statefulsets/scale` 갱신은 오퍼레이터만 수행한다. Host는 해당 CR의 status 갱신 권한도 필요하다.
+- **확장·축소:** 생성 시 `replicas == voterCount`여야 한다. 초기화 후에는 `spec.replicas`만
+  3–64 범위에서 변경한다. HPA 또는 KEDA의 대상은 StatefulSet이 아니라
+  `rhiza.mrchypark.dev/v1alpha2`의 `RhizaCluster/orders`다. 목표를 3→5로 바꾸면
+  오퍼레이터가 쿼럼 승인을 거쳐 한 번에 한 대씩 조정한다. 목표값만으로 편입 완료를
+  판단하지 말고 실제 voter 구성과 앱 읽기·쓰기를 확인한다.
+- **재시작:** 순번별 Service의 ClusterIP가 peer 주소다. 같은 PVC로 Pod가 교체되면
+  현재 Pod UID로 소유 관계를 확인하고 기존 등록 신원과 WAL을 재사용한다.
+  축소로 탈퇴가 확정된 순번을 다시 늘리면 이전 디렉터리를 남기고 새 신원을 쓴다.
+  초기 등록이 중단됐거나 멤버 변경 결과가 확정되지 않은 경우, 마지막 변경이 중단된
+  경우(`Aborted`)에는 자동 재합류가 막힐 수 있다. 등록 파일·WAL을 삭제해 우회하지 않는다.
+  `automaticRecovery: "OFF"`는 쿼럼 상실 시 자동 세대 복구를 끄는 설정이다.
+
+## 고정 PVC HA 배포
 
 ### 1. 오퍼레이터와 대상 네임스페이스
 
@@ -102,7 +144,7 @@ RHIZA_OBJSTORE_SECRET_KEY=REPLACE_ME
 RHIZA_OBJSTORE_DURABILITY=before-ack
 ```
 
-PVC에서는 `Storage`를 JSON에 추가하지 않는다. 두 번째 initContainer가 Secret의
+고정 PVC에서는 `Storage`를 JSON에 추가하지 않는다. 두 번째 initContainer가 Secret의
 환경 키를 읽는다. `RHIZA_LOCAL`, 일반 peer token, 멤버 목록, learner, 재구성 설정을
 넣지 않는다. PVC에서는 디스크 단독 또는 원격 저장소만 지원하며 `filesystem`과
 `RHIZA_OBJSTORE_DIR`는 거부한다. 원격 저장소를 설정하면 `await-pvc`의 기본값은
@@ -150,7 +192,7 @@ spec:
 클라이언트용으로 사용하지 않는다. 별도의 앱 Service가 필요하면 Pod 템플릿에 전용
 라벨을 지정하고 그 라벨로 준비된 Pod에만 연결한다. 예제 HTTP API에는 인증이 없으므로 외부에 공개하지 않는다.
 
-## 최초 기동과 재시작 확인
+## 고정 PVC 최초 기동과 재시작 확인
 
 1. 오퍼레이터는 기존 동명 PVC를 인수하지 않는다. 새 StatefulSet이 병렬로 Pod를 만들고
    각 순번에 `data-<StatefulSet 이름>-<순번>` PVC를 할당한다.
@@ -211,7 +253,7 @@ Pod 하나가 교체되면 **새 Pod UID, 같은 PVC UID, 같은 voter ID**가 �
 
 - 디스크를 통째로 복제한 두 프로세스는 같은 신원을 가질 수 있다. 동일한 디스크나 복제본을 동시에 실행하지 않는다.
 
-- PVC 모드는 생성 후 CR의 `spec` 전체가 불변이다. 이미지·스토리지·voter 수를 수정할 수 없다.
+- 고정 PVC 모드는 생성 후 CR의 `spec` 전체가 불변이다. 이미지·스토리지·voter 수를 수정할 수 없다.
   HPA·KEDA나 수동 StatefulSet 스케일로 voter를 변경하지 않는다.
   등록된 StatefulSet을 삭제하면 오퍼레이터가 자동으로 다시 만들지 않는다.
 - 디스크가 바뀌거나 WAL identity가 맞지 않으면 빈 디스크에 같은 voter의 권한을 부여하지 않는다.

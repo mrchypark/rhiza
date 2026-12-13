@@ -6,7 +6,7 @@
 Rhiza 빌드가 필요하다.
 
 같은 바이너리에서 `RHIZA_APP_MODE=direct`를 지정하면 `rhiza.Open`을 사용한다.
-PVC 이외에는 `RHIZA_PVC_CONFIG` 키를 아예 생략한다. `managed`는 키가 존재하면,
+고정 PVC 이외에는 `RHIZA_PVC_CONFIG` 키를 아예 생략한다. `managed`는 키가 존재하면,
 `direct`는 키가 있는데 경로가 빈 문자열이면 시작을 거부한다.
 예를 들어 단일 로컬 프로세스는 다음 설정을 `rhiza.ConfigFromEnv`로 읽는다.
 
@@ -67,13 +67,19 @@ Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 
 이 경로는 쿼럼 상실 후 재해 복구와 다르다. 직접 고정 멤버 구성(`direct`)에는 이 루프가 없으며,
 고정 voter의 PVC를 다시 연결할 때는 기존 디스크와 voter ID를 유지해야 한다.
 
-두 구성 모두 포트 8080에 `/readyz` HTTP readiness probe를 설정한다.
+세 구성 모두 포트 8080에 `/readyz` HTTP readiness probe를 설정한다.
 인증 정보는 클러스터별 Secret으로 제공하고 앱 이미지에 넣지 않는다.
 
 - **NoPVC · Deployment:** [관리형 설치 안내](../../docs/embedded-operator.md)와
   [임베디드 앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 따른다.
   프로필에 `EmbeddedRuntime: true`와 공유 오브젝트 스토리지용 `Storage`를 설정한다.
-- **PVC · StatefulSet:** [PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#pvc-ha-배포)에 따라
+- **관리형 PVC · StatefulSet:** [관리형 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#관리형-pvc-ha-배포)에 따라
+  NoPVC와 같은 관리형 앱·프로필을 쓰고 Host와 오퍼레이터의 서비스 계정에 PVC 조회 등 추가 권한을 부여한다. CR에
+  `persistentVolume`, `replicas: 3`, `voterCount: 3`, `applicationProtocol: rhiza-managed-request-append-only/v1`을
+  함께 설정한다. 공유 오브젝트 스토리지가 필수다. HPA·KEDA는 `RhizaCluster`의
+  `/scale`로 목표 수(3–64)만 변경한다. StatefulSet을 직접 조정하지 않는다.
+- **고정 PVC · StatefulSet:** [고정 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#고정-pvc-ha-배포)에 따라
+  `replicas`와 `applicationProtocol`을 생략한다. 이 모드는 스케일링을 지원하지 않는다.
   `spec.persistentVolume`과 전용 Secret을 설정한다. `runtime.json`에는
   `InitImage`, `PeerPort`, `ProfileSecretName`만 넣는다. `EmbeddedRuntime`과
   `Storage`는 허용되지 않는다. 선택 사항인 원격 저장소 설정은 같은 Secret의
@@ -102,8 +108,8 @@ CR의 UID로 대상 Deployment를 확인한 뒤 `kubectl rollout restart`와
 `kubectl rollout status`를 실행한다. 앱은 새 Pod에서 같은 migration 계획을
 확인한 후 요청을 받는다. 버전 간 무중단 롤링 업그레이드는 이 예제의 검증 범위가 아니다.
 
-**PVC:** 등록된 StatefulSet과 각 순번의 PVC를 삭제하지 않는다. 등록 후 StatefulSet이
-사라지면 오퍼레이터가 자동으로 다시 만들지 않는다. Pod를 교체할 때는 쿼럼을 유지하며
+**PVC:** 등록된 StatefulSet과 각 순번의 PVC를 삭제하지 않는다. 고정 PVC에서는 등록 후
+StatefulSet이 사라져도 자동으로 다시 만들지 않는다. Pod를 교체할 때는 쿼럼을 유지하며
 한 번에 하나씩 진행한다. 다음 Pod로 넘어가기 전에 새 Pod가 기존 PVC UID와 voter ID를
 유지하는지, 준비 상태와 실제 읽기·쓰기가 정상인지 확인한다. 빈 디스크를 기존 voter로
 자동 등록하지 않는다.
