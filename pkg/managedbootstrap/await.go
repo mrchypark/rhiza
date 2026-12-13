@@ -124,13 +124,23 @@ func CheckGateMember(ctx context.Context, kube *operator.Kubernetes, ref operato
 	if err := kube.Get(ctx, base, &pod); err != nil {
 		return empty, err
 	}
-	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Name != podName || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.UID != podUID || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil {
+	liveUID := podUID
+	pvc, persistent := ctx.Value(livePVCKey{}).(livePVC)
+	if persistent {
+		liveUID = pvc.liveUID
+	}
+	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Name != podName || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.UID != liveUID || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil {
 		return empty, errors.New("live pod identity mismatch")
 	}
-	if _, err := GateController(pod.Metadata, "apps/v1", "StatefulSet"); err == nil {
-		if err := operator.ValidateManagedStatefulPod(ctx, kube, ref, assignment.DeploymentUID, podName, podUID); err != nil {
+	peerIP := pod.Status.PodIP
+	if persistent {
+		if assignment.DeploymentUID != pvc.registration.WorkloadUID || podUID != pvc.registration.RegistrationUID {
+			return empty, errors.New("bootstrap PVC binding changed")
+		}
+		if err := pvc.registration.verify(ctx, kube, ref, podName, liveUID); err != nil {
 			return empty, err
 		}
+		peerIP = pvc.registration.PeerIP
 	} else if err := validateDeploymentOwner(ctx, kube, ref, assignment.DeploymentUID, pod.Metadata); err != nil {
 		return empty, err
 	}
@@ -139,7 +149,7 @@ func CheckGateMember(ctx context.Context, kube *operator.Kubernetes, ref operato
 		return empty, err
 	}
 	host, port, err := net.SplitHostPort(u.Host)
-	ip := net.ParseIP(pod.Status.PodIP)
+	ip := net.ParseIP(peerIP)
 	n, portErr := strconv.Atoi(port)
 	if err != nil || portErr != nil || n < 1 || n > 65535 || ip == nil || !ip.Equal(net.ParseIP(host)) {
 		return empty, errors.New("live pod endpoint mismatch")
@@ -189,6 +199,12 @@ func AwaitBootstrap(ctx context.Context, kube *operator.Kubernetes, ref operator
 }
 
 func AwaitBootstrapWithRepair(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, generation int64, podName, podUID, identityPath, output, repairOutput string) error {
+	r := ConfigRequest{Kube: kube, Ref: ref, PodName: podName, PodUID: podUID, IdentityPath: identityPath, BootstrapPath: output, RepairPath: repairOutput}
+	ctx, r, err := r.resolvePVC(ctx)
+	if err != nil {
+		return err
+	}
+	podUID, identityPath, output, repairOutput = r.PodUID, r.IdentityPath, r.BootstrapPath, r.RepairPath
 	if _, err := os.Lstat(repairOutput); err == nil {
 		var saved RepairGateFile
 		if err := ReadGateFile(repairOutput, &saved, RepairFileLimit, true); err != nil {

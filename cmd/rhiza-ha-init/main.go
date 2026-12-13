@@ -60,6 +60,10 @@ func run(args []string) error {
 	crUID := flags.String("cr-uid", "", "")
 	generation := flags.Int64("generation", -1, "")
 	podUID := flags.String("pod-uid", "", "")
+	persistent := flags.Bool("managed-pvc", false, "")
+	namespace := flags.String("namespace", "", "")
+	crName := flags.String("cr-name", "", "")
+	podName := flags.String("pod-name", "", "")
 	identityPath := flags.String("identity-file", operator.V1Alpha2BootstrapIdentityPath, "")
 	messagePath := flags.String("termination-message", "/dev/termination-log", "")
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
@@ -69,12 +73,31 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	node, err := types.ManagedNodeID(*podUID)
-	if err != nil {
-		return err
-	}
 	if *identityPath == "" || *messagePath == "" || *identityPath == *messagePath {
 		return errors.New("distinct identity and termination paths required")
+	}
+	var registration managedbootstrap.PVCRegistration
+	uid := *podUID
+	if *persistent {
+		if *namespace == "" || *crName == "" || *podName == "" || *podUID == "" || *generation != 0 {
+			return errors.New("managed PVC requires an exact live Pod and cluster reference")
+		}
+		kube, err := operator.NewInCluster(*namespace)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		ref := operator.V1Alpha2ClusterRef{Name: *crName, Namespace: *namespace, UID: *crUID}
+		registration, *identityPath, err = managedbootstrap.PreparePVCRegistration(ctx, kube, ref, *podName, *podUID, *identityPath)
+		if err != nil {
+			return err
+		}
+		uid = registration.RegistrationUID
+	}
+	node, err := types.ManagedNodeID(uid)
+	if err != nil {
+		return err
 	}
 	token, err := prepareIdentityFile(*identityPath, string(cluster), string(node))
 	if err != nil {
@@ -82,10 +105,12 @@ func run(args []string) error {
 	}
 	public := rhiza.PeerPublicKey(string(cluster), string(node), token)
 	report, err := json.Marshal(struct {
-		Version   int             `json:"version"`
-		PublicKey rhiza.PublicKey `json:"publicKey"`
-	}{1, public})
-	if err != nil || len(report) > 256 {
+		Version         int             `json:"version"`
+		PublicKey       rhiza.PublicKey `json:"publicKey"`
+		RegistrationUID string          `json:"registrationUID,omitempty"`
+		ClaimUID        string          `json:"claimUID,omitempty"`
+	}{1, public, registration.RegistrationUID, registration.ClaimUID})
+	if err != nil || len(report) > 512 {
 		return errors.New("invalid public identity report")
 	}
 	identityInfo, err := os.Stat(*identityPath)

@@ -630,7 +630,9 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 	if err != nil || port != fmt.Sprint(profile.PeerPort) {
 		return empty, noop, errors.New("repair peer port mismatch")
 	}
-	cfg.Runtime.PeerAddr = u.Host
+	if _, persistent := ctx.Value(livePVCKey{}).(livePVC); !persistent {
+		cfg.Runtime.PeerAddr = u.Host
+	}
 	cfg.Runtime.Learner = &quepaxa.Member{ID: replacement.NodeID, PublicKey: replacement.PublicKey, PeerURL: replacement.PeerURL}
 	physical, member, err := node.New(&cfg.Runtime).PreparedStartupBindingDigestsForProtocol(cfg.Plan.ApplicationProtocol)
 	if err != nil {

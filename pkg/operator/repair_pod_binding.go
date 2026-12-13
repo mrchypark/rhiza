@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 )
 
 var ErrV1Alpha2RepairPodUnavailable = errors.New("repair Pod is unavailable")
@@ -33,6 +34,7 @@ type V1Alpha2RepairPodBinding struct {
 	ReplicaSetName  string `json:"replicaSetName"`
 	ReplicaSetUID   string `json:"replicaSetUID"`
 	StatefulSetName string `json:"statefulSetName,omitempty"`
+	ClaimUID        string `json:"claimUID,omitempty"`
 	DeploymentUID   string `json:"deploymentUID"`
 	ClusterUID      string `json:"clusterUID"`
 	Generation      int64  `json:"generation"`
@@ -70,14 +72,14 @@ func validateV1Alpha2RepairPodBinding(ctx context.Context, cache *v1alpha2GetCac
 	if err != nil {
 		return zero, repairPodUnavailable(err)
 	}
-	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.Name != p.Replacement.PodName || pod.Metadata.UID != p.Replacement.PodUID || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil || !net.ParseIP(pod.Status.PodIP).Equal(net.ParseIP(u.Hostname())) {
+	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.Name != p.Replacement.PodName || pod.Metadata.UID == "" || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil {
 		return zero, repairPodUnavailable(fmt.Errorf("repair Pod identity or endpoint mismatch"))
 	}
 	if len(pod.Status.InitContainerStatuses) == 0 || pod.Status.InitContainerStatuses[0].Name != V1Alpha2PrepareIdentityContainer || pod.Status.InitContainerStatuses[0].State.Terminated == nil || pod.Status.InitContainerStatuses[0].State.Terminated.ExitCode != 0 {
 		return zero, repairPodUnavailable(fmt.Errorf("repair Pod identity is not prepared"))
 	}
-	key, err := DecodeV1Alpha2BootstrapReport(pod.Status.InitContainerStatuses[0].State.Terminated.Message)
-	if err != nil || key != p.Replacement.PublicKey {
+	report, err := DecodeV1Alpha2BootstrapIdentity(pod.Status.InitContainerStatuses[0].State.Terminated.Message)
+	if err != nil || report.PublicKey != p.Replacement.PublicKey {
 		return zero, repairPodUnavailable(fmt.Errorf("repair Pod public key mismatch"))
 	}
 	var owner *v1alpha2BootstrapOwner
@@ -98,14 +100,24 @@ func validateV1Alpha2RepairPodBinding(ctx context.Context, cache *v1alpha2GetCac
 		if owner.UID != p.DeploymentUID {
 			return zero, repairPodUnavailable(fmt.Errorf("repair StatefulSet owner changed"))
 		}
-		if err := ValidateManagedStatefulPod(ctx, cache.kube, ref, p.DeploymentUID, pod.Metadata.Name, pod.Metadata.UID); err != nil {
+		disk, err := ManagedStatefulPod(ctx, cache.kube, ref, p.DeploymentUID, pod.Metadata.Name, pod.Metadata.UID)
+		if err != nil {
 			return zero, repairPodReadError(err)
 		}
+		if report.RegistrationUID == "" || report.RegistrationUID != p.Replacement.PodUID || report.ClaimUID != disk.ClaimUID || disk.PeerIP != u.Hostname() || strconv.Itoa(disk.PeerPort) != u.Port() {
+			return zero, repairPodUnavailable(fmt.Errorf("PVC registration or peer Service mismatch"))
+		}
+		// Repair origin is immutable across a same-claim Pod restart. The
+		// actual Pod UID was checked separately against the live StatefulSet.
+		binding.PodUID, binding.PodIP, binding.ClaimUID = report.RegistrationUID, disk.PeerIP, disk.ClaimUID
 		binding.StatefulSetName = owner.Name
 		return binding, nil
 	}
 	if owner.Kind != "ReplicaSet" {
 		return zero, repairPodUnavailable(fmt.Errorf("invalid repair Pod owner"))
+	}
+	if report.RegistrationUID != "" || report.ClaimUID != "" || pod.Metadata.UID != p.Replacement.PodUID || !net.ParseIP(pod.Status.PodIP).Equal(net.ParseIP(u.Hostname())) {
+		return zero, repairPodUnavailable(fmt.Errorf("repair Pod identity or endpoint mismatch"))
 	}
 	var rs struct {
 		APIVersion, Kind string

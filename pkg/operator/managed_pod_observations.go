@@ -99,15 +99,29 @@ func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore,
 			if net.ParseIP(pod.Status.PodIP) == nil || len(pod.Status.InitContainerStatuses) == 0 || pod.Status.InitContainerStatuses[0].Name != V1Alpha2PrepareIdentityContainer || pod.Status.InitContainerStatuses[0].State.Terminated == nil || pod.Status.InitContainerStatuses[0].State.Terminated.ExitCode != 0 {
 				continue
 			}
-			key, err := DecodeV1Alpha2BootstrapReport(pod.Status.InitContainerStatuses[0].State.Terminated.Message)
+			report, err := DecodeV1Alpha2BootstrapIdentity(pod.Status.InitContainerStatuses[0].State.Terminated.Message)
 			if err != nil {
 				return nil, err
 			}
-			id, err := types.ManagedNodeID(pod.Metadata.UID)
+			uid, ip := pod.Metadata.UID, pod.Status.PodIP
+			if report.RegistrationUID != "" {
+				// This is a discovery hint only; validate the PVC, Service and
+				// live owner chain below before considering it a voter.
+				var port int
+				ip, port, err = managedPeerService(ctx, store.Kube, ref, pod.Metadata.Name, 0)
+				if err != nil {
+					return nil, err
+				}
+				if port != peerPort {
+					return nil, fmt.Errorf("unexpected managed peer service port")
+				}
+				uid = report.RegistrationUID
+			}
+			id, err := types.ManagedNodeID(uid)
 			if err != nil {
 				return nil, err
 			}
-			member := V1Alpha2RepairPodRequest{PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, NodeID: id, PublicKey: key, PeerURL: "quic://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(peerPort))}
+			member := V1Alpha2RepairPodRequest{PodName: pod.Metadata.Name, PodUID: uid, NodeID: id, PublicKey: report.PublicKey, PeerURL: "quic://" + net.JoinHostPort(ip, strconv.Itoa(peerPort))}
 			bindingPlan := V1Alpha2RepairPlan{ClusterUID: ref.UID, Generation: p.Generation, DeploymentUID: p.DeploymentUID, Replacement: member}
 			binding, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, bindingPlan)
 			if err != nil {
@@ -117,7 +131,7 @@ func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore,
 				}
 				return nil, err
 			}
-			candidate := true
+			candidate := uid == pod.Metadata.UID
 			for _, main := range pod.Status.ContainerStatuses {
 				if main.RestartCount != 0 || main.State.Running != nil || main.State.Terminated != nil {
 					candidate = false
