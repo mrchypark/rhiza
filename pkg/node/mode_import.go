@@ -20,6 +20,8 @@ import (
 // digests. Local needs an empty directory; fixed disk HA
 // needs a fresh PreparePersistentVoter directory for each voter. Never start
 // any voter until all installations succeed. Discard failed staging targets.
+// Local certifies its own checkpoint after the imported floor, consuming
+// a new target decision so a subsequent Open can initialize fresh backup.
 func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files []materializer.CheckpointFile, tip uint64, prefix [32]byte) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
@@ -128,7 +130,7 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 		defer func() { err = errors.Join(err, transport.Close()) }()
 		cfg.Transport = transport
 	}
-	return quepaxa.InstallModeBase(ctx, cfg, quepaxa.Slot(tip), prefix, func(core *quepaxa.Core, seal quepaxa.CheckpointSeal) ([32]byte, error) {
+	err = quepaxa.InstallModeBase(ctx, cfg, quepaxa.Slot(tip), prefix, func(core *quepaxa.Core, seal quepaxa.CheckpointSeal) ([32]byte, error) {
 		if !c.Local {
 			n.core = core
 			bound, e := n.bindDiskSeal(seal)
@@ -156,4 +158,49 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 		}
 		return seal.RootHash, bindPersistentRoster(c, wal, local)
 	})
+	if err != nil || !c.Local {
+		return err
+	}
+	return certifyImportedLocalBase(ctx, cfg, store)
+}
+
+func certifyImportedLocalBase(ctx context.Context, cfg quepaxa.Config, store localCheckpointIdentity) error {
+	// Reconstruct the Core from the compacted WAL while still holding its
+	// exclusive staging lock. Neither a source seal nor its proof is portable.
+	core, err := quepaxa.New(cfg)
+	if err != nil {
+		return err
+	}
+	index, root, ok := core.RecoveryRoot()
+	prefix, present := core.PrefixHash(index)
+	if !ok || !present || index != core.Tip() {
+		return fmt.Errorf("imported Local WAL has no exact base")
+	}
+	desc, _, err := store.OpenExpected(quepaxa.LocalCheckpointRoot{RootHash: root, Index: index, PrefixHash: prefix, ConfigID: cfg.Cluster.ConfigID})
+	if err != nil {
+		return err
+	}
+	seal, err := sealFromLocalDescriptor(core, desc)
+	if err != nil {
+		return err
+	}
+	core.SetCheckpointValidator(func(ctx context.Context, s quepaxa.CheckpointSeal) error {
+		_, _, err := store.OpenExpected(quepaxa.LocalCheckpointRoot{RootHash: s.RootHash, Index: s.Index, PrefixHash: s.PrefixHash, StateHash: s.StateHash, ConfigID: s.ConfigID})
+		return err
+	})
+	if err := core.PrepareCheckpoint(ctx, seal); err != nil {
+		return err
+	}
+	value, err := quepaxa.EncodeCheckpointSeal(seal)
+	if err != nil {
+		return err
+	}
+	slot, _, err := core.Propose(ctx, value)
+	if err != nil {
+		return err
+	}
+	if decision, ok := core.RecoverySealDecision(); !ok || decision.Slot != slot {
+		return fmt.Errorf("imported Local checkpoint has no durable seal")
+	}
+	return nil
 }
