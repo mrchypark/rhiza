@@ -20,12 +20,11 @@ import (
 func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 	const childEnv = "RHIZA_TEST_DISK_CHECKPOINT_CHILD"
 	const count = 10
-	const interval = 250 * time.Millisecond
 	var input struct {
 		Configs []types.ExecutionConfig
 		Marker  string
 	}
-	var slots [count + 1]uint64
+	var slots [count + 2]uint64
 	child := os.Getenv(childEnv) == "1"
 	if child {
 		if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
@@ -36,7 +35,13 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 		input.Configs = persistentVoterConfigs(t)
 		for i := range input.Configs {
 			input.Configs[i].MaxWALBytes = 1 << 20
-			input.Configs[i].CheckpointInterval = interval
+			input.Configs[i].CheckpointInterval = time.Second
+		}
+		// Stop the old fixed coordinator, not just an arbitrary follower.
+		for i := range 2 {
+			if input.Configs[i].NodeID < input.Configs[2].NodeID {
+				input.Configs[i], input.Configs[2] = input.Configs[2], input.Configs[i]
+			}
 		}
 		payload, err := json.Marshal(input)
 		if err != nil {
@@ -106,23 +111,28 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 		key := fmt.Sprintf("disk-checkpoint-%d", i)
 		return network.KVMutationRequest{Key: key, RequestID: key, Value: bytes.Repeat([]byte{byte(i + 1)}, 16<<10)}
 	}
+	verify := func(j, last int) {
+		t.Helper()
+		n := voters[j]
+		wait(n, func() bool { return n.material.Tip() >= slots[last] })
+		for i, slot := range slots[:last+1] {
+			r := request(i)
+			got, err := n.server.KVGet(ctx, network.KVGetRequest{Key: r.Key, Consistency: "local"})
+			if err != nil || !got.Found || !bytes.Equal(got.Value, r.Value) {
+				t.Fatalf("voter %d lost %s: %v", j, r.Key, err)
+			}
+			status, err := n.server.RequestStatus(ctx, network.RequestStatusRequest{Kind: "kv", RequestID: r.RequestID})
+			if err != nil || slot == 0 || status.State != string(types.MutationCommitted) || status.Receipt == nil || status.Receipt.Slot != slot {
+				t.Fatalf("voter %d receipt %s: %+v err=%v, want slot %d", j, r.Key, status, err, slot)
+			}
+		}
+	}
 	if !child {
 		for j, n := range voters {
 			if uint64(n.core.CompactionFloor()) < slots[count-1] {
 				t.Fatalf("voter %d lost checkpoint floor", j)
 			}
-			wait(n, func() bool { return n.material.Tip() >= slots[count] })
-			for i, slot := range slots {
-				r := request(i)
-				got, err := n.server.KVGet(ctx, network.KVGetRequest{Key: r.Key, Consistency: "local"})
-				if err != nil || !got.Found || !bytes.Equal(got.Value, r.Value) {
-					t.Fatalf("voter %d lost %s: %v", j, r.Key, err)
-				}
-				status, err := n.server.RequestStatus(ctx, network.RequestStatusRequest{Kind: "kv", RequestID: r.RequestID})
-				if err != nil || slot == 0 || status.State != string(types.MutationCommitted) || status.Receipt == nil || status.Receipt.Slot != slot {
-					t.Fatalf("voter %d receipt %s: %+v err=%v, want slot %d", j, r.Key, status, err, slot)
-				}
-			}
+			verify(j, count+1)
 		}
 		replay, err := voters[1].server.KVPut(ctx, request(0))
 		if err != nil || replay.Slot != slots[0] {
@@ -139,32 +149,26 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 		slots[i] = ack.Slot
 	}
 	stop(2)
+	physical := func(i int) int64 { return diskSegmentBytes(t, input.Configs[i].DataDir) }
+	var peak [2]int64
 	for i := range count {
 		put(i)
-	}
-	for _, n := range voters[:2] {
-		wait(n, func() bool { return n.material.Tip() >= slots[count-1] })
-	}
-	// Leave the third disk offline across several checkpoint opportunities.
-	for until := time.Now().Add(4 * interval); time.Now().Before(until); {
-		for _, n := range voters[:2] {
-			if n.core.CompactionFloor() != 0 {
-				t.Fatal("quorum alone reclaimed the WAL")
-			}
+		for j := range peak {
+			peak[j] = max(peak[j], physical(j))
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	physical := func(i int) int64 { return diskSegmentBytes(t, input.Configs[i].DataDir) }
-	before := [2]int64{physical(0), physical(1)}
-	start(2)
-	for i, n := range voters {
+	// Neither peer can supply a complete log when the third voter returns.
+	for i, n := range voters[:2] {
 		wait(n, func() bool { return n.Ready() && uint64(n.core.CompactionFloor()) >= slots[count-1] })
-		if i < len(before) {
-			wait(n, func() bool { size := physical(i); return size > 0 && size < before[i] && n.wal.Bytes() < before[i] })
-			t.Logf("voter %d WAL segment bytes %d -> %d, floor=%d", i, before[i], physical(i), n.core.CompactionFloor())
-		}
+		wait(n, func() bool { size := physical(i); return size > 0 && size < peak[i] && n.wal.Bytes() < peak[i] })
+		t.Logf("voter 2 offline, voter %d WAL segment bytes %d -> %d, floor=%d", i, peak[i], physical(i), n.core.CompactionFloor())
 	}
 	put(count)
+	start(2)
+	laggard := voters[2]
+	wait(laggard, func() bool { return laggard.Ready() && uint64(laggard.core.CompactionFloor()) >= slots[count-1] })
+	verify(2, count)
+	put(count + 1)
 	data, err := json.Marshal(slots)
 	if err != nil {
 		t.Fatal(err)

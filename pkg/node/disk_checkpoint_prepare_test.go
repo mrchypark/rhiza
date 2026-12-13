@@ -12,26 +12,28 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
-func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
+func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
+	t.Helper()
 	configs := persistentVoterConfigs(t)
 	var voters []*Node
+	t.Cleanup(func() {
+		for _, n := range voters {
+			if n != nil {
+				if err := n.Shutdown(); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	})
 	for i := range configs {
 		n := New(&configs[i])
 		if err := n.Open(ctx); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			if err := n.Shutdown(); err != nil {
-				t.Error(err)
-			}
-		})
 		voters = append(voters, n)
 	}
-	wait := func(ok func() bool) {
-		t.Helper()
-		for !ok() {
+	for _, v := range voters {
+		for !v.Ready() {
 			select {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
@@ -39,9 +41,51 @@ func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
 			}
 		}
 	}
-	for _, v := range voters {
-		wait(v.Ready)
+	for i := range voters {
+		if voters[i].core.NodeID() < voters[0].core.NodeID() {
+			voters[i], voters[0] = voters[0], voters[i]
+		}
 	}
+	return voters
+}
+
+func TestPersistentVoterDiskCheckpointMinorityCannotSeal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	voters := openDiskCheckpointVoters(t, ctx)
+	n := voters[0]
+	ack, err := n.server.KVPut(ctx, network.KVMutationRequest{Key: "minority", RequestID: "minority", Value: []byte("persist")})
+	if err != nil || ack.Slot == 0 {
+		t.Fatalf("seed: %+v err=%v", ack, err)
+	}
+	for i := 1; i < len(voters); i++ {
+		if err := voters[i].Shutdown(); err != nil {
+			t.Fatal(err)
+		}
+		voters[i] = nil
+	}
+	// A local snapshot is not a quorum. Drive the actual checkpoint path,
+	// without waiting for the normal maintenance timer.
+	attempt, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	if err := n.advanceDiskCheckpoint(attempt, true); err == nil {
+		t.Fatal("checkpoint succeeded with only one voter")
+	}
+	if index, _, ok := n.core.LatestPreparedCheckpoint(); !ok || uint64(index) < ack.Slot {
+		t.Fatalf("did not exercise local preparation: index=%d ok=%t", index, ok)
+	}
+	if _, sealed, err := n.core.LatestCheckpointSeal(); err != nil || sealed || n.core.CompactionFloor() != 0 {
+		t.Fatalf("minority: sealed=%v floor=%d err=%v", sealed, n.core.CompactionFloor(), err)
+	}
+	if _, ok := n.core.PrefixHash(quepaxa.Slot(ack.Slot)); !ok {
+		t.Fatal("minority lost acknowledged history")
+	}
+}
+
+func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	voters := openDiskCheckpointVoters(t, ctx)
 	n := voters[0]
 	var cut quepaxa.Slot
 	for _, key := range []string{"before", "after"} {
@@ -53,12 +97,18 @@ func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
 			cut = quepaxa.Slot(ack.Slot)
 		}
 	}
-	wait(func() bool { return n.material.Tip() > uint64(cut) })
+	for n.material.Tip() <= uint64(cut) {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	seal, err := n.diskSeal(cut)
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepare := func() error { return n.prepareDiskCheckpoint(ctx, n.diskCoordinator(), seal) }
+	prepare := func() error { return n.prepareDiskCheckpoint(ctx, n.core.NodeID(), seal) }
 	if err := prepare(); err != nil {
 		t.Fatal(err)
 	}
