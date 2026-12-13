@@ -31,7 +31,11 @@ func VerifyTransitionPod(ctx context.Context, kube *Kubernetes, name, uid string
 		status.Phase != "Succeeded" || len(status.ContainerStatuses) != 1 || len(status.InitContainerStatuses) != 0 || len(status.EphemeralContainerStatuses) != 0 {
 		return fmt.Errorf("transition requires a succeeded, single-container Pod with restartPolicy Never")
 	}
-	container, observed := spec.Containers[0], status.ContainerStatuses[0]
+	return verifyCleanTransitionExit(pod)
+}
+
+func verifyCleanTransitionExit(pod transitionPod) error {
+	container, observed := pod.Spec.Containers[0], pod.Status.ContainerStatuses[0]
 	if container.Name == "" || container.Name != observed.Name || container.RestartPolicy != nil || len(container.RestartPolicyRules) != 0 ||
 		observed.RestartCount == nil || *observed.RestartCount != 0 || len(observed.LastState) != 0 || observed.State.Waiting != nil || observed.State.Running != nil {
 		return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
@@ -49,6 +53,9 @@ type transitionPod struct {
 		Namespace, Name, UID string
 		DeletionTimestamp    *string
 		OwnerReferences      []json.RawMessage
+		Labels               map[string]string
+		Finalizers           []string
+		ResourceVersion      string
 	}
 	Spec struct {
 		RestartPolicy string
@@ -64,14 +71,17 @@ type transitionPod struct {
 		InitContainerStatuses, EphemeralContainerStatuses []json.RawMessage
 		ContainerStatuses                                 []struct {
 			Name         string
+			ContainerID  string
+			Ready        bool
 			RestartCount *int
 			LastState    map[string]json.RawMessage
 			State        struct {
 				Running, Waiting *json.RawMessage
 				Terminated       *struct {
-					ExitCode *int
-					Reason   string
-					Signal   int
+					ExitCode    *int
+					Reason      string
+					Signal      int
+					ContainerID string
 				}
 			}
 		}

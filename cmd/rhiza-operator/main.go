@@ -15,9 +15,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "transition" {
+	if len(os.Args) > 1 && (os.Args[1] == "transition" || os.Args[1] == "mode-controller") {
+		runCommand := runTransition
+		if os.Args[1] == "mode-controller" {
+			runCommand = runModeController
+		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err := runTransition(ctx, os.Args[2:])
+		err := runCommand(ctx, os.Args[2:])
 		cancel()
 		if err != nil {
 			log.Fatal(err)

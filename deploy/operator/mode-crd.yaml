@@ -1,0 +1,87 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: rhizamodetransitions.rhiza.mrchypark.dev
+spec:
+  group: rhiza.mrchypark.dev
+  scope: Namespaced
+  names:
+    plural: rhizamodetransitions
+    singular: rhizamodetransition
+    kind: RhizaModeTransition
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          x-kubernetes-validations:
+            - rule: 'self.metadata.name == self.spec.operation'
+              message: name must be the unique operation
+          properties:
+            spec:
+              type: object
+              required: [operation, clusterID, sourceLocal, deployment, statefulSet, haReplicas, sourceNodeIDs]
+              x-kubernetes-validations:
+                - rule: 'self == oldSelf'
+                  message: create a new resource for a new transition
+                - rule: 'size(self.sourceNodeIDs) == (self.sourceLocal ? 1 : self.haReplicas)'
+                  message: specify all source nodes in ordinal order
+              properties:
+                operation:
+                  type: string
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                clusterID:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                sourceLocal:
+                  type: boolean
+                deployment:
+                  type: string
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                statefulSet:
+                  type: string
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                haReplicas:
+                  type: integer
+                  minimum: 3
+                  maximum: 128
+                sourceNodeIDs:
+                  type: array
+                  minItems: 1
+                  maxItems: 128
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 512
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Captured, Stopping, Signing, Approved, Starting, Succeeded, Failed]
+                reason:
+                  type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                source:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                targetUID:
+                  type: string
+                targetGeneration:
+                  type: integer
+                  format: int64

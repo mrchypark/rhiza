@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rhiza-mode-controller
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rhiza-mode-controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rhiza-mode-controller
+    spec:
+      serviceAccountName: rhiza-mode-controller
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          # Replace with the trusted candidate built using Dockerfile.operator.
+          image: registry.example.org/rhiza-operator:candidate
+          args: ["mode-controller"]
+          envFrom:
+            - secretRef:
+                name: transition-finalizer
+            - secretRef:
+                name: transition-signer
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: TMPDIR
+              value: /work
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: scratch
+              mountPath: /work
+      volumes:
+        - name: scratch
+          emptyDir: {}
