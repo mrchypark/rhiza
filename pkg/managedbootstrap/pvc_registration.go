@@ -43,12 +43,19 @@ func readRegistration(root string) (PVCRegistration, bool, error) {
 		return reg, false, nil
 	}
 	if err := ReadGateFile(path, &reg, 4096, true); err != nil {
-		return reg, false, err
+		return reg, false, pvcHandoffError(path, err)
 	}
 	if reg.RegistrationUID == "" || reg.ClaimUID == "" || reg.WorkloadUID == "" || reg.PodName == "" || reg.ClusterUID == "" || reg.PeerIP == "" {
 		return reg, false, errors.New("incomplete PVC registration")
 	}
 	return reg, true, nil
+}
+
+func pvcHandoffError(path string, err error) error {
+	if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("PVC %s has non-private mode %04o; check volume fsGroup policy: %w", filepath.Base(path), info.Mode().Perm(), err)
+	}
+	return fmt.Errorf("PVC %s: %w", filepath.Base(path), err)
 }
 
 func (r PVCRegistration) verify(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, podName, liveUID string) error {
@@ -174,8 +181,9 @@ func (r PVCRegistration) current(ctx context.Context, kube *operator.Kubernetes,
 	}
 	if !initial {
 		var saved RepairGateFile
-		if err := ReadGateFile(filepath.Join(filepath.Dir(identity), "repair.json"), &saved, RepairFileLimit, true); err != nil {
-			return false, err
+		path := filepath.Join(filepath.Dir(identity), filepath.Base(RepairHandoffPath))
+		if err := ReadGateFile(path, &saved, RepairFileLimit, true); err != nil {
+			return false, pvcHandoffError(path, err)
 		}
 		p := saved.Repair.Plan
 		if p.Replacement.NodeID != id || p.Replacement.PodUID != r.RegistrationUID || p.Replacement.PublicKey != key || p.DeploymentUID != r.WorkloadUID || p.ClusterUID != r.ClusterUID || p.Replacement.PodName != r.PodName || saved.Binding.ClaimUID != r.ClaimUID {

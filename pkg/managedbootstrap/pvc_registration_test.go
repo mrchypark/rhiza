@@ -4,12 +4,33 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/qlog"
 )
+
+func TestPVCRegistrationRejectsRecursiveFSGroup(t *testing.T) {
+	root := t.TempDir()
+	reg := PVCRegistration{ClaimUID: "claim", RegistrationUID: "first", WorkloadUID: "sts", ClusterUID: "cluster", PodName: "pod", PeerIP: "10.43.0.3"}
+	path := filepath.Join(root, registrationFile)
+	if err := WriteGateFile(root, path, reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	// Fail before trusting the claim or consulting the current membership.
+	_, _, err := PreparePVCRegistration(t.Context(), nil, operator.V1Alpha2ClusterRef{}, "pod", "second", filepath.Join(root, "identity.json"))
+	if err == nil || !strings.Contains(err.Error(), "pvc-registration.json has non-private mode 0660") || !strings.Contains(err.Error(), "invalid handoff file") {
+		t.Fatalf("expected private registration rejection, got %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0660 {
+		t.Fatal("startup must not silently repair a potentially exposed registration", err)
+	}
+}
 
 func TestPVCRegistrationRequiresResolvedRoster(t *testing.T) {
 	var record operator.V1Alpha2RepairRecord
