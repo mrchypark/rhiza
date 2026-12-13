@@ -8,7 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -130,12 +130,26 @@ func transitionCopy(ctx context.Context, b objstore.Bucket, key string, dst io.W
 	return nil
 }
 
-func transitionJSON(ctx context.Context, b objstore.Bucket, key string, v any) error {
+func transitionData(ctx context.Context, b objstore.Bucket, key string) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := transitionCopy(ctx, b, key, &buf, 64<<10); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func decodeTransitionReceipt(data []byte, r *node.ModeVoterReceipt) error {
+	// HA is explicitly false, never the zero value of missing or null evidence.
+	var mode struct {
+		Local *bool `json:"local"`
+	}
+	if err := json.Unmarshal(data, &mode); err != nil {
 		return err
 	}
-	return json.Unmarshal(buf.Bytes(), v)
+	if mode.Local == nil {
+		return errors.New("transition receipt requires explicit local mode")
+	}
+	return json.Unmarshal(data, r, json.RejectUnknownMembers(true))
 }
 
 func verifyTransition(ctx context.Context, b objstore.Bucket, p TransitionPlan) (node.ModeVoterReceipt, error) {
@@ -159,8 +173,12 @@ func verifyTransition(ctx context.Context, b objstore.Bucket, p TransitionPlan) 
 	for i, s := range p.Sources {
 		var r node.ModeVoterReceipt
 		base := transitionRoot(p.Operation) + s.PodUID + "/"
-		if err := transitionJSON(ctx, b, base+"receipt.json", &r); err != nil {
+		data, err := transitionData(ctx, b, base+"receipt.json")
+		if err != nil {
 			return selected, fmt.Errorf("read voter receipt: %w", err)
+		}
+		if err := decodeTransitionReceipt(data, &r); err != nil {
+			return selected, fmt.Errorf("decode voter receipt: %w", err)
 		}
 		if r.Operation != p.Operation || r.PodUID != s.PodUID || r.NodeID != s.NodeID || r.ClusterID != p.ClusterID || r.Local != p.Local || !slices.Equal(ids, r.Members) || r.Tip == 0 || len(r.Prefix) != 64 || (i > 0 && (r.Tip != selected.Tip || r.Prefix != selected.Prefix)) {
 			return selected, errors.New("transition source identity or final history mismatch")
@@ -252,15 +270,19 @@ func FetchTransition(ctx context.Context, operation string, c Config) (err error
 	}
 	defer func() { err = errors.Join(err, b.Close()) }()
 	var approval transitionApproval
-	if err = transitionJSON(ctx, b, transitionRoot(operation)+"ready", &approval); err != nil {
+	data, err := transitionData(ctx, b, transitionRoot(operation)+"ready")
+	if err != nil {
 		return fmt.Errorf("transition is not approved: %w", err)
+	}
+	if err := json.Unmarshal(data, &approval, json.RejectUnknownMembers(true)); err != nil {
+		return fmt.Errorf("decode operator approval: %w", err)
 	}
 	public, err := transitionPublicKey()
 	if err != nil {
 		return err
 	}
 	var r node.ModeVoterReceipt
-	if !ed25519.Verify(public, approvalMessage(approval.Receipt), approval.Signature) || json.Unmarshal(approval.Receipt, &r) != nil {
+	if !ed25519.Verify(public, approvalMessage(approval.Receipt), approval.Signature) || decodeTransitionReceipt(approval.Receipt, &r) != nil {
 		return errors.New("invalid operator approval")
 	}
 	if r.Operation != operation || !transitionID.MatchString(r.PodUID) || r.Local == c.Local || (!c.Local && len(c.Members) < 3) {

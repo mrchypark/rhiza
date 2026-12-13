@@ -140,7 +140,8 @@ ID for each export, including the reverse direction (for example,
 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`. Reserve the empty prefix
 `transitions/<operation>/`; never recycle an ID, delete partial evidence to
 retry, or share the prefix with an archive. Provide private writable temporary
-space for a full checkpoint on each source and target.
+space for a full checkpoint on each source, each target and the transition
+Job. The Job downloads the first planned source's complete checkpoint.
 
 Inject the following environment variables separately for each role via
 Secrets. All roles must resolve the same store for a given operation.
@@ -163,7 +164,7 @@ cannot protect against a principal allowed to replace or delete evidence.
 | Principal | Read | Create only |
 | --- | --- | --- |
 | Each source | No transfer payload required | Its own `<podUID>/checkpoint/{sqlite,graph-data,manifest}` and `<podUID>/receipt.json` |
-| Transition Job | Every expected `<podUID>/receipt.json` and `<podUID>/checkpoint/manifest` | `ready` only |
+| Transition Job | Every expected `<podUID>/receipt.json` and `<podUID>/checkpoint/manifest`, plus the first planned source's `<podUID>/checkpoint/sqlite` and `<podUID>/checkpoint/graph-data` | `ready` only |
 | Each target | `ready` and the selected source's three checkpoint files | Nothing |
 
 Deny overwrites and deletes. Only the Job may write `ready`; it must not
@@ -286,8 +287,9 @@ k logs job/transition-check
 
 Require confirmed Job completion. It reads `/plan/plan.json`, checks each
 retained Pod, verifies the receipts against the plan and manifest hashes,
-and requires a common nonzero slot and decision prefix. It publishes the
-first planned source's signed approval as `ready`. It does not read all payloads.
+and requires a common nonzero slot and decision prefix. It downloads and
+verifies the first planned source's SQLite and graph files before signing
+that source's receipt and publishing the approval as `ready`.
 On timeout, missing evidence or errors, keep traffic blocked. Investigate
 the Job and retained evidence; never synthesize `ready` or retry blindly.
 

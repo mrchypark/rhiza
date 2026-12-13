@@ -162,7 +162,13 @@ func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket,
 			images[i][path] = data
 		}
 	}
-	for _, tc := range []string{"invalid-payload", "duplicate-pod", "duplicate-uid", "duplicate-node", "partial", "missing", "wrong-operation", "wrong-uid", "wrong-node", "wrong-cluster", "wrong-mode", "wrong-members", "wrong-tip", "wrong-prefix", "wrong-manifest"} {
+	modeCases := map[string]string{
+		"missing-mode":   "",
+		"null-mode":      "\"local\":null,",
+		"duplicate-mode": "\"local\":false,\"local\":false,",
+		"misnamed-mode":  "\"Local\":false,",
+	}
+	for _, tc := range []string{"invalid-payload", "duplicate-pod", "duplicate-uid", "duplicate-node", "partial", "missing", "wrong-operation", "wrong-uid", "wrong-node", "wrong-cluster", "wrong-mode", "wrong-members", "wrong-tip", "wrong-prefix", "wrong-manifest", "missing-mode", "null-mode", "duplicate-mode", "misnamed-mode"} {
 		t.Run(tc, func(t *testing.T) {
 			p := approved
 			p.Operation = "proof-" + tc
@@ -215,6 +221,13 @@ func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket,
 				raw, err := json.Marshal(r)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if replacement, ok := modeCases[tc]; ok && i == len(approved.Sources)-1 {
+					field := []byte("\"local\":false,")
+					if bytes.Count(raw, field) != 1 {
+						t.Fatal("expected one explicit HA mode in voter receipt")
+					}
+					raw = bytes.Replace(raw, field, []byte(replacement), 1)
 				}
 				for path, data := range map[string][]byte{"receipt.json": raw, "checkpoint/manifest": manifest, "checkpoint/sqlite": sqlite, "checkpoint/graph-data": images[i]["checkpoint/graph-data"]} {
 					if err := b.Upload(ctx, base+path, bytes.NewReader(data), objstore.WithIfNotExists()); err != nil {
