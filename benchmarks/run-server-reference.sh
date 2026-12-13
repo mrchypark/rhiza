@@ -636,38 +636,46 @@ object_metric_nodes=$(printf '%s\n' "${metric_nodes[@]}" | jq -R . | jq -sc .)
 resource=null
 if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	reads=null
+	parallel_reads=null
 	if [[ -n ${RHIZA_POST_WRITE_READ_DRIVER:-} ]]; then
 		[[ $profile == sql && $requests -gt 42 ]] || exit 2
-		printf 'linearizable-read\n' > "$run_dir/rss-phase.next"
-		mv "$run_dir/rss-phase.next" "$run_dir/rss-phase"
-		RHIZA_READ_PRIMARY="$verify_target" RHIZA_READ_SECONDARY='' RHIZA_READ_SCENARIO=post-write RHIZA_READ_MODE=disabled \
-			RHIZA_READ_REQUESTS=2000 RHIZA_READ_OUTPUT="$run_dir/reads.json" \
-			"$RHIZA_POST_WRITE_READ_DRIVER" -test.run '^TestServiceReadDriver$' -test.v &
-		bench_pid=$!
-		# Keep the write client exit file separate from this second client.
-		output_file="${output_file%.json}-read.json" wait_benchmark_child
-		object_after_reads=$(object_stats "$object_after")
-		reads=$(jq -ce --argjson before "$object_after" --argjson after "$object_after_reads" '
-			select(.scenario=="post-write" and .successes==2000 and .errors==0 and .correctness_verified==true)
-			| .object_delta=(reduce ((($before|keys) + ($after|keys)) | unique[]) as $k
-				({}; .[$k]=(($after[$k]//0)-($before[$k]//0))))' "$run_dir/reads.json")
+		before_reads=$object_after
+		for workers in 1 8; do
+			suffix=''
+			if [[ $workers == 8 ]]; then suffix=-8; fi
+			printf 'linearizable-read%s\n' "$suffix" > "$run_dir/rss-phase.next"
+			mv "$run_dir/rss-phase.next" "$run_dir/rss-phase"
+			RHIZA_READ_PRIMARY="$verify_target" RHIZA_READ_SECONDARY='' RHIZA_READ_SCENARIO=post-write RHIZA_READ_MODE=disabled \
+				RHIZA_READ_REQUESTS=2000 RHIZA_READ_WORKERS="$workers" RHIZA_READ_OUTPUT="$run_dir/reads$suffix.json" \
+				"$RHIZA_POST_WRITE_READ_DRIVER" -test.run '^TestServiceReadDriver$' -test.v &
+			bench_pid=$!
+			output_file="${output_file%.json}-read$suffix.json" wait_benchmark_child
+			object_after_reads=$(object_stats "$before_reads")
+			read_result=$(jq -ce --argjson expected "$workers" --argjson before "$before_reads" --argjson after "$object_after_reads" '
+				select(.scenario=="post-write" and .workers==$expected and .successes==2000 and .errors==0 and .correctness_verified==true)
+				| .object_delta=(reduce ((($before|keys) + ($after|keys)) | unique[]) as $k
+					({}; .[$k]=(($after[$k]//0)-($before[$k]//0))))' "$run_dir/reads$suffix.json")
+			if [[ $workers == 1 ]]; then reads=$read_result; else parallel_reads=$read_result; fi
+			before_reads=$object_after_reads
+		done
 	fi
 	stop_rss_sampler
-	resource=$(jq -sc --argjson nodes "$object_metric_nodes" --argjson reads "$reads" '
+	resource=$(jq -sc --argjson nodes "$object_metric_nodes" --argjson reads "$reads" --argjson parallel "$parallel_reads" '
 		if length == 0 then error("no RSS samples") else
 		{scope:"surviving voters only, excluding fault target even before kill; sampled CPU between first and last phase samples, 100ms sleep; RSS sums not simultaneous; HWM includes startup",
-		 reads:$reads,
+		 reads:$reads,parallel_reads:$parallel,
 		 phases: (group_by(.phase) | map({phase:.[0].phase,samples:length,
 		 first_cycle_started_ns:.[0].cycle_started_ns,last_cycle_finished_ns:.[-1].cycle_finished_ns,
 		 first_cluster_rss_bytes:(.[0].rss_bytes|add),last_cluster_rss_bytes:(.[-1].rss_bytes|add),
 		 sampled_cluster_rss_peak_bytes:(map(.rss_bytes|add)|max),
+		 rss_at_sampled_peak:(max_by(.rss_bytes|add) | {anon_bytes:(.rss_anon_bytes|add),file_bytes:(.rss_file_bytes|add),shmem_bytes:(.rss_shmem_bytes|add)}),
 		 sampled_cpu_seconds:(if length>1 then ((.[-1].cpu_ticks|add)-(.[0].cpu_ticks|add))/.[0].ticks_per_second else null end),
 		 voters:[range(0;($nodes|length)) as $i | {node:$nodes[$i],
 		 first_rss_bytes:.[0].rss_bytes[$i],last_rss_bytes:.[-1].rss_bytes[$i],
 		 sampled_rss_peak_bytes:(map(.rss_bytes[$i])|max),
 		 lifetime_hwm_bytes:(map(.lifetime_hwm_bytes[$i])|max)}]}))} end
 	' "${output_file%.json}-rss.ndjson")
-	jq -e '([.phases[].phase] | sort) == (if .reads==null then [] else ["linearizable-read"] end + ["verification-and-drain","workload"])' <<<"$resource" >/dev/null
+	jq -e '([.phases[].phase] | sort) == (if .reads==null then [] else ["linearizable-read","linearizable-read-8"] end + ["verification-and-drain","workload"])' <<<"$resource" >/dev/null
 	printf '%s\n' "$resource" > "${output_file%.json}-rss.json"
 fi
 object_delta=$(jq -nc --argjson before "$object_before" --argjson after "$object_after" \

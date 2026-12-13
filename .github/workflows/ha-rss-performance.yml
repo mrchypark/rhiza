@@ -45,6 +45,7 @@ jobs:
         shell: sh
         run: |
           sh benchmarks/sample-voter-rss_test.sh
+          go test -run '^TestPostWriteReadContract$' ./benchmarks
           bash benchmarks/run-server-reference_test.sh
       - name: Compare three-voter service, CPU and RSS
         shell: bash
@@ -108,11 +109,12 @@ jobs:
             printf 'requests=2000\nconcurrency=4\npairs=3\nsync_interval=100ms\ncheckpoint_interval=0\n'
             printf 'scenarios=%s; three-voter HTTP/QUIC; 2000 requests do not exercise the 65536-slot receipt expiry window\n' "${scenarios[*]}"
             printf 'fault=SQL suffixed scenarios kill the named peer during writes, not necessarily the slot leader; resources and object calls exclude that peer even before SIGKILL. SQL fault matrix reads follow verification and drain.\n'
-            printf 'rss=Linux process RSS/HWM; sequential survivor reads then 100ms sleep; timestamps record actual cycles; sampled sums are not instantaneous simultaneous peaks\n'
+            printf 'sql_fault_matrix_reads=2000 linearizable point reads each, 1 worker then 8 workers; survivor object counters per phase include background work\n'
+            printf 'rss=Linux process RSS/HWM; sequential survivor sampling then 100ms sleep; RSS components from the same cycle as the maximum sampled sum, not independent peaks or instantaneous simultaneous measurements\n'
             printf 'drain=voter-reported archive tip reaches last successful receipt; direct object readback/restore is not performed\n'
             printf 'provider=VersityGW sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499; disposable local loopback bucket; not production cloud\n'
           } > "$out/environment.txt"
-          sha256sum benchmarks/run-server-reference.sh benchmarks/sample-voter-rss.sh > "$out/harness.sha256"
+          sha256sum benchmarks/run-server-reference.sh benchmarks/sample-voter-rss.sh benchmarks/service_read_driver_test.go > "$out/harness.sha256"
           for lane in base candidate; do
             if [[ $lane == base ]]; then sha=$BASELINE_SHA; else sha=$CANDIDATE_SHA; fi
             git fetch --no-tags origin "$sha"
@@ -157,7 +159,8 @@ jobs:
                       .witness.failed==$failed and .witness.request_id==("bench-"+(.fault_overlap.WitnessRequestID|tostring)) and
                       .witness.recorders>=2 and .witness.failed_preferred==(.witness.preferred==$failed)
                     else true end) and
-                    (if $matrix then .resources.reads.successes==2000 and (.resources.phases|length==3) and
+                    (if $matrix then .resources.reads.workers==1 and .resources.reads.successes==2000 and
+                      .resources.parallel_reads.workers==8 and .resources.parallel_reads.successes==2000 and (.resources.phases|length==4) and
                       all(.resources.phases[]; .sampled_cpu_seconds != null and .sampled_cpu_seconds >= 0)
                     else (.resources.phases|length==2) end)' "$out/$name.json" >/dev/null
                 done

@@ -36,7 +36,7 @@ stats=$(cd "$proc_root" && process_stats)
 starts=${stats%:*}
 while [ ! -f "$stop" ]; do
   phase=$(cat "$phase_file")
-  case "$phase" in workload|verification-and-drain|linearizable-read) ;; *) exit 2 ;; esac
+  case "$phase" in workload|verification-and-drain|linearizable-read|linearizable-read-8) ;; *) exit 2 ;; esac
   timestamp=$(date +%s%N)
   case "$timestamp" in ''|*[!0-9]*) exit 2 ;; esac
   stats=$(cd "$proc_root" && process_stats)
@@ -47,13 +47,22 @@ while [ ! -f "$stop" ]; do
     /^Pid:/ { if ($2 != pids[node]) bad=1; seen[node]=1 }
     /^VmRSS:/ { if ($2 !~ /^[0-9]+$/ || $3 != "kB" || node in rss) bad=1; rss[node]=$2 * 1024 }
     /^VmHWM:/ { if ($2 !~ /^[0-9]+$/ || $3 != "kB" || node in hwm) bad=1; hwm[node]=$2 * 1024 }
+    /^Rss(Anon|File|Shmem):/ {
+      if ($2 !~ /^[0-9]+$/ || $3 != "kB" || (node,$1) in part) bad=1
+      part[node,$1]=$2 * 1024
+    }
     END {
       if (bad || node != count) exit 1
       for (i=1; i<=count; i++) {
         if (!seen[i] || !(i in rss) || !(i in hwm) || rss[i] <= 0 || hwm[i] < rss[i]) exit 1
+        if (!((i,"RssAnon:") in part) || !((i,"RssFile:") in part) || !((i,"RssShmem:") in part)) exit 1
+        a=a sep sprintf("%.0f",part[i,"RssAnon:"])
+        f=f sep sprintf("%.0f",part[i,"RssFile:"])
+        s=s sep sprintf("%.0f",part[i,"RssShmem:"])
         r=r sep sprintf("%.0f",rss[i]); h=h sep sprintf("%.0f",hwm[i]); sep=","
       }
       printf "\"rss_bytes\":[%s],\"lifetime_hwm_bytes\":[%s]",r,h
+      printf ",\"rss_anon_bytes\":[%s],\"rss_file_bytes\":[%s],\"rss_shmem_bytes\":[%s]",a,f,s
     }
   ' $status_files)
   after=$(cd "$proc_root" && process_stats)

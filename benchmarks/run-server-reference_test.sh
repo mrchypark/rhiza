@@ -173,7 +173,7 @@ if [[ $MOCK_MODE == kv-resource-* ]]; then
  printf '%s (fake) S' "$$" > "$MOCK_HOME/proc/$$/stat"
  for _ in {1..18}; do printf ' 0' >> "$MOCK_HOME/proc/$$/stat"; done
  printf ' 123\n' >> "$MOCK_HOME/proc/$$/stat"
- printf 'Pid: %s\nVmRSS: 10 kB\nVmHWM: 20 kB\n' "$$" > "$MOCK_HOME/proc/$$/status"
+ printf 'Pid: %s\nVmRSS: 10 kB\nVmHWM: 20 kB\nRssAnon: 7 kB\nRssFile: 3 kB\nRssShmem: 0 kB\n' "$$" > "$MOCK_HOME/proc/$$/status"
 fi
 exec sleep 60
 MOCK
@@ -312,6 +312,7 @@ for mode in kv-resource-good kv-resource-rm-fail kv-resource-ps-fail kv-resource
   [[ $status == 0 ]]
   jq -e '.profile == "kv" and .receipt_oracle == "kv-all-committed-and-value-v1" and .verification.verified_keys == 4' "$scratch/$mode/result.json" >/dev/null
   if [[ $mode == kv-resource-good ]]; then
+   jq -e 'all(.resources.phases[]; .rss_at_sampled_peak == {anon_bytes:21504,file_bytes:9216,shmem_bytes:0})' "$scratch/$mode/result.json" >/dev/null
    jq -e '.publication.reported_archive_tip == 2 and (.resources.phases|length == 2) and all(.resources.phases[]; .first_cluster_rss_bytes == 30720 and .last_cluster_rss_bytes == 30720 and .sampled_cluster_rss_peak_bytes == 30720)' "$scratch/$mode/result.json" >/dev/null
    grep -qx 0 "$scratch/$mode/result-cleanup.exit"
   fi

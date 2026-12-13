@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,15 +109,23 @@ func TestServiceReadDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := []byte(`{"sql":"SELECT id FROM benchmark_writes","consistency":"linearizable"}`)
-	latencies := make([]float64, 0, n)
+	workers := 1
+	if v := os.Getenv("RHIZA_READ_WORKERS"); v != "" && v != "1" {
+		if v != "8" || !postWrite {
+			t.Fatal("only post-write reads support eight workers")
+		}
+		workers = 8
+		transport.MaxIdleConnsPerHost = workers
+	}
+	latencies := make([]float64, n)
 	if postWrite {
 		body = []byte("{\"sql\":\"SELECT id FROM benchmark_writes WHERE id = 42\",\"consistency\":\"linearizable\"}")
 	}
-	successes, failures := 0, 0
+	var failed atomic.Int64
 	start := time.Now()
 	var firstLatency, firstSuccessAfterFault float64
 	firstSuccessObserved := false
-	for i := 0; i < n; i++ {
+	read := func(i int) {
 		began := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		response, e := c.Read(ctx, "/sql/query", body)
@@ -126,28 +135,47 @@ func TestServiceReadDriver(t *testing.T) {
 		if i == 0 {
 			firstLatency = elapsed
 		}
-		latencies = append(latencies, elapsed)
+		latencies[i] = elapsed
 		if e != nil || response.StatusCode != http.StatusOK {
-			failures++
+			failed.Add(1)
 			expectedSlow := scenario == "slow-ingress" && mode == "disabled" && i == 0 && callerErr == nil && errors.Is(e, context.DeadlineExceeded)
 			expectedDead := scenario == "dead-ingress" && mode == "disabled" && callerErr == nil && isExpectedDeadIngress(e, response.StatusCode)
 			if !expectedSlow && !expectedDead {
-				t.Fatalf("unexpected failure at %d: status=%d err=%v", i, response.StatusCode, e)
+				t.Errorf("unexpected failure at %d: status=%d err=%v", i, response.StatusCode, e)
 			}
-			continue
+			return
 		}
 		var result struct {
 			Rows [][]json.Number `json:"rows"`
 		}
 		if err := json.Unmarshal(response.Body, &result); err != nil || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || result.Rows[0][0] != "42" {
-			t.Fatalf("incorrect read: body=%s err=%v", response.Body, err)
+			t.Errorf("incorrect read: body=%s err=%v", response.Body, err)
+			return
 		}
-		successes++
-		if faultAt.Load() > 0 && !firstSuccessObserved {
+		if !postWrite && faultAt.Load() > 0 && !firstSuccessObserved {
 			firstSuccessAfterFault = float64(time.Since(measurementStart).Nanoseconds()-faultAt.Load()) / float64(time.Millisecond)
 			firstSuccessObserved = true
 		}
 	}
+	run := func(worker int) {
+		for i := worker; i < n && !t.Failed(); i += workers {
+			read(i)
+		}
+	}
+	if workers == 1 {
+		run(0)
+	} else {
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() { run(w) })
+		}
+		wg.Wait()
+	}
+	if t.Failed() {
+		return
+	}
+	failures := int(failed.Load())
+	successes := n - failures
 	if scenario == "slow-ingress" && (injected.Load() != 1 || (mode == "enabled" && alternate.Load() == 0) || (mode == "disabled" && failures != 1)) {
 		t.Fatal("fault or alternate witness missing")
 	}
@@ -172,6 +200,7 @@ func TestServiceReadDriver(t *testing.T) {
 	}
 	if postWrite {
 		delete(result, "unknown_mutation_verified")
+		result["workers"] = workers
 	}
 	if firstSuccessObserved {
 		result["first_success_after_fault_ms"] = firstSuccessAfterFault
@@ -187,6 +216,7 @@ func TestServiceReadDriver(t *testing.T) {
 
 func TestPostWriteReadContract(t *testing.T) {
 	var requests atomic.Int64
+	eight := make(chan struct{})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct{ SQL, Consistency string }
 		if r.URL.Path != "/sql/query" || json.NewDecoder(r.Body).Decode(&request) != nil ||
@@ -194,7 +224,15 @@ func TestPostWriteReadContract(t *testing.T) {
 			http.Error(w, "expected only a linearizable point read", http.StatusBadRequest)
 			return
 		}
-		requests.Add(1)
+		if count := requests.Add(1); count == 108 {
+			close(eight)
+		} else if count > 100 {
+			select {
+			case <-eight:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		fmt.Fprint(w, "{\"rows\":[[42]]}")
 	}))
 	defer s.Close()
@@ -204,9 +242,12 @@ func TestPostWriteReadContract(t *testing.T) {
 	t.Setenv("RHIZA_READ_MODE", "disabled")
 	t.Setenv("RHIZA_READ_REQUESTS", "100")
 	t.Setenv("RHIZA_READ_OUTPUT", filepath.Join(t.TempDir(), "reads.json"))
-	t.Run("driver", TestServiceReadDriver)
-	if requests.Load() != 100 {
-		t.Fatalf("expected 100 reads, got %d", requests.Load())
+	for i, workers := range []string{"1", "8"} {
+		t.Setenv("RHIZA_READ_WORKERS", workers)
+		t.Run(workers, TestServiceReadDriver)
+		if requests.Load() != int64(100*(i+1)) {
+			t.Fatalf("expected 100 reads per phase, got %d", requests.Load())
+		}
 	}
 }
 
