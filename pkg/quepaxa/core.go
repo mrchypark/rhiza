@@ -912,9 +912,9 @@ type readIndexResult struct {
 func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership bool) (Slot, NodeID, bool, bool, error) {
 	grouped := followMembership && excluded == ""
 	if grouped {
-		if batch := c.readRounds.enter(); batch != nil {
+		if batch, done := c.readRounds.enter(ctx); batch != nil {
 			select {
-			case <-ctx.Done():
+			case <-done:
 				return 0, "", false, false, ctx.Err()
 			case <-batch.done:
 			}
@@ -941,7 +941,7 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 	results := make(chan readIndexResult, len(members))
 	observed := make([]readIndexResult, 0, len(members))
 	if grouped {
-		// Seal before observing any tip or calling into the caller's context:
+		// Seal before observing any tip or calling into the context again:
 		// WithCancel can invoke a custom Done method that reenters ReadIndex.
 		batch := c.readRounds.seal()
 		defer func() {
