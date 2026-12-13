@@ -2,6 +2,35 @@
 # Actual owned Kind bootstrap/recovery with two scoped Chaos Mesh kill actions.
 set -eu
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+# Every bootstrap validates the initial target before applying its CR, even
+# when no subsequent functional scale scenario was requested.
+. scripts/ha-managed-scale-qualification.sh
+k() {
+  case " $* " in
+    *" get rhizacluster sql --watch -o json "*)
+      kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=0 "$@"
+      return
+      ;;
+    *" apply --validate=strict -f $logs/requested-cluster.json "*)
+      managed_functional_initial_target "$logs/requested-cluster.json" || return 1
+      ;;
+  esac
+  kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=30s "$@"
+}
+managed_initial_apply_self_test() (
+  logs=$(mktemp -d)
+  trap 'rm -f "$logs/requested-cluster.json"; rmdir "$logs"' EXIT HUP INT TERM
+  kubeconfig=unused cluster=fixture functional_scenario=
+  applied=0
+  kubectl() { applied=$((applied + 1)); }
+  request="$logs/requested-cluster.json"
+  printf '%s\n' '{"spec":{"replicas":3}}' > "$request"
+  k -n managed-bootstrap apply --validate=strict -f "$request" || exit 1
+  [ "$applied" -eq 1 ] || exit 1
+  printf '%s\n' '{"spec":{"replicas":3,"voterCount":3}}' > "$request"
+  if k -n managed-bootstrap apply --validate=strict -f "$request"; then exit 1; fi
+  [ "$applied" -eq 1 ]
+)
 managed_install_mode_valid() {
   case "$1" in
     false) return 0 ;;
@@ -10,6 +39,7 @@ managed_install_mode_valid() {
   esac
 }
 if [ "${1-}" = --install-mode-self-test ]; then
+  managed_initial_apply_self_test
   managed_install_mode_valid true internal || exit 1
   managed_install_mode_valid false graph || exit 1
   for invalid_case in graph graph-append-only internal-append-only legacy ''; do
@@ -31,7 +61,6 @@ managed_private_cleanup_self_test() (
   generated=$(sed -n 's/.*> "\$private\/\(managed-install.jsonl\)".*/\1/p' scripts/ha-managed-bootstrap-fixture.sh)
   [ "$generated" = managed-install.jsonl ] || exit 1
   : > "$private/$generated"
-  . scripts/ha-managed-scale-qualification.sh
   managed_functional_write_load_script "$private/functional-load.sh"
   managed_functional_load_job test-image > "$private/functional-load-job.json"
   for functional_private in functional-stage functional-probe.body functional-readback.body; do
@@ -140,6 +169,7 @@ managed_completed_repair_oracle_self_test() {
   trap - EXIT HUP INT TERM
 }
 if [ "${1-}" = --oracle-self-test ]; then
+  managed_initial_apply_self_test
   . scripts/ha-managed-bootstrap-fixture.sh
   managed_first_pod_fault_self_test
   managed_completed_repair_oracle_self_test
@@ -187,18 +217,6 @@ app_built=0
 fault_name=
 release="rhiza-kind-chaos-$nonce"
 control=managed-chaos-control
-k() {
-  case " $* " in
-    *" get rhizacluster sql --watch -o json "*)
-      kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=0 "$@"
-      return
-      ;;
-    *" apply --validate=strict -f $logs/requested-cluster.json "*)
-      managed_functional_initial_target "$logs/requested-cluster.json" || return 1
-      ;;
-  esac
-  kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=30s "$@"
-}
 chaos_k() { k -n "$namespace" "$@"; }
 chaos_scope_guard() {
   [ "$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')" = "$chaos_namespace_uid" ]
@@ -402,7 +420,4 @@ managed_container_fault() {
   managed_chaos_verified=1
 }
 . scripts/ha-managed-bootstrap-fixture.sh
-if [ -n "$functional_scenario" ]; then
-  . scripts/ha-managed-scale-qualification.sh
-fi
 managed_fixture
