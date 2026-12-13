@@ -222,6 +222,16 @@ cleanup() {
 	if [[ ${RHIZA_SERVICE_READ_EXPERIMENT:-0} == 1 && -f $run_dir/children.tsv ]]; then
 		cp "$run_dir/children.tsv" "${output_file%.json}-children-cleanup.tsv"
 	fi
+	# Only inspect the stopped surviving ingress, and only after the normal
+	# request, receipt, read and fault gates have all succeeded.
+	if [[ $exit_status == 0 && $cleanup_failed == 0 && -n ${RHIZA_WITNESS_READER:-} && $failed_node != none ]]; then
+		RHIZA_WITNESS_WAL="$run_dir/node-$target_index/qlog" RHIZA_WITNESS_MEMBERS="$members" \
+			RHIZA_WITNESS_FAILED="$failed_node" RHIZA_WITNESS_REQUEST="bench-$witness_id" \
+			RHIZA_WITNESS_SLOT="$witness_slot" RHIZA_WITNESS_RESULT="$run_dir/witness.json" \
+			"$RHIZA_WITNESS_READER" -test.run '^TestInspectBenchmarkWitness$' -test.v &&
+			jq -e --slurpfile proof "$run_dir/witness.json" 'select(($proof|length)==1) | .witness=$proof[0]' "$output_file" > "$run_dir/qualified.json" &&
+			mv "$run_dir/qualified.json" "$output_file" || cleanup_failed=1
+	fi
 	if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 		if [[ $container_started == 1 ]]; then
 			docker rm -f "$container_id" >/dev/null 2>&1 || cleanup_failed=1
@@ -238,7 +248,14 @@ cleanup() {
 	if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then printf '%s\n' "$cleanup_failed" > "${output_file%.json}-cleanup.exit"; fi
 	return "$cleanup_failed"
 }
-trap 'exit_status=$?; trap - EXIT; cleanup_status=0; cleanup || cleanup_status=$?; if [[ $exit_status == 0 ]]; then exit_status=$cleanup_status; fi; exit "$exit_status"' EXIT
+finish() {
+	local exit_status=$? cleanup_status=0
+	trap - EXIT
+	cleanup || cleanup_status=$?
+	if [[ $exit_status == 0 ]]; then exit_status=$cleanup_status; fi
+	exit "$exit_status"
+}
+trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -271,7 +288,24 @@ else
 fi
 # Both server revisions use the exact same candidate client/oracle, not each
 # revision's potentially different receipt parser or fault instrumentation.
-(cd "$client_source_dir" && CGO_ENABLED=0 go build -o "$run_dir/rhiza-bench" ./cmd/rhiza-bench)
+client_build=()
+if [[ -n ${RHIZA_WITNESS_READER:-} ]]; then
+	[[ $profile == sql && $bypass_node == none && ${RHIZA_HA_RESOURCE:-0} == 1 && -x $RHIZA_WITNESS_READER ]] || exit 2
+	# Instrument the common benchmark client only. Preserve the exact request
+	# paired with the coordinator's last recorded monotonic interval.
+	source_file="$client_source_dir/cmd/rhiza-bench/main.go"
+	awk '
+		/^type requestInterval struct {/ { print; print "requestID int"; a++; next }
+		/^type faultWindow struct {/ { print; print "WitnessRequestID *int"; b++; next }
+		/interval := &requestInterval[{][}]/ { print "interval := &requestInterval{requestID: id}"; c++; next }
+		/result.Witnesses[+][+]/ { print "result.WitnessRequestID = &interval.requestID"; d++ }
+		{print}
+		END { if (a!=1 || b!=1 || c!=1 || d!=1) exit 1 }
+	' "$source_file" > "$run_dir/client.go"
+	jq -n --arg src "$source_file" --arg dst "$run_dir/client.go" '{Replace:{($src):$dst}}' > "$run_dir/client-overlay.json"
+	client_build=(-overlay "$run_dir/client-overlay.json")
+fi
+(cd "$client_source_dir" && CGO_ENABLED=0 go build "${client_build[@]+"${client_build[@]}"}" -o "$run_dir/rhiza-bench" ./cmd/rhiza-bench)
 if command -v sha256sum >/dev/null; then
 	client_sha256=$(sha256sum "$run_dir/rhiza-bench" | awk '{print $1}')
 else
@@ -548,6 +582,11 @@ else
 		"$verify_target/sql/query")
 fi
 max_receipt_slot=0
+witness_id=-1
+witness_slot=0
+if [[ -n ${RHIZA_WITNESS_READER:-} && $failed_node != none ]]; then
+	witness_id=$(jq -er --argjson n "$requests" '.WitnessRequestID|select(type=="number" and .>=0 and .<$n and floor==.)' <<<"$overlap")
+fi
 if [[ $profile == graph || $profile == kv || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	for ((i=0; i<requests; i++)); do
 		receipt=$(curl -fsS -H 'Content-Type: application/json' -d "{\"kind\":\"$profile\",\"request_id\":\"bench-$i\"}" "$verify_target/request/status")
@@ -557,6 +596,7 @@ if [[ $profile == graph || $profile == kv || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; th
 			verify_graph_benchmark_receipt <<<"$receipt"
 		fi
 		slot=$(jq -r '.receipt.slot' <<<"$receipt")
+		if (( i == witness_id )); then witness_slot=$slot; fi
 		(( slot <= max_receipt_slot )) || max_receipt_slot=$slot
 	done
 fi
