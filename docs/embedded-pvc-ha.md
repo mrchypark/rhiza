@@ -12,9 +12,11 @@
 | Local + 백업 | 위 설정 + 앱의 `RHIZA_OBJSTORE_*` | 로컬 디스크와 게시된 백업 |
 | 관리형 NoPVC HA | 기본 `managed`, CR에 `persistentVolume` 없음 | Deployment의 임시 디스크와 필수 공유 오브젝트 스토리지 |
 | 관리형 PVC HA | `managed`, CR에 `persistentVolume`·`replicas`·`applicationProtocol` 지정 | StatefulSet의 voter별 영구 디스크와 필수 공유 오브젝트 스토리지 |
-| 고정 PVC HA | `direct`, CR에 `persistentVolume`만 지정하고 `replicas`·`applicationProtocol` 생략 | StatefulSet의 voter별 영구 디스크. Secret의 `RHIZA_OBJSTORE_*`로 아카이브 선택 가능 |
+| 고정 PVC HA | `direct`, CR에 `persistentVolume`·`replicas` 지정, `applicationProtocol` 생략 | StatefulSet의 voter별 영구 디스크. Secret의 `RHIZA_OBJSTORE_*`로 아카이브 선택 가능 |
 
-이 선택은 **새 배포의 시작 설정**이다. 실행 중인 클러스터의 저장 방식을 바꾸거나 기존 디스크를 다른 클러스터로 옮기는 마이그레이션 절차가 아니다.
+모든 `RhizaCluster`에 `spec.replicas`(3–64)를 지정한다. 생성 시 이 값이 최초 voter 수다.
+초기화가 끝난 관리형 클러스터에서만 같은 필드로 목표 수를 바꿀 수 있다.
+저장 방식과 멤버십 관리 방식은 생성 후 변경할 수 없다.
 
 ## Local과 관리형 NoPVC
 
@@ -48,7 +50,6 @@ env:
 spec:
   logicalID: orders
   genesisIntent: Create
-  voterCount: 3
   replicas: 3
   persistentVolume:
     size: 10Gi
@@ -69,7 +70,7 @@ spec:
   추가하고 두 파일의 대상 네임스페이스와 ServiceAccount를 실제 배포와 맞춘다.
   Host와 오퍼레이터는 StatefulSet·PVC·Service를 조회한다. StatefulSet 생성과
   `statefulsets/scale` 갱신은 오퍼레이터만 수행한다. Host는 해당 CR의 status 갱신 권한도 필요하다.
-- **확장·축소:** 생성 시 `replicas == voterCount`여야 한다. 초기화 후에는 `spec.replicas`만
+- **확장·축소:** 초기 구성은 유지된다. 초기화 후에는 `spec.replicas`만
   3–64 범위에서 변경한다. HPA 또는 KEDA의 대상은 StatefulSet이 아니라
   `rhiza.mrchypark.dev/v1alpha2`의 `RhizaCluster/orders`다. 목표를 3→5로 바꾸면
   오퍼레이터가 쿼럼 승인을 거쳐 한 번에 한 대씩 조정한다. 목표값만으로 편입 완료를
@@ -216,7 +217,7 @@ metadata:
 spec:
   logicalID: orders
   genesisIntent: Create
-  voterCount: 3
+  replicas: 3
   automaticRecovery: "OFF"
   persistentVolume:
     size: 10Gi
@@ -236,7 +237,7 @@ spec:
               httpGet: {path: /readyz, port: 8080}
 ```
 
-`spec.applicationProtocol`과 `spec.replicas`는 생략한다. 앱 컨테이너는 한 개다.
+`spec.applicationProtocol`을 생략한다. `spec.replicas`는 생성 이후 고정되며 앱 컨테이너는 한 개다.
 볼륨·마운트와 `RHIZA_*` 환경은 오퍼레이터가 소유한다. Pod 간 DNS와 UDP 9090을 허용한다.
 오퍼레이터가 만드는 headless Service는 준비 전에도 peer 주소를 게시한다.
 클라이언트용으로 사용하지 않는다. 별도의 앱 Service가 필요하면 Pod 템플릿에 전용

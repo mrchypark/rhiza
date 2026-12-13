@@ -9,8 +9,8 @@
 
 | 구성 요소 | 현재 역할 |
 | --- | --- |
-| `rhiza-operator` | namespace의 초기화를 reconcile하고 설치된 private runtime profile과 Secret을 검증한다. generation 0 Deployment를 만들고 실제 Pod identity를 바탕으로 genesis와 bootstrap plan을 확정한다. 초기 bootstrap이 확정된 뒤에는 인증된 join과 replacement에 실행 중인 operator가 필요하지 않다. operator는 별도로 승인된 DR 경계를 위해 유지되지만 automatic DR executor는 없다. |
-| Kubernetes Deployment와 kubelet | 설정된 replica 수를 유지하고 컨테이너를 재시작한다. deployment tooling이 원하는 `voterCount`를 설정하고 Deployment를 직접 scale한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
+| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 실제 워크로드에 적용한다. 자동 DR 실행은 지원하지 않는다. |
+| Kubernetes Deployment와 kubelet | 오퍼레이터가 적용한 replica 수를 유지하고 컨테이너를 재시작한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
 | 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
 
@@ -147,10 +147,9 @@ initializer만 설치하는 것과 managed profile을 설치하는 것은 다르
    데이터베이스가 준비되었다고 판단하지 않는다.
 
 이 절차는 임의 애플리케이션을 자동 변환하거나 Service·전체 quorum DR를 제공하는
-절차가 아니다. replica 제어는 생성 시 선택한다. `spec.replicas`를 생략하는 수동
-모드는 배포 도구가 `voterCount`와 Deployment를 함께 변경한다. `spec.replicas`를
-`voterCount`와 같게 설정하는 외부 모드에서는 HPA·KEDA가 `RhizaCluster` scale
-subresource만 대상으로 하고, operator가 Deployment `/scale`의 단독 작성자가 된다.
+절차가 아니다. `spec.replicas`로 최초 voter 수를 정한다. 초기화 이후에는 같은 필드로
+목표 수를 제안한다. 수동으로 `kubectl scale rhizacluster/<이름> --replicas=5`를 실행하거나
+HPA·KEDA 중 하나를 `RhizaCluster`에 연결한다. 오퍼레이터만 생성한 워크로드를 조정한다.
 자세한 사용법과 HPA/KEDA 대상 예시는
 [operator replica-control guide](../deploy/operator/README.md#replica-control)에 있다.
 
@@ -162,9 +161,8 @@ quorum이 살아 있으면 참조 host가 gate를 통과한 새 ID와 새 WAL의
 
 ## 설정과 지원 경계
 
-- replica 수는 3–64 범위다. 수동 모드는 `spec.replicas`를 생략하고 `voterCount`와
-  Deployment를 함께 변경한다. 외부 모드는 생성 시 `replicas == voterCount`로 opt-in하고
-  이후 `RhizaCluster` scale target만 변경한다. 변경은 한 번에 한 voter씩 QuePaxa로 확정된다.
+- replica 수는 3–64 범위다. 오퍼레이터를 실행해 두면 Host가 승인한 변경을
+  한 번에 한 voter씩 적용한다. [고정 PVC](embedded-pvc-ha.md)는 수를 변경할 수 없다.
   Pod 손실은 leave가 아니며 제거된 voter ID는 재가입할 수 없다. pending 결과는 현재 repair
   record가 유지되는 동안 같은 ID로만 재시도한다. 새 Pod는 Host가 실제 WAL과 admission을
   검증한 add-only QuePaxa 전환이 기록되기 전까지 identity gate에서 대기한다.

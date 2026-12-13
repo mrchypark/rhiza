@@ -75,11 +75,11 @@ Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 
   프로필에 `EmbeddedRuntime: true`와 공유 오브젝트 스토리지용 `Storage`를 설정한다.
 - **관리형 PVC · StatefulSet:** [관리형 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#관리형-pvc-ha-배포)에 따라
   NoPVC와 같은 관리형 앱·프로필을 쓰고 Host와 오퍼레이터의 서비스 계정에 PVC 조회 등 추가 권한을 부여한다. CR에
-  `persistentVolume`, `replicas: 3`, `voterCount: 3`, `applicationProtocol: rhiza-managed-request-append-only/v1`을
+  `persistentVolume`, `replicas: 3`, `applicationProtocol: rhiza-managed-request-append-only/v1`을
   함께 설정한다. 공유 오브젝트 스토리지가 필수다. HPA·KEDA는 `RhizaCluster`의
   `/scale`로 목표 수(3–64)만 변경한다. StatefulSet을 직접 조정하지 않는다.
 - **고정 PVC · StatefulSet:** [고정 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#고정-pvc-ha-배포)에 따라
-  `replicas`와 `applicationProtocol`을 생략한다. 이 모드는 스케일링을 지원하지 않는다.
+  `replicas: 3`을 지정하고 `applicationProtocol`을 생략한다. 이 모드는 생성 후 스케일링을 지원하지 않는다.
   `spec.persistentVolume`과 전용 Secret을 설정한다. `runtime.json`에는
   `InitImage`, `PeerPort`, `ProfileSecretName`만 넣는다. `EmbeddedRuntime`과
   `Storage`는 허용되지 않는다. 선택 사항인 원격 저장소 설정은 같은 Secret의
