@@ -22,6 +22,8 @@ type replicaScaleTestServer struct {
 	scaleGets  int
 	proof      func(map[string]any)
 	proofReady bool
+	stateful   bool
+	nextClaim  map[string]any
 }
 
 func (s *replicaScaleTestServer) roundTrip(r *http.Request) (*http.Response, error) {
@@ -31,8 +33,31 @@ func (s *replicaScaleTestServer) roundTrip(r *http.Request) (*http.Response, err
 		s.scaleGets++
 		s.t.Fatal("observer fetched the Scale subresource")
 	}
-	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/deployments/") {
+	if strings.HasPrefix(r.URL.Path, "/apis/apps/v1/") {
+		resource := "deployments"
+		if s.stateful {
+			resource = "statefulsets"
+		}
+		want := "/apis/apps/v1/namespaces/" + phase2Ref.Namespace + "/" + resource + "/" + str(nested(s.deployment, "metadata", "name"))
+		if r.Method == http.MethodPut {
+			want += "/scale"
+		}
+		if r.URL.Path != want {
+			s.t.Fatalf("workload endpoint: got %s want %s", r.URL.Path, want)
+		}
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/apps/v1/") {
 		return replicaScaleResponse(200, s.deployment), nil
+	}
+	if strings.Contains(r.URL.Path, "/persistentvolumeclaims/") {
+		want := "/api/v1/namespaces/" + phase2Ref.Namespace + "/persistentvolumeclaims/" + managedClaimName(str(nested(s.deployment, "metadata", "name"))+"-3")
+		if !s.stateful || r.Method != http.MethodGet || r.URL.Path != want {
+			s.t.Fatalf("unexpected claim access: %s %s", r.Method, r.URL.Path)
+		}
+		if s.nextClaim == nil {
+			return replicaScaleResponse(http.StatusNotFound, map[string]any{}), nil
+		}
+		return replicaScaleResponse(http.StatusOK, s.nextClaim), nil
 	}
 	if r.Method == http.MethodGet {
 		if s.proofReady && s.proof != nil {
@@ -370,5 +395,81 @@ func TestReconcileV1Alpha2ReplicaScaleRequiresOptIn(t *testing.T) {
 	}
 	if s.scalePuts != 0 || s.statusPuts != 0 {
 		t.Fatalf("non-opt-in wrote scale=%d status=%d", s.scalePuts, s.statusPuts)
+	}
+}
+
+func (s *replicaScaleTestServer) useManagedPVC() {
+	s.stateful = true
+	asObject(s.cluster["spec"])["persistentVolume"] = map[string]any{"size": "1Gi"}
+	s.deployment["kind"] = "StatefulSet"
+	asObject(s.deployment["spec"])["persistentVolumeClaimRetentionPolicy"] = map[string]any{"whenScaled": "Retain", "whenDeleted": "Retain"}
+}
+
+func TestManagedPVCScaleUsesStatefulSetAndHostProof(t *testing.T) {
+	replicaScaleShortChallengeWait(t)
+	cluster, authority, name := replicaScaleFixture(t)
+	s, store := replicaScaleServerFor(t, cluster, name)
+	s.useManagedPVC()
+	asObject(cluster["spec"])["replicas"] = 5
+	ctx := context.Background()
+	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err != nil {
+		t.Fatal(err)
+	}
+	if s.scalePuts != 0 || number(nested(s.cluster, "status", "replicas")) != 3 {
+		t.Fatal("a proposal alone must only publish observed counts")
+	}
+	asObject(s.cluster["status"])["replicaStep"] = V1Alpha2ReplicaStep{
+		Generation: authority.Generation, DeploymentUID: authority.Binding.DeploymentUID,
+		DeploymentResourceVersion: "91", ConfigID: 1, From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute),
+	}
+	s.nextClaim = map[string]any{"kind": "PersistentVolumeClaim", "metadata": map[string]any{"uid": "foreign"}}
+	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err == nil || s.scalePuts != 0 {
+		t.Fatal("adopted a foreign PVC at the next ordinal")
+	}
+	s.nextClaim = nil
+	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err != nil {
+		t.Fatal(err)
+	}
+	if s.scalePuts != 1 || number(nested(s.deployment, "spec", "replicas")) != 4 {
+		t.Fatal("did not apply exactly one authorized StatefulSet step")
+	}
+	cluster, authority, name = replicaScaleFixture(t)
+	s, store = replicaScaleDownServerFor(t, cluster, authority, name)
+	s.useManagedPVC()
+	s.proof = replicaScaleProveCurrentCheck
+	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err != nil {
+		t.Fatal(err)
+	}
+	if s.scalePuts != 1 || number(nested(s.deployment, "spec", "replicas")) != 3 || str(nested(s.cluster, "status", "replicaStep", "checkID")) == "" {
+		t.Fatal("StatefulSet downscale requires exactly one freshly proven step")
+	}
+}
+
+func TestManagedPVCScaleRejectsUnsafeStatefulSet(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(map[string]any)
+	}{
+		{"kind", func(w map[string]any) { w["kind"] = "Deployment" }},
+		{"uid", func(w map[string]any) { asObject(w["metadata"])["uid"] = "foreign" }},
+		{"revision", func(w map[string]any) { asObject(w["metadata"])["resourceVersion"] = "92" }},
+		{"offset", func(w map[string]any) { asObject(w["spec"])["ordinals"] = map[string]any{"start": 1} }},
+		{"destructive", func(w map[string]any) {
+			asObject(nested(w, "spec", "persistentVolumeClaimRetentionPolicy"))["whenScaled"] = "Delete"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster, authority, name := replicaScaleFixture(t)
+			s, store := replicaScaleServerFor(t, cluster, name)
+			s.useManagedPVC()
+			asObject(cluster["status"])["replicaStep"] = V1Alpha2ReplicaStep{
+				Generation: authority.Generation, DeploymentUID: authority.Binding.DeploymentUID,
+				DeploymentResourceVersion: "91", ConfigID: 1, From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute),
+			}
+			tc.change(s.deployment)
+			if err := ReconcileV1Alpha2ReplicaScale(context.Background(), store, phase2Ref); err == nil || s.scalePuts != 0 {
+				t.Fatalf("unsafe StatefulSet accepted: %v, writes=%d", err, s.scalePuts)
+			}
+		})
 	}
 }

@@ -1,0 +1,59 @@
+# Add to the normal managed target permissions only in a namespace using
+# persistentVolume with replicas. Replace all rhiza-app-a occurrences.
+# The operator scales the workload; the embedded Host only observes it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-managed-pvc-observer
+  namespace: rhiza-app-a
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, services]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-managed-pvc-observer
+  namespace: rhiza-app-a
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: rhiza-app-a
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-managed-pvc-observer
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-managed-pvc-controller
+  namespace: rhiza-app-a
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [statefulsets/scale]
+    verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-managed-pvc-controller
+  namespace: rhiza-app-a
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-managed-pvc-controller

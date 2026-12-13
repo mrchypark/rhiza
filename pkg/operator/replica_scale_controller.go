@@ -25,7 +25,8 @@ var (
 	v1alpha2ReplicaCheckTTL  = 10 * time.Second
 )
 
-// V1Alpha2ReplicaObservation is a validation result for one live Deployment.
+// V1Alpha2ReplicaObservation describes the bound Deployment or StatefulSet.
+// Deployment-prefixed fields specify the same revision guards for both kinds.
 // Pod readiness is evidence only; it never contributes membership.
 type V1Alpha2ReplicaObservation struct {
 	DesiredReplicas              int32
@@ -38,12 +39,18 @@ type V1Alpha2ReplicaObservation struct {
 	Selector                     string
 }
 
-type v1alpha2ReplicaDeployment struct {
+type v1alpha2ReplicaWorkload struct {
 	APIVersion string                  `json:"apiVersion"`
 	Kind       string                  `json:"kind"`
 	Metadata   v1alpha2ReplicaMetadata `json:"metadata"`
 	Spec       struct {
 		Replicas *int32 `json:"replicas"`
+		Ordinals *struct {
+			Start int32
+		}
+		PersistentVolumeClaimRetentionPolicy *struct {
+			WhenScaled string
+		}
 		Selector struct {
 			MatchLabels      map[string]string `json:"matchLabels"`
 			MatchExpressions []json.RawMessage `json:"matchExpressions"`
@@ -86,7 +93,22 @@ func (m v1alpha2ReplicaMetadata) bootstrapMetadata() v1alpha2BootstrapMetadata {
 	return v1alpha2BootstrapMetadata{Name: m.Name, Namespace: m.Namespace, UID: m.UID, ResourceVersion: m.ResourceVersion, DeletionTimestamp: m.DeletionTimestamp, OwnerReferences: m.OwnerReferences}
 }
 
-// ObserveV1Alpha2ReplicaDeployment validates the authority-owned Deployment and
+// Select the endpoint from the same CR snapshot used to authorize the step,
+// never by probing for an existing workload with a matching name.
+func replicaWorkloadPath(admission V1Alpha2AdmissionSnapshot, name string) (path, kind string, volume *V1Alpha2PersistentVolume, err error) {
+	var spec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(admission.status.object["spec"], &spec); err != nil {
+		return "", "", nil, fmt.Errorf("decode replica workload: %w", err)
+	}
+	if spec.FixedPVC() {
+		return "", "", nil, fmt.Errorf("fixed PVC roster cannot be scaled")
+	}
+	kind, resource := spec.managedWorkload()
+	path = "/apis/apps/v1/namespaces/" + url.PathEscape(admission.status.ref.Namespace) + "/" + resource + "/" + url.PathEscape(name)
+	return path, kind, spec.PersistentVolume, nil
+}
+
+// ObserveV1Alpha2ReplicaDeployment validates the authority-owned workload and
 // returns counts suitable for HPA status. It does not establish membership.
 func ObserveV1Alpha2ReplicaDeployment(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, expected V1Alpha2AuthorityView) (V1Alpha2ReplicaObservation, error) {
 	admission, err := LoadV1Alpha2Admission(ctx, store, ref)
@@ -108,19 +130,28 @@ func observeV1Alpha2ReplicaDeployment(ctx context.Context, store *V1Alpha2Status
 	if err != nil {
 		return V1Alpha2ReplicaObservation{}, err
 	}
-	base := "/apis/apps/v1/namespaces/" + url.PathEscape(admission.status.ref.Namespace) + "/deployments/" + url.PathEscape(name)
-	var deployment v1alpha2ReplicaDeployment
+	base, kind, _, err := replicaWorkloadPath(admission, name)
+	if err != nil {
+		return V1Alpha2ReplicaObservation{}, err
+	}
+	var deployment v1alpha2ReplicaWorkload
 	if err := store.Kube.Get(ctx, base, &deployment); err != nil {
-		return V1Alpha2ReplicaObservation{}, fmt.Errorf("observe replica Deployment: %w", err)
+		return V1Alpha2ReplicaObservation{}, fmt.Errorf("observe replica %s: %w", kind, err)
 	}
 	generation := strconv.FormatInt(expected.Generation, 10)
 	wantLabels := map[string]string{v1alpha2ReplicaClusterLabel: expected.Owner.UID, v1alpha2ReplicaGenerationLabel: generation}
-	if deployment.APIVersion != "apps/v1" || deployment.Kind != "Deployment" || deployment.Metadata.Name != name || deployment.Metadata.Namespace != admission.status.ref.Namespace || deployment.Metadata.UID != expected.Binding.DeploymentUID || deployment.Metadata.UID == "" || deployment.Metadata.ResourceVersion == "" || deployment.Metadata.Generation < 1 || deployment.Metadata.DeletionTimestamp != nil || !selectorLabelsMatch(deployment.Metadata.Labels, wantLabels) || !bootstrapOwner(deployment.Metadata.bootstrapMetadata(), V1Alpha2APIVersion, "RhizaCluster", expected.Owner.Name, expected.Owner.UID) {
-		return V1Alpha2ReplicaObservation{}, fmt.Errorf("replica Deployment identity mismatch")
+	if deployment.APIVersion != "apps/v1" || deployment.Kind != kind || deployment.Metadata.Name != name || deployment.Metadata.Namespace != admission.status.ref.Namespace || deployment.Metadata.UID != expected.Binding.DeploymentUID || deployment.Metadata.UID == "" || deployment.Metadata.ResourceVersion == "" || deployment.Metadata.Generation < 1 || deployment.Metadata.DeletionTimestamp != nil || !selectorLabelsMatch(deployment.Metadata.Labels, wantLabels) || !bootstrapOwner(deployment.Metadata.bootstrapMetadata(), V1Alpha2APIVersion, "RhizaCluster", expected.Owner.Name, expected.Owner.UID) {
+		return V1Alpha2ReplicaObservation{}, fmt.Errorf("replica %s identity mismatch", kind)
+	}
+	if kind == "StatefulSet" {
+		ordinals, policy := deployment.Spec.Ordinals, deployment.Spec.PersistentVolumeClaimRetentionPolicy
+		if ordinals != nil && ordinals.Start != 0 || policy == nil || policy.WhenScaled != "Retain" {
+			return V1Alpha2ReplicaObservation{}, fmt.Errorf("replica StatefulSet requires zero-based ordinals and retained claims")
+		}
 	}
 	selector, err := v1alpha2ReplicaSelector(deployment.Spec.Selector.MatchLabels, deployment.Spec.Selector.MatchExpressions, wantLabels)
 	if err != nil || !selectorLabelsMatch(deployment.Spec.Template.Metadata.Labels, wantLabels) {
-		return V1Alpha2ReplicaObservation{}, fmt.Errorf("replica Deployment selector mismatch")
+		return V1Alpha2ReplicaObservation{}, fmt.Errorf("replica %s selector mismatch", kind)
 	}
 	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas < 3 || *deployment.Spec.Replicas > 64 || deployment.Status.Replicas < 0 || deployment.Status.ReadyReplicas < 0 || deployment.Status.ReadyReplicas > deployment.Status.Replicas || deployment.Status.UpdatedReplicas < 0 || deployment.Status.UpdatedReplicas > deployment.Status.Replicas || deployment.Status.ObservedGeneration < 0 || deployment.Status.ObservedGeneration > deployment.Metadata.Generation {
 		return V1Alpha2ReplicaObservation{}, fmt.Errorf("invalid replica counts")
@@ -160,7 +191,7 @@ func selectorLabelsMatch(labels, expected map[string]string) bool {
 }
 
 // ReconcileV1Alpha2ReplicaScale applies at most one durable Host-authorized
-// replica step. The Deployment /scale resourceVersion is the atomic guard.
+// replica step. The workload /scale resourceVersion is the atomic guard.
 func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef) error {
 	snapshot, err := store.Load(ctx, ref)
 	if err != nil {
@@ -214,7 +245,7 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 	if replicaStepBlocked(admission) {
 		return fmt.Errorf("replica mutation is blocked by authority work")
 	}
-	if err := applyV1Alpha2ReplicaScale(ctx, store, ref, step); err != nil {
+	if err := applyV1Alpha2ReplicaScale(ctx, store, admission, step); err != nil {
 		return err
 	}
 	observation, err = observeV1Alpha2ReplicaDeployment(ctx, store, admission, admission.Authority())
@@ -257,7 +288,7 @@ func reconcileV1Alpha2ReplicaDown(ctx context.Context, store *V1Alpha2StatusStor
 		return fmt.Errorf("replica step prior count changed")
 	}
 	if !replicaObservationStable(observation, pinned.From) {
-		return fmt.Errorf("downscale Deployment is not stable")
+		return fmt.Errorf("downscale workload is not stable")
 	}
 	if replicaStepBlocked(admission) {
 		return fmt.Errorf("replica mutation is blocked by authority work")
@@ -283,7 +314,7 @@ func reconcileV1Alpha2ReplicaDown(ctx context.Context, store *V1Alpha2StatusStor
 		return fmt.Errorf("replica mutation is blocked by authority work")
 	}
 	if !replicaObservationStable(provenObservation, pinned.From) || provenObservation.DeploymentResourceVersion != check.DeploymentResourceVersion {
-		return fmt.Errorf("downscale Deployment changed before scale")
+		return fmt.Errorf("downscale workload changed before scale")
 	}
 	currentStep, ok, err := proven.ReplicaStep()
 	if err != nil || !ok || currentStep.CheckID != check.ID {
@@ -295,7 +326,7 @@ func reconcileV1Alpha2ReplicaDown(ctx context.Context, store *V1Alpha2StatusStor
 	if err := replicaAttemptBeforeScale(attemptCtx, check, currentStep); err != nil {
 		return err
 	}
-	if err := applyV1Alpha2ReplicaScale(attemptCtx, store, ref, currentStep); err != nil {
+	if err := applyV1Alpha2ReplicaScale(attemptCtx, store, proven, currentStep); err != nil {
 		return err
 	}
 	observation, err = observeV1Alpha2ReplicaDeployment(ctx, store, proven, admission.Authority())
@@ -399,8 +430,27 @@ func newV1Alpha2ReplicaCheckID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, step V1Alpha2ReplicaStep) error {
-	name, _ := V1Alpha2GenesisDeploymentName(ref.UID)
+func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, admission V1Alpha2AdmissionSnapshot, step V1Alpha2ReplicaStep) error {
+	ref := admission.status.ref
+	name, err := V1Alpha2GenesisDeploymentName(ref.UID)
+	if err != nil {
+		return err
+	}
+	path, _, volume, err := replicaWorkloadPath(admission, name)
+	if err != nil {
+		return err
+	}
+	if volume != nil && step.To > step.From {
+		// A retained ordinal may be reused, but a foreign or terminating claim
+		// must not be mounted by the newly created Pod.
+		pod := name + "-" + strconv.Itoa(int(step.From))
+		if err := readManagedClaim(ctx, store.Kube, ref, pod, *volume); err != nil && !apiNotFound(err) {
+			return fmt.Errorf("check next ordinal before scaling: %w", err)
+		}
+		if !step.ExpiresAt.After(time.Now()) {
+			return fmt.Errorf("replica step expired while checking the next claim")
+		}
+	}
 	body := map[string]any{
 		"apiVersion": "autoscaling/v1",
 		"kind":       "Scale",
@@ -413,8 +463,7 @@ func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, 
 		"spec": map[string]any{"replicas": step.To},
 	}
 	var written v1alpha2ReplicaScale
-	path := "/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/deployments/" + url.PathEscape(name) + "/scale"
-	if err := store.Kube.Put(ctx, path, body, &written); err != nil {
+	if err := store.Kube.Put(ctx, path+"/scale", body, &written); err != nil {
 		return fmt.Errorf("apply replica step: %w", err)
 	}
 	if written.Metadata.UID != step.DeploymentUID || written.Spec.Replicas == nil || *written.Spec.Replicas != step.To || written.Metadata.ResourceVersion == step.DeploymentResourceVersion {
