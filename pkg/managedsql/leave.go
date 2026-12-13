@@ -18,8 +18,8 @@ type LeaveVoterRequest struct {
 	NodeID quepaxa.NodeID `json:"node_id"`
 }
 
-// LeaveVoter removes exactly one named voter after spec.voterCount was
-// explicitly reduced by one. The closed repair record is the replay journal.
+// LeaveVoter cannot authorize a manual removal from a replica-controlled
+// cluster. Reduce spec.replicas instead; the Host certifies each leave.
 func (h *Host) LeaveVoter(ctx context.Context, request LeaveVoterRequest) error {
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
