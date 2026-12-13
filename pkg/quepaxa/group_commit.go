@@ -76,6 +76,12 @@ func (g *groupCommit) flush() {
 		}
 		g.mu.Lock()
 		batch := g.pending
+		// A second wake may arrive between select and Lock. While mu is
+		// held no waiter can register a wake for the next batch.
+		select {
+		case <-g.wake:
+		default:
+		}
 		g.pending = nil
 		g.mu.Unlock()
 		batch.err = g.sync()

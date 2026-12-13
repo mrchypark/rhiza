@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -37,6 +38,32 @@ func TestGroupCommitSharesOneSync(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("sync calls=%d, want 1", got)
 	}
+}
+
+func TestGroupCommitWakeDoesNotCarryIntoNextBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		commit := newGroupCommit(func() error { return nil })
+		first := make(chan error, 1)
+		go func() { first <- commit.Sync(t.Context()) }()
+		synctest.Wait()
+
+		// The first wake releases the worker from select. Hold mu so a
+		// second wake arrives before the worker detaches the same batch.
+		commit.mu.Lock()
+		commit.wake <- struct{}{}
+		commit.wake <- struct{}{}
+		commit.mu.Unlock()
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if err := commit.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != commit.delay {
+			t.Fatalf("ordinary batch waited %s of virtual time, want %s", elapsed, commit.delay)
+		}
+	})
 }
 
 func TestGroupCommitWakeTimerRaceMakesProgress(t *testing.T) {
