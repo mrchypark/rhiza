@@ -849,6 +849,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		return fmt.Errorf("materializer was not opened before Core initialization")
 	}
 	n.material = material
+	if diskOnly {
+		core.SetCheckpointValidator(n.validateDiskCheckpoint)
+		if err := n.recoverDiskCheckpoint(ctx); err != nil {
+			return fmt.Errorf("recover persistent voter checkpoint: %w", err)
+		}
+	}
 	if localRestoreAuthority != nil {
 		if err := materializer.FinalizeLocalRestore(filepath.Join(n.config.DataDir, "sqlite.db"), *localRestoreAuthority); err != nil {
 			return fmt.Errorf("finalize exact-base Local restore before WAL suffix replay: %w", err)
@@ -1043,6 +1049,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if n.checkpoints != nil {
 		server.SetCheckpointPrepare(n.preparePeerCheckpoint)
+	} else if diskOnly {
+		server.SetCheckpointPrepare(n.prepareDiskCheckpoint)
 	}
 	server.SetObjectStoreStats(func() (map[string]uint64, bool) {
 		stats, ok := n.ObjectStoreStats()
@@ -1140,6 +1148,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		peerServer.SetCompactedHandler(n.wakeCatchUp)
 		if n.checkpoints != nil {
 			peerServer.SetCheckpointPrepare(n.preparePeerCheckpoint)
+		} else if diskOnly {
+			peerServer.SetCheckpointPrepare(n.prepareDiskCheckpoint)
 		}
 		n.peerControl = peerServer
 	}
@@ -1497,6 +1507,10 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			defer n.wg.Done()
 			n.startCatchUp(ctx, n.catchUp, cluster)
 		}()
+	}
+	if diskOnly {
+		n.wg.Add(1)
+		go n.runDiskCheckpoints(ctx)
 	}
 	if n.localBackupReady {
 		openStage = "runtime_post_local_backup"

@@ -655,6 +655,13 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		}
 		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ProposerId: string(s.server.core.NodeID()), ConfigId: request.ConfigId, Tip: request.From}, nil
 	case peerfb.OperationPrepareCheckpoint:
+		var digest [sha256.Size]byte
+		if len(request.Hash) != 0 {
+			digest = sha256.Sum256(request.Value)
+			if subtle.ConstantTimeCompare(request.Hash, digest[:]) != 1 {
+				return nil, fmt.Errorf("invalid checkpoint preparation digest")
+			}
+		}
 		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
 		if err != nil || !checkpoint {
 			if err == nil {
@@ -665,7 +672,10 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		if err := s.server.prepareCheckpoint(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
 			return nil, err
 		}
-		return &peerfb.ResponseT{}, nil
+		if len(request.Hash) == 0 {
+			return &peerfb.ResponseT{}, nil
+		}
+		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: digest[:]}, nil
 	default:
 		return nil, fmt.Errorf("unknown peer operation %d", request.Operation)
 	}

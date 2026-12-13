@@ -678,7 +678,7 @@ func (c *Core) stageValue(hash ValueHash, value []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.diskWAL != nil && c.values[hash] == nil {
-		if err := c.diskWAL.admit(c.wal, len(value), true); err != nil {
+		if err := c.diskWAL.admit(c.wal, len(value), true, c.diskSealReservedLocked(hash)); err != nil {
 			return err
 		}
 	}
@@ -1151,7 +1151,7 @@ func (c *Core) reserveSlot(hash ValueHash, size int) (Slot, bool, error) {
 		defer c.mu.Unlock()
 		b := c.diskWAL
 		stage := c.values[hash] == nil
-		if err := b.admit(c.wal, size, stage); err != nil {
+		if err := b.admit(c.wal, size, stage, c.diskSealReservedLocked(hash)); err != nil {
 			return 0, false, err
 		}
 		slot, reused := c.reserveSlotLocked()
@@ -2133,6 +2133,9 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 				size := len(request.Proposal.Value)
 				largest := max(size, c.diskISRSizeLocked(c.recorders[request.Slot]))
 				need := c.diskWAL.reserve(request.Slot, largest, 0).bytes() + c.diskWAL.header + int64(size)
+				if !c.diskSealReservedLocked(request.Proposal.Hash) {
+					need += c.diskWAL.checkpoint
+				}
 				if err := c.diskWAL.check(c.wal, request.Slot, need); err != nil {
 					c.mu.Unlock()
 					return Summary{}, err
@@ -2276,6 +2279,9 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 func (c *Core) SetCheckpointValidator(validator func(context.Context, CheckpointSeal) error) {
 	c.mu.Lock()
 	c.checkpointValidator = validator
+	if c.diskWAL != nil && validator != nil {
+		c.diskWAL.checkpoint = c.diskCheckpointBytesLocked()
+	}
 	c.mu.Unlock()
 }
 
@@ -2569,7 +2575,22 @@ func (c *Core) PrepareCheckpoint(ctx context.Context, seal CheckpointSeal) error
 	if err := c.verifyMembershipAnchorContext(ctx, seal); err != nil {
 		return err
 	}
-	return c.prepareCheckpointOwned(ctx, seal)
+	if err := c.prepareCheckpointOwned(ctx, seal); err != nil {
+		return err
+	}
+	if c.diskWAL != nil {
+		payload, err := EncodeCheckpointSeal(seal)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		if seal.Index >= c.diskWAL.preparedIndex {
+			c.diskWAL.preparedIndex = seal.Index
+			c.diskWAL.preparedHash = sha256.Sum256(payload)
+		}
+		c.mu.Unlock()
+	}
+	return nil
 }
 
 func (c *Core) prepareCheckpointOwned(ctx context.Context, seal CheckpointSeal) error {
@@ -2670,6 +2691,12 @@ func (c *Core) prepareCheckpointOwnedWithAdmission(ctx context.Context, seal Che
 	}
 	pending = mergePendingSlotValues(pending, extra)
 	marker := qlog.Entry{Slot: uint64(seal.Index), Hash: seal.RootHash, Type: qlog.EntryCheckpointVerified, Payload: payload}
+	if c.diskWAL != nil {
+		if err := c.diskWAL.check(c.wal, 0, c.diskWAL.header+int64(len(payload))); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+	}
 	if err := c.wal.Append(marker); err != nil {
 		c.mu.Unlock()
 		return err

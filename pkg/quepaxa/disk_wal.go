@@ -11,7 +11,32 @@ import (
 // neither cancellation nor deciding in RAM releases its WAL allowance.
 type diskWALBudget struct {
 	header, certificate, receipt int64
+	checkpoint                   int64
+	preparedHash                 ValueHash
+	preparedIndex                Slot
 	pending                      map[Slot]diskSlotReserve
+}
+
+// Only the exact prepared proposal may spend the checkpoint reserve. A
+// caller-controlled QCKP prefix is not evidence of a durable local marker.
+func (c *Core) diskSealReservedLocked(hash ValueHash) bool {
+	return c.diskWAL.preparedIndex > c.floor && c.diskWAL.preparedHash == hash
+}
+
+// Reserve one marker and a normal seal round before ordinary writes can
+// exhaust a PVC. The fixed roster uses the same IDs in both permutations.
+func (c *Core) diskCheckpointBytesLocked() int64 {
+	b := c.diskWAL
+	var maxHash [32]byte
+	for i := range maxHash {
+		maxHash[i] = 255
+	}
+	ids := rotateMembers(c.config.Members, 0)
+	payload, err := EncodeCheckpointSeal(CheckpointSeal{ConfigID: c.config.ConfigID, Index: math.MaxUint64, RootHash: maxHash, PrefixHash: maxHash, StateHash: maxHash, NextLeaderOrder: ids, FollowingLeaderOrder: ids, GenerationAnchorHash: c.generationAnchorHash})
+	if err != nil {
+		return math.MaxInt64 / 2
+	}
+	return 2*(b.header+int64(len(payload))) + b.decision(len(payload)) + diskRoundReceipts*b.receipt
 }
 
 type diskSlotReserve struct{ decision, receipts, stage int64 }
@@ -93,8 +118,11 @@ func (b *diskWALBudget) reserve(slot Slot, size int, spent int64) diskSlotReserv
 	return res
 }
 
-func (b *diskWALBudget) admit(wal *qlog.WAL, size int, stage bool) error {
+func (b *diskWALBudget) admit(wal *qlog.WAL, size int, stage, checkpoint bool) error {
 	need := b.decision(size) + diskRoundReceipts*b.receipt
+	if !checkpoint {
+		need += b.checkpoint
+	}
 	if stage {
 		need += b.header + int64(size)
 	}
