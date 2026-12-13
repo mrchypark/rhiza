@@ -3,11 +3,16 @@ package rhiza_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,11 +53,30 @@ func transitionFixture(t *testing.T) objstore.Bucket {
 	return embeddedBucket(t, cfg)
 }
 
+func transitionTestKeys(t *testing.T) (string, string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(signing), base64.StdEncoding.EncodeToString(verify)
+}
+
 func TestEmbeddedObjectStorageTransition(t *testing.T) {
 	b := transitionFixture(t)
+	signing, verify := transitionTestKeys(t)
+	t.Setenv("RHIZA_TRANSITION_SIGNING_KEY", signing)
+	t.Setenv("RHIZA_TRANSITION_VERIFY_KEY", verify)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	t.Run("verifyTransition", func(t *testing.T) { checkTransitionProofs(t, ctx, b) })
 
 	source := rhiza.Config{Local: true, NodeID: "local", ClusterID: "original", DataDir: t.TempDir()}
 	plan := rhiza.TransitionPlan{Operation: "to-ha", ClusterID: source.ClusterID, Local: true, Sources: []rhiza.TransitionSource{{Pod: "source", PodUID: "local-uid", NodeID: source.NodeID}}}
@@ -76,6 +100,13 @@ func TestEmbeddedObjectStorageTransition(t *testing.T) {
 	if err := rhiza.FinalizeTransition(ctx, plan); err == nil {
 		t.Fatal("replaced immutable ready object")
 	}
+	t.Run("wrong-verification-key", func(t *testing.T) {
+		_, other := transitionTestKeys(t)
+		t.Setenv("RHIZA_TRANSITION_VERIFY_KEY", other)
+		if err := rhiza.FetchTransition(ctx, plan.Operation, voters[0]); err == nil {
+			t.Fatal("accepted approval signed by a different key")
+		}
+	})
 	for _, cfg := range voters {
 		if err := rhiza.FetchTransition(ctx, plan.Operation, cfg); err != nil {
 			t.Fatal(err)
@@ -104,23 +135,52 @@ func TestEmbeddedObjectStorageTransition(t *testing.T) {
 	withModeDBs(t, ctx, []rhiza.Config{target}, "", func(dbs []*rhiza.DB) {
 		checkModeData(t, ctx, dbs, first, second)
 	})
+	t.Run("verifyTransition", func(t *testing.T) { checkTransitionProofs(t, ctx, b, back) })
 }
 
 // Exercise verifyTransition through the operator API. Use a fresh operation
 // per case so a conditional-create collision cannot mask an accepted proof.
-func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket) {
+func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket, approved rhiza.TransitionPlan) {
 	t.Helper()
-	for _, tc := range []string{"valid", "duplicate-pod", "duplicate-uid", "duplicate-node", "partial", "missing", "wrong-operation", "wrong-uid", "wrong-node", "wrong-cluster", "wrong-mode", "wrong-members", "wrong-tip", "wrong-prefix", "wrong-manifest"} {
+	// Replay the exact voter files from the successful HA export, changing
+	// only the operation namespace and the evidence under test.
+	images := make([]map[string][]byte, len(approved.Sources))
+	for i, s := range approved.Sources {
+		images[i] = make(map[string][]byte)
+		for _, path := range []string{"receipt.json", "checkpoint/manifest", "checkpoint/sqlite", "checkpoint/graph-data"} {
+			reader, err := b.Get(ctx, "transitions/"+approved.Operation+"/"+s.PodUID+"/"+path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(reader)
+			if closeErr := reader.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if err != nil || len(data) == 0 {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			images[i][path] = data
+		}
+	}
+	for _, tc := range []string{"invalid-payload", "duplicate-pod", "duplicate-uid", "duplicate-node", "partial", "missing", "wrong-operation", "wrong-uid", "wrong-node", "wrong-cluster", "wrong-mode", "wrong-members", "wrong-tip", "wrong-prefix", "wrong-manifest"} {
 		t.Run(tc, func(t *testing.T) {
-			p := rhiza.TransitionPlan{Operation: "proof-" + tc, ClusterID: "source"}
-			ids := []string{"a", "b", "c"}
-			for i, id := range []string{"c", "b", "a"} {
-				s := rhiza.TransitionSource{Pod: "pod-" + id, PodUID: "uid-" + id, NodeID: id}
-				p.Sources = append(p.Sources, s)
+			p := approved
+			p.Operation = "proof-" + tc
+			p.Sources = slices.Clone(approved.Sources)
+			for i, s := range approved.Sources {
 				base := "transitions/" + p.Operation + "/" + s.PodUID + "/"
-				manifest := []byte("manifest-" + id)
-				r := node.ModeVoterReceipt{Operation: p.Operation, PodUID: s.PodUID, ClusterID: p.ClusterID, NodeID: id, Members: ids, Tip: 42, Prefix: strings.Repeat("ab", 32), ManifestSHA256: fmt.Sprintf("%x", sha256.Sum256(manifest))}
-				if i == 2 {
+				var r node.ModeVoterReceipt
+				if err := json.Unmarshal(images[i]["receipt.json"], &r); err != nil {
+					t.Fatal(err)
+				}
+				r.Operation = p.Operation
+				manifest := images[i]["checkpoint/manifest"]
+				sqlite := images[i]["checkpoint/sqlite"]
+				if i == 0 && tc == "invalid-payload" {
+					sqlite = bytes.Clone(sqlite)
+					sqlite[0] ^= 1
+				}
+				if i == len(approved.Sources)-1 {
 					switch tc {
 					case "duplicate-pod":
 						p.Sources[i].Pod = p.Sources[0].Pod
@@ -143,7 +203,7 @@ func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket)
 					case "wrong-mode":
 						r.Local = true
 					case "wrong-members":
-						r.Members = ids[:2]
+						r.Members = r.Members[:2]
 					case "wrong-tip":
 						r.Tip++
 					case "wrong-prefix":
@@ -156,18 +216,17 @@ func checkTransitionProofs(t *testing.T, ctx context.Context, b objstore.Bucket)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for path, data := range map[string][]byte{"receipt.json": raw, "checkpoint/manifest": manifest} {
+				for path, data := range map[string][]byte{"receipt.json": raw, "checkpoint/manifest": manifest, "checkpoint/sqlite": sqlite, "checkpoint/graph-data": images[i]["checkpoint/graph-data"]} {
 					if err := b.Upload(ctx, base+path, bytes.NewReader(data), objstore.WithIfNotExists()); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
-			want := tc == "valid"
-			if err := rhiza.FinalizeTransition(ctx, p); (err == nil) != want {
-				t.Fatalf("expected approval=%t: %v", want, err)
+			if err := rhiza.FinalizeTransition(ctx, p); err == nil {
+				t.Fatal("accepted invalid proof")
 			}
-			if exists, err := b.Exists(ctx, "transitions/"+p.Operation+"/ready"); err != nil || exists != want {
-				t.Fatalf("ready=%t want=%t: %v", exists, want, err)
+			if exists, err := b.Exists(ctx, "transitions/"+p.Operation+"/ready"); err != nil || exists {
+				t.Fatalf("ready=%t want=false: %v", exists, err)
 			}
 		})
 	}
