@@ -1672,7 +1672,10 @@ func (m *Materializer) graphReadableLocked() error {
 	if g.pending != nil {
 		return fmt.Errorf("%w: slot %d", ErrGraphApplyPending, g.pending.Slot)
 	}
-	if g.tip != m.tip {
+	if g.tip > m.tip {
+		return fmt.Errorf("%w: graph materializer tip %d ahead of SQLite tip %d", ErrGraphApplyPending, g.tip, m.tip)
+	}
+	if g.tip < m.tip {
 		return fmt.Errorf("graph materializer tip %d does not match SQLite tip %d", g.tip, m.tip)
 	}
 	if graphProtocol(m.managedProtocol) {
