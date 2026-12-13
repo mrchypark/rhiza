@@ -537,12 +537,16 @@ func (c *Core) installVerifiedBaseLocked(base consensusBase, v *Core) {
 	c.generationAnchorHash = v.generationAnchorHash
 	c.installBaseLocked(base)
 	for slot, val := range v.decided {
-		if _, exists := c.decided[slot]; !exists {
-			c.putDecidedLocked(slot, val)
-			c.values[val.Hash] = append([]byte(nil), val.Value...)
-			c.valueDurable[val.Hash] = true
-			c.updateHashIndexLocked(val.Hash, slot)
+		if _, exists := c.decided[slot]; exists {
+			// Preserve hot slots' actual WAL state. A certified hint may
+			// have retained proposal bytes but no decision record.
+			continue
 		}
+		// Only previously evicted WAL-backed decisions need rehydration.
+		c.putDecidedLocked(slot, val)
+		c.values[val.Hash] = append([]byte(nil), val.Value...)
+		c.valueDurable[val.Hash] = true
+		c.updateHashIndexLocked(val.Hash, slot)
 		c.durable[slot] = true
 		c.logged[slot] = true
 	}
