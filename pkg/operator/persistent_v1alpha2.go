@@ -19,7 +19,7 @@ func validatePVCSpec(s V1Alpha2ClusterSpec) error {
 	if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
 		return fmt.Errorf("invalid persistent volume size or storage class")
 	}
-	if s.GenesisIntent == nil || s.RuntimeProfileRef == nil || s.ApplicationProtocol != "" || s.Replicas != nil || (s.AutomaticRecovery != "" && s.AutomaticRecovery != "OFF") {
+	if s.GenesisIntent == nil || s.RuntimeProfileRef == nil || s.ApplicationProtocol != "" || (s.AutomaticRecovery != "" && s.AutomaticRecovery != "OFF") {
 		return fmt.Errorf("persistent voters require Create, runtimeProfileRef, fixed membership and automaticRecovery OFF")
 	}
 	spec := s.Workload.PodTemplate.Spec
@@ -107,7 +107,7 @@ func pvcStatefulSetSpec(ref V1Alpha2ClusterRef, s V1Alpha2ClusterSpec, p V1Alpha
 		labels[k] = v
 	}
 	return map[string]any{
-		"serviceName": name, "replicas": s.VoterCount, "podManagementPolicy": "Parallel",
+		"serviceName": name, "replicas": *s.Replicas, "podManagementPolicy": "Parallel",
 		"selector":                             map[string]any{"matchLabels": selector},
 		"template":                             map[string]any{"metadata": meta, "spec": pvcPodSpec(ref, s, p, name)},
 		"persistentVolumeClaimRetentionPolicy": map[string]string{"whenDeleted": "Retain", "whenScaled": "Retain"},
@@ -208,6 +208,9 @@ func inspectPVCClaims(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef
 // Freeze the ordinal-to-disk mapping by resourceVersion before exposing it to
 // init containers. A lost projection can only be rebuilt from this same map.
 func reconcilePVC(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, c V1Alpha2Cluster, p V1Alpha2RuntimeProfile) error {
+	if !c.Spec.FixedPVC() || c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
+		return fmt.Errorf("invalid fixed PVC roster")
+	}
 	path, err := (&V1Alpha2StatusStore{Kube: k}).path(ref)
 	if err != nil {
 		return err
@@ -231,12 +234,12 @@ func reconcilePVC(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, c 
 	if len(c.Status) > 0 && decodeV1Alpha2(c.Status, &status) != nil {
 		return fmt.Errorf("unexpected persistent cluster status")
 	}
-	if (status.Roster == "") != (status.Claims == nil) || status.Claims != nil && len(status.Claims) != int(c.Spec.VoterCount) {
+	if (status.Roster == "") != (status.Claims == nil) || status.Claims != nil && len(status.Claims) != int(*c.Spec.Replicas) {
 		return fmt.Errorf("incomplete persistent roster binding")
 	}
 	if status.Roster != "" {
 		var ids []string
-		if json.Unmarshal([]byte(status.Roster), &ids) != nil || len(ids) != int(c.Spec.VoterCount) {
+		if json.Unmarshal([]byte(status.Roster), &ids) != nil || len(ids) != int(*c.Spec.Replicas) {
 			return fmt.Errorf("invalid stored persistent roster")
 		}
 		seen := make(map[string]bool)
@@ -293,7 +296,7 @@ func reconcilePVC(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, c 
 		if status.Roster != "" {
 			return fmt.Errorf("persistent StatefulSet lost after registration")
 		}
-		if _, err := inspectPVCClaims(ctx, k, ref, name, c.Spec.VoterCount, true); err != nil {
+		if _, err := inspectPVCClaims(ctx, k, ref, name, *c.Spec.Replicas, true); err != nil {
 			return err
 		}
 		return k.Post(ctx, apps+"/statefulsets", map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": meta(name), "spec": pvcStatefulSetSpec(ref, c.Spec, p, name, selector)}, nil)
@@ -301,10 +304,10 @@ func reconcilePVC(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, c 
 	if err != nil {
 		return err
 	}
-	if !owned(sts.Metadata, name) || sts.Spec.ServiceName != name || sts.Spec.Replicas != c.Spec.VoterCount || sts.Spec.PodManagementPolicy != "Parallel" {
+	if !owned(sts.Metadata, name) || sts.Spec.ServiceName != name || sts.Spec.Replicas != *c.Spec.Replicas || sts.Spec.PodManagementPolicy != "Parallel" {
 		return fmt.Errorf("persistent StatefulSet mismatch")
 	}
-	claims, err := inspectPVCClaims(ctx, k, ref, name, c.Spec.VoterCount, false)
+	claims, err := inspectPVCClaims(ctx, k, ref, name, *c.Spec.Replicas, false)
 	if err != nil {
 		return err
 	}
@@ -316,7 +319,7 @@ func reconcilePVC(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, c 
 			return nil
 		}
 		status.Claims = claims
-		status.Roster, err = collectPVCRoster(ctx, k, ref.Namespace, name, sts.Metadata.UID, c.Spec.VoterCount)
+		status.Roster, err = collectPVCRoster(ctx, k, ref.Namespace, name, sts.Metadata.UID, *c.Spec.Replicas)
 		if err != nil || status.Roster == "" {
 			return err
 		}

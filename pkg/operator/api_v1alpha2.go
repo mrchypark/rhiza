@@ -33,22 +33,21 @@ type V1Alpha2ClusterSpec struct {
 	ApplicationProtocol         string                     `json:"applicationProtocol,omitempty"`
 	GenesisIntent               *string                    `json:"genesisIntent,omitempty"`
 	LogicalID                   string                     `json:"logicalID"`
-	VoterCount                  int32                      `json:"voterCount"`
-	Replicas                    *int32                     `json:"replicas,omitempty"`
+	Replicas                    *int32                     `json:"replicas"`
 	Workload                    V1Alpha2Workload           `json:"workload"`
 	AutomaticRecovery           string                     `json:"automaticRecovery,omitempty"`
 	ProvisionalRetentionSeconds *int64                     `json:"provisionalRetentionSeconds,omitempty"`
 	DeletionPolicy              string                     `json:"deletionPolicy,omitempty"`
 }
 
-// ManagedPVC selects quorum-managed membership and a retained claim per ordinal.
+// ManagedPVC pairs per-ordinal claims with the managed application protocol.
 func (s V1Alpha2ClusterSpec) ManagedPVC() bool {
-	return s.PersistentVolume != nil && s.Replicas != nil
+	return s.PersistentVolume != nil && s.ApplicationProtocol != ""
 }
 
-// FixedPVC keeps clusters without scale opt-in on the disk-bound roster.
+// FixedPVC keeps the direct embedded application on its original disk-bound roster.
 func (s V1Alpha2ClusterSpec) FixedPVC() bool {
-	return s.PersistentVolume != nil && s.Replicas == nil
+	return s.PersistentVolume != nil && s.ApplicationProtocol == ""
 }
 
 // V1Alpha2PersistentVolume requests one retained claim per voter.
@@ -191,10 +190,7 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent != "Create" {
 		return fmt.Errorf("invalid genesisIntent")
 	}
-	if c.Spec.VoterCount < 3 || c.Spec.VoterCount > 64 {
-		return fmt.Errorf("voterCount must be between 3 and 64")
-	}
-	if c.Spec.Replicas != nil && (*c.Spec.Replicas < 3 || *c.Spec.Replicas > 64) {
+	if c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
 		return fmt.Errorf("replicas must be between 3 and 64")
 	}
 	if c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" && c.Spec.AutomaticRecovery != "A" && c.Spec.AutomaticRecovery != "B" {
@@ -481,7 +477,13 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, next.Spec) {
 		return fmt.Errorf("persistent voter configuration is immutable")
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || next.Spec.VoterCount < old.Spec.VoterCount-1 || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (old.Spec.Replicas != nil) != (next.Spec.Replicas != nil) {
+	if *old.Spec.Replicas != *next.Spec.Replicas {
+		status, err := jsonObject(old.Status)
+		if err != nil || len(status["genesis"]) == 0 || bytes.Equal(bytes.TrimSpace(status["genesis"]), []byte("null")) {
+			return fmt.Errorf("replicas cannot change before genesis")
+		}
+	}
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil

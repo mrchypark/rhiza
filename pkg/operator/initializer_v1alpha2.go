@@ -241,7 +241,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err := ApplyV1Alpha2PodTemplateMetadata(templateMeta, c.Spec.Workload.PodTemplate); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": managedRolloutStrategy(), "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
+	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": *c.Spec.Replicas, "strategy": managedRolloutStrategy(), "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
 	kind, resource := c.Spec.managedWorkload()
 	if c.Spec.ManagedPVC() {
 		desired["kind"] = kind
@@ -285,7 +285,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		}
 	}
 	collect := func() ([]V1Alpha2BootstrapMember, error) {
-		return CollectV1Alpha2BootstrapMembers(ctx, kube, ref, name, d.UID, profile.InitImage, int(c.Spec.VoterCount), profile.PeerPort, profile)
+		return CollectV1Alpha2BootstrapMembers(ctx, kube, ref, name, d.UID, profile.InitImage, int(*c.Spec.Replicas), profile.PeerPort, profile)
 	}
 	members, err := collect()
 	if err != nil {

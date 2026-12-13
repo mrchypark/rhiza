@@ -232,7 +232,7 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 	if plan.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("genesis application protocol markers disagree")
 	}
-	if err := validateV1Alpha2BootstrapPlan(ref, *plan, *bootstraps[0], int(cluster.Spec.VoterCount)); err != nil {
+	if err := validateV1Alpha2BootstrapPlan(ref, *plan, *bootstraps[0], int(*cluster.Spec.Replicas)); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	authority := map[string]any{"owner": map[string]any{"namespace": ref.Namespace, "name": ref.Name, "uid": ref.UID, "logicalID": logicalID}, "generation": 0, "binding": map[string]string{"deploymentUID": d.UID, "storageID": storageID}, "pendingWrite": false, "everApplicationReserved": false}

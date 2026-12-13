@@ -284,7 +284,7 @@ func prepareManagedStateful(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if _, _, err := managedPeerService(ctx, k, ref, "", port); err != nil {
 		return err
 	}
-	for i := int32(0); i < s.VoterCount; i++ {
+	for i := int32(0); i < *s.Replicas; i++ {
 		if _, _, err := managedPeerService(ctx, k, ref, fmt.Sprintf("%s-%d", name, i), port); err != nil {
 			return err
 		}
@@ -292,7 +292,7 @@ func prepareManagedStateful(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	var existing json.RawMessage
 	err := k.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/statefulsets/"+name, &existing)
 	if apiNotFound(err) {
-		for i := int32(0); i < s.VoterCount; i++ {
+		for i := int32(0); i < *s.Replicas; i++ {
 			claim := managedClaimName(fmt.Sprintf("%s-%d", name, i))
 			err := k.Get(ctx, core+"/persistentvolumeclaims/"+claim, &existing)
 			if err == nil {

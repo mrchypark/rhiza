@@ -473,7 +473,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	}
 	var crMeta v1alpha2BootstrapMetadata
 	metaBytes, _ := json.Marshal(cluster.Metadata)
-	if json.Unmarshal(metaBytes, &crMeta) != nil || crMeta.Name != ref.Name || crMeta.Namespace != ref.Namespace || crMeta.UID != ref.UID || crMeta.ResourceVersion == "" || crMeta.DeletionTimestamp != nil || cluster.Spec.GenesisIntent == nil || *cluster.Spec.GenesisIntent != "Create" || int(cluster.Spec.VoterCount) != count {
+	if json.Unmarshal(metaBytes, &crMeta) != nil || crMeta.Name != ref.Name || crMeta.Namespace != ref.Namespace || crMeta.UID != ref.UID || crMeta.ResourceVersion == "" || crMeta.DeletionTimestamp != nil || cluster.Spec.GenesisIntent == nil || *cluster.Spec.GenesisIntent != "Create" || int(*cluster.Spec.Replicas) != count {
 		return nil, fmt.Errorf("invalid bootstrap cluster")
 	}
 	init, err := V1Alpha2BootstrapInitContainers(image, ref.UID, ref.Name)
