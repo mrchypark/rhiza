@@ -29,68 +29,6 @@ managed_functional_bootstrap_roster() {
   ' "$mfbr_file"
 }
 
-managed_functional_roster_oracle() {
-  mfr_cr=$1 mfr_pods=$2 mfr_dep=$3 mfr_eps=$4 mfr_target=$5 mfr_out=$6
-  mfr_sequence=${7-}
-  [ "$(jq -r '.spec.replicas' "$mfr_cr")" = "$mfr_target" ] || return 1
-  [ "$(jq -r '.items|length' "$mfr_dep")" = 1 ] || return 1
-  [ "$(jq -r '.items[0].spec.replicas' "$mfr_dep")" = "$mfr_target" ] || return 1
-  mfr_ready_uids=$(jq -r '.items[] | select(any(.status.conditions[]?; .type=="Ready" and .status=="True")) | .metadata.uid' "$mfr_pods" | sort)
-  [ "$(printf '%s\n' "$mfr_ready_uids" | sed '/^$/d' | wc -l | tr -d ' ')" = "$mfr_target" ] || return 1
-  mfr_ready_ids=
-  for mfr_uid in $mfr_ready_uids; do mfr_ready_ids="$mfr_ready_ids\n$(managed_functional_node_id "$mfr_uid")"; done
-  mfr_ready_ids=$(printf '%b\n' "$mfr_ready_ids" | sed '/^$/d' | sort)
-  if [ -z "$mfr_sequence" ] && [ "$mfr_target" = 3 ]; then
-    mfr_sequence=bootstrap
-  fi
-  [ -n "$mfr_sequence" ] || mfr_sequence=add
-  if [ "$mfr_sequence" = bootstrap ]; then
-    mfr_roster=$(managed_functional_bootstrap_roster "$mfr_cr") || return 1
-  else
-    jq -e --argjson target "$mfr_target" --arg sequence "$mfr_sequence" '.status.repair.state=="Completed" and .status.repair.plan.sequence==$sequence and .status.repair.completion.kind=="Terminal" and (.status.repair.completion.finalVoterIDs|length)==$target and ((.status.repair.completion.finalVoterIDs|unique|length)==$target)' "$mfr_cr" >/dev/null || return 1
-    mfr_roster=$(jq -c '.status.repair.completion.finalVoterIDs|sort' "$mfr_cr")
-  fi
-  [ "$mfr_roster" = "$(printf '%s\n' "$mfr_ready_ids" | jq -R . | jq -sc 'map(select(.!=""))|sort')" ] || return 1
-  mfr_endpoint_uids=$(jq -r '[.subsets[]?.addresses[]?.targetRef.uid]|sort|.[]' "$mfr_eps" | sort)
-  [ "$(printf '%s\n' "$mfr_endpoint_uids" | sed '/^$/d' | wc -l | tr -d ' ')" = "$mfr_target" ] || return 1
-  [ "$(printf '%s\n' "$mfr_endpoint_uids" | sort)" = "$(printf '%s\n' "$mfr_ready_uids" | sort)" ] || return 1
-  jq -n --argjson target "$mfr_target" --argjson roster "$mfr_roster" --argjson ready "$(printf '%s\n' "$mfr_ready_ids" | jq -R . | jq -sc 'map(select(.!=""))|sort')" '{target:$target,certifiedRoster:$roster,readyIDs:$ready,readyMatchesCertified:($roster==$ready),endpointCount:$target}' > "$mfr_out"
-}
-
-managed_functional_observe_roster() {
-  mfo_target=$1 mfo_tag=$2 mfo_sequence=${3-}
-  k -n "$namespace" get rhizacluster sql -o json > "$logs/functional-$mfo_tag-cr.json"
-  k -n "$namespace" get deployment -l "$selector" -o json > "$logs/functional-$mfo_tag-deployment.json"
-  k -n "$namespace" get pods -l "$selector" -o json > "$logs/functional-$mfo_tag-pods.json"
-  k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/functional-$mfo_tag-endpoints.json"
-  managed_functional_roster_oracle "$logs/functional-$mfo_tag-cr.json" "$logs/functional-$mfo_tag-pods.json" "$logs/functional-$mfo_tag-deployment.json" "$logs/functional-$mfo_tag-endpoints.json" "$mfo_target" "$logs/functional-$mfo_tag-roster.json" "$mfo_sequence"
-}
-
-managed_functional_enrollment_ready() {
-  mfer_target=$1 mfer_tag=$2 mfer_sequence=${3:-add}
-  jq -e --argjson target "$mfer_target" --arg sequence "$mfer_sequence" '.spec.replicas==$target and .status.repair.state=="Completed" and .status.repair.plan.sequence==$sequence and .status.repair.completion.kind=="Terminal" and (.status.repair.completion.finalVoterIDs|length)==$target' "$logs/functional-$mfer_tag-poll.json" >/dev/null 2>&1 \
-    && jq -e --argjson target "$mfer_target" '(.items|length)==1 and .items[0].spec.replicas==$target' "$logs/functional-$mfer_tag-deployment-poll.json" >/dev/null 2>&1 \
-    && jq -e --argjson target "$mfer_target" '[.items[]|select(any(.status.conditions[]?; .type=="Ready" and .status=="True"))]|length==$target' "$logs/functional-$mfer_tag-pods-poll.json" >/dev/null 2>&1 \
-    && jq -e --argjson target "$mfer_target" '[.subsets[]?.addresses[]?]|length==$target' "$logs/functional-$mfer_tag-endpoints-poll.json" >/dev/null 2>&1
-}
-
-managed_functional_wait_enrollment() {
-  mfw_target=$1 mfw_tag=$2 mfw_sequence=${3:-add}
-  mfw_deadline=$(( $(date +%s) + 300 ))
-  while :; do
-    k -n "$namespace" get rhizacluster sql -o json > "$logs/functional-$mfw_tag-poll.json" 2>/dev/null || :
-    k -n "$namespace" get deployment -l "$selector" -o json > "$logs/functional-$mfw_tag-deployment-poll.json" 2>/dev/null || :
-    k -n "$namespace" get pods -l "$selector" -o json > "$logs/functional-$mfw_tag-pods-poll.json" 2>/dev/null || :
-    k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/functional-$mfw_tag-endpoints-poll.json" 2>/dev/null || :
-    if managed_functional_enrollment_ready "$mfw_target" "$mfw_tag" "$mfw_sequence"; then
-      managed_functional_observe_roster "$mfw_target" "$mfw_tag" "$mfw_sequence"
-      return 0
-    fi
-    [ "$(date +%s)" -lt "$mfw_deadline" ] || return 1
-    sleep 2
-  done
-}
-
 managed_functional_operator_stopped() {
   mfops_tag=${1-}
   if [ -n "$mfops_tag" ]; then
@@ -259,6 +197,8 @@ managed_functional_start_load() {
 }
 
 managed_functional_stage() {
+  # Expand $1 in the client container, not in the harness.
+  # shellcheck disable=SC2016
   k -n "$namespace" exec "$functional_client_pod" -c client -- sh -c 'printf "%s" "$1" > /work/stage.tmp && mv /work/stage.tmp /work/stage' -- "$1"
 }
 
@@ -496,28 +436,8 @@ managed_functional_leave_scale_ready() {
     '{target:$target,removedPodUID:$removedUID,removedNodeID:$removedNodeID,previousPodUIDAbsent:true,remainingPodUIDs:$remainingPodUIDs,readyIDs:$readyIDs,endpointCount:$target}' > "$mflsr_out"
 }
 
-managed_functional_wait_leave_scale_down() {
-  mflw_before=$1 mflw_target=$2 mflw_tag=$3
-  mflw_deadline=$(( $(date +%s) + 180 ))
-  while :; do
-    k -n "$namespace" get rhizacluster sql -o json > "$logs/functional-$mflw_tag-cr-poll.json" 2>/dev/null || :
-    k -n "$namespace" get deployment -l "$selector" -o json > "$logs/functional-$mflw_tag-deployment-poll.json" 2>/dev/null || :
-    k -n "$namespace" get pods -l "$selector" -o json > "$logs/functional-$mflw_tag-pods-poll.json" 2>/dev/null || :
-    k -n "$namespace" get endpoints bootstrap-client -o json > "$logs/functional-$mflw_tag-endpoints-poll.json" 2>/dev/null || :
-    if managed_functional_leave_scale_ready "$mflw_before" "$logs/functional-$mflw_tag-cr-poll.json" "$logs/functional-$mflw_tag-deployment-poll.json" "$logs/functional-$mflw_tag-pods-poll.json" "$logs/functional-$mflw_tag-endpoints-poll.json" "$mflw_target" "$logs/functional-$mflw_tag.json"; then
-      cp "$logs/functional-$mflw_tag-cr-poll.json" "$logs/functional-$mflw_tag-cr.json"
-      cp "$logs/functional-$mflw_tag-deployment-poll.json" "$logs/functional-$mflw_tag-deployment.json"
-      cp "$logs/functional-$mflw_tag-pods-poll.json" "$logs/functional-$mflw_tag-pods.json"
-      cp "$logs/functional-$mflw_tag-endpoints-poll.json" "$logs/functional-$mflw_tag-endpoints.json"
-      return 0
-    fi
-    [ "$(date +%s)" -lt "$mflw_deadline" ] || { echo '5->4 scale-down did not leave exactly four certified live voters' >&2; return 1; }
-    sleep 1
-  done
-}
-
 managed_functional_leave_http_ok() {
-  [ "$1" = 204 ] && [ "$2" = 0 ] && [ "$3" = 0 ]
+  [ "$1" = 503 ] && [ "$2" = 0 ] && [ "$3" = 0 ]
 }
 
 managed_functional_leave_voter() {
@@ -529,7 +449,7 @@ managed_functional_leave_voter() {
   jq -n --arg route "http://bootstrap-client.$namespace.svc.cluster.local:8080/leave-voter" '
     {
       apiVersion:"batch/v1",kind:"Job",metadata:{name:"functional-leave-voter",labels:{"rhiza-ci-owner":"harness"}},
-      spec:{backoffLimit:0,activeDeadlineSeconds:90,template:{metadata:{labels:{"rhiza-ci-owner":"harness"}},spec:{restartPolicy:"Never",automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532,runAsNonRoot:true},containers:[{name:"client",image:"curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6",command:["curl"],args:["--silent","--show-error","--fail-with-body","--write-out","\nRHIZA_HTTP_CODE=%{http_code}\n","--max-time","60","--noproxy","*","--config","/request/config","--header","Content-Type: application/json","--data-binary","@/request/body",$route],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},volumeMounts:[{name:"request",mountPath:"/request",readOnly:true}]}],volumes:[{name:"request",secret:{secretName:"functional-leave-voter-request",defaultMode:288}}]}}}}
+      spec:{backoffLimit:0,activeDeadlineSeconds:90,template:{metadata:{labels:{"rhiza-ci-owner":"harness"}},spec:{restartPolicy:"Never",automountServiceAccountToken:false,securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532,runAsNonRoot:true},containers:[{name:"client",image:"curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6",command:["curl"],args:["--silent","--show-error","--write-out","\nRHIZA_HTTP_CODE=%{http_code}\n","--max-time","60","--noproxy","*","--config","/request/config","--header","Content-Type: application/json","--data-binary","@/request/body",$route],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}},volumeMounts:[{name:"request",mountPath:"/request",readOnly:true}]}],volumes:[{name:"request",secret:{secretName:"functional-leave-voter-request",defaultMode:288}}]}}}}
   ' | k -n "$namespace" create -f - -o json > "$logs/functional-leave-voter-job.json" || return 1
   set +e
   k -n "$namespace" wait --for=condition=complete job/functional-leave-voter --timeout=90s > "$logs/functional-leave-voter-wait.txt" 2>&1
@@ -563,30 +483,26 @@ managed_functional_leave_completion_oracle() {
   jq -n --argjson target "$mflc_target" --arg removed "$mflc_removed" --slurpfile expected "$mflc_expected" '{target:$target,removedNodeID:$removed,finalVoterIDs:($expected[0]|sort),sequence:"leave",state:"Completed"}' > "$mflc_out"
 }
 
-managed_functional_leave_scale_down() {
-  managed_functional_observe_roster 5 leave-before add || { echo 'live five-voter roster was not certified exactly before leave' >&2; return 1; }
-  managed_functional_record_leave_before "$logs/functional-leave-before-roster.json" "$logs/functional-leave-before-pods.json" || { echo 'live five-voter roster was not recorded exactly' >&2; return 1; }
-  k -n "$namespace" get deployment rhiza-operator -o json > "$logs/functional-operator-leave-before-deployment.json"
-  k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json > "$logs/functional-operator-leave-before-pods.json"
-  managed_functional_operator_running leave-before || return 1
-  k -n "$namespace" scale rhizacluster/sql --replicas=4 > "$logs/functional-leave-target-4.txt" || return 1
-  managed_functional_wait_leave_scale_down "$logs/functional-leave-before.json" 4 leave-scale-down || return 1
-  k -n "$namespace" get deployment rhiza-operator -o json > "$logs/functional-operator-leave-after-scale-deployment.json"
-  k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json > "$logs/functional-operator-leave-after-scale-pods.json"
-  managed_functional_operator_running leave-after-scale || return 1
-  functional_leave_removed_node_id=$(jq -er '.removedNodeID' "$logs/functional-leave-scale-down.json")
-  jq -c --arg removed "$functional_leave_removed_node_id" '.certifiedIDs|map(select(.!=$removed))|sort' "$logs/functional-leave-before.json" > "$logs/functional-leave-expected-final.json"
-  jq -e --slurpfile expected "$logs/functional-leave-expected-final.json" '.readyIDs==$expected[0]' "$logs/functional-leave-scale-down.json" >/dev/null || { echo 'remaining live voters do not match certified five-voter roster minus the removed Pod' >&2; return 1; }
+managed_functional_reject_direct_leave() {
+  mfrdl_node=$(jq -er '.certifiedIDs[0]' "$logs/functional-leave-before.json") || return 1
+  managed_functional_leave_voter "$mfrdl_node" || return 1
+  managed_functional_capture_voter_logs direct-leave || return 1
+  grep -F 'managed SQL unavailable operation=leave-voter code=invalid_request ' "$logs"/functional-voter-direct-leave-*-current.log >/dev/null || return 1
+  managed_functional_external_observe 5 leave-rejected add || return 1
+  cmp "$logs/functional-scale5-roster.json" "$logs/functional-leave-rejected-roster.json"
 }
 
 managed_functional_verify_leave() {
-  managed_functional_wait_enrollment 4 leave4 leave || { echo '5->4 managed leave did not complete a certified four-voter roster' >&2; return 1; }
+  managed_functional_leave_scale_ready "$logs/functional-leave-before.json" "$logs/functional-leave4-cr.json" \
+    "$logs/functional-leave4-deployment.json" "$logs/functional-leave4-pods.json" "$logs/functional-leave4-endpoints.json" \
+    4 "$logs/functional-leave-scale-down.json" || return 1
+  functional_leave_removed_node_id=$(jq -er '.removedNodeID' "$logs/functional-leave-scale-down.json") || return 1
+  jq -c --arg removed "$functional_leave_removed_node_id" '.certifiedIDs|map(select(.!=$removed))|sort' "$logs/functional-leave-before.json" > "$logs/functional-leave-expected-final.json" || return 1
   managed_functional_leave_completion_oracle "$logs/functional-leave4-cr.json" 4 "$functional_leave_removed_node_id" "$logs/functional-leave-expected-final.json" "$logs/functional-leave4-certified.json" || { echo 'leave repair is not Completed with the exact certified final roster' >&2; return 1; }
   jq -e --slurpfile expected "$logs/functional-leave-expected-final.json" '.certifiedRoster==$expected[0] and .readyIDs==$expected[0] and .endpointCount==4' "$logs/functional-leave4-roster.json" >/dev/null || { echo 'completed leave roster differs from certified/live/endpoint voters' >&2; return 1; }
-  k -n "$namespace" get deployment rhiza-operator -o json > "$logs/functional-operator-leave4-after-deployment.json"
-  k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json > "$logs/functional-operator-leave4-after-pods.json"
-  managed_functional_operator_running leave4-after || return 1
-  managed_functional_commit functional-scale-write-after-leave leave-functional-4 "INSERT INTO bootstrap_ci VALUES (6,'functional-after-leave-4')" functional-after-leave-4 || { echo 'write/readback failed after managed leave' >&2; return 1; }
+  managed_functional_commit functional-scale-write-after-leave leave-functional-4 "INSERT INTO bootstrap_ci VALUES (6,'functional-after-leave-4')" functional-after-leave-4 || return 1
+  run_client functional-scale-readback query '{"sql":"SELECT id,value FROM bootstrap_ci WHERE id IN (1,3,4,5,6) ORDER BY id","consistency":"linearizable"}' || return 1
+  jq -e '.rows==[[1,"real-kubelet"],[3,"functional-3"],[4,"functional-4"],[5,"functional-5"],[6,"functional-after-leave-4"]]' "$logs/functional-scale-readback.json" >/dev/null
 }
 
 managed_functional_capture() {
@@ -1057,16 +973,26 @@ managed_functional_external_high() {
 }
 
 managed_functional_scale_up() {
-  managed_functional_commit functional-scale-write-3 scale-functional-3 "INSERT INTO bootstrap_ci VALUES (3,'functional-3')" functional-3
-  k -n "$namespace" scale rhizacluster/sql --replicas=4 > "$logs/functional-scale-to-4.txt" || return 1
-  managed_functional_wait_enrollment 4 scale4 || { echo '3->4 enrollment did not certify a four-voter roster' >&2; return 1; }
-  managed_functional_commit functional-scale-write-4 scale-functional-4 "INSERT INTO bootstrap_ci VALUES (4,'functional-4')" functional-4
-  k -n "$namespace" scale rhizacluster/sql --replicas=5 > "$logs/functional-scale-to-5.txt" || return 1
-  managed_functional_wait_enrollment 5 scale5 || { echo '4->5 enrollment did not certify a five-voter roster' >&2; return 1; }
-  managed_functional_commit functional-scale-write-5 scale-functional-5 "INSERT INTO bootstrap_ci VALUES (5,'functional-5')" functional-5
-  managed_functional_leave_scale_down || return 1
+  managed_functional_external_observe 3 scale3 bootstrap || return 1
+  k -n "$namespace" get deployment rhiza-operator -o json > "$logs/functional-operator-scale3-deployment.json" || return 1
+  k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json > "$logs/functional-operator-scale3-pods.json" || return 1
+  managed_functional_operator_running scale3 || return 1
+  mfsu_pod=$(jq -er '.items[0].metadata.uid' "$logs/functional-operator-scale3-pods.json") || return 1
+  mfsu_dep=$(jq -er '.metadata.uid' "$logs/functional-operator-scale3-deployment.json") || return 1
+  mfsu_containers=$(managed_functional_operator_container_identity "$logs/functional-operator-scale3-pods.json") || return 1
+  managed_functional_commit functional-scale-write-3 scale-functional-3 "INSERT INTO bootstrap_ci VALUES (3,'functional-3')" functional-3 || return 1
+  for mfsu_target in 4 5; do
+    k -n "$namespace" scale rhizacluster/sql --replicas="$mfsu_target" > "$logs/functional-scale-to-$mfsu_target.txt" || return 1
+    managed_functional_wait_external_scale "$mfsu_target" "scale$mfsu_target" add "$mfsu_pod" "$mfsu_dep" "$mfsu_containers" || return 1
+    managed_functional_commit "functional-scale-write-$mfsu_target" "scale-functional-$mfsu_target" \
+      "INSERT INTO bootstrap_ci VALUES ($mfsu_target,'functional-$mfsu_target')" "functional-$mfsu_target" || return 1
+  done
+  managed_functional_record_leave_before || return 1
+  managed_functional_reject_direct_leave || return 1
+  k -n "$namespace" scale rhizacluster/sql --replicas=4 > "$logs/functional-leave-target-4.txt" || return 1
+  managed_functional_wait_external_scale 4 leave4 leave "$mfsu_pod" "$mfsu_dep" "$mfsu_containers" || return 1
   managed_functional_verify_leave || return 1
-  printf '%s\n' 'PASS: 3->4->5 certified managed enrollment and operator-managed 5->4 leave; exact certified final roster plus write/readback' > "$logs/functional-result.txt"
+  printf '%s\n' 'PASS: RhizaCluster /scale 3->4->5->4; direct leave rejected; certified roster and linearizable readback at every step' > "$logs/functional-result.txt"
 }
 
 managed_functional_quorum() {
@@ -1157,19 +1083,6 @@ managed_functional_self_test() (
   test "$(managed_functional_node_id test-uid)" = rhiza-n-a48858a1777167efb162008f1b8cdf11efbcd0aea8145193ba000e7c6d1c7381
   scratch=$(mktemp -d)
   trap 'find "$scratch" -depth -delete' EXIT HUP INT TERM
-  jq -n '{spec:{replicas:1},status:{repair:{state:"Completed",plan:{sequence:"add"},completion:{kind:"Terminal",finalVoterIDs:["rhiza-n-a48858a1777167efb162008f1b8cdf11efbcd0aea8145193ba000e7c6d1c7381"]}}}}' > "$scratch/cr.json"
-  jq -n '{items:[{metadata:{uid:"test-uid"},status:{conditions:[{type:"Ready",status:"True"}]}}]}' > "$scratch/pods.json"
-  jq -n '{items:[{spec:{replicas:1}}]}' > "$scratch/deploy.json"
-  jq -n '{subsets:[{addresses:[{targetRef:{uid:"test-uid"}}]}]}' > "$scratch/endpoints.json"
-  managed_functional_roster_oracle "$scratch/cr.json" "$scratch/pods.json" "$scratch/deploy.json" "$scratch/endpoints.json" 1 "$scratch/roster.json"
-  cp "$scratch/cr.json" "$scratch/functional-enroll-poll.json"
-  cp "$scratch/deploy.json" "$scratch/functional-enroll-deployment-poll.json"
-  cp "$scratch/pods.json" "$scratch/functional-enroll-pods-poll.json"
-  cp "$scratch/endpoints.json" "$scratch/functional-enroll-endpoints-poll.json"
-  logs=$scratch managed_functional_enrollment_ready 1 enroll
-  jq '.items += .items' "$scratch/deploy.json" > "$scratch/functional-enroll-deployment-poll.json"
-  if logs=$scratch managed_functional_enrollment_ready 1 enroll; then return 1; fi
-  cp "$scratch/deploy.json" "$scratch/functional-enroll-deployment-poll.json"
   jq -n '{metadata:{generation:2},spec:{replicas:0},status:{observedGeneration:2,replicas:0,updatedReplicas:0,availableReplicas:0}}' > "$scratch/functional-operator-deployment.json"
   jq -n '{items:[]}' > "$scratch/functional-operator-pods.json"
   logs=$scratch managed_functional_operator_stopped
@@ -1274,16 +1187,14 @@ leave-u5'
     jq "$filter" "$scratch/leave-complete.json" > "$scratch/leave-bad-complete.json"
     if managed_functional_leave_completion_oracle "$scratch/leave-bad-complete.json" 4 "$(managed_functional_node_id leave-u5)" "$scratch/leave-expected-final.json" "$scratch/leave-bad.json"; then return 1; fi
   done
-  managed_functional_leave_http_ok 204 0 0
-  for leave_http in '200 0 0' '204 1 0' '204 0 1' '503 0 0'; do
+  managed_functional_leave_http_ok 503 0 0
+  for leave_http in '200 0 0' '503 1 0' '503 0 1' '204 0 0'; do
     leave_http_code=${leave_http%% *}
     leave_http_rest=${leave_http#* }
     leave_http_pod=${leave_http_rest%% *}
     leave_http_wait=${leave_http_rest#* }
     if managed_functional_leave_http_ok "$leave_http_code" "$leave_http_pod" "$leave_http_wait"; then return 1; fi
   done
-  managed_functional_roster_oracle "$scratch/leave-complete.json" "$scratch/leave-pods.json" "$scratch/leave-deploy.json" "$scratch/leave-endpoints.json" 4 "$scratch/leave-roster.json" leave
-  if managed_functional_roster_oracle "$scratch/leave-complete.json" "$scratch/leave-pods.json" "$scratch/leave-deploy.json" "$scratch/leave-endpoints.json" 4 "$scratch/leave-roster-bad.json" add; then return 1; fi
   managed_functional_external_target_valid 3
   managed_functional_external_target_valid 5
   if managed_functional_external_target_valid 2; then return 1; fi
@@ -1439,30 +1350,50 @@ leave-u5'
       *) return 97 ;;
     esac
   }
-  leave_http_fixture=204
+  leave_http_fixture=503
   managed_functional_leave_voter leave-node
   jq -e '.node_id=="leave-node"' "$scratch/functional-leave-voter-request.json" >/dev/null
   jq -e '.spec.backoffLimit==0 and .spec.template.spec.restartPolicy=="Never" and .spec.template.spec.containers[0].args[-1]=="http://bootstrap-client.managed-bootstrap.svc.cluster.local:8080/leave-voter" and (.spec.template.spec.containers[0].args|index("--config"))!=null and (.spec.template.spec.containers[0].volumeMounts[0].mountPath=="/request")' "$scratch/leave-job-created.json" >/dev/null
-  [ "$(cut -f1-3 "$scratch/functional-leave-voter.meta.tsv" | tr '\t' ',')" = 204,0,0 ]
+  [ "$(cut -f1-3 "$scratch/functional-leave-voter.meta.tsv" | tr '\t' ',')" = 503,0,0 ]
   leave_http_fixture=200
   if managed_functional_leave_voter leave-node 2>/dev/null; then return 1; fi
   namespace=managed-bootstrap selector=test-selector logs=$scratch
+  (
+    leave_http_fixture=503
+    managed_functional_capture_voter_logs() {
+      printf 'managed SQL unavailable operation=leave-voter code=%s stage=test\n' "$rejection_code" > "$logs/functional-voter-direct-leave-test-current.log"
+    }
+    managed_functional_external_observe() {
+      cp "$after_roster" "$logs/functional-leave-rejected-roster.json"
+    }
+    rejection_code=invalid_request
+    after_roster="$scratch/functional-scale5-roster.json"
+    managed_functional_reject_direct_leave
+    rejection_code=quorum_unavailable
+    if managed_functional_reject_direct_leave; then return 1; fi
+    rejection_code=invalid_request
+    after_roster="$scratch/external3-roster.json"
+    if managed_functional_reject_direct_leave >/dev/null; then return 1; fi
+  )
   mfsu_order="$scratch/scale-up-order.txt"
   k() {
     case "$*" in
-      *"scale rhizacluster/sql --replicas=4"*) printf '%s\n' scale-4 >> "$mfsu_order" ;;
-      *"scale rhizacluster/sql --replicas=5"*) printf '%s\n' scale-5 >> "$mfsu_order" ;;
+      *"get deployment rhiza-operator"*) printf '%s\n' '{"metadata":{"uid":"operator"}}' ;;
+      *"get pods -l app.kubernetes.io/name=rhiza-operator"*) printf '%s\n' '{"items":[{"metadata":{"uid":"op-pod"}}]}' ;;
+      *"scale rhizacluster/sql --replicas="*) printf 'scale-%s\n' "${5#--replicas=}" >> "$mfsu_order" ;;
       *) return 97 ;;
     esac
   }
+  managed_functional_external_observe() { printf 'observe-%s\n' "$1" >> "$mfsu_order"; }
+  managed_functional_operator_running() { :; }
+  managed_functional_operator_container_identity() { printf 'operator'; }
   managed_functional_commit() { printf 'commit-%s\n' "$2" >> "$mfsu_order"; }
-  managed_functional_stop_operator() { printf '%s\n' stop >> "$mfsu_order"; }
-  managed_functional_wait_enrollment() { printf 'wait-%s\n' "$1" >> "$mfsu_order"; }
-  managed_functional_leave_scale_down() { printf '%s\n' leave-scale-down >> "$mfsu_order"; functional_leave_removed_node_id=leave-removed; }
-  managed_functional_leave_voter() { printf 'leave-post-%s\n' "$1" >> "$mfsu_order"; }
+  managed_functional_wait_external_scale() { printf 'wait-%s-%s\n' "$1" "$3" >> "$mfsu_order"; }
+  managed_functional_record_leave_before() { printf '%s\n' before >> "$mfsu_order"; }
+  managed_functional_reject_direct_leave() { printf '%s\n' reject >> "$mfsu_order"; }
   managed_functional_verify_leave() { printf '%s\n' leave-verify >> "$mfsu_order"; }
   managed_functional_scale_up
-  printf '%s\n' commit-scale-functional-3 scale-4 wait-4 commit-scale-functional-4 scale-5 wait-5 commit-scale-functional-5 leave-scale-down leave-verify > "$scratch/scale-up-expected.txt"
+  printf '%s\n' observe-3 commit-scale-functional-3 scale-4 wait-4-add commit-scale-functional-4 scale-5 wait-5-add commit-scale-functional-5 before reject scale-4 wait-4-leave leave-verify > "$scratch/scale-up-expected.txt"
   cmp "$scratch/scale-up-expected.txt" "$mfsu_order"
   functional_client_pod=load-pod private=$scratch
   k() {
