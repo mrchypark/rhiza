@@ -6,9 +6,10 @@ fence writers or change the mode of an existing data directory.
 
 - Local → HA requires a new fixed roster of at least three persistent,
   disk-only voters. An object-store-backed HA target is not supported.
-- HA → Local requires **all** fixed voters as open, ready `*rhiza.DB` handles
-  in one process. A quorum, individual process shutdowns, or an archive alone
-  cannot substitute for that call. Use one Local handle in the other direction.
+- HA → Local requires **all** fixed voters, not a quorum or an archive.
+  Use `CloseForTransition` for open, ready handles in one process, or the
+  [distributed Job procedure](#distributed-transfer-with-a-kubernetes-job)
+  for separate eligible Pods. Use one Local source in the other direction.
 - Do not use learners, reconfiguration, managed startup, or prepared recovery.
   Reserve separate trusted paths for sources, export, targets and backups.
   Prevent concurrent access and automatic restarts. The checkpoint contains
@@ -104,6 +105,228 @@ func returnToLocal(ctx context.Context, voters []*rhiza.DB) (*rhiza.DB, error) {
     return rhiza.Open(ctx, cfg)
 }
 ```
+
+## Distributed transfer with a Kubernetes Job
+
+Use this path when the handles live in different processes. It requires
+application integration on both sides. The one-shot `transition` subcommand
+verifies a planned stop; it does **not** stop Pods, fence writers, prevent
+recreation, or perform the import. It is not a command for the normal
+managed operator reconciliation loop.
+
+### Decide whether the source qualifies
+
+Use trusted, ownerless, single-container source Pods already configured
+with `restartPolicy: Never`. No init, ephemeral or sidecar containers, per-container
+restart overrides or restart rules are allowed. Retain each original Pod
+object in the same namespace. The Job requires the planned name and UID,
+no deletion in progress, phase `Succeeded`, zero restarts, no prior state,
+and a matching container terminated with reason `Completed`, signal 0 and
+exit code 0.
+
+Deployment, StatefulSet, Job and managed-controller **source** Pods do not
+qualify. Do not strip owner references, recreate a Pod to manufacture exit
+evidence, or treat a deletion response as termination. Block all external
+relaunch paths, including GitOps and manual restarts, before draining.
+Ensure all writers and outstanding storage work are accounted for. If you
+cannot prove this, **do not proceed**. Keep the original disks offline and
+available; a transfer bucket is not an independent backup.
+
+### Prepare the transfer store and access
+
+Pre-create a private bucket or container. Use a fresh, unpredictable operation
+ID for each export, including the reverse direction (for example,
+`op=move-$(openssl rand -hex 16)`). IDs must match
+`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`. Reserve the empty prefix
+`transitions/<operation>/`; never recycle an ID, delete partial evidence to
+retry, or share the prefix with an archive. Provide private writable temporary
+space for a full checkpoint on each source and target.
+
+Inject the following environment variables separately for each role via
+Secrets. All roles must resolve the same store for a given operation.
+These are transfer settings, not the database's `ObjStore*` configuration.
+
+- Set `RHIZA_TRANSITION_BUCKET` and `RHIZA_TRANSITION_PROVIDER`.
+- `s3` (default): `RHIZA_TRANSITION_ENDPOINT` is a scheme and host with
+  optional port, no path or trailing slash. Use HTTPS outside isolated tests.
+  Set `RHIZA_TRANSITION_ACCESS_KEY`, `RHIZA_TRANSITION_SECRET_KEY` and,
+  if needed, `RHIZA_TRANSITION_REGION` (default `us-east-1`).
+- `gcs`: set `RHIZA_TRANSITION_SERVICE_ACCOUNT` to service account JSON.
+- `azure`: both `RHIZA_TRANSITION_AZURE_STORAGE_ACCOUNT` and
+  `RHIZA_TRANSITION_AZURE_CONNECTION_STRING` are required. The bucket
+  variable names the container. Filesystem is not a transfer provider.
+
+Enforce these object permissions relative to the operation prefix. The
+library uses conditional creation, but checksums and conditional writes
+cannot protect against a principal allowed to replace or delete evidence.
+
+| Principal | Read | Create only |
+| --- | --- | --- |
+| Each source | No transfer payload required | Its own `<podUID>/checkpoint/{sqlite,graph-data,manifest}` and `<podUID>/receipt.json` |
+| Transition Job | Every expected `<podUID>/receipt.json` and `<podUID>/checkpoint/manifest` | `ready` only |
+| Each target | `ready` and the selected source's three checkpoint files | Nothing |
+
+Deny overwrites and deletes. Only the Job may write `ready`; it must not
+write receipts. If the available credentials cannot enforce this separation,
+do not use them for a production transfer. Protect the plan, credentials,
+Pod creation privileges and Job image as part of the trust boundary.
+
+Generate a fresh Ed25519 key pair in a trusted environment. Inject
+`RHIZA_TRANSITION_VERIFY_KEY` (base64 SPKI DER) into all participants via
+trusted configuration independent of the transfer store. Only the Job
+receives `RHIZA_TRANSITION_SIGNING_KEY` (base64 PKCS#8 DER) via a separate
+Secret. For example, with a private working directory and OpenSSL:
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -out signer.pem
+openssl pkcs8 -topk8 -nocrypt -in signer.pem -outform DER -out signer.der
+openssl pkey -in signer.pem -pubout -outform DER -out verify.der
+openssl base64 -A -in signer.der -out RHIZA_TRANSITION_SIGNING_KEY
+openssl base64 -A -in verify.der -out RHIZA_TRANSITION_VERIFY_KEY
+```
+
+Include the verification variable in each role's settings Secret. Keep
+private key files out of source control and logs; remove these temporary
+files after secure provisioning. A signed approval is not a writer fence.
+
+### Publish and verify the source
+
+Record the trusted **source** cluster ID, mode and complete expected roster
+before shutdown. Match each configured node ID to its actual Pod name and
+UID. Pass `POD_UID` to the application from the downward API
+(`valueFrom.fieldRef.fieldPath: metadata.uid`). Stop traffic and background
+work, drain requests and let all voters converge. Coordinate this call
+instead of ordinary `Close` on each live, ready source:
+
+```go
+if err := rhiza.PublishTransition(ctx, db, operation, os.Getenv("POD_UID")); err != nil {
+    return fmt.Errorf("publish stopped voter: %w", err)
+}
+```
+
+Return process exit 0 only after successful publication and clean shutdown;
+propagate errors to a nonzero exit. Each voter publishes its checkpoint
+before its receipt. A receipt alone is insufficient. Keep every source
+offline throughout the rest of the procedure.
+
+Create a private `plan.json` using the recorded identities. This Local example
+has illustrative values only. For HA use `"local": false` and include
+**every** fixed voter (at least three), not just a quorum or surviving Pods.
+Names, UIDs and node IDs must each be distinct.
+
+```json
+{
+  "operation": "move-74b63e329e8c4b62b7d1",
+  "clusterID": "local-origin",
+  "local": true,
+  "sources": [
+    {"pod": "origin", "podUID": "0d69ce7b-c633-46c1-a269-da116f622ad4", "nodeID": "local"}
+  ]
+}
+```
+
+### Run the operator once
+
+Use a trusted image containing the binary built from `./cmd/rhiza-operator`
+at `/operator`. Provision a Secret named `transition-finalizer` with **only**
+the Job's transfer environment above. Give its service account `get` on
+the planned Pods in the source namespace. For example, with a fresh set
+of names for this run, an explicit kubeconfig and `ns` set to the source
+namespace:
+
+```sh
+k() { kubectl --kubeconfig="${KUBECONFIG:?}" -n "${ns:?}" "$@"; }
+k create serviceaccount transition
+k create role transition --verb=get --resource=pods --resource-name=origin
+k create rolebinding transition --role=transition --serviceaccount="$ns:transition"
+k create configmap transition-plan --from-file=plan.json
+k create secret generic transition-signer --from-file=RHIZA_TRANSITION_SIGNING_KEY
+```
+
+For HA repeat `--resource-name` for each expected Pod. Save the following
+as `transition-job.yaml`, replacing the example image with your pinned image.
+The Job runs **after** all source Pods have completed. It uses the mounted
+in-cluster service account, not a workstation kubeconfig.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: transition-check
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: transition
+      restartPolicy: Never
+      containers:
+        - name: operator
+          image: registry.example.org/rhiza-operator:example
+          command: ["/operator", "transition"]
+          envFrom:
+            - secretRef: {name: transition-finalizer}
+            - secretRef: {name: transition-signer}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+          volumeMounts:
+            - {name: plan, mountPath: /plan, readOnly: true}
+      volumes:
+        - name: plan
+          configMap: {name: transition-plan}
+```
+
+```sh
+k create -f transition-job.yaml
+k wait --for=condition=complete job/transition-check --timeout=180s
+k logs job/transition-check
+```
+
+Require confirmed Job completion. It reads `/plan/plan.json`, checks each
+retained Pod, verifies the receipts against the plan and manifest hashes,
+and requires a common nonzero slot and decision prefix. It publishes the
+first planned source's signed approval as `ready`. It does not read all payloads.
+On timeout, missing evidence or errors, keep traffic blocked. Investigate
+the Job and retained evidence; never synthesize `ready` or retry blindly.
+
+### Install behind a start barrier
+
+Prepare one fresh Local target or a fresh fixed disk-only HA roster as
+above. For HA, call `node.PreparePersistentVoter` once on each new disk,
+exchange the resulting IDs and peer public keys through a trusted channel,
+and distribute one identical ordered roster and derived cluster ID.
+Keep private tokens local. Do not reuse previous voter identities. Leave
+database object storage disabled during installation.
+
+Call this on each target **before** opening the database:
+
+```go
+if err := rhiza.FetchTransition(ctx, operation, cfg); err != nil {
+    return fmt.Errorf("install transition: %w", err)
+}
+```
+
+Each call verifies the selected manifest, file hashes and approved history,
+then installs **one** target. It does not check peer install results or
+prevent a second deployment from importing the same operation. Enforce a
+single destination and collect success from every target before opening any.
+Then open all targets, wait for readiness and apply the checks below.
+If a target fails, keep the approved export and follow the all-target
+discard rule below. Never start a partial roster.
+
+For a disposable functional example, build `./e2e/mode-transition` as
+`/fixture` alongside `/operator` and run the
+[driver](../e2e/mode-transition/run.sh) in an isolated cluster:
+
+```sh
+KUBECONFIG=/private/test.kubeconfig RHIZA_MODE_IMAGE=example/rhiza-fixture:test \
+  sh e2e/mode-transition/run.sh
+```
+
+The harness uses synthetic data, disposable disks and shared test credentials.
+Do not copy its storage or credential model into a deployment.
 
 ## Failure and retention
 
