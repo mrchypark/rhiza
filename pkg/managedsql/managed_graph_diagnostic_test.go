@@ -1,11 +1,9 @@
 package managedsql
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"testing"
 
@@ -14,17 +12,7 @@ import (
 )
 
 func TestManagedGraphExecuteFailureIsRedactedAndPreservesError(t *testing.T) {
-	oldWriter, oldFlags, oldPrefix := log.Writer(), log.Flags(), log.Prefix()
-	log.SetFlags(0)
-	log.SetPrefix("")
-	t.Cleanup(func() {
-		log.SetOutput(oldWriter)
-		log.SetFlags(oldFlags)
-		log.SetPrefix(oldPrefix)
-	})
-
-	var output bytes.Buffer
-	log.SetOutput(&output)
+	output := captureManagedHostDiagnostic(t)
 	secret := fmt.Errorf("object path and payload: %w", network.ErrNotReady)
 	got := managedGraphExecuteFailure("host_initial_admission", secret)
 	if got != secret || got.Error() != secret.Error() || !errors.Is(got, network.ErrNotReady) {
