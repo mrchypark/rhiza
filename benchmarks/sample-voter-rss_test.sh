@@ -34,6 +34,18 @@ wait "$sampler_pid"
 sampler_pid=
 jq -se 'all(.[]; .rss_bytes == [10240,10240,10240] and .lifetime_hwm_bytes == [20480,20480,20480] and .pids == [1,2,3] and .start_time_ticks == ["123","123","123"]) and ([.[].phase]|unique|length == 2)' "$scratch/samples" >/dev/null
 rm "$scratch/stop"
+# A fault sample tracks only the two designated survivors, preserving PID order.
+printf 'linearizable-read\n' > "$scratch/phase"
+awk '{$14=13; $15=8; print}' "$scratch/proc/3/stat" > "$scratch/stat.next"
+mv "$scratch/stat.next" "$scratch/proc/3/stat"
+sh "$here/sample-voter-rss.sh" "$scratch/survivors" "$scratch/stop" "$scratch/phase" 3 1 &
+sampler_pid=$!
+for n in 1 2 3 4 5 6 7 8 9 10; do [ ! -s "$scratch/survivors" ] || break; sleep 0.1; done
+touch "$scratch/stop"
+wait "$sampler_pid"
+sampler_pid=
+jq -se 'length>0 and all(.[]; .phase=="linearizable-read" and .pids==[3,1] and .cpu_ticks==[21,0] and .ticks_per_second>0 and .rss_bytes==[10240,10240])' "$scratch/survivors" >/dev/null
+rm "$scratch/stop"
 for bad in duplicate-pid bad-unit bad-number missing-hwm wrong-pid changed-start; do
   printf 'Pid: 1\nVmRSS: 10 kB\nVmHWM: 20 kB\n' > "$scratch/proc/1/status"
   case "$bad" in

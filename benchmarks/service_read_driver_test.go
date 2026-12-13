@@ -21,16 +21,18 @@ import (
 )
 
 // TestServiceReadDriver runs only when the disposable service fixture supplies
-// both actual Rhiza HTTP endpoints. It never sends a mutation.
+// actual Rhiza HTTP endpoints. The post-write lane checks a committed row on
+// the surviving quorum, without failover probes or additional mutations.
 func TestServiceReadDriver(t *testing.T) {
 	primary, secondary := os.Getenv("RHIZA_READ_PRIMARY"), os.Getenv("RHIZA_READ_SECONDARY")
 	if primary == "" && secondary == "" {
 		t.Skip("disposable service fixture not configured")
 	}
-	if primary == "" || secondary == "" || primary == secondary {
+	mode, scenario, output := os.Getenv("RHIZA_READ_MODE"), os.Getenv("RHIZA_READ_SCENARIO"), os.Getenv("RHIZA_READ_OUTPUT")
+	postWrite := scenario == "post-write" && mode == "disabled"
+	if primary == "" || (!postWrite && (secondary == "" || primary == secondary)) {
 		t.Fatal("two distinct service endpoints required")
 	}
-	mode, scenario, output := os.Getenv("RHIZA_READ_MODE"), os.Getenv("RHIZA_READ_SCENARIO"), os.Getenv("RHIZA_READ_OUTPUT")
 	if (mode != "enabled" && mode != "disabled") || output == "" {
 		t.Fatal("invalid mode or output")
 	}
@@ -87,7 +89,7 @@ func TestServiceReadDriver(t *testing.T) {
 		}))
 		defer s.Close()
 		primary = s.URL
-	} else if scenario != "healthy" {
+	} else if scenario != "healthy" && !postWrite {
 		t.Fatalf("unsupported scenario %q", scenario)
 	}
 	transport := &http.Transport{}
@@ -98,7 +100,7 @@ func TestServiceReadDriver(t *testing.T) {
 		endpoints = append(endpoints, secondary)
 	}
 	timeout := 100 * time.Millisecond
-	if scenario == "dead-ingress" {
+	if scenario == "dead-ingress" || postWrite {
 		timeout = 2 * time.Second
 	}
 	c, err := client.New(endpoints, &http.Client{Transport: observed}, timeout)
@@ -107,6 +109,9 @@ func TestServiceReadDriver(t *testing.T) {
 	}
 	body := []byte(`{"sql":"SELECT id FROM benchmark_writes","consistency":"linearizable"}`)
 	latencies := make([]float64, 0, n)
+	if postWrite {
+		body = []byte("{\"sql\":\"SELECT id FROM benchmark_writes WHERE id = 42\",\"consistency\":\"linearizable\"}")
+	}
 	successes, failures := 0, 0
 	start := time.Now()
 	var firstLatency, firstSuccessAfterFault float64
@@ -158,10 +163,15 @@ func TestServiceReadDriver(t *testing.T) {
 	if stickyWrite {
 		verifyStickyWrite(t, c, &alternate, os.Getenv("RHIZA_READ_THIRD"))
 	}
-	verifyUnknownMutation(t, secondary, os.Getenv("RHIZA_READ_THIRD"), stickyWrite)
+	if !postWrite {
+		verifyUnknownMutation(t, secondary, os.Getenv("RHIZA_READ_THIRD"), stickyWrite)
+	}
 	result := map[string]any{"mode": mode, "scenario": scenario, "successes": successes, "errors": failures, "p99_ms": latencies[(len(latencies)*99-1)/100], "first_request_ms": firstLatency, "first_success_after_fault_ms": nil, "throughput": throughput, "fault_request_observed": injected.Load() == 1, "fault_release_observed": faultAt.Load() > 0, "alternate_calls": alternate.Load(), "sticky_write_verified": stickyWrite, "unknown_mutation_verified": true, "correctness_verified": true}
 	if scenario == "dead-ingress" {
 		result["fault_stage"] = "upstream_response_received_then_held"
+	}
+	if postWrite {
+		delete(result, "unknown_mutation_verified")
 	}
 	if firstSuccessObserved {
 		result["first_success_after_fault_ms"] = firstSuccessAfterFault
@@ -172,6 +182,31 @@ func TestServiceReadDriver(t *testing.T) {
 	}
 	if err = os.WriteFile(output, encoded, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPostWriteReadContract(t *testing.T) {
+	var requests atomic.Int64
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ SQL, Consistency string }
+		if r.URL.Path != "/sql/query" || json.NewDecoder(r.Body).Decode(&request) != nil ||
+			request.SQL != "SELECT id FROM benchmark_writes WHERE id = 42" || request.Consistency != "linearizable" {
+			http.Error(w, "expected only a linearizable point read", http.StatusBadRequest)
+			return
+		}
+		requests.Add(1)
+		fmt.Fprint(w, "{\"rows\":[[42]]}")
+	}))
+	defer s.Close()
+	t.Setenv("RHIZA_READ_PRIMARY", s.URL)
+	t.Setenv("RHIZA_READ_SECONDARY", "")
+	t.Setenv("RHIZA_READ_SCENARIO", "post-write")
+	t.Setenv("RHIZA_READ_MODE", "disabled")
+	t.Setenv("RHIZA_READ_REQUESTS", "100")
+	t.Setenv("RHIZA_READ_OUTPUT", filepath.Join(t.TempDir(), "reads.json"))
+	t.Run("driver", TestServiceReadDriver)
+	if requests.Load() != 100 {
+		t.Fatalf("expected 100 reads, got %d", requests.Load())
 	}
 }
 
