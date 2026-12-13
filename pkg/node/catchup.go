@@ -50,6 +50,10 @@ func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
 	if err := n.catchUpArchive(ctx); err != nil {
 		return fmt.Errorf("catch-up: %w", err)
 	}
+	// Catch-up itself can apply the terminal slot that removed this voter.
+	if n.config.EnableReconfiguration && !n.core.IsVoter() {
+		return nil
+	}
 	if cut == 0 {
 		cut = n.core.Tip()
 	}

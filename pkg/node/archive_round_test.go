@@ -81,3 +81,37 @@ func TestArchiveRoundPeerCoversCutThenStops(t *testing.T) {
 		t.Fatalf("survivor published through %v, want %v", peer.Tip(), last)
 	}
 }
+
+func TestArchiveRoundRetiredVoterCannotPublish(t *testing.T) {
+	ctx := t.Context()
+	n, peers, _, _ := newManagedPublisherInterleavingFixture(t, ctx)
+	proposer := n.core
+	n.core = peers["n3"]
+	n.config.NodeID = "n3"
+	if !n.core.IsVoter() {
+		t.Fatal("expected an initial voter")
+	}
+	target := quepaxa.Cluster{ConfigID: 2, Members: proposer.CurrentCluster().Members[:2]}
+	if _, err := proposer.BeginReconfiguration(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := proposer.FinishReconfiguration(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := proposer.DecisionsFrom(1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.core.AcceptCertifiedValues(page); err != nil {
+		t.Fatal(err)
+	}
+	if n.core.IsVoter() || n.core.Tip() == 0 {
+		t.Fatal("retired voter did not learn the terminal slot")
+	}
+	if err := n.syncArchiveRound(ctx, n.core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	if n.archive.Tip() != 0 {
+		t.Fatalf("retired voter published through %v", n.archive.Tip())
+	}
+}

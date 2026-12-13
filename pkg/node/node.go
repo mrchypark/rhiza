@@ -1550,7 +1550,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			var stagger time.Duration
-			var aligned bool
+			var previousBusy bool
 			for {
 				select {
 				case <-ctx.Done():
@@ -1561,18 +1561,21 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 					var cut quepaxa.Slot
 					if active && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
 						if tip := core.Tip(); tip > n.archive.Tip() {
-							next, delay = archiveRound(time.Now(), interval, core.NodeID(), core.CurrentCluster().Members)
-							if next < interval {
+							if members := core.CurrentCluster().Members; len(members) > 1 {
 								cut = tip
+								if previousBusy {
+									next, delay = archiveRound(time.Now(), interval, core.NodeID(), members)
+								}
 							}
 						}
 					}
-					// Re-align only busy voters; idle polling keeps its original cadence.
+					// Align only sustained traffic: an isolated write must not
+					// schedule another HEAD at a nearly coincident boundary.
 					wait := stagger
-					if aligned || cut != 0 {
+					if previousBusy {
 						ticker.Reset(next)
-						aligned, stagger = cut != 0, delay
 					}
+					previousBusy, stagger = cut != 0, delay
 					if !active {
 						continue
 					}
@@ -1588,7 +1591,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 					}
 					if err := n.syncArchiveRound(ctx, cut); err != nil {
 						log.Printf("shared archive sync error: %v", err)
-					} else if n.managedStartup == nil {
+					} else if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {
 							log.Printf("certified checkpoint compaction skipped: %v", err)
 						}
