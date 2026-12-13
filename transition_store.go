@@ -3,7 +3,10 @@ package rhiza
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +19,7 @@ import (
 	"slices"
 
 	storage "github.com/mrchypark/rhiza/internal/objstore"
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/node"
 	"github.com/thanos-io/objstore"
 )
@@ -62,7 +66,11 @@ func transitionBucket(ctx context.Context) (*storage.MeteredBucket, error) {
 			return nil, errors.New("explicit transition service account required")
 		}
 	case storage.ProviderAzure:
+		cfg.AzureStorageAccount = env("AZURE_STORAGE_ACCOUNT")
 		cfg.AzureConnectionString = env("AZURE_CONNECTION_STRING")
+		if cfg.AzureStorageAccount == "" || cfg.AzureConnectionString == "" {
+			return nil, errors.New("explicit transition Azure storage account and connection string required")
+		}
 	default:
 		return nil, errors.New("unsupported transition provider")
 	}
@@ -183,11 +191,53 @@ func FinalizeTransition(ctx context.Context, p TransitionPlan) (err error) {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(r)
+	keyBytes, err := base64.StdEncoding.DecodeString(os.Getenv("RHIZA_TRANSITION_SIGNING_KEY"))
+	if err != nil {
+		return errors.New("invalid transition signing key")
+	}
+	key, err := x509.ParsePKCS8PrivateKey(keyBytes)
+	private, ok := key.(ed25519.PrivateKey)
+	if err != nil || !ok {
+		return errors.New("operator requires a PKCS8 Ed25519 key")
+	}
+	verify, err := transitionPublicKey()
+	if err != nil || !private.Public().(ed25519.PublicKey).Equal(verify) {
+		return errors.New("transition signing and verification keys do not match")
+	}
+	if err := withTransitionFiles(ctx, b, r, nil); err != nil {
+		return fmt.Errorf("verify selected checkpoint: %w", err)
+	}
+	body, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(transitionApproval{Receipt: body, Signature: ed25519.Sign(private, approvalMessage(body))})
 	if err != nil {
 		return err
 	}
 	return b.Upload(ctx, transitionRoot(p.Operation)+"ready", bytes.NewReader(data), objstore.WithIfNotExists())
+}
+
+type transitionApproval struct {
+	Receipt   []byte
+	Signature []byte
+}
+
+func approvalMessage(body []byte) []byte {
+	return append([]byte("rhiza/transition/approved/v1\x00"), body...)
+}
+
+func transitionPublicKey() (ed25519.PublicKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(os.Getenv("RHIZA_TRANSITION_VERIFY_KEY"))
+	if err != nil {
+		return nil, errors.New("invalid transition verification key")
+	}
+	key, err := x509.ParsePKIXPublicKey(raw)
+	public, ok := key.(ed25519.PublicKey)
+	if err != nil || !ok {
+		return nil, errors.New("transition requires an Ed25519 verification key")
+	}
+	return public, nil
 }
 
 // FetchTransition imports the operator-selected checkpoint for one fresh
@@ -201,13 +251,27 @@ func FetchTransition(ctx context.Context, operation string, c Config) (err error
 		return err
 	}
 	defer func() { err = errors.Join(err, b.Close()) }()
-	var r node.ModeVoterReceipt
-	if err = transitionJSON(ctx, b, transitionRoot(operation)+"ready", &r); err != nil {
+	var approval transitionApproval
+	if err = transitionJSON(ctx, b, transitionRoot(operation)+"ready", &approval); err != nil {
 		return fmt.Errorf("transition is not approved: %w", err)
+	}
+	public, err := transitionPublicKey()
+	if err != nil {
+		return err
+	}
+	var r node.ModeVoterReceipt
+	if !ed25519.Verify(public, approvalMessage(approval.Receipt), approval.Signature) || json.Unmarshal(approval.Receipt, &r) != nil {
+		return errors.New("invalid operator approval")
 	}
 	if r.Operation != operation || !transitionID.MatchString(r.PodUID) || r.Local == c.Local || (!c.Local && len(c.Members) < 3) {
 		return errors.New("wrong transition target or operation")
 	}
+	return withTransitionFiles(ctx, b, r, func(files []materializer.CheckpointFile, cut node.ModeCut) error {
+		return installModeTarget(ctx, c, files, cut)
+	})
+}
+
+func withTransitionFiles(ctx context.Context, b objstore.Bucket, r node.ModeVoterReceipt, install func([]materializer.CheckpointFile, node.ModeCut) error) (err error) {
 	dir, err := os.MkdirTemp("", "rhiza-import-")
 	if err != nil {
 		return err
@@ -222,7 +286,7 @@ func FetchTransition(ctx context.Context, operation string, c Config) (err error
 		if name == "manifest" {
 			limit = 4096
 		}
-		if e = errors.Join(transitionCopy(ctx, b, transitionRoot(operation)+r.PodUID+"/checkpoint/"+name, f, limit), f.Close()); e != nil {
+		if e = errors.Join(transitionCopy(ctx, b, transitionRoot(r.Operation)+r.PodUID+"/checkpoint/"+name, f, limit), f.Close()); e != nil {
 			return e
 		}
 	}
@@ -240,5 +304,8 @@ func FetchTransition(ctx context.Context, operation string, c Config) (err error
 	if local != r.Local || cut.Tip != r.Tip || hex.EncodeToString(cut.Prefix[:]) != r.Prefix {
 		return errors.New("unapproved checkpoint history")
 	}
-	return installModeTarget(ctx, c, files, cut)
+	if install == nil {
+		return nil
+	}
+	return install(files, cut)
 }

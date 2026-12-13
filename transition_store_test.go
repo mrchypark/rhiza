@@ -42,6 +42,7 @@ func transitionFixture(t *testing.T) objstore.Bucket {
 		}
 		t.Setenv("RHIZA_TRANSITION_SERVICE_ACCOUNT", string(adc))
 	case "azure":
+		t.Setenv("RHIZA_TRANSITION_AZURE_STORAGE_ACCOUNT", cfg.ObjStoreAzureStorageAccount)
 		t.Setenv("RHIZA_TRANSITION_AZURE_CONNECTION_STRING", cfg.ObjStoreAzureConnectionString)
 	}
 	return embeddedBucket(t, cfg)
