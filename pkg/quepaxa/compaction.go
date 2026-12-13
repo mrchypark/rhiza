@@ -538,8 +538,6 @@ func (c *Core) installVerifiedBaseLocked(base consensusBase, v *Core) {
 	c.installBaseLocked(base)
 	for slot, val := range v.decided {
 		if _, exists := c.decided[slot]; exists {
-			// Preserve hot slots' actual WAL state. A certified hint may
-			// have retained proposal bytes but no decision record.
 			continue
 		}
 		// Only previously evicted WAL-backed decisions need rehydration.
@@ -552,12 +550,22 @@ func (c *Core) installVerifiedBaseLocked(base consensusBase, v *Core) {
 	}
 	if c.wal != nil {
 		if err := c.wal.ScanWithLocation(func(entry qlog.Entry, loc qlog.EntryLocation) error {
-			if entry.Type == qlog.EntryDecide && entry.Slot > uint64(base.ClosedThrough) {
-				if c.decisionLocs == nil {
-					c.decisionLocs = make(map[Slot]qlog.EntryLocation)
-				}
-				c.decisionLocs[Slot(entry.Slot)] = loc
+			if entry.Type != qlog.EntryDecide || entry.Slot <= uint64(base.ClosedThrough) {
+				return nil
 			}
+			slot := Slot(entry.Slot)
+			value, ok := c.decided[slot]
+			if !ok || value.Hash != entry.Hash {
+				return nil
+			}
+			// Compaction synced this decision even if it was pending before
+			// the rewrite. A retained proposal alone cannot promote a hint.
+			c.markDecisionLoggedLocked(slot)
+			c.durable[slot] = true
+			if c.decisionLocs == nil {
+				c.decisionLocs = make(map[Slot]qlog.EntryLocation)
+			}
+			c.decisionLocs[slot] = loc
 			return nil
 		}); err != nil {
 			clear(c.decisionLocs)
