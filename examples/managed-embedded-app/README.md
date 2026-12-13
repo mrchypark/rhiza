@@ -55,6 +55,18 @@ Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 
 
 ## 오퍼레이터로 HA 배포하기
 
+빈 디스크로 교체된 Pod가 자동으로 재합류해야 한다면 **NoPVC 관리형 임베딩**을 선택한다.
+`RHIZA_APP_MODE`는 기본값(`managed`)으로 두고 `RHIZA_PVC_CONFIG`는 설정하지 않는다.
+
+- 오퍼레이터는 CR과 프로필에 따라 워크로드, Service, 초기 구성을 준비한다.
+- 앱은 프로세스 안에서 `managedruntime.OpenFromEnvironment`를 호출하고 준비된 Host로 요청을 처리한다.
+- Rhiza의 [교체 루프](../../pkg/managedruntime/runtime.go)는 살아 있는 쿼럼을 통해 새 Pod를
+  learner로 편입하고, 데이터를 따라잡은 뒤 voter로 승격한다.
+
+앱은 빈 디스크에서 이전 voter ID를 재사용하거나 현재 Pod 목록으로 최초 멤버 구성을 다시 만들지 않는다.
+이 경로는 쿼럼 상실 후 재해 복구와 다르다. 직접 고정 멤버 구성(`direct`)에는 이 루프가 없으며,
+고정 voter의 PVC를 다시 연결할 때는 기존 디스크와 voter ID를 유지해야 한다.
+
 두 구성 모두 포트 8080에 `/readyz` HTTP readiness probe를 설정한다.
 인증 정보는 클러스터별 Secret으로 제공하고 앱 이미지에 넣지 않는다.
 
