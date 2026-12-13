@@ -9,6 +9,7 @@ import (
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/qlog"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -37,7 +38,7 @@ func TestInstallModeCheckpoint(t *testing.T) {
 	}
 	defer cleanup()
 	prefix := [32]byte{4}
-	for _, mode := range []string{"Local", "HA"} {
+	for _, mode := range []string{"Local", "HA", "LocalBackup"} {
 		t.Run(mode, func(t *testing.T) {
 			configs := []types.ExecutionConfig{{Local: true, NodeID: "local", DataDir: t.TempDir()}}
 			if mode == "HA" {
@@ -50,6 +51,11 @@ func TestInstallModeCheckpoint(t *testing.T) {
 				if err := InstallModeCheckpoint(ctx, &configs[i], files, tip, prefix); err == nil {
 					t.Fatal("accepted existing target")
 				}
+			}
+			if mode == "LocalBackup" {
+				sealLocalImportForTest(t, ctx, &configs[0])
+				configs[0].ObjStoreDir = t.TempDir()
+				configs[0].ObjStoreProvider = "filesystem"
 			}
 			for round := range 2 {
 				func() {
@@ -104,5 +110,57 @@ func TestInstallModeCheckpoint(t *testing.T) {
 				}()
 			}
 		})
+	}
+}
+
+func sealLocalImportForTest(t *testing.T, ctx context.Context, c *types.ExecutionConfig) {
+	t.Helper()
+	dir := filepath.Join(c.DataDir, "qlog")
+	_, lock, err := qlog.Acquire(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	wal, err := qlog.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	if err = wal.SetMaxBytes(4 << 30); err != nil {
+		t.Fatal(err)
+	}
+	core, err := quepaxa.New(quepaxa.Config{NodeID: c.NodeID, Cluster: *New(c).loadClusterConfig(), WAL: wal, LocalMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openLocalCheckpointIdentity(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, root, _ := core.RecoveryRoot()
+	desc, _, err := store.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal, err := sealFromLocalDescriptor(core, desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.SetCheckpointValidator(func(ctx context.Context, s quepaxa.CheckpointSeal) error {
+		_, _, err := store.OpenExpected(quepaxa.LocalCheckpointRoot{RootHash: s.RootHash, Index: s.Index, PrefixHash: s.PrefixHash, StateHash: s.StateHash, ConfigID: s.ConfigID})
+		return err
+	})
+	if err = core.PrepareCheckpoint(ctx, seal); err != nil {
+		t.Fatal(err)
+	}
+	value, err := quepaxa.EncodeCheckpointSeal(seal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slot, _, err := core.Propose(ctx, value); err != nil || slot != seal.Index+1 {
+		t.Fatalf("Local seal slot=%d error=%v", slot, err)
+	}
+	if _, ok := core.RecoverySealDecision(); !ok {
+		t.Fatal("no certified import seal")
 	}
 }
