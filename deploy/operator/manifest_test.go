@@ -2,11 +2,13 @@ package operator_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/mrchypark/rhiza/pkg/operator"
 	"gopkg.in/yaml.v3"
 )
 
@@ -57,6 +59,26 @@ func TestNoPVCBootstrapRetainsPeerCredentials(t *testing.T) {
 	for _, required := range []string{"name: rhiza-peer-credentials", "name: rhiza-object-store", "podManagementPolicy: Parallel", "type: OnDelete", "fieldPath: metadata.name"} {
 		if !strings.Contains(string(data), required) {
 			t.Fatalf("no-PVC bootstrap omits %q; voters must retain the fixed authenticated membership", required)
+		}
+	}
+}
+
+func TestManagedClusterExamples(t *testing.T) {
+	for _, file := range []string{"automatic-example.yaml", "../operator-managed/embedded-application.example.yaml"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manifest map[string]any
+		if err := yaml.Unmarshal(data, &manifest); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := operator.DecodeV1Alpha2Cluster(raw); err != nil {
+			t.Errorf("%s: %v", file, err)
 		}
 	}
 }
