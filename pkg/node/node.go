@@ -1549,17 +1549,44 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
+			var stagger time.Duration
+			var aligned bool
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-ticker.C:
-					if n.config.EnableReconfiguration && !core.IsVoter() {
+				case tick := <-ticker.C:
+					active := !n.config.EnableReconfiguration || core.IsVoter()
+					next, delay := interval, time.Duration(0)
+					var cut quepaxa.Slot
+					if active && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
+						if tip := core.Tip(); tip > n.archive.Tip() {
+							next, delay = archiveRound(time.Now(), interval, core.NodeID(), core.CurrentCluster().Members)
+							if next < interval {
+								cut = tip
+							}
+						}
+					}
+					// Re-align only busy voters; idle polling keeps its original cadence.
+					wait := stagger
+					if aligned || cut != 0 {
+						ticker.Reset(next)
+						aligned, stagger = cut != 0, delay
+					}
+					if !active {
 						continue
 					}
-					if err := n.catchUpArchive(ctx); err != nil {
-						log.Printf("shared archive catch-up error: %v", err)
-					} else if err := n.archive.SyncThrough(ctx, core, core.Tip()); err != nil {
+					if cut != 0 && wait > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(time.Until(tick.Add(wait))):
+						}
+						if n.config.EnableReconfiguration && !core.IsVoter() {
+							continue
+						}
+					}
+					if err := n.syncArchiveRound(ctx, cut); err != nil {
 						log.Printf("shared archive sync error: %v", err)
 					} else if n.managedStartup == nil {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {
