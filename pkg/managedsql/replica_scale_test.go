@@ -159,6 +159,37 @@ func TestReplicaUpAndDownSelectActualSinglePod(t *testing.T) {
 	}
 }
 
+func TestStatefulReplicaStepOnlyChangesHighestOrdinal(t *testing.T) {
+	cluster := quepaxa.Cluster{ConfigID: 4, Members: []quepaxa.Member{replicaTestMember("d"), replicaTestMember("b"), replicaTestMember("a"), replicaTestMember("c")}}
+	var pods []operator.V1Alpha2ManagedPodObservation
+	for i, member := range cluster.Members {
+		pod := replicaTestPod(member, false)
+		pod.StatefulSetName = "example-2"
+		pod.Member.PodName = fmt.Sprintf("example-2-%d", i)
+		pods = append(pods, pod)
+	}
+	if err := replicaFullPods(cluster, pods); err != nil {
+		t.Fatal(err)
+	}
+	missing, _, err := replicaDownRemoval(cluster, []operator.V1Alpha2ManagedPodObservation{pods[2], pods[0], pods[1]})
+	if err != nil || missing.ID != cluster.Members[3].ID {
+		t.Fatalf("highest ordinal removal: %v, %v", missing, err)
+	}
+	if _, _, err := replicaDownRemoval(cluster, pods[1:]); err == nil {
+		t.Fatal("missing lower ordinal accepted as a downscale")
+	}
+	joining := replicaTestPod(replicaTestMember("e"), true)
+	joining.StatefulSetName, joining.Member.PodName = "example-2", "example-2-4"
+	pods = append(pods, joining)
+	if member, err := replicaUpReplacement(cluster, pods); err != nil || member != joining.Member {
+		t.Fatalf("highest ordinal addition: %v, %v", member, err)
+	}
+	pods[4].Member.PodName, pods[1].Member.PodName = pods[1].Member.PodName, pods[4].Member.PodName
+	if _, err := replicaUpReplacement(cluster, pods); err == nil {
+		t.Fatal("lower ordinal replacement accepted as a scale-up")
+	}
+}
+
 func TestReplicaDeploymentStableRequiresObservedUpdatedReadyCounts(t *testing.T) {
 	stable := operator.V1Alpha2ReplicaObservation{DesiredReplicas: 4, ObservedReplicas: 4, UpdatedReplicas: 4, ReadyReplicas: 4, DeploymentGeneration: 7, ObservedDeploymentGeneration: 7}
 	if !replicaDeploymentStable(stable, 4) {

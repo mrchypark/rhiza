@@ -17,11 +17,13 @@ type V1Alpha2RepairPodRequest = V1Alpha2RepairMember
 
 type V1Alpha2ManagedPodObservation struct {
 	Member V1Alpha2RepairPodRequest
+	// Set only after verifying the live StatefulSet, Pod and PVC binding.
+	StatefulSetName string
 	// Candidate means the mandatory identity init completed but main never ran.
 	Candidate bool
 }
 
-// ObserveV1Alpha2ManagedPods discovers only the installed Deployment's Pods.
+// ObserveV1Alpha2ManagedPods discovers only the installed workload's Pods.
 // Absence is consensus replacement input, never physical-death evidence.
 func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, peerPort int) ([]V1Alpha2ManagedPodObservation, error) {
 	if store == nil || store.Kube == nil || peerPort < 1 || peerPort > 65535 {
@@ -107,7 +109,8 @@ func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore,
 			}
 			member := V1Alpha2RepairPodRequest{PodName: pod.Metadata.Name, PodUID: pod.Metadata.UID, NodeID: id, PublicKey: key, PeerURL: "quic://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(peerPort))}
 			bindingPlan := V1Alpha2RepairPlan{ClusterUID: ref.UID, Generation: p.Generation, DeploymentUID: p.DeploymentUID, Replacement: member}
-			if _, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, bindingPlan); err != nil {
+			binding, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, bindingPlan)
+			if err != nil {
 				var apiErr *APIError
 				if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 					continue
@@ -120,7 +123,7 @@ func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore,
 					candidate = false
 				}
 			}
-			result = append(result, V1Alpha2ManagedPodObservation{Member: member, Candidate: candidate})
+			result = append(result, V1Alpha2ManagedPodObservation{Member: member, Candidate: candidate, StatefulSetName: binding.StatefulSetName})
 		}
 		if page.Metadata.Continue == "" {
 			break

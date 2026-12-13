@@ -127,38 +127,12 @@ func CheckGateMember(ctx context.Context, kube *operator.Kubernetes, ref operato
 	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Name != podName || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.UID != podUID || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil {
 		return empty, errors.New("live pod identity mismatch")
 	}
-	owner, err := GateController(pod.Metadata, "apps/v1", "ReplicaSet")
-	if err != nil {
+	if _, err := GateController(pod.Metadata, "apps/v1", "StatefulSet"); err == nil {
+		if err := operator.ValidateManagedStatefulPod(ctx, kube, ref, assignment.DeploymentUID, podName, podUID); err != nil {
+			return empty, err
+		}
+	} else if err := validateDeploymentOwner(ctx, kube, ref, assignment.DeploymentUID, pod.Metadata); err != nil {
 		return empty, err
-	}
-	apps := "/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace)
-	var rs struct {
-		APIVersion, Kind string
-		Metadata         GateMeta
-	}
-	if err := kube.Get(ctx, apps+"/replicasets/"+url.PathEscape(owner.Name), &rs); err != nil {
-		return empty, err
-	}
-	if rs.APIVersion != "apps/v1" || rs.Kind != "ReplicaSet" || rs.Metadata.Name != owner.Name || rs.Metadata.Namespace != ref.Namespace || rs.Metadata.UID != owner.UID || rs.Metadata.ResourceVersion == "" || rs.Metadata.DeletionTimestamp != nil {
-		return empty, errors.New("replica set identity mismatch")
-	}
-	depOwner, err := GateController(rs.Metadata, "apps/v1", "Deployment")
-	if err != nil {
-		return empty, err
-	}
-	var dep struct {
-		APIVersion, Kind string
-		Metadata         GateMeta
-	}
-	if err := kube.Get(ctx, apps+"/deployments/"+url.PathEscape(depOwner.Name), &dep); err != nil {
-		return empty, err
-	}
-	if dep.APIVersion != "apps/v1" || dep.Kind != "Deployment" || dep.Metadata.Name != depOwner.Name || dep.Metadata.Namespace != ref.Namespace || dep.Metadata.UID != depOwner.UID || dep.Metadata.UID != init.Authority().Binding.DeploymentUID || dep.Metadata.ResourceVersion == "" || dep.Metadata.DeletionTimestamp != nil {
-		return empty, errors.New("deployment identity mismatch")
-	}
-	crOwner, err := GateController(dep.Metadata, operator.V1Alpha2APIVersion, "RhizaCluster")
-	if err != nil || crOwner.Name != ref.Name || crOwner.UID != ref.UID {
-		return empty, errors.New("cluster controller mismatch")
 	}
 	u, err := url.Parse(entry.Member.PeerURL)
 	if err != nil {
@@ -171,6 +145,43 @@ func CheckGateMember(ctx context.Context, kube *operator.Kubernetes, ref operato
 		return empty, errors.New("live pod endpoint mismatch")
 	}
 	return plan, nil
+}
+
+func validateDeploymentOwner(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, deploymentUID string, meta GateMeta) error {
+	owner, err := GateController(meta, "apps/v1", "ReplicaSet")
+	if err != nil {
+		return err
+	}
+	apps := "/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace)
+	var rs struct {
+		APIVersion, Kind string
+		Metadata         GateMeta
+	}
+	if err := kube.Get(ctx, apps+"/replicasets/"+url.PathEscape(owner.Name), &rs); err != nil {
+		return err
+	}
+	if rs.APIVersion != "apps/v1" || rs.Kind != "ReplicaSet" || rs.Metadata.Name != owner.Name || rs.Metadata.Namespace != ref.Namespace || rs.Metadata.UID != owner.UID || rs.Metadata.ResourceVersion == "" || rs.Metadata.DeletionTimestamp != nil {
+		return errors.New("replica set identity mismatch")
+	}
+	depOwner, err := GateController(rs.Metadata, "apps/v1", "Deployment")
+	if err != nil {
+		return err
+	}
+	var dep struct {
+		APIVersion, Kind string
+		Metadata         GateMeta
+	}
+	if err := kube.Get(ctx, apps+"/deployments/"+url.PathEscape(depOwner.Name), &dep); err != nil {
+		return err
+	}
+	if dep.APIVersion != "apps/v1" || dep.Kind != "Deployment" || dep.Metadata.Name != depOwner.Name || dep.Metadata.Namespace != ref.Namespace || dep.Metadata.UID != depOwner.UID || dep.Metadata.UID != deploymentUID || dep.Metadata.ResourceVersion == "" || dep.Metadata.DeletionTimestamp != nil {
+		return errors.New("deployment identity mismatch")
+	}
+	crOwner, err := GateController(dep.Metadata, operator.V1Alpha2APIVersion, "RhizaCluster")
+	if err != nil || crOwner.Name != ref.Name || crOwner.UID != ref.UID {
+		return errors.New("cluster controller mismatch")
+	}
+	return nil
 }
 
 func AwaitBootstrap(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, generation int64, podName, podUID, identityPath, output string) error {

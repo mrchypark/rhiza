@@ -1039,9 +1039,38 @@ func replicaProofDeadline(check operator.V1Alpha2ReplicaCheck, now time.Time) ti
 	return deadline
 }
 
+// A StatefulSet changes its highest ordinal first. A missing lower ordinal
+// is not a planned reduction, even if the observed Pod count looks correct.
+// This check belongs only to scale proofs; ordinary repair can replace any Pod.
+func validateScaleOrdinals(pods []operator.V1Alpha2ManagedPodObservation) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	name := pods[0].StatefulSetName
+	var seen uint64
+	for _, pod := range pods {
+		if pod.StatefulSetName != name {
+			return fmt.Errorf("inconsistent workload owners during replica change")
+		}
+		if name == "" {
+			continue
+		}
+		suffix, ok := strings.CutPrefix(pod.Member.PodName, name+"-")
+		i, err := strconv.ParseUint(suffix, 10, 6)
+		if !ok || err != nil || strconv.FormatUint(i, 10) != suffix || i >= uint64(len(pods)) || seen&(1<<i) != 0 {
+			return fmt.Errorf("StatefulSet ordinals do not match the replica step")
+		}
+		seen |= 1 << i
+	}
+	return nil
+}
+
 func replicaFullPods(cluster quepaxa.Cluster, pods []operator.V1Alpha2ManagedPodObservation) error {
 	if len(pods) != len(cluster.Members) {
 		return fmt.Errorf("live Pod count %d differs from certified voters %d", len(pods), len(cluster.Members))
+	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return err
 	}
 	byID := make(map[quepaxa.NodeID]operator.V1Alpha2ManagedPodObservation, len(pods))
 	for _, pod := range pods {
@@ -1066,6 +1095,9 @@ func replicaUpReplacement(cluster quepaxa.Cluster, pods []operator.V1Alpha2Manag
 	if len(pods) != len(cluster.Members)+1 {
 		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("up step requires exactly one new live Pod")
 	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return operator.V1Alpha2RepairPodRequest{}, err
+	}
 	members := cluster.MemberSet()
 	var extra *operator.V1Alpha2ManagedPodObservation
 	seen := make(map[quepaxa.NodeID]bool, len(cluster.Members))
@@ -1086,12 +1118,18 @@ func replicaUpReplacement(cluster quepaxa.Cluster, pods []operator.V1Alpha2Manag
 	if extra == nil || len(seen) != len(cluster.Members) {
 		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("up step is missing a current voter or new Pod")
 	}
+	if name := extra.StatefulSetName; name != "" && extra.Member.PodName != name+"-"+strconv.Itoa(len(cluster.Members)) {
+		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("StatefulSet up step requires a new highest ordinal")
+	}
 	return extra.Member, nil
 }
 
 func replicaDownRemoval(cluster quepaxa.Cluster, pods []operator.V1Alpha2ManagedPodObservation) (quepaxa.Member, []operator.V1Alpha2ManagedPodObservation, error) {
 	if len(pods) != len(cluster.Members)-1 {
 		return quepaxa.Member{}, nil, fmt.Errorf("down step requires exactly one removed live Pod")
+	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return quepaxa.Member{}, nil, err
 	}
 	members := cluster.MemberSet()
 	present := make(map[quepaxa.NodeID]bool, len(pods))
