@@ -16,7 +16,8 @@ import (
 )
 
 // InstallModeCheckpoint installs an already verified SQL+Graph cut in an
-// offline staging directory. Local needs an empty directory; fixed disk HA
+// offline staging directory. Files must carry trusted lengths and SHA-256
+// digests. Local needs an empty directory; fixed disk HA
 // needs a fresh PreparePersistentVoter directory for each voter. Never start
 // any voter until all installations succeed. Discard failed staging targets.
 func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files []materializer.CheckpointFile, tip uint64, prefix [32]byte) (err error) {
@@ -28,6 +29,12 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 	}
 	if enabled, e := validateObjectStoreConfig(c); e != nil || enabled || c.ObjStoreAzureConnectionString != "" || c.ObjStoreDurability != "" && c.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
 		return fmt.Errorf("mode checkpoint requires disk-only storage")
+	}
+	if err = validateReadAdmissionConfig(c); err != nil {
+		return err
+	}
+	if _, err = materializer.ValidateLocalGraphNodePropertyIndexes(c.LocalGraphNodePropertyIndexes); err != nil {
+		return err
 	}
 	info, err := os.Lstat(c.DataDir)
 	if err != nil {
@@ -44,9 +51,6 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 	if c.Local {
 		if len(entries) != 0 || len(c.Members) != 0 || c.BindAddr != "" || c.PeerAddr != "" || c.PeerToken != "" || c.AdminToken != "" {
 			return fmt.Errorf("Local import requires an empty standalone target")
-		}
-		if _, err = materializer.ValidateLocalGraphNodePropertyIndexes(c.LocalGraphNodePropertyIndexes); err != nil {
-			return err
 		}
 		if err = os.Mkdir(dir, 0700); err != nil {
 			return err
@@ -125,20 +129,30 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 		cfg.Transport = transport
 	}
 	return quepaxa.InstallModeBase(ctx, cfg, quepaxa.Slot(tip), prefix, func(core *quepaxa.Core, seal quepaxa.CheckpointSeal) ([32]byte, error) {
-		if c.Local {
-			descriptor, e := store.Publish(ctx, files, tip, prefix, seal.ConfigID)
+		if !c.Local {
+			n.core = core
+			bound, e := n.bindDiskSeal(seal)
 			if e != nil {
 				return [32]byte{}, e
 			}
-			return mustLocalHash(descriptor.RootHash), nil
+			seal = bound
+			store = n.diskStore(seal)
 		}
-		n.core = core
-		seal, e := n.bindDiskSeal(seal)
+		descriptor, e := store.Publish(ctx, files, tip, prefix, seal.ConfigID)
 		if e != nil {
 			return [32]byte{}, e
 		}
-		if _, e = n.diskStore(seal).Publish(ctx, files, tip, prefix, seal.ConfigID); e != nil {
-			return [32]byte{}, e
+		// Publish guarantees two distinct roles. Compare the bytes actually
+		// staged, not a second read of the caller's potentially changed paths.
+		for _, expected := range files {
+			for _, got := range descriptor.Files {
+				if got.Role == string(expected.Role) && (got.Length != expected.ExpectedLength || got.SHA256 != expected.ExpectedSHA256) {
+					return [32]byte{}, fmt.Errorf("imported %s differs from verified checkpoint", got.Role)
+				}
+			}
+		}
+		if c.Local {
+			return mustLocalHash(descriptor.RootHash), nil
 		}
 		return seal.RootHash, bindPersistentRoster(c, wal, local)
 	})

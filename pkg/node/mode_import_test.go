@@ -2,7 +2,12 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +42,36 @@ func TestInstallModeCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
+	for i := range files {
+		data, err := os.ReadFile(files[i].Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[i].ExpectedLength = uint64(len(data))
+		files[i].ExpectedSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
 	prefix := [32]byte{4}
+	for _, target := range []types.ExecutionConfig{{Local: true, NodeID: "local", DataDir: t.TempDir()}, persistentVoterConfigs(t)[0]} {
+		bad := slices.Clone(files)
+		bad[0].ExpectedSHA256 = strings.Repeat("0", 64)
+		if err := InstallModeCheckpoint(ctx, &target, bad, tip, prefix); err == nil || !strings.Contains(err.Error(), "differs from verified checkpoint") {
+			t.Fatalf("bad digest: %v", err)
+		}
+		wal, err := qlog.OpenReadOnly(filepath.Join(target.DataDir, "qlog"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		size := wal.Bytes()
+		if err := wal.Close(); err != nil || size != 0 {
+			t.Fatalf("invalid import changed WAL: %d %v", size, err)
+		}
+		if !target.Local {
+			state, err := loadVoterIdentity(&target)
+			if err != nil || state.identity == nil || state.identity.Registered {
+				t.Fatalf("bad digest registered voter: %v", err)
+			}
+		}
+	}
 	for _, mode := range []string{"Local", "HA", "LocalBackup"} {
 		t.Run(mode, func(t *testing.T) {
 			configs := []types.ExecutionConfig{{Local: true, NodeID: "local", DataDir: t.TempDir()}}
