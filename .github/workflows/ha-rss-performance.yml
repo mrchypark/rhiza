@@ -26,6 +26,10 @@ concurrency:
 
 jobs:
   compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(inputs.sql_fault_matrix && '["sql","sql-n0","sql-n1","sql-n2"]' || '["all"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -53,6 +57,7 @@ jobs:
           BASELINE_SHA: ${{ inputs.baseline_sha || '0217ea6a4ca614401d6dedd1a5652e29a0ee919b' }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
           SQL_FAULT_MATRIX: ${{ inputs.sql_fault_matrix || false }}
+          SCENARIO: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
           unset RHIZA_RSS_PROC_ROOT
@@ -89,8 +94,11 @@ jobs:
           for sha in "$BASELINE_SHA" "$CANDIDATE_SHA"; do [[ $sha =~ ^[0-9a-f]{40}$ ]] || exit 2; done
           work=$(mktemp -d "$RUNNER_TEMP/rhiza-ha-rss.XXXXXXXX")
           scenarios=(sql kv graph)
+          expected_samples=36
           if [[ $SQL_FAULT_MATRIX == true ]]; then
-            scenarios=(sql sql-n0 sql-n1 sql-n2)
+            [[ $SCENARIO =~ ^sql(-n[012])?$ ]] || exit 2
+            scenarios=("$SCENARIO")
+            expected_samples=12
             go test -c -o "$work/read-driver" ./benchmarks
             go test -c -o "$work/witness-reader" ./pkg/quepaxa
             "$work/witness-reader" -test.run '^TestBenchmarkWitnessUsesReceiptSlot$'
@@ -169,12 +177,12 @@ jobs:
           done
           jq -c 'select(.result != null) | {sample:input_filename,profile,durability_mode,failed_node,target_node,witness,object_metric_nodes,result,resources,publication,object_workload_delta,object_post_workload_delta}' \
             "$out"/*-[123].json | jq -s . > "$out/summary.json"
-          jq -e --argjson expected "$((${#scenarios[@]} * 12))" 'length == $expected' "$out/summary.json" >/dev/null
+          jq -e --argjson expected "$expected_samples" 'length == $expected' "$out/summary.json" >/dev/null
       - name: Preserve raw measurements even on first failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ha-rss-performance-${{ github.run_id }}
+          name: ha-rss-performance-${{ github.run_id }}${{ inputs.sql_fault_matrix && format('-{0}', matrix.scenario) || '' }}
           path: ${{ runner.temp }}/ha-rss-performance
           if-no-files-found: error
           retention-days: 30
