@@ -909,7 +909,7 @@ type readIndexResult struct {
 // readIndexRound collects one complete quorum round from one immutable roster.
 // A transition return discards every response from this round; it never mixes
 // evidence across configurations or counts quorum while membership is frozen.
-func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership bool) (tip Slot, source NodeID, transition, lagging bool, err error) {
+func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership bool) (Slot, NodeID, bool, bool, error) {
 	grouped := followMembership && excluded == ""
 	if grouped {
 		if batch := c.readRounds.enter(); batch != nil {
@@ -934,13 +934,15 @@ func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID
 			grouped = false
 		}
 	}
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	return c.collectReadIndexRound(ctx, transport, configID, members, excluded, changed, followMembership, grouped)
+}
+
+func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership, grouped bool) (tip Slot, source NodeID, transition, lagging bool, err error) {
 	results := make(chan readIndexResult, len(members))
 	observed := make([]readIndexResult, 0, len(members))
 	if grouped {
-		// Seal before even the local tip is observed. A read admitted after
-		// this point could follow a write not visible in this round.
+		// Seal before observing any tip or calling into the caller's context:
+		// WithCancel can invoke a custom Done method that reenters ReadIndex.
 		batch := c.readRounds.seal()
 		defer func() {
 			if batch != nil {
@@ -951,6 +953,8 @@ func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID
 			c.readRounds.finish()
 		}()
 	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for _, member := range members {
 		if member.ID == excluded {
 			results <- readIndexResult{id: member.ID, err: ErrQuorumUnavailable}

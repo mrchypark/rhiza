@@ -9,24 +9,16 @@ import (
 	"time"
 )
 
-// Pause the owner at context.WithCancel, before it samples any tip. A joining
-// reader calls Done when it starts waiting for the shared response.
+// A joining reader calls Done when it starts waiting for the shared response.
 type readRoundGate struct {
 	context.Context
 	entered chan struct{}
-	resume  chan struct{}
 	once    sync.Once
 }
 
 func (g *readRoundGate) Done() <-chan struct{} {
 	g.once.Do(func() {
 		close(g.entered)
-		if g.resume != nil {
-			select {
-			case <-g.resume:
-			case <-g.Context.Done():
-			}
-		}
 	})
 	return g.Context.Done()
 }
@@ -35,6 +27,35 @@ type readRoundPeer struct {
 	Transport
 	calls            atomic.Int32
 	started, release chan struct{}
+}
+
+type reentrantReadContext struct {
+	context.Context
+	once sync.Once
+	read func()
+}
+
+func (ctx *reentrantReadContext) Done() <-chan struct{} {
+	ctx.once.Do(ctx.read)
+	return ctx.Context.Done()
+}
+
+func TestReadIndexContextCanReenterBeforeRPCs(t *testing.T) {
+	cores, transport := newTestCluster(t)
+	c := cores["n1"]
+	peer := &readRoundPeer{Transport: transport, started: make(chan struct{}), release: make(chan struct{})}
+	close(peer.release)
+	c.transport = peer
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var inner readIndexResult
+	outer := &reentrantReadContext{Context: ctx, read: func() {
+		inner.tip, inner.id, inner.err = c.ReadIndex(ctx)
+	}}
+	tip, id, err := c.ReadIndex(outer)
+	if inner.err != nil || inner.tip != 1 || inner.id != "n2" || err != nil || tip != 2 || id != "n2" {
+		t.Fatalf("nested read=%+v outer tip=%d id=%s err=%v", inner, tip, id, err)
+	}
 }
 
 func (p *readRoundPeer) ReadTip(ctx context.Context, to NodeID) (Slot, error) {
@@ -79,15 +100,23 @@ func TestReadIndexSharesOnlyBeforeFirstObservation(t *testing.T) {
 			defer cancelOwner()
 			waiterCtx, cancelWaiter := context.WithCancel(ctx)
 			defer cancelWaiter()
-			gate := &readRoundGate{Context: ownerCtx, entered: make(chan struct{}), resume: make(chan struct{})}
-			owner := read(gate)
+			// Admit the owner explicitly so the waiter deterministically joins
+			// before seal, without running a context callback in that window.
+			configID, members, changed, _, _ := c.readIndexState()
+			if c.readRounds.enter() != nil {
+				t.Fatal("unexpected existing round")
+			}
 			waiter := read(&readRoundGate{Context: waiterCtx, entered: make(chan struct{})})
 			if mode == "exclude" {
 				if _, _, err := c.ReadIndexExcluding(ctx, "n2"); !errors.Is(err, ErrQuorumUnavailable) {
 					t.Fatalf("excluded voter supplied quorum: %v", err)
 				}
 			}
-			close(gate.resume)
+			owner := make(chan readIndexResult, 1)
+			go func() {
+				tip, id, _, _, err := c.collectReadIndexRound(ownerCtx, peer, configID, members, "", changed, true, true)
+				owner <- readIndexResult{tip, id, err}
+			}()
 			select {
 			case <-peer.started:
 			case <-ctx.Done():
