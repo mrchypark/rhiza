@@ -500,7 +500,7 @@ func FinishV1Alpha2Repair(ctx context.Context, store *V1Alpha2StatusStore, old V
 
 func validateV1Alpha2RepairPod(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, p V1Alpha2RepairPlan) error {
 	cache := newV1Alpha2GetCache(store.Kube)
-	if err := validateV1Alpha2RepairPodIdentityWithCache(ctx, cache, ref, p); err != nil {
+	if _, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, p); err != nil {
 		return err
 	}
 	var pod struct {
@@ -520,17 +520,14 @@ func validateV1Alpha2RepairPod(ctx context.Context, store *V1Alpha2StatusStore, 
 	if err := cache.get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/pods/"+url.PathEscape(p.Replacement.PodName), &pod); err != nil {
 		return err
 	}
-	u, _ := url.Parse(p.Replacement.PeerURL)
-	if pod.APIVersion != "v1" || pod.Kind != "Pod" || pod.Metadata.Namespace != ref.Namespace || pod.Metadata.Name != p.Replacement.PodName || pod.Metadata.UID != p.Replacement.PodUID || pod.Metadata.ResourceVersion == "" || pod.Metadata.DeletionTimestamp != nil || net.ParseIP(pod.Status.PodIP) == nil || !net.ParseIP(pod.Status.PodIP).Equal(net.ParseIP(u.Hostname())) {
+	// A retained registration can restart, but never authorize a new ADD.
+	if pod.Metadata.UID != p.Replacement.PodUID {
 		return fmt.Errorf("repair candidate identity changed before authorization")
 	}
 	for _, container := range pod.Status.ContainerStatuses {
 		if container.RestartCount != 0 || container.State.Running != nil || container.State.Terminated != nil {
 			return fmt.Errorf("repair candidate main container has already started")
 		}
-	}
-	if _, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, p); err != nil {
-		return err
 	}
 	return nil
 }

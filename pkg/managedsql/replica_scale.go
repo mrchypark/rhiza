@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -18,9 +19,42 @@ import (
 )
 
 const (
-	replicaStepTTL     = 15 * time.Second
-	replicaStepRenewal = 10 * time.Second
+	replicaStepTTL                                  = 15 * time.Second
+	replicaStepRenewal                              = 10 * time.Second
+	repairResumeLeaveSnapshot     repairResumeStage = "leave_snapshot"
+	repairResumeLeaveTerminal     repairResumeStage = "leave_terminal"
+	repairResumeLeaveConfig       repairResumeStage = "leave_config"
+	repairResumeLeaveDeployment   repairResumeStage = "leave_deployment"
+	repairResumeLeavePods         repairResumeStage = "leave_pods"
+	repairResumeLeaveVictim       repairResumeStage = "leave_victim"
+	repairResumeLeaveFrozenTarget repairResumeStage = "leave_frozen_target"
+	repairResumeLeaveHealth       repairResumeStage = "leave_health"
+	repairResumeLeaveAuthority    repairResumeStage = "leave_authority"
+	repairResumeLeaveIntent       repairResumeStage = "leave_intent"
+	repairResumeLeaveFrozenResume repairResumeStage = "leave_frozen_resume"
+	repairResumeLeaveMutation     repairResumeStage = "leave_mutation"
 )
+
+// Refine diagnostics only. Membership wraps failures at these boundaries;
+// never emit its raw message or use the label to decide whether to retry.
+func replicaLeaveFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	stage := repairResumeLeaveMutation
+	message := err.Error()
+	switch {
+	case strings.HasPrefix(message, "managed membership excluded-old read-index config="):
+		stage = "leave_excluded_read_index"
+	case strings.HasPrefix(message, "membership begin config="):
+		stage = "leave_begin"
+	case strings.HasPrefix(message, "membership finish config="):
+		stage = "leave_finish"
+	case strings.HasPrefix(message, "membership terminal completion:"), strings.HasPrefix(message, "managed REMOVE terminal completion:"):
+		stage = "leave_terminal_completion"
+	}
+	return repairResumeFailure(stage, err)
+}
 
 type replicaLeaveProof struct {
 	Step      operator.V1Alpha2ReplicaStep
@@ -399,7 +433,7 @@ func (h *Host) reconcileReplicaDown(ctx context.Context, a operator.V1Alpha2Admi
 	}
 	slices.Sort(proof.Survivors)
 	if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
-		return "membership-remove", err
+		return "membership-remove", replicaLeaveFailure(err)
 	}
 	return h.finishReplicaStepAfterRepair(ctx, step)
 }
@@ -429,31 +463,31 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 	case operator.V1Alpha2RepairLeave:
 		snapshot, err := h.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeaveSnapshot, err)
 		}
 		if snapshot.Current.ConfigID == uint(step.ConfigID+1) {
 			if err := h.resumeLeave(ctx, record); err != nil {
-				return "resume-leave-terminal", err
+				return "resume-leave-terminal", repairResumeFailure(repairResumeLeaveTerminal, err)
 			}
 			return h.finishReplicaStepAfterRepair(ctx, step)
 		}
 		if snapshot.Current.ConfigID != uint(step.ConfigID) {
-			return "resume-leave", fmt.Errorf("closed leave membership is neither its source nor target")
+			return "resume-leave", repairResumeFailure(repairResumeLeaveConfig, fmt.Errorf("closed leave membership is neither its source nor target"))
 		}
 		observation, err := h.observeReplicaDeployment(ctx)
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeaveDeployment, err)
 		}
 		if observation.DesiredReplicas != step.To || observation.ObservedReplicas != step.To || observation.UpdatedReplicas != step.To {
 			return "waiting-deployment", nil
 		}
 		pods, err := h.observePods(ctx)
 		if err != nil {
-			return "resume-leave", err
+			return "resume-leave", repairResumeFailure(repairResumeLeavePods, err)
 		}
 		missing, survivors, err := replicaDownRemoval(snapshot.Current, pods)
 		if err != nil || missing.ID != record.Plan.OldNodeID {
-			return "resume-leave", errors.Join(fmt.Errorf("closed leave victim is not the single actual removed voter"), err)
+			return "resume-leave", repairResumeFailure(repairResumeLeaveVictim, errors.Join(fmt.Errorf("closed leave victim is not the single actual removed voter"), err))
 		}
 		proof := replicaLeaveProof{Step: step, Cluster: snapshot.Current, Missing: missing.ID, Repair: &record}
 		for _, pod := range survivors {
@@ -462,27 +496,27 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 		slices.Sort(proof.Survivors)
 		if snapshot.PendingOK {
 			if !frozenReplicaLeaveMatches(snapshot, record) {
-				return "resume-leave", fmt.Errorf("frozen leave target differs from the exact closed repair")
+				return "resume-leave", repairResumeFailure(repairResumeLeaveFrozenTarget, fmt.Errorf("frozen leave target differs from the exact closed repair"))
 			}
 		} else if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
-			return "resume-leave-health", err
+			return "resume-leave-health", repairResumeFailure(repairResumeLeaveHealth, err)
 		}
 		latest, err := h.live(ctx)
 		if err != nil {
-			return "authority", err
+			return "authority", repairResumeFailure(repairResumeLeaveAuthority, err)
 		}
 		current, ok := latest.Repair()
 		if !ok || !reflect.DeepEqual(current.Plan, record.Plan) || current.State != "Closed" || replicaDecisionBlockedWith(latest, &record.Plan) {
-			return "frozen", fmt.Errorf("closed leave changed before survivor-certified mutation")
+			return "frozen", repairResumeFailure(repairResumeLeaveIntent, fmt.Errorf("closed leave changed before survivor-certified mutation"))
 		}
 		// The exact durable freeze already owns this REMOVE; a fresh ReadIndex
 		// health proof cannot succeed until its terminal has been completed.
 		if snapshot.PendingOK {
 			if err := h.resumeLeave(ctx, current); err != nil {
-				return "resume-leave", err
+				return "resume-leave", repairResumeFailure(repairResumeLeaveFrozenResume, err)
 			}
 		} else if err := h.leaveVoterLocked(ctx, LeaveVoterRequest{NodeID: missing.ID}, &proof); err != nil {
-			return "resume-leave", err
+			return "resume-leave", replicaLeaveFailure(err)
 		}
 		return h.finishReplicaStepAfterRepair(ctx, step)
 	default:
@@ -614,7 +648,7 @@ func (h *Host) verifyReplicaLeaveBeforeRemove(ctx context.Context, record operat
 		return err
 	}
 	if err := h.proveReplicaRosterExcept(ctx, snapshot, missing.ID, &record.Plan); err != nil {
-		return err
+		return repairResumeFailure("leave_final_survivors", err)
 	}
 	latest, err := h.live(ctx)
 	if err != nil {
@@ -1005,9 +1039,38 @@ func replicaProofDeadline(check operator.V1Alpha2ReplicaCheck, now time.Time) ti
 	return deadline
 }
 
+// A StatefulSet changes its highest ordinal first. A missing lower ordinal
+// is not a planned reduction, even if the observed Pod count looks correct.
+// This check belongs only to scale proofs; ordinary repair can replace any Pod.
+func validateScaleOrdinals(pods []operator.V1Alpha2ManagedPodObservation) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	name := pods[0].StatefulSetName
+	var seen uint64
+	for _, pod := range pods {
+		if pod.StatefulSetName != name {
+			return fmt.Errorf("inconsistent workload owners during replica change")
+		}
+		if name == "" {
+			continue
+		}
+		suffix, ok := strings.CutPrefix(pod.Member.PodName, name+"-")
+		i, err := strconv.ParseUint(suffix, 10, 6)
+		if !ok || err != nil || strconv.FormatUint(i, 10) != suffix || i >= uint64(len(pods)) || seen&(1<<i) != 0 {
+			return fmt.Errorf("StatefulSet ordinals do not match the replica step")
+		}
+		seen |= 1 << i
+	}
+	return nil
+}
+
 func replicaFullPods(cluster quepaxa.Cluster, pods []operator.V1Alpha2ManagedPodObservation) error {
 	if len(pods) != len(cluster.Members) {
 		return fmt.Errorf("live Pod count %d differs from certified voters %d", len(pods), len(cluster.Members))
+	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return err
 	}
 	byID := make(map[quepaxa.NodeID]operator.V1Alpha2ManagedPodObservation, len(pods))
 	for _, pod := range pods {
@@ -1032,6 +1095,9 @@ func replicaUpReplacement(cluster quepaxa.Cluster, pods []operator.V1Alpha2Manag
 	if len(pods) != len(cluster.Members)+1 {
 		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("up step requires exactly one new live Pod")
 	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return operator.V1Alpha2RepairPodRequest{}, err
+	}
 	members := cluster.MemberSet()
 	var extra *operator.V1Alpha2ManagedPodObservation
 	seen := make(map[quepaxa.NodeID]bool, len(cluster.Members))
@@ -1052,12 +1118,18 @@ func replicaUpReplacement(cluster quepaxa.Cluster, pods []operator.V1Alpha2Manag
 	if extra == nil || len(seen) != len(cluster.Members) {
 		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("up step is missing a current voter or new Pod")
 	}
+	if name := extra.StatefulSetName; name != "" && extra.Member.PodName != name+"-"+strconv.Itoa(len(cluster.Members)) {
+		return operator.V1Alpha2RepairPodRequest{}, fmt.Errorf("StatefulSet up step requires a new highest ordinal")
+	}
 	return extra.Member, nil
 }
 
 func replicaDownRemoval(cluster quepaxa.Cluster, pods []operator.V1Alpha2ManagedPodObservation) (quepaxa.Member, []operator.V1Alpha2ManagedPodObservation, error) {
 	if len(pods) != len(cluster.Members)-1 {
 		return quepaxa.Member{}, nil, fmt.Errorf("down step requires exactly one removed live Pod")
+	}
+	if err := validateScaleOrdinals(pods); err != nil {
+		return quepaxa.Member{}, nil, err
 	}
 	members := cluster.MemberSet()
 	present := make(map[quepaxa.NodeID]bool, len(pods))

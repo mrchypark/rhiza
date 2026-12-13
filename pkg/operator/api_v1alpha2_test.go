@@ -36,7 +36,7 @@ func phase1Recovery() V1Alpha2Recovery {
 }
 
 func phase1Cluster() V1Alpha2Cluster {
-	return V1Alpha2Cluster{APIVersion: V1Alpha2APIVersion, Kind: "RhizaCluster", Spec: V1Alpha2ClusterSpec{LogicalID: "cluster", VoterCount: 3, Workload: V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: []V1Alpha2Container{{Name: "app", Image: "image"}}}}}}}
+	return V1Alpha2Cluster{APIVersion: V1Alpha2APIVersion, Kind: "RhizaCluster", Spec: V1Alpha2ClusterSpec{LogicalID: "cluster", Replicas: phase1Int32(3), Workload: V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: []V1Alpha2Container{{Name: "app", Image: "image"}}}}}}}
 }
 
 func TestPhase1RecoveryValidation(t *testing.T) {
@@ -127,8 +127,11 @@ func TestPhase1ClusterValidation(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid", func(*V1Alpha2Cluster) {}, false}, {"version", func(c *V1Alpha2Cluster) { c.APIVersion = "v1alpha1" }, true}, {"kind", func(c *V1Alpha2Cluster) { c.Kind = "RhizaRecovery" }, true},
-		{"two voters", func(c *V1Alpha2Cluster) { c.Spec.VoterCount = 2 }, true}, {"64 voters", func(c *V1Alpha2Cluster) { c.Spec.VoterCount = 64 }, false}, {"65 voters", func(c *V1Alpha2Cluster) { c.Spec.VoterCount = 65 }, true},
-		{"external replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(4) }, false}, {"two replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(2) }, true}, {"64 replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(64) }, false}, {"65 replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(65) }, true},
+		{"missing replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = nil }, true},
+		{"external replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(4) }, false},
+		{"two replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(2) }, true},
+		{"64 replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(64) }, false},
+		{"65 replicas", func(c *V1Alpha2Cluster) { c.Spec.Replicas = phase1Int32(65) }, true},
 		{"64 containers", containers(64), false}, {"65 containers", containers(65), true},
 		{"2048 character image", func(c *V1Alpha2Cluster) {
 			c.Spec.Workload.PodTemplate.Spec.Containers[0].Image = strings.Repeat("a", 2048)
@@ -211,42 +214,37 @@ func TestPhase1ClusterUpdateRejectsOldProvenance(t *testing.T) {
 	}
 }
 
-func TestV1Alpha2VoterCountUpdateAllowsBoundedReduction(t *testing.T) {
-	old, increase, decrease, invalid := phase1Cluster(), phase1Cluster(), phase1Cluster(), phase1Cluster()
-	old.Spec.VoterCount = 5
-	decrease.Spec.VoterCount = 4
-	if err := ValidateV1Alpha2ClusterUpdate(old, decrease); err != nil {
-		t.Fatalf("rejected voterCount reduction: %v", err)
+func TestV1Alpha2SingleReplicaTarget(t *testing.T) {
+	original := phase1Cluster()
+	encoded, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
 	}
-	increase.Spec.VoterCount = 6
-	if err := ValidateV1Alpha2ClusterUpdate(old, increase); err != nil {
-		t.Fatalf("rejected voterCount growth: %v", err)
+	if _, err := DecodeV1Alpha2Cluster(encoded); err != nil {
+		t.Fatal(err)
 	}
-	invalid.Spec.VoterCount = 3
-	if err := ValidateV1Alpha2ClusterUpdate(old, invalid); err == nil {
-		t.Fatal("accepted voterCount decrease greater than one")
+	for _, replacement := range []string{"\"voterCount\"", "\"voterCount\":3,\"replicas\""} {
+		obsolete := strings.Replace(string(encoded), "\"replicas\"", replacement, 1)
+		if _, err := DecodeV1Alpha2Cluster([]byte(obsolete)); err == nil {
+			t.Fatalf("accepted obsolete size: %s", replacement)
+		}
 	}
-}
-
-func TestV1Alpha2ReplicasOptInPresenceIsImmutable(t *testing.T) {
-	external, same, changed, manual := phase1Cluster(), phase1Cluster(), phase1Cluster(), phase1Cluster()
-	external.Spec.Replicas = phase1Int32(3)
-	same.Spec.Replicas = phase1Int32(3)
-	changed.Spec.Replicas = phase1Int32(4)
-	if err := ValidateV1Alpha2ClusterUpdate(external, same); err != nil {
-		t.Fatalf("stable opt-in: %v", err)
+	next := original
+	next.Spec.Replicas = nil
+	if ValidateV1Alpha2ClusterUpdate(original, next) == nil {
+		t.Fatal("accepted removing replica target")
 	}
-	if err := ValidateV1Alpha2ClusterUpdate(external, changed); err != nil {
-		t.Fatalf("scale proposal update: %v", err)
+	next.Spec.Replicas = phase1Int32(5)
+	if ValidateV1Alpha2ClusterUpdate(original, next) == nil {
+		t.Fatal("scaled without genesis")
 	}
-	if err := ValidateV1Alpha2ClusterUpdate(external, manual); err == nil {
-		t.Fatal("accepted opt-in removal")
+	original.Status = mustManagedJSON(map[string]any{"genesis": map[string]any{}})
+	next.Status = original.Status
+	if err := ValidateV1Alpha2ClusterUpdate(original, next); err != nil {
+		t.Fatal(err)
 	}
-	if err := ValidateV1Alpha2ClusterUpdate(manual, external); err == nil {
-		t.Fatal("accepted late opt-in")
-	}
-	if err := ValidateV1Alpha2ClusterUpdate(manual, phase1Cluster()); err != nil {
-		t.Fatalf("changed manual path: %v", err)
+	if err := ValidateV1Alpha2ClusterUpdate(next, original); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -280,9 +278,8 @@ func TestPhase1StrictDecode(t *testing.T) {
 		}
 	}
 	for _, input := range []string{
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"rhiza-data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}` ,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image","env":[{"name":"X","value":"x"}]}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"initContainers":[{"name":"init","image":"image"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"volumes":[{"name":"rhiza-data","persistentVolumeClaim":{"claimName":"data"}}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}],"initContainers":[{"name":"init","image":"image"}]}}}}}`,
 	} {
 		if _, err := DecodeV1Alpha2Cluster([]byte(input)); err == nil {
 			t.Errorf("accepted %s", input)
@@ -298,7 +295,7 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 		"metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},
 		"spec":{
 			"logicalID":"c",
-			"voterCount":3,
+			"replicas":3,
 			"workload":{"podTemplate":{"spec":{"containers":[{
 				"name":"app",
 				"image":"img:v1",
@@ -340,9 +337,9 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 		t.Fatal("expected peer-quic port mutation on update to fail")
 	}
 
-	// Custom readinessProbe handler (exec/httpGet) is rejected by strict decoder.
-	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err == nil {
-		t.Fatal("expected custom readinessProbe handler to be rejected")
+	// HTTP readiness is supported for applications embedding the runtime.
+	if _, err := DecodeV1Alpha2Cluster([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","readinessProbe":{"httpGet":{"path":"/ready","port":8080}}}]}}}}}`)); err != nil {
+		t.Fatalf("expected HTTP readiness probe: %v", err)
 	}
 
 	// V1Alpha2ManagedSQLPodSpec wires --listen, resources, ports, and readinessProbe timing.
@@ -373,7 +370,7 @@ func TestV1Alpha2AuxiliaryVolumesAndPodTemplate(t *testing.T) {
 		"metadata":{"name":"c","namespace":"ns","uid":"uid"},
 		"spec":{
 			"logicalID":"c",
-			"voterCount":3,
+			"replicas":3,
 			"workload":{
 				"podTemplate":{
 					"metadata":{
@@ -437,14 +434,14 @@ func TestV1Alpha2AuxiliaryVolumesAndPodTemplate(t *testing.T) {
 	}
 
 	invalidCases := []string{
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"metadata":{"labels":{"rhiza.mrchypark.dev/role":"fake"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"metadata":{"annotations":{"rhiza.mrchypark.dev/override":"true"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"terminationGracePeriodSeconds":10,"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"tmp","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/var/lib/rhiza/sub"}]}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/etc/rhiza/managed/sub"}]}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/tmp/sub"}]}]}}}}}`,
-		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"missing","mountPath":"/etc/extra"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"metadata":{"labels":{"rhiza.mrchypark.dev/role":"fake"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"metadata":{"annotations":{"rhiza.mrchypark.dev/override":"true"}},"spec":{"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"terminationGracePeriodSeconds":10,"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"tmp","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1"}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/var/lib/rhiza/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/etc/rhiza/managed/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"volumes":[{"name":"extra","emptyDir":{}}],"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"extra","mountPath":"/tmp/sub"}]}]}}}}}`,
+		`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"c","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"img:v1","volumeMounts":[{"name":"missing","mountPath":"/etc/extra"}]}]}}}}}`,
 	}
 	for _, tc := range invalidCases {
 		if _, err := DecodeV1Alpha2Cluster([]byte(tc)); err == nil {

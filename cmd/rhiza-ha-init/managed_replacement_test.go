@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 )
 
@@ -16,7 +17,7 @@ func TestManagedReplacementLoopCanceledBeforeHostAccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	// No Host access is permitted once serve owns cancellation/shutdown.
-	runManagedReplacementLoop(ctx, nil, managedsql.Config{})
+	managedruntime.RunReplacementLoop(ctx, nil, managedsql.Config{})
 }
 
 // The loop deliberately accepts a concrete Host, so it cannot be replaced by
@@ -29,7 +30,7 @@ func TestManagedReplacementLoopReconcilesClosedRepairWithoutSQLReadiness(t *test
 		t.Fatal("locate managed replacement source")
 	}
 	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, filepath.Join(filepath.Dir(file), "serve.go"), nil, 0)
+	parsed, err := parser.ParseFile(fset, filepath.Join(filepath.Dir(file), "..", "..", "pkg", "managedruntime", "runtime.go"), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,11 +40,11 @@ func TestManagedReplacementLoopReconcilesClosedRepairWithoutSQLReadiness(t *test
 			functions[fn.Name.Name] = fn
 		}
 	}
-	loop, reconcile := functions["runManagedReplacementLoop"], functions["reconcileManagedReplacement"]
+	loop, reconcile := functions["RunReplacementLoop"], functions["reconcileReplacement"]
 	if loop == nil || reconcile == nil {
 		t.Fatal("managed replacement control path is missing")
 	}
-	if !callsSelector(loop.Body, "reconcileManagedReplacement") {
+	if !callsSelector(loop.Body, "reconcileReplacement") {
 		t.Fatal("background loop no longer invokes managed replacement reconciliation")
 	}
 	if !callsSelector(reconcile.Body, "ReconcileExternalReplicas") {

@@ -48,7 +48,7 @@ func (s V1Alpha2StatusSnapshot) Authority() V1Alpha2AuthorityView { return s.aut
 func (s V1Alpha2StatusSnapshot) EverApplicationReserved() bool    { return s.everApplicationReserved }
 func (s V1Alpha2StatusSnapshot) Queue() json.RawMessage           { return bytes.Clone(s.queue) }
 
-// TargetVoterCount is the desired monotonic managed voter count. It is not a
+// TargetVoterCount is the approved managed voter count. It is not a
 // membership observation and cannot authorize an enrollment by itself.
 func (s V1Alpha2StatusSnapshot) TargetVoterCount() (int, error) {
 	return effectiveVoterTarget(s)
@@ -190,7 +190,7 @@ func (s *V1Alpha2StatusStore) snapshot(ref V1Alpha2ClusterRef, obj map[string]js
 		}
 		var bootstrap V1Alpha2BootstrapPlan
 		var target int
-		if decodeV1Alpha2(status["bootstrapPlan"], &bootstrap) != nil || json.Unmarshal(spec["voterCount"], &target) != nil || target < 3 || target > 64 || validateV1Alpha2BootstrapPlan(ref, assignment.Plan, bootstrap, len(bootstrap.Members)) != nil {
+		if decodeV1Alpha2(status["bootstrapPlan"], &bootstrap) != nil || json.Unmarshal(spec["replicas"], &target) != nil || target < 3 || target > 64 || validateV1Alpha2BootstrapPlan(ref, assignment.Plan, bootstrap, len(bootstrap.Members)) != nil {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("invalid public bootstrap plan")
 		}
 		evidence, present := auth["evidence"]

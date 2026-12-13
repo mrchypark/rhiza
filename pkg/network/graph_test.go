@@ -20,6 +20,52 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
+func TestGraphExecuteRepairsUnpublishedCertifiedPrefix(t *testing.T) {
+	ctx := context.Background()
+	wal, err := qlog.Open(filepath.Join(t.TempDir(), "qlog"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	member := quepaxa.Member{ID: "n1"}
+	core, err := quepaxa.New(quepaxa.Config{NodeID: member.ID, Cluster: quepaxa.Cluster{Members: []quepaxa.Member{member}}, WAL: wal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := materializer.Open(filepath.Join(t.TempDir(), "sqlite.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer material.Close()
+	server := NewServer(core, material, "cluster", true, nil)
+	defer server.Close()
+	request := types.GraphCommand{RequestID: "graph-1", Cypher: "CREATE (:Vfy {name: $name})", Args: map[string]any{"name": "one"}}
+	value, err := types.EncodeGraphBatch([]types.GraphCommand{request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, _, err := core.Propose(ctx, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fail the SQLite transaction after the first graph slot has committed,
+	// exactly the durable split left if a learned stream is cancelled there.
+	if err := material.ApplyBatch(ctx, []quepaxa.DecidedValue{{Slot: slot, Value: value}, {Slot: slot + 2, Value: value}}); err == nil || material.Tip() != 0 {
+		t.Fatalf("expected failed publication, tip=%d err=%v", material.Tip(), err)
+	}
+	if _, _, _, err := material.GraphRequestStatus(ctx, request); err == nil {
+		t.Fatal("unpublished graph was visible")
+	}
+	got, err := server.GraphExecute(ctx, request)
+	if err != nil || got.Slot != uint64(slot) || got.Status != types.MutationCommitted || core.Tip() != slot || material.Tip() != uint64(slot) {
+		t.Fatalf("receipt=%+v err=%v consensus=%d applied=%d", got, err, core.Tip(), material.Tip())
+	}
+	rows, err := material.GraphQuery(ctx, "MATCH (n:Vfy) RETURN n.name", nil)
+	if err != nil || len(rows.Rows) != 1 {
+		t.Fatalf("graph mutation applied more than once or missing: %+v, %v", rows, err)
+	}
+}
+
 func TestGraphRequestIDRejectedBeforeConsensus(t *testing.T) {
 	wal, err := qlog.Open(filepath.Join(t.TempDir(), "qlog"))
 	if err != nil {

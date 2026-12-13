@@ -1,0 +1,31 @@
+# Supplemental permissions in a PVC target namespace only. Apply alongside
+# the normal managed-target RoleBinding. No PVC update/delete grant.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-operator-pvc
+  namespace: rhiza-app-a
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    verbs: [get, create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-operator-pvc
+  namespace: rhiza-app-a
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-operator-pvc

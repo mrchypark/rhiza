@@ -44,6 +44,17 @@ type PreparedStartupConfig struct {
 
 var ErrPreparedWriteAdmissionUnavailable = errors.New("prepared startup write admission is unavailable")
 
+// ErrManagedAdmissionHistoryPending reports that initial admission observed a
+// newer recorded value beyond its certified/applied prefix. No application
+// request has been submitted by this admission check. Callers may wait and
+// repeat the complete admission check, never treat this observation as authority.
+var ErrManagedAdmissionHistoryPending = errors.New("managed runtime has unapplied or unresolved history")
+
+// ErrManagedAdmissionSnapshotChanged rejects an initial admission whose
+// application inspection raced with forward history progress. It is not
+// evidence of admission: the complete initial check must run again.
+var ErrManagedAdmissionSnapshotChanged = errors.New("history changed during application inspection")
+
 const managedRepairOriginMaxBytes = (128 << 10) + 4096
 
 // Prepared adoption is local recovery metadata, not a replicated value. Its
@@ -92,6 +103,10 @@ type internalApplicationBinding struct {
 	material *materializer.Materializer
 }
 
+// A canceled caller has not started resolution. An expired runtime instead
+// prevents resolution of a previously submitted request.
+var errInternalApplicationExpired = errors.New("internal application lifetime ended")
+
 // Borrowing is scoped to one operation, not permission to skip its runtime
 // checks. Closing cancels borrowers and drains them before objects are closed.
 func (n *Node) borrowInternalApplication(ctx context.Context) (*internalApplicationBinding, context.Context, func(), error) {
@@ -109,6 +124,12 @@ func (n *Node) borrowInternalApplication(ctx context.Context) (*internalApplicat
 	if b.closing || n.internalApplication.Load() != b {
 		b.mu.Unlock()
 		return nil, ctx, nil, fmt.Errorf("internal application is closing")
+	}
+	// AfterFunc schedules cancellation asynchronously, even for a lifetime
+	// that has already ended. Reject it before admitting a new borrower.
+	if err := b.lifetime.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, ctx, nil, fmt.Errorf("%w: %w", errInternalApplicationExpired, err)
 	}
 	b.active.Add(1)
 	b.mu.Unlock()
@@ -1228,6 +1249,10 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 	if historyIncomplete {
 		if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			logManagedGraphHistoryRefused("initial", uint64(target), state)
+		}
+		if ownedCut == nil && state.RecorderTip > state.CertifiedTip {
+			log.Printf("MANAGED_INITIAL_ADMISSION_HISTORY_REFUSED phase=final_state owned=%d read_index=%d target=%d recorded=%d certified=%d applied=%d", ownedBarrier, readIndexTarget, target, state.RecorderTip, state.CertifiedTip, state.AppliedTip)
+			return ErrManagedAdmissionHistoryPending
 		}
 		return refuseHistory("final_state", state)
 	}

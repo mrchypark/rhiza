@@ -1,7 +1,6 @@
 package managedsql
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -12,12 +11,12 @@ import (
 	"github.com/mrchypark/rhiza/pkg/network"
 )
 
-func captureManagedHostDiagnostic(t *testing.T) *bytes.Buffer {
+func captureManagedHostDiagnostic(t *testing.T) *repairDiagnosticCapture {
 	t.Helper()
 	oldWriter, oldFlags, oldPrefix := log.Writer(), log.Flags(), log.Prefix()
 	log.SetFlags(0)
 	log.SetPrefix("")
-	output := new(bytes.Buffer)
+	output := new(repairDiagnosticCapture)
 	log.SetOutput(output)
 	t.Cleanup(func() {
 		log.SetOutput(oldWriter)
@@ -25,6 +24,24 @@ func captureManagedHostDiagnostic(t *testing.T) *bytes.Buffer {
 		log.SetPrefix(oldPrefix)
 	})
 	return output
+}
+
+func TestManagedHostDiagnosticConcurrentLogSnapshot(t *testing.T) {
+	output := captureManagedHostDiagnostic(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			log.Print("test-background-connection-count")
+		}
+	}()
+	for range 100 {
+		_ = output.String()
+	}
+	<-done
+	if strings.Count(output.String(), "test-background-connection-count") != 100 {
+		t.Fatal("lost concurrent diagnostic messages")
+	}
 }
 
 func TestManagedHostRequestRecoveryPrecheckDiagnosticIsFixed(t *testing.T) {
@@ -94,7 +111,7 @@ func TestManagedHostReadyDuringCanceledAdmissionLifetimeDoesNotEmitRecoveryDiagn
 	if err := host.Ready(context.Background()); err == nil {
 		t.Fatal("Ready succeeded during canceled admission lifetime")
 	}
-	if strings.Contains(output.String(), "MANAGED_HOST_REQUEST_RECOVERY_FAILURE") {
-		t.Fatalf("non-recovery Ready/Close path emitted recovery diagnostic: %q", output.String())
+	if line := output.String(); strings.Contains(line, "MANAGED_HOST_REQUEST_RECOVERY_FAILURE") {
+		t.Fatalf("non-recovery Ready/Close path emitted recovery diagnostic: %q", line)
 	}
 }

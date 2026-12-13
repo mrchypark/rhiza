@@ -54,6 +54,8 @@ func newPeerQUICConfig(maxIdleTimeout time.Duration) *quic.Config {
 var errPeerRejected = errors.New("peer rejected request")
 var errTransportClosed = errors.New("peer transport is closed")
 
+var peerDiagnosticPoolSequence atomic.Uint64
+
 type peerConfigurationLagError struct{}
 
 func (peerConfigurationLagError) Error() string          { return "peer configuration lags certified request" }
@@ -78,6 +80,7 @@ type Transport struct {
 	expectedPolicy sqlpolicy.MaterializationPolicy
 	managedProfile *ManagedPeerProfile
 	members        map[quepaxa.NodeID]quepaxa.Member
+	memberCount    int // Before MemberSet collapses duplicate IDs.
 	peerKeys       map[quepaxa.NodeID]ed25519.PublicKey
 	clusterID      types.ClusterID
 	configID       uint
@@ -92,14 +95,62 @@ type Transport struct {
 	quic       *quic.Config
 	peers      map[quepaxa.NodeID]*peerConnection
 
-	resolverMu   sync.RWMutex
-	resolver     clusterResolver
-	bound        atomic.Bool
-	dynamicMu    sync.Mutex
-	dynamic      map[uint]*Transport
-	dynamicCount atomic.Int32
-	closed       bool
-	retired      atomic.Bool
+	resolverMu              sync.RWMutex
+	resolver                clusterResolver
+	bound                   atomic.Bool
+	dynamicMu               sync.Mutex
+	dynamic                 map[uint]*Transport
+	dynamicCount            atomic.Int32
+	closed                  bool
+	retired                 atomic.Bool
+	connectionOwner         *Transport
+	connectionsCreated      atomic.Uint64
+	connectionsReused       atomic.Uint64
+	connectionsClosed       atomic.Uint64
+	connectionsLive         atomic.Int64
+	connectionRequests      atomic.Int64
+	connectionFailureLogged atomic.Bool
+	connectionPoolID        atomic.Uint64
+}
+
+// Counts describe one configuration pool. Lifecycle/failure logs are fixed-field
+// and never include peer IDs, endpoints, credentials, or remote error text.
+func (t *Transport) logConnectionCounts(event string) {
+	id := t.connectionPoolID.Load()
+	if id == 0 {
+		t.connectionPoolID.CompareAndSwap(0, peerDiagnosticPoolSequence.Add(1))
+		id = t.connectionPoolID.Load()
+	}
+	owner := t.connectionOwner
+	if owner == nil {
+		owner = t
+	}
+	current := owner.configID
+	if core := owner.resolverSnapshot(); core != nil {
+		current = core.ConfigID()
+	}
+	role := "historical"
+	switch {
+	case t.retired.Load():
+		role = "retired"
+	case t.configID == current:
+		role = "current"
+	case current > 0 && t.configID == current-1:
+		role = "previous"
+	}
+	log.Printf("PEER_POOL_CONNECTIONS event=%s pool=%d bound=%t config=%d current_config=%d role=%s live=%d active_requests=%d created=%d reused=%d closed=%d", event, id, owner.bound.Load(), t.configID, current, role, t.connectionsLive.Load(), t.connectionRequests.Load(), t.connectionsCreated.Load(), t.connectionsReused.Load(), t.connectionsClosed.Load())
+}
+
+func (t *Transport) observeCreatedConnection(conn *quic.Conn) {
+	t.connectionsCreated.Add(1)
+	t.connectionsLive.Add(1)
+	context.AfterFunc(conn.Context(), func() {
+		t.connectionsClosed.Add(1)
+		remaining := t.connectionsLive.Add(-1)
+		if remaining == 0 && t.retired.Load() {
+			t.logConnectionCounts("retired_drained")
+		}
+	})
 }
 
 // ManagedPeerProfile binds a new append-only peer protocol to the common
@@ -282,7 +333,7 @@ func newTransportWithProfile(clusterID types.ClusterID, localID quepaxa.NodeID, 
 	}
 	return &Transport{
 		expectedPolicy: expected, managedProfile: profileCopy,
-		members: config.MemberSet(), clusterID: clusterID, configID: config.ConfigID,
+		members: config.MemberSet(), memberCount: len(config.Members), clusterID: clusterID, configID: config.ConfigID,
 		localID: localID, peerToken: peerToken, peers: peers, peerKeys: keys,
 		tls: &tls.Config{
 			MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},
@@ -374,6 +425,7 @@ func (t *Transport) newConfigurationTransport(config quepaxa.Cluster) (*Transpor
 		return nil, err
 	}
 	peer.adminToken = t.adminToken
+	peer.connectionOwner = t
 	if peer.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		if err := peer.ValidateManagedGraphWireBudget(); err != nil {
 			return nil, err
@@ -581,6 +633,9 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 			peer.conn = nil
 			return nil, diagnostic, err
 		}
+		t.observeCreatedConnection(peer.conn)
+	} else {
+		t.connectionsReused.Add(1)
 	}
 	phase = "handshake"
 	select {
@@ -590,6 +645,7 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 	}
 	conn = peer.conn
 	peer.active[conn]++
+	t.connectionRequests.Add(1)
 	return conn, diagnostic, nil
 }
 
@@ -617,7 +673,11 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
 	defer func() {
 		if err == nil {
+			t.connectionFailureLogged.Store(false)
 			return
+		}
+		if t.connectionFailureLogged.CompareAndSwap(false, true) {
+			t.logConnectionCounts("rpc_failure")
 		}
 		diagnostic := observation
 		diagnostic.Phase = "response-code"
@@ -721,6 +781,49 @@ func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, request
 // PrepareCheckpoint waits for a durable verified quorum before the small seal
 // value enters normal consensus.
 func (t *Transport) PrepareCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	return t.prepareCheckpoint(ctx, seal, checkpointOrdinary)
+}
+
+// PrepareCheckpointQuorum requires a digest-bound acknowledgement from a
+// majority of distinct fixed voters, including the caller's prepared disk.
+func (t *Transport) PrepareCheckpointQuorum(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	return t.prepareCheckpoint(ctx, seal, checkpointFixedQuorum)
+}
+
+// PrepareCheckpointAll requires a matching durable preparation response from
+// every other fixed voter. The caller must prepare its local disk separately.
+func (t *Transport) PrepareCheckpointAll(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	return t.prepareCheckpoint(ctx, seal, checkpointFixedAll)
+}
+
+type checkpointPolicy uint8
+
+const (
+	checkpointOrdinary checkpointPolicy = iota
+	checkpointFixedQuorum
+	checkpointFixedAll
+)
+
+func (t *Transport) validateCheckpointVoters(seal quepaxa.CheckpointSeal) error {
+	if t.localID == "" || t.configID == 0 || seal.ConfigID != t.configID || seal.Membership != nil ||
+		t.memberCount < 3 || len(t.members) != t.memberCount || len(seal.NextLeaderOrder) != t.memberCount {
+		return fmt.Errorf("checkpoint requires the complete fixed voter configuration")
+	}
+	if _, ok := t.members[t.localID]; !ok {
+		return fmt.Errorf("checkpoint initiator is not a voter")
+	}
+	seen := make(map[quepaxa.PublicKey]bool, t.memberCount)
+	for _, id := range seal.NextLeaderOrder {
+		member, ok := t.members[id]
+		if !ok || id == "" || member.ID != id || member.PublicKey == (quepaxa.PublicKey{}) || seen[member.PublicKey] {
+			return fmt.Errorf("checkpoint requires distinct, known voter identities")
+		}
+		seen[member.PublicKey] = true
+	}
+	return nil
+}
+
+func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal, policy checkpointPolicy) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -732,11 +835,25 @@ func (t *Transport) PrepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		defer closePeer()
 	}
 	if peer != t {
-		return peer.PrepareCheckpoint(ctx, seal)
+		return peer.prepareCheckpoint(ctx, seal, policy)
+	}
+	required := len(t.members)/2 + 1
+	fixed := policy != checkpointOrdinary
+	if fixed {
+		if err := t.validateCheckpointVoters(seal); err != nil {
+			return err
+		}
+	}
+	if policy == checkpointFixedAll {
+		required = t.memberCount
 	}
 	value, err := quepaxa.EncodeCheckpointSeal(seal)
 	if err != nil {
 		return err
+	}
+	var digest [sha256.Size]byte
+	if fixed {
+		digest = sha256.Sum256(value)
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -750,12 +867,22 @@ func (t *Transport) PrepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		go func(member quepaxa.Member) {
 			request := t.request(peerfb.OperationPrepareCheckpoint)
 			request.Value = value
-			_, err := t.callWithTimeout(callCtx, member.ID, request, checkpointPrepareTimeout)
+			if fixed {
+				request.Hash = digest[:]
+			}
+			response, err := t.callWithTimeout(callCtx, member.ID, request, checkpointPrepareTimeout)
+			if fixed && err == nil {
+				if response == nil || response.ErrorCode != 0 || response.ClusterId != string(t.clusterID) ||
+					response.ConfigId != uint64(t.configID) || response.ProposerId != string(member.ID) ||
+					subtle.ConstantTimeCompare(response.Value, digest[:]) != 1 {
+					err = fmt.Errorf("voter checkpoint acknowledgement mismatch")
+				}
+			}
 			results <- err
 		}(member)
 	}
 	successes := 1
-	if successes >= len(t.members)/2+1 {
+	if successes >= required {
 		return nil
 	}
 	var firstErr error
@@ -770,12 +897,15 @@ func (t *Transport) PrepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 			return ctx.Err()
 		}
 		if err != nil {
+			if policy == checkpointFixedAll {
+				return fmt.Errorf("%w: prepare checkpoint: %w", quepaxa.ErrQuorumUnavailable, err)
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
 		} else {
 			successes++
-			if successes >= len(t.members)/2+1 {
+			if successes >= required {
 				return nil
 			}
 		}
@@ -800,6 +930,7 @@ func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {
 }
 
 func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
+	t.connectionRequests.Add(-1)
 	peer := t.peers[to]
 	peer.mu.Lock()
 	peer.active[conn]--
@@ -821,6 +952,9 @@ func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
 func (t *Transport) retire() {
 	if !t.retired.CompareAndSwap(false, true) {
 		return
+	}
+	if t.connectionsLive.Load() != 0 {
+		t.logConnectionCounts("retire")
 	}
 	t.dynamicMu.Lock()
 	children := make([]*Transport, 0, len(t.dynamic))

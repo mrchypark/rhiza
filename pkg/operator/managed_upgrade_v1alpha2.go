@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
 // ReconcileV1Alpha2ManagedImageUpgrade applies one workload image generation
-// only while membership is idle. The Deployment creates one surging Pod; the
-// existing managed replacement loop performs the certified ADD-first handoff.
+// only while membership is idle. The Deployment retires one Pod at a time;
+// the surviving quorum admits and restores its replacement before the next Pod.
 func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
 	store := &V1Alpha2StatusStore{Kube: kube}
 	snapshot, err := store.Load(ctx, ref)
@@ -52,7 +53,8 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 		Spec             struct {
-			Replicas *int32 `json:"replicas"`
+			Replicas *int32          `json:"replicas"`
+			Strategy json.RawMessage `json:"strategy"`
 			Template struct {
 				Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
 				Spec     struct {
@@ -83,7 +85,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if len(dep.Spec.Template.Spec.Containers) != len(cluster.Spec.Workload.PodTemplate.Spec.Containers) {
 		return fmt.Errorf("managed image upgrade container set changed")
 	}
-	changed := false
+	changed := !managedRolloutStrategyMatches(dep.Spec.Strategy)
 	wantTpl := cluster.Spec.Workload.PodTemplate
 	for i, c := range dep.Spec.Template.Spec.Containers {
 		want := wantTpl.Spec.Containers[i]
@@ -93,8 +95,11 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		changed = changed || c.Image != want.Image ||
 			!containerResourcesEqual(c.Resources, want.Resources) ||
 			!normalizedPortsEqual(c.Ports, want.Ports) ||
-			!normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe) ||
+			(!profile.EmbeddedRuntime && !normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)) ||
 			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
+		if profile.EmbeddedRuntime {
+			changed = changed || !slices.Equal(c.Command, want.Command) || !slices.Equal(c.Args, want.Args) || !embeddedEnvEqual(c.Env, want.Env) || !embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
+		}
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||
@@ -120,7 +125,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return fmt.Errorf("invalid managed image upgrade Deployment")
 	}
 	spec := asObject(next["spec"])
-	spec["strategy"] = map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}
+	spec["strategy"] = managedRolloutStrategy()
 	tpl := asObject(spec["template"])
 	tplMeta := asObject(tpl["metadata"])
 	if tplMeta == nil {
@@ -143,10 +148,94 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	writtenMeta, _ := json.Marshal(written["metadata"])
 	var wm v1alpha2BootstrapMetadata
 	var writtenSpec map[string]json.RawMessage
-	if json.Unmarshal(writtenMeta, &wm) != nil || wm.UID != dep.Metadata.UID || wm.ResourceVersion == dep.Metadata.ResourceVersion || json.Unmarshal(written["spec"], &writtenSpec) != nil || !sameJSON(writtenSpec["strategy"], json.RawMessage(`{"type":"RollingUpdate","rollingUpdate":{"maxSurge":1,"maxUnavailable":0}}`)) {
+	if json.Unmarshal(writtenMeta, &wm) != nil || wm.UID != dep.Metadata.UID || wm.ResourceVersion == dep.Metadata.ResourceVersion || json.Unmarshal(written["spec"], &writtenSpec) != nil || !managedRolloutStrategyMatches(writtenSpec["strategy"]) {
 		return fmt.Errorf("managed image upgrade readback mismatch")
 	}
 	return nil
+}
+
+// A new learner can replace a voter only after that voter is absent. A surge
+// Pod would wait for admission while Kubernetes waits for it to become Ready.
+// Remove one Pod first, retaining quorum while its replacement catches up.
+func managedRolloutStrategy() map[string]any {
+	return map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 0, "maxUnavailable": 1}}
+}
+
+func managedRolloutStrategyMatches(raw json.RawMessage) bool {
+	expected, _ := json.Marshal(managedRolloutStrategy())
+	return sameJSON(raw, expected)
+}
+
+func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
+	var app []V1Alpha2EnvVar
+	for _, e := range live {
+		switch e.Name {
+		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID":
+			continue
+		}
+		app = append(app, e)
+	}
+	if len(app) != len(want) {
+		return false
+	}
+	for i := range app {
+		if app[i].Name != want[i].Name || !embeddedEnvValueEqual(app[i], want[i]) || !embeddedEnvValueFromEqual(app[i].ValueFrom, want[i].ValueFrom) {
+			return false
+		}
+	}
+	return true
+}
+
+func embeddedEnvValueEqual(a, b V1Alpha2EnvVar) bool {
+	if len(a.ValueFrom) == 0 && len(b.ValueFrom) == 0 {
+		value := func(p *string) string {
+			if p == nil {
+				return ""
+			}
+			return *p
+		}
+		return value(a.Value) == value(b.Value)
+	}
+	return reflect.DeepEqual(a.Value, b.Value)
+}
+
+func embeddedEnvValueFromEqual(a, b json.RawMessage) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == 0 && len(b) == 0
+	}
+	normalize := func(raw json.RawMessage) ([]byte, error) {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		normalizeEmbeddedEnvValueFrom(value)
+		return json.Marshal(value)
+	}
+	left, errA := normalize(a)
+	right, errB := normalize(b)
+	return errA == nil && errB == nil && sameJSON(left, right)
+}
+
+func embeddedProbeEqual(live, want *V1Alpha2Probe) bool {
+	if live == nil || want == nil {
+		return live == nil && want == nil
+	}
+	if live.HTTPGet == nil || want.HTTPGet == nil {
+		return live.HTTPGet == nil && want.HTTPGet == nil && normalizedProbeEqual(live, want)
+	}
+	path := func(p string) string {
+		if p == "" {
+			return "/"
+		}
+		return p
+	}
+	def := func(v *int32, d int32) int32 {
+		if v == nil {
+			return d
+		}
+		return *v
+	}
+	return live.HTTPGet.Port == want.HTTPGet.Port && path(live.HTTPGet.Path) == path(want.HTTPGet.Path) && def(live.InitialDelaySeconds, 0) == def(want.InitialDelaySeconds, 0) && def(live.PeriodSeconds, 10) == def(want.PeriodSeconds, 10) && def(live.TimeoutSeconds, 1) == def(want.TimeoutSeconds, 1) && def(live.SuccessThreshold, 1) == def(want.SuccessThreshold, 1) && def(live.FailureThreshold, 3) == def(want.FailureThreshold, 3)
 }
 
 func isReservedPodVolume(name string) bool {
@@ -210,6 +299,8 @@ func normalizeAuxVolumeJSON(raw json.RawMessage) json.RawMessage {
 	return b
 }
 
+const kubectlRestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
+
 func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
 	liveLabels := map[string]string{}
 	var liveAnn map[string]string
@@ -219,14 +310,24 @@ func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
 				liveLabels[k] = v
 			}
 		}
-		liveAnn = live.Annotations
+		liveAnn = rolloutIndependentAnnotations(live.Annotations)
 	}
 	var wantLabels, wantAnn map[string]string
 	if want != nil {
 		wantLabels = want.Labels
-		wantAnn = want.Annotations
+		wantAnn = rolloutIndependentAnnotations(want.Annotations)
 	}
 	return stringMapEqual(liveLabels, wantLabels) && stringMapEqual(liveAnn, wantAnn)
+}
+
+func rolloutIndependentAnnotations(annotations map[string]string) map[string]string {
+	result := make(map[string]string, len(annotations))
+	for key, value := range annotations {
+		if key != kubectlRestartedAtAnnotation {
+			result[key] = value
+		}
+	}
+	return result
 }
 
 func stringMapEqual(a, b map[string]string) bool {

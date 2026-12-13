@@ -53,8 +53,40 @@ type PeerServer struct {
 	closeTransport func() error
 	promotionReady <-chan struct{}
 	// Installed only by package tests; nil leaves ordinary serving unchanged.
-	diagnostic atomic.Pointer[func(string, error)]
-	capLogged  atomic.Bool
+	diagnostic          atomic.Pointer[func(string, error)]
+	capLogged           atomic.Bool
+	accepted            atomic.Uint64
+	closedConnections   atomic.Uint64
+	rejectedConnections atomic.Uint64
+	activeConnections   atomic.Int64
+	peakConnections     atomic.Int64
+}
+
+func (s *PeerServer) reserveConnection() bool {
+	select {
+	case s.connections <- struct{}{}:
+		s.accepted.Add(1)
+		active := s.activeConnections.Add(1)
+		for peak := s.peakConnections.Load(); active > peak; peak = s.peakConnections.Load() {
+			if s.peakConnections.CompareAndSwap(peak, active) {
+				break
+			}
+		}
+		return true
+	default:
+		s.rejectedConnections.Add(1)
+		return false
+	}
+}
+
+func (s *PeerServer) releaseConnection() {
+	s.activeConnections.Add(-1)
+	s.closedConnections.Add(1)
+	<-s.connections
+}
+
+func (s *PeerServer) logConnectionCounts(event string) {
+	log.Printf("PEER_CONNECTION_COUNTS event=%s active=%d peak=%d accepted=%d closed=%d rejected=%d limit=%d", event, s.activeConnections.Load(), s.peakConnections.Load(), s.accepted.Load(), s.closedConnections.Load(), s.rejectedConnections.Load(), maxPeerConnections)
 }
 
 func StartPeerServer(ctx context.Context, addr string, server *Server, members []quepaxa.Member, peerToken, adminToken string) (*PeerServer, error) {
@@ -199,6 +231,7 @@ func (s *PeerServer) Close() error {
 		s.cancel()
 		s.closeErr = s.listener.Close()
 		s.wg.Wait()
+		s.logConnectionCounts("server_closed")
 		// Listener.Close leaves established QUIC handlers alive. Explicitly
 		// release sockets we own so the next process can bind immediately.
 		if s.closeTransport != nil {
@@ -223,17 +256,17 @@ func (s *PeerServer) serve(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		select {
-		case s.connections <- struct{}{}:
+		if s.reserveConnection() {
 			s.capLogged.Store(false)
 			s.wg.Add(1)
 			go func() {
-				defer func() { <-s.connections; s.wg.Done() }()
+				defer func() { s.releaseConnection(); s.wg.Done() }()
 				s.serveConnection(ctx, conn)
 			}()
-		default:
+		} else {
 			if s.capLogged.CompareAndSwap(false, true) {
 				log.Printf("peer connection rejected reason=connection_limit limit=%d", maxPeerConnections)
+				s.logConnectionCounts("connection_limit")
 			}
 			_ = conn.CloseWithError(1, "peer connection limit reached")
 		}
@@ -589,6 +622,12 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			return nil, fmt.Errorf("value is unavailable")
 		}
 		return &peerfb.ResponseT{Value: value}, nil
+	case peerfb.OperationFetchDiskCheckpoint:
+		value, err := s.server.fetchDiskCheckpoint(ctx, quepaxa.NodeID(request.SenderId), request.Value)
+		if err != nil {
+			return nil, err
+		}
+		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: value}, nil
 	case peerfb.OperationVerifyPrefix:
 		if s.promotionReady != nil {
 			select {
@@ -622,6 +661,13 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		}
 		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ProposerId: string(s.server.core.NodeID()), ConfigId: request.ConfigId, Tip: request.From}, nil
 	case peerfb.OperationPrepareCheckpoint:
+		var digest [sha256.Size]byte
+		if len(request.Hash) != 0 {
+			digest = sha256.Sum256(request.Value)
+			if subtle.ConstantTimeCompare(request.Hash, digest[:]) != 1 {
+				return nil, fmt.Errorf("invalid checkpoint preparation digest")
+			}
+		}
 		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
 		if err != nil || !checkpoint {
 			if err == nil {
@@ -629,10 +675,24 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			}
 			return nil, err
 		}
-		if err := s.server.prepareCheckpoint(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
+		if len(request.Hash) == 0 {
+			if err := s.server.prepareCheckpoint(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
+				return nil, err
+			}
+			return &peerfb.ResponseT{}, nil
+		}
+		// Core.PrepareCheckpoint alone only records the marker. A disk
+		// acknowledgement must come from an explicit snapshot validator.
+		s.server.proposeMu.Lock()
+		prepare := s.server.checkpointPrepare
+		s.server.proposeMu.Unlock()
+		if prepare == nil {
+			return nil, fmt.Errorf("checkpoint snapshot preparation disabled")
+		}
+		if err := prepare(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
 			return nil, err
 		}
-		return &peerfb.ResponseT{}, nil
+		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: digest[:]}, nil
 	default:
 		return nil, fmt.Errorf("unknown peer operation %d", request.Operation)
 	}

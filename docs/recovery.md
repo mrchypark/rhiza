@@ -116,8 +116,8 @@ The operator validates the installed profile and reconciles initialization,
 genesis and bootstrap plans. Once that bootstrap authority is committed, a
 running operator is not required for certified join or replacement. The
 reference Host discovers gated candidates and admits one learner at a time.
-Manual mode sets `voterCount` and explicitly scales the Deployment; external
-mode uses the `RhizaCluster` scale subresource as described in the
+For size changes, keep the operator running. Both manual scaling and optional
+HPA or KEDA control target the `RhizaCluster` scale subresource described in the
 [operator guide](../deploy/operator/README.md#replica-control). A missing Pod is
 not a certified leave. Upgrading
 the library alone does not add that loop to an arbitrary embedding application.

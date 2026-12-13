@@ -89,7 +89,7 @@ func scanRequestOriginal(scanner interface{ Scan(...any) error }, tip, window ui
 	var err error
 	if out.Kind == types.MutationSQL {
 		commands, ok, decodeErr := types.DecodeSQLBatch(types.AssembleSQLBatch([][]byte{out.ExecutionItem}))
-		if decodeErr != nil || !ok || len(commands) != 1 || commands[0].Migration != nil {
+		if decodeErr != nil || !ok || len(commands) != 1 {
 			return RequestOriginal{}, fmt.Errorf("invalid retained SQL original")
 		}
 		command := commands[0]

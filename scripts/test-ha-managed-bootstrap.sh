@@ -2,6 +2,35 @@
 # Actual owned Kind bootstrap/recovery with two scoped Chaos Mesh kill actions.
 set -eu
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+# Every bootstrap validates the initial target before applying its CR, even
+# when no subsequent functional scale scenario was requested.
+. scripts/ha-managed-scale-qualification.sh
+k() {
+  case " $* " in
+    *" get rhizacluster sql --watch -o json "*)
+      kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=0 "$@"
+      return
+      ;;
+    *" apply --validate=strict -f $logs/requested-cluster.json "*)
+      managed_functional_initial_target "$logs/requested-cluster.json" || return 1
+      ;;
+  esac
+  kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=30s "$@"
+}
+managed_initial_apply_self_test() (
+  logs=$(mktemp -d)
+  trap 'rm -f "$logs/requested-cluster.json"; rmdir "$logs"' EXIT HUP INT TERM
+  kubeconfig=unused cluster=fixture functional_scenario=
+  applied=0
+  kubectl() { applied=$((applied + 1)); }
+  request="$logs/requested-cluster.json"
+  printf '%s\n' '{"spec":{"replicas":3}}' > "$request"
+  k -n managed-bootstrap apply --validate=strict -f "$request" || exit 1
+  [ "$applied" -eq 1 ] || exit 1
+  printf '%s\n' '{"spec":{"replicas":3,"voterCount":3}}' > "$request"
+  if k -n managed-bootstrap apply --validate=strict -f "$request"; then exit 1; fi
+  [ "$applied" -eq 1 ]
+)
 managed_install_mode_valid() {
   case "$1" in
     false) return 0 ;;
@@ -10,6 +39,7 @@ managed_install_mode_valid() {
   esac
 }
 if [ "${1-}" = --install-mode-self-test ]; then
+  managed_initial_apply_self_test
   managed_install_mode_valid true internal || exit 1
   managed_install_mode_valid false graph || exit 1
   for invalid_case in graph graph-append-only internal-append-only legacy ''; do
@@ -19,7 +49,7 @@ if [ "${1-}" = --install-mode-self-test ]; then
   exit 0
 fi
 cleanup_managed_private() {
-  rm -f "$private/runtime.json" "$private/kubeconfig" "$private/curl.conf" "$private/request.body" "$private/admin.token" "$private/runtime-before.json" "$private/runtime-after.json" "$private/chaos-chart.yaml" "$private/chaos-render.jsonl" "$private/chaos-failure.json" "$private/gcs-emulator.json" "$private/managed-install.jsonl" "$private/functional-load.sh" "$private/functional-load-job.json" "$private/functional-stage" "$private/functional-probe.body" "$private/functional-readback.body" || return 1
+  rm -f "$private/runtime.json" "$private/runtime.embedded.json" "$private/kubeconfig" "$private/curl.conf" "$private/request.body" "$private/admin.token" "$private/runtime-before.json" "$private/runtime-after.json" "$private/chaos-chart.yaml" "$private/chaos-render.jsonl" "$private/chaos-failure.json" "$private/gcs-emulator.json" "$private/managed-install.jsonl" "$private/functional-load.sh" "$private/functional-load-job.json" "$private/functional-stage" "$private/functional-probe.body" "$private/functional-readback.body" || return 1
   rmdir "$private"
 }
 managed_private_cleanup_self_test() (
@@ -31,7 +61,6 @@ managed_private_cleanup_self_test() (
   generated=$(sed -n 's/.*> "\$private\/\(managed-install.jsonl\)".*/\1/p' scripts/ha-managed-bootstrap-fixture.sh)
   [ "$generated" = managed-install.jsonl ] || exit 1
   : > "$private/$generated"
-  . scripts/ha-managed-scale-qualification.sh
   managed_functional_write_load_script "$private/functional-load.sh"
   managed_functional_load_job test-image > "$private/functional-load-job.json"
   for functional_private in functional-stage functional-probe.body functional-readback.body; do
@@ -140,6 +169,7 @@ managed_completed_repair_oracle_self_test() {
   trap - EXIT HUP INT TERM
 }
 if [ "${1-}" = --oracle-self-test ]; then
+  managed_initial_apply_self_test
   . scripts/ha-managed-bootstrap-fixture.sh
   managed_first_pod_fault_self_test
   managed_completed_repair_oracle_self_test
@@ -153,6 +183,12 @@ if [ "${1-}" = --pod-fault-proof-self-test ]; then
 fi
 published_install_only=${RHIZA_MANAGED_PUBLISHED_INSTALL_ONLY-false}
 functional_scenario=${RHIZA_MANAGED_FUNCTIONAL_SCENARIO-}
+embedded_app=${RHIZA_MANAGED_EMBEDDED_APP-false}
+case "$embedded_app" in
+  false) ;;
+  true) [ "$published_install_only" = false ] && [ -z "$functional_scenario" ] && [ "${RHIZA_MANAGED_FIXTURE_CASE-internal}" = internal ] || { echo 'embedded fixture requires internal unpublished bootstrap without functional scenario' >&2; exit 1; } ;;
+  *) echo 'invalid RHIZA_MANAGED_EMBEDDED_APP' >&2; exit 1 ;;
+esac
 case "$functional_scenario" in
   ''|scale-up|quorum|external-scale|external-high) ;;
   *) echo 'invalid RHIZA_MANAGED_FUNCTIONAL_SCENARIO' >&2; exit 1 ;;
@@ -170,30 +206,17 @@ nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 cluster="ha-managed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$nonce"
 namespace=managed-bootstrap
 image="rhiza-managed:$GITHUB_SHA-$nonce"
+app_image="rhiza-embedded-app:$GITHUB_SHA-$nonce"
 if [ "$published_install_only" = true ]; then
   image=ghcr.io/mrchypark/rhiza-operator@sha256:2f7752353aa8796a074cf8cf3d91102f206d30cc0628cfd5fff4fcd37e555f40
 fi
 kubeconfig="$private/kubeconfig"
 owned=0
 built=0
+app_built=0
 fault_name=
 release="rhiza-kind-chaos-$nonce"
 control=managed-chaos-control
-k() {
-  case " $* " in
-    *" get rhizacluster sql --watch -o json "*)
-      kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=0 "$@"
-      return
-      ;;
-    *" apply --validate=strict -f $logs/requested-cluster.json "*)
-      case "$functional_scenario" in external-scale|external-high)
-        managed_functional_external_opt_in "$logs/requested-cluster.json"
-        ;;
-      esac
-      ;;
-  esac
-  kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=30s "$@"
-}
 chaos_k() { k -n "$namespace" "$@"; }
 chaos_scope_guard() {
   [ "$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')" = "$chaos_namespace_uid" ]
@@ -348,6 +371,10 @@ cleanup() {
     docker image rm "$image" > "$logs/image-cleanup.txt" 2>&1 || result=1
     if docker image inspect "$image" >/dev/null 2>&1; then result=1; fi
   fi
+  if [ "$app_built" = 1 ]; then
+    docker image rm "$app_image" > "$logs/app-image-cleanup.txt" 2>&1 || result=1
+    if docker image inspect "$app_image" >/dev/null 2>&1; then result=1; fi
+  fi
   cleanup_managed_private || result=1
   printf '%s\n' "$result" > "$logs/driver.exit"
   exit "$result"
@@ -362,6 +389,13 @@ if [ "$published_install_only" = false ]; then
   built=1
   docker build -f "${RHIZA_MANAGED_TEST_DOCKERFILE:-Dockerfile.operator}" -t "$image" . > "$logs/build.txt" 2>&1
   kind load docker-image --name "$cluster" "$image" > "$logs/load.txt" 2>&1
+  if [ "$embedded_app" = true ]; then
+    docker build -f examples/managed-embedded-app/Dockerfile -t "$app_image" . > "$logs/app-build.txt" 2>&1
+    app_built=1
+    docker image inspect "$app_image" > "$logs/app-image.json"
+    jq -e 'length==1 and .[0].Config.Entrypoint==["/managed-embedded-app"]' "$logs/app-image.json" >/dev/null
+    kind load docker-image --name "$cluster" "$app_image" > "$logs/app-load.txt" 2>&1
+  fi
 fi
 k create namespace "$namespace"
 chaos_namespace_uid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')
@@ -386,7 +420,4 @@ managed_container_fault() {
   managed_chaos_verified=1
 }
 . scripts/ha-managed-bootstrap-fixture.sh
-if [ -n "$functional_scenario" ]; then
-  . scripts/ha-managed-scale-qualification.sh
-fi
 managed_fixture

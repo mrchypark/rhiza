@@ -19,6 +19,7 @@ import (
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/operator"
@@ -86,7 +87,12 @@ func goOpenManaged(input []byte) []byte {
 		_ = cleanup()
 		return managedOpenError(true, err)
 	}
-	return registerEntry(&ffiEntry{managed: host, cleanup: cleanup, ctx: ctx, cancel: cancel, drained: make(chan struct{})})
+	repairDone := make(chan struct{})
+	go func() {
+		defer close(repairDone)
+		managedruntime.RunReplacementLoop(ctx, host, cfg)
+	}()
+	return registerEntry(&ffiEntry{managed: host, cleanup: cleanup, repairDone: repairDone, ctx: ctx, cancel: cancel, drained: make(chan struct{})})
 }
 
 // Only fixed labels are logged: underlying errors can contain credentials,
@@ -202,6 +208,9 @@ func registerEntry(entry *ffiEntry) []byte {
 
 func (entry *ffiEntry) closeOwned() error {
 	var err error
+	if entry.repairDone != nil {
+		<-entry.repairDone
+	}
 	if entry.managed != nil {
 		err = entry.managed.Close()
 	}

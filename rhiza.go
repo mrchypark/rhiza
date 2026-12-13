@@ -2,10 +2,7 @@
 package rhiza
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -229,11 +226,7 @@ type DB struct {
 }
 
 // Migration is one ordered, repeatable schema change.
-type Migration struct {
-	Version    int64          `json:"version"`
-	Name       string         `json:"name"`
-	Statements []SQLStatement `json:"statements"`
-}
+type Migration = types.Migration
 
 // Open starts the embedded engine. It does not start a public HTTP listener.
 func Open(ctx context.Context, config Config) (*DB, error) {
@@ -529,19 +522,7 @@ func (db *DB) Migrate(ctx context.Context, migrations []Migration) error {
 }
 
 func migrationChecksum(migration Migration) [32]byte {
-	var canonical bytes.Buffer
-	canonical.WriteString("rhiza/migration\x00")
-	_ = binary.Write(&canonical, binary.BigEndian, migration.Version)
-	writeMigrationField := func(value string) {
-		_ = binary.Write(&canonical, binary.BigEndian, uint64(len(value)))
-		canonical.WriteString(value)
-	}
-	writeMigrationField(migration.Name)
-	_ = binary.Write(&canonical, binary.BigEndian, uint64(len(migration.Statements)))
-	for _, statement := range migration.Statements {
-		writeMigrationField(statement.SQL)
-	}
-	return sha256.Sum256(canonical.Bytes())
+	return types.MigrationChecksum(migration)
 }
 func (db *DB) Query(ctx context.Context, req QueryRequest) (QueryResponse, error) {
 	return db.api.Query(ctx, req)

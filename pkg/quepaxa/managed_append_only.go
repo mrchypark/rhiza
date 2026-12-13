@@ -283,14 +283,26 @@ func (c *Core) ValidateManagedCheckpointCandidate(ctx context.Context, candidate
 	if candidate.DecisionSlot <= seal.Index || candidate.ConfigID == 0 {
 		return fmt.Errorf("managed checkpoint candidate decision slot or config is invalid")
 	}
-	if err := c.validateManagedCandidateLocal(candidate); err != nil {
+	var alternate *MembershipRecord
+	c.mu.RLock()
+	err = c.checkManagedCandidateLocked(candidate, &alternate)
+	c.mu.RUnlock()
+	if err != nil {
 		return err
 	}
-	if err := c.verifyMembershipAnchorContext(ctx, candidate.Seal); err != nil {
-		return err
-	}
-	if _, err := c.checkpointMembershipForSeal(candidate.Seal); err != nil {
-		return err
+	if alternate != nil {
+		// Only the independent two-history verifier may authorize different
+		// quorum encodings. Do not hold Core locks across its callbacks.
+		if err := c.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+			return err
+		}
+	} else {
+		if err := c.verifyMembershipAnchorContext(ctx, candidate.Seal); err != nil {
+			return err
+		}
+		if _, err := c.checkpointMembershipForSeal(candidate.Seal); err != nil {
+			return err
+		}
 	}
 	verified := candidate
 	verified.Value = bytes.Clone(candidate.Value)
@@ -301,7 +313,16 @@ func (c *Core) ValidateManagedCheckpointCandidate(ctx context.Context, candidate
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.validateManagedCandidateLocal(candidate)
+	var current *MembershipRecord
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.checkManagedCandidateLocked(candidate, &current); err != nil {
+		return err
+	}
+	if !sameCheckpointMembership(alternate, current) {
+		return fmt.Errorf("managed checkpoint membership changed during candidate verification")
+	}
+	return nil
 }
 
 func cloneManagedCheckpointSeal(seal CheckpointSeal) CheckpointSeal {
@@ -322,6 +343,10 @@ func (c *Core) validateManagedCandidateLocal(candidate ManagedCheckpointCandidat
 }
 
 func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCandidate) error {
+	return c.checkManagedCandidateLocked(candidate, nil)
+}
+
+func (c *Core) checkManagedCandidateLocked(candidate ManagedCheckpointCandidate, alternate **MembershipRecord) error {
 	seal := candidate.Seal
 	if c.managedAppendOnly == nil || c.walIdentity != hex.EncodeToString(c.managedAppendOnly.Binding.WALIdentity[:]) || seal.GenerationAnchorHash != c.generationAnchorHash {
 		return fmt.Errorf("managed checkpoint binding or generation lineage changed")
@@ -332,6 +357,13 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 	decisionCluster := c.clusterForSlotLocked(candidate.DecisionSlot)
 	if decisionCluster.ConfigID != candidate.ConfigID || !c.voterForClusterLocked(decisionCluster) {
 		return fmt.Errorf("managed checkpoint decision slot is outside current voter membership")
+	}
+	// The seal carries membership proof only through its data cut. A later
+	// configuration cannot certify that seal as a self-contained recovery base.
+	// Compare the candidate's actual decision epoch, not today's current epoch:
+	// historical certificates from the original epoch remain valid.
+	if seal.ConfigID != candidate.ConfigID {
+		return fmt.Errorf("managed checkpoint cut and decision configurations differ")
 	}
 	if !c.reconfigEnabled && seal.ConfigID != c.clusterForSlotLocked(seal.Index+1).ConfigID {
 		return fmt.Errorf("managed checkpoint cut config differs from local history")
@@ -356,7 +388,14 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 			}
 		} else {
 			if !membershipRecordMatches(localMembership, *seal.Membership) {
-				return fmt.Errorf("managed checkpoint membership differs from available local history")
+				if localMembership.Anchor != nil || seal.Membership.Anchor != nil || !sameMembershipRecord(MembershipRecord{Abort: localMembership.Abort}, MembershipRecord{Abort: seal.Membership.Abort}) {
+					return fmt.Errorf("managed checkpoint membership differs from available local history")
+				}
+				if alternate != nil {
+					*alternate = &localMembership
+				} else if !c.recheckAlternateCandidateLocked(localMembership, seal) {
+					return fmt.Errorf("managed checkpoint membership differs from available local history")
+				}
 			}
 			if seal.ConfigID != c.clusterForSlotLocked(seal.Index+1).ConfigID {
 				return fmt.Errorf("managed checkpoint cut config differs from available local history")
@@ -366,6 +405,29 @@ func (c *Core) validateManagedCandidateLocalLocked(candidate ManagedCheckpointCa
 		return fmt.Errorf("fixed-membership checkpoint includes membership history")
 	}
 	return nil
+}
+
+// The receipt and control paths have already authenticated the exact candidate
+// bytes. Recheck the local proof without calling external verifiers under lock.
+// Never substitute an anchor, abort, slot, hash or decision payload.
+func (c *Core) recheckAlternateCandidateLocked(local MembershipRecord, seal CheckpointSeal) bool {
+	remote := seal.Membership
+	if len(remote.Transitions) != len(local.Transitions) {
+		return false
+	}
+	if _, err := c.checkpointMembershipForSeal(seal); err != nil {
+		return false
+	}
+	localSeal := seal
+	localSeal.Membership = &local
+	if _, err := c.checkpointMembershipForSeal(localSeal); err != nil {
+		return false
+	}
+	for i := range local.Transitions {
+		local.Transitions[i].Freeze.Certificate = remote.Transitions[i].Freeze.Certificate
+		local.Transitions[i].Terminal.Certificate = remote.Transitions[i].Terminal.Certificate
+	}
+	return sameMembershipRecord(local, *remote)
 }
 
 func (c *Core) checkManagedCheckpointRecordEligibilityLocked(candidate ManagedCheckpointCandidate) error {

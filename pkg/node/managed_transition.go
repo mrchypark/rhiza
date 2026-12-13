@@ -12,6 +12,81 @@ import (
 
 const managedMembershipTransitionWait = 10 * time.Second
 
+// The Host checks the exact immutable repair origin while the Node checks
+// actual voter activation. A successful checker never grants admission.
+type managedLearnerStartupChecker interface {
+	ValidateManagedLearnerStartup(context.Context, ManagedStartupIdentity) error
+}
+
+// WaitForManagedLearnerPromotion keeps an actually adopted managed learner's
+// peer runtime alive while the survivors install its voter terminal. It does
+// not admit an application request, propose a value, or retry a failed check.
+// Original members are unchanged. Only a verified adoption of this exact WAL
+// may wait; retirement, runtime/authority errors and cancellation fail closed.
+// A learner's startup checker must also implement ValidateManagedLearnerStartup
+// to revalidate its exact repair origin while promotion is pending.
+// The caller must still perform ordinary initial application admission.
+func (n *Node) WaitForManagedLearnerPromotion(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n == nil || n.config == nil {
+		return network.ErrNotReady
+	}
+	if n.config.Learner == nil || n.managedInitiallyAdmitted.Load() {
+		return nil
+	}
+	startup := n.managedStartup
+	// Fresh adoption is verified and persisted by OpenManaged before this
+	// pointer is installed. A retained restart additionally carries the loaded
+	// origin digest; the fresh in-memory restore result does not contain it.
+	if startup == nil || startup.verifiedAdoption == nil || startup.Checker == nil || n.core == nil ||
+		startup.Identity.Fresh || startup.BootstrapMember || len(startup.RepairOrigin) == 0 ||
+		startup.verifiedAdoption.Identity != startup.Identity.Member || startup.verifiedAdoption.WALIdentity != n.core.WALIdentity() ||
+		startup.Prepared == nil && startup.verifiedAdoption.OriginDigest != managedRepairOriginDigest(startup.RepairOrigin) {
+		return network.ErrNotReady
+	}
+	_, ctx, release, err := n.borrowInternalApplication(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	checker, ok := startup.Checker.(managedLearnerStartupChecker)
+	if !ok {
+		return fmt.Errorf("managed learner startup checker unavailable")
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := n.checkInternalApplicationRuntime(ctx); err != nil {
+			return err
+		}
+		if err := startup.Checker.ValidateManagedStartup(ctx, startup.Identity); err != nil {
+			return err
+		}
+		if n.core.IsRetired(n.config.NodeID) {
+			return network.ErrNotReady
+		}
+		if n.core.CanParticipateReadIndex() {
+			return ctx.Err()
+		}
+		if err := checker.ValidateManagedLearnerStartup(ctx, startup.Identity); err != nil {
+			return err
+		}
+		if isRetainedClusterMember(n.core.CurrentCluster(), n.config.NodeID) {
+			// The target may be installed before its terminal's local fsync.
+			// Use the existing bounded retained-voter activation, not a second
+			// learner poll or an application proposal.
+			return n.waitForManagedVoterAdmission(ctx)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func isRetainedClusterMember(cluster quepaxa.Cluster, id quepaxa.NodeID) bool {
 	for _, member := range cluster.Members {
 		if string(member.ID) == string(id) {

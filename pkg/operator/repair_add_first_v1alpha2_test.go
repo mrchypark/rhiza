@@ -222,6 +222,7 @@ func TestAddOnlyEnrollmentRequiresExactOldToNewTerminal(t *testing.T) {
 	}
 	f.plan.FinalVoterIDs = append(f.plan.FinalVoterIDs, f.plan.Replacement.NodeID)
 	slices.Sort(f.plan.FinalVoterIDs)
+	old = approveTestEnrollment(t, ctx, f)
 	closed, observation, err := BeginV1Alpha2Repair(ctx, f.store, old, old.Authority(), f.plan)
 	if err != nil || observation != V1Alpha2CASApplied {
 		t.Fatalf("begin enrollment: observation=%s error=%v", observation, err)

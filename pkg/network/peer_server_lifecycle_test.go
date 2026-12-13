@@ -29,8 +29,24 @@ func TestPeerServerCloseReleasesOwnedSocketAfterConnection(t *testing.T) {
 	if _, err := client.ReadTip(ctx, "n1"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := client.ReadTip(ctx, "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if client.connectionsCreated.Load() != 1 || client.connectionsReused.Load() != 1 || client.connectionRequests.Load() != 0 {
+		t.Fatal("sequential RPCs did not reuse the measured connection")
+	}
 	if err := peer.Close(); err != nil {
 		t.Fatal(err)
+	}
+	for client.connectionsLive.Load() != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("closed peer connection was not accounted")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if client.connectionsClosed.Load() != 1 || peer.activeConnections.Load() != 0 || peer.accepted.Load() != peer.closedConnections.Load() {
+		t.Fatal("closed QUIC connection retained client/server accounting")
 	}
 	rebound, err := net.ListenPacket("udp", addr)
 	if err != nil {

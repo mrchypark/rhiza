@@ -51,7 +51,21 @@ func (n *Node) catchUpArchive(ctx context.Context) error {
 			return err
 		}
 	}
-	return n.replayLocalDecisions(ctx)
+	_, err := n.replayCatchUp(ctx)
+	return err
+}
+
+// A failed live install can leave the durable WAL floor ahead of the
+// materializer. No peer suffix can fill that local gap. Resume via the
+// pinned archive only after replay has released replayMu; the restore's
+// own suffix replay must never recursively start another restore.
+func (n *Node) replayCatchUp(ctx context.Context) (quepaxa.Slot, error) {
+	from, err := n.replayLocalDecisionsFrom(ctx)
+	if errors.Is(err, quepaxa.ErrCompacted) && n.archive != nil && n.managedStartup == nil &&
+		quepaxa.Slot(n.material.Tip()) < n.core.CompactionFloor() {
+		return from, n.restoreArchiveCatchUp(ctx)
+	}
+	return from, err
 }
 
 func archiveRecoveryRequired(localTip, archiveBase quepaxa.Slot) bool {
@@ -178,17 +192,8 @@ func (n *Node) restoreArchiveCatchUp(ctx context.Context) (resultErr error) {
 		return checkRenewFailure(err)
 	}
 	defer resume()
-	if n.core.Tip() < seal.Index {
-		if err := n.core.RestoreCheckpointBase(workCtx, seal, baseDecision); err != nil {
-			return err
-		}
-	} else if prefix, ok := n.core.PrefixHash(seal.Index); !ok || prefix != seal.PrefixHash {
-		return fmt.Errorf("local consensus prefix does not match checkpoint recovery base")
-	}
-	if n.material.Tip() < uint64(seal.Index) {
-		if err := n.material.RestoreCheckpoint(workCtx, materialFiles); err != nil {
-			return err
-		}
+	if err := n.installArchiveBase(workCtx, seal, baseDecision, materialFiles); err != nil {
+		return fmt.Errorf("install archive checkpoint at slot %d: %w", seal.Index, err)
 	}
 	for n.core.Tip() < snapshot.Tip() {
 		values, _, err := snapshot.DecisionsFrom(workCtx, n.core.Tip()+1, 256)
@@ -245,7 +250,32 @@ func (n *Node) restoreArchiveCatchUp(ctx context.Context) (resultErr error) {
 	return nil
 }
 
-// Start opens the embedded engine and serves the optional public HTTP adapter.
+func (n *Node) installArchiveBase(ctx context.Context, seal quepaxa.CheckpointSeal, decision quepaxa.DecidedValue, files []materializer.CheckpointFile) error {
+	n.compactionMu.Lock()
+	defer n.compactionMu.Unlock()
+	n.replayMu.Lock()
+	defer n.replayMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n.core.Tip() < seal.Index {
+		if err := n.core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
+			return err
+		}
+	} else if n.material.Tip() < uint64(seal.Index) {
+		// The WAL already advanced. Revalidate the certificate, floor root,
+		// lineage and prefix without replacing the WAL or losing its suffix.
+		if err := n.core.ValidateCheckpointBase(ctx, seal, decision); err != nil {
+			return err
+		}
+	} else if prefix, ok := n.core.PrefixHash(seal.Index); !ok || prefix != seal.PrefixHash {
+		return fmt.Errorf("local consensus prefix does not match checkpoint recovery base")
+	}
+	if n.material.Tip() < uint64(seal.Index) {
+		return n.material.RestoreCheckpoint(ctx, files)
+	}
+	return nil
+}
 
 func quarantineSQLite(path string) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -294,6 +324,9 @@ func (n *Node) replayLocalDecisionsTo(ctx context.Context, through quepaxa.Slot)
 	// state concurrently.
 	n.replayMu.Lock()
 	defer n.replayMu.Unlock()
+	if n.diskRecoveryErr != nil {
+		return 0, n.diskRecoveryErr
+	}
 	for {
 		from := quepaxa.Slot(n.material.Tip() + 1)
 		if through != 0 && from > through {
@@ -582,7 +615,7 @@ func logOperationSyncFailure(local quepaxa.NodeID, round uint64, attempts []catc
 		var failure *catchUpDiagnosticError
 		if errors.As(attempt.err, &failure) {
 			switch failure.stage {
-			case "local-replay", "fetch", "restore-archive", "validate", "accept", "apply":
+			case "local-replay", "fetch", "restore-archive", "restore-disk", "validate", "accept", "apply":
 				stage = failure.stage
 			}
 			from, remoteTip, known = failure.from, failure.remoteTip, failure.remoteTipKnown
@@ -661,7 +694,17 @@ func (n *Node) observeCatchUp(err error) {
 		localtesthooks.Hit("node:catchup:before-ready:node=" + string(n.config.NodeID))
 	}
 	n.ready.Store(true)
+	n.markInitialCatchUpComplete()
 	localtesthooks.Hit("node:catchup:after-ready:node=" + string(n.config.NodeID))
+}
+
+// Only actual successful catch-up (or the singleton open path) publishes this
+// one-shot fact. A later compacted wake or shutdown may clear ready without
+// turning a foreground failure into another initial-startup wait.
+func (n *Node) markInitialCatchUpComplete() {
+	if n.initialCatchUpDone != nil {
+		n.initialCatchUpOnce.Do(func() { close(n.initialCatchUpDone) })
+	}
 }
 
 func hasUsablePeerSuffix(applied quepaxa.Slot, successes, quorum int, best *network.DecisionsResponse) bool {
@@ -670,11 +713,12 @@ func hasUsablePeerSuffix(applied quepaxa.Slot, successes, quorum int, best *netw
 
 func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, cluster *quepaxa.Cluster) error {
 	for {
-		if err := n.replayLocalDecisions(ctx); err != nil {
+		if _, err := n.replayCatchUp(ctx); err != nil {
 			return err
 		}
 		applied := quepaxa.Slot(n.material.Tip())
 		type result struct {
+			source   quepaxa.NodeID
 			response network.DecisionsResponse
 			err      error
 		}
@@ -690,12 +734,12 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 			pending++
 			go func(source quepaxa.NodeID) {
 				response, err := transport.FetchDecisions(roundCtx, source, applied+1, 128)
-				results <- result{response: response, err: err}
+				results <- result{source: source, response: response, err: err}
 			}(member.ID)
 		}
 		successes := 1 // local recorder
 		var best *network.DecisionsResponse
-		compacted := false
+		var compacted []quepaxa.NodeID
 		var grace *time.Timer
 		for pending > 0 {
 			var graceC <-chan time.Time
@@ -713,7 +757,7 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 			case result := <-results:
 				pending--
 				if errors.Is(result.err, quepaxa.ErrCompacted) {
-					compacted = true
+					compacted = append(compacted, result.source)
 				} else if result.err == nil {
 					successes++
 					if best == nil || result.response.Tip > best.Tip {
@@ -728,7 +772,20 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 		}
 		cancel()
 		peerSuffix := hasUsablePeerSuffix(applied, successes, cluster.QuorumSize(), best)
-		if compacted && !peerSuffix {
+		if len(compacted) != 0 && !peerSuffix {
+			if n.diskOnly {
+				var err error
+				for _, source := range compacted {
+					err = n.restoreDiskPeer(ctx, transport, source)
+					if err == nil {
+						break
+					}
+				}
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if err := n.restoreArchiveCatchUp(ctx); err != nil {
 				return err
 			}
@@ -776,7 +833,7 @@ func (n *Node) catchUpPeer(ctx context.Context, transport *network.Transport, so
 	for {
 		stage, from, remoteTip, remoteTipKnown = "local-replay", quepaxa.Slot(n.material.Tip())+1, 0, false
 		localtesthooks.Hit("node:catchup-peer:phase=before-local-replay:node=" + string(n.config.NodeID))
-		if replayFrom, err := n.replayLocalDecisionsFrom(ctx); err != nil {
+		if replayFrom, err := n.replayCatchUp(ctx); err != nil {
 			from = replayFrom
 			return err
 		}
@@ -786,6 +843,13 @@ func (n *Node) catchUpPeer(ctx context.Context, transport *network.Transport, so
 		cancel()
 		if err != nil {
 			if errors.Is(err, quepaxa.ErrCompacted) {
+				if n.diskOnly {
+					stage = "restore-disk"
+					if err := n.restoreDiskPeer(ctx, transport, source); err != nil {
+						return err
+					}
+					continue
+				}
 				if n.managedStartup != nil && n.archive != nil {
 					stage = "archive-catchup"
 					page, observedTip, archErr := n.archive.DecisionsFrom(ctx, from, 128)

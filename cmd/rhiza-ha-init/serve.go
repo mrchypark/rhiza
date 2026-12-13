@@ -6,18 +6,15 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
-	"math/rand/v2"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/operator"
@@ -64,7 +61,7 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 	repairDone := make(chan struct{})
-	go func() { defer close(repairDone); runManagedReplacementLoop(serveCtx, host, cfg) }()
+	go func() { defer close(repairDone); managedruntime.RunReplacementLoop(serveCtx, host, cfg) }()
 	defer func() { cancelServe(); <-repairDone }()
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -81,91 +78,6 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 		return nil
 	}
 	return err
-}
-
-func runManagedReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
-	last := ""
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
-		// Control has its own current-voter/live-authority checks; pending SQL
-		// must not prevent resuming the exact already-closed repair.
-		stage, err := reconcileManagedReplacement(attempt, host, cfg)
-		cancel()
-		outcome := stage + ":ok"
-		if err != nil {
-			outcome = fmt.Sprintf("%s:%T", stage, err)
-		}
-		if outcome != last && ctx.Err() == nil {
-			// Only fixed stage/error type is logged, never SDK/profile contents.
-			log.Printf("managed replacement %s", outcome)
-			last = outcome
-		}
-		wait := 2*time.Second + time.Duration(rand.IntN(1000))*time.Millisecond
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-}
-
-func reconcileManagedReplacement(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) (string, error) {
-	stage, err := host.ReconcileExternalReplicas(ctx)
-	if err != nil || stage != "disabled" && stage != "idle" && stage != "ordinary-repair" {
-		return stage, err
-	}
-	a, err := operator.LoadV1Alpha2Admission(ctx, cfg.Store, cfg.Ref)
-	if err != nil {
-		return "authority", err
-	}
-	if r, ok := a.Repair(); ok && r.State == "Closed" {
-		plan, err := host.PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil)
-		if err != nil {
-			return "closed-candidate-blocked", err
-		}
-		if plan == nil {
-			return "idle", nil
-		}
-		stage := "closed-remove"
-		if r.PreparedHandoff != nil {
-			stage = "closed-learner-add"
-		}
-		return stage, host.ReplaceVoter(ctx, *plan)
-	}
-	_, port, err := net.SplitHostPort(cfg.Runtime.PeerAddr)
-	if err != nil {
-		return "discovery", err
-	}
-	peerPort, err := strconv.Atoi(port)
-	if err != nil {
-		return "discovery", err
-	}
-	pods, err := operator.ObserveV1Alpha2ManagedPods(ctx, cfg.Store, cfg.Ref, peerPort)
-	if err != nil {
-		return "discovery", err
-	}
-	present := make([]types.NodeID, 0, len(pods))
-	for _, pod := range pods {
-		present = append(present, pod.Member.NodeID)
-	}
-	for _, pod := range pods {
-		if !pod.Candidate {
-			continue
-		}
-		plan, err := host.PlanVoterReplacement(ctx, pod.Member, present)
-		if err != nil {
-			return "plan", err
-		}
-		if plan != nil {
-			return "replace", host.ReplaceVoter(ctx, *plan)
-		}
-	}
-	return "idle", nil
 }
 
 func checkReady(ctx context.Context, client *http.Client, endpoint, token string) error {

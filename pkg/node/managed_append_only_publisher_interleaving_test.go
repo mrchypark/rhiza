@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,10 +29,13 @@ func TestManagedAppendOnlyPublisherMembershipInterleavings(t *testing.T) {
 			t.Run(fmt.Sprintf("add=%t/before-membership=%t", add, beforeMembership), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				n, peers, makePeer := newManagedPublisherInterleavingFixture(t, ctx)
+				n, peers, makePeer, bucket := newManagedPublisherInterleavingFixture(t, ctx)
 				core := n.core
 				initial := core.CurrentCluster()
-				value := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{1})
+				value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "before-transition", Statements: []types.SQLStatement{{SQL: "CREATE TABLE checkpoint_rows(id INTEGER PRIMARY KEY)"}, {SQL: "INSERT INTO checkpoint_rows VALUES(1)"}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
 				if _, _, err := core.Propose(ctx, value); err != nil {
 					t.Fatal(err)
 				}
@@ -65,12 +70,28 @@ func TestManagedAppendOnlyPublisherMembershipInterleavings(t *testing.T) {
 					t.Fatal(err)
 				}
 				seal := quepaxa.CheckpointSeal{ConfigID: core.ConfigIDForSlot(quepaxa.Slot(cut)), Index: quepaxa.Slot(cut), RootHash: root.RootHash, StateHash: root.Hash, PrefixHash: prefix, NextLeaderOrder: next, FollowingLeaderOrder: following}
+				var publishedBefore quepaxa.SealedCheckpoint
 				if !beforeMembership {
 					history, err := core.CheckpointMembership(seal.Index)
 					if err != nil {
 						t.Fatal(err)
 					}
 					seal.Membership = &history
+					encoded, err := quepaxa.EncodeCheckpointSeal(seal)
+					if err != nil {
+						t.Fatal(err)
+					}
+					slot, _, err := core.Propose(ctx, encoded)
+					if err != nil {
+						t.Fatal("same seal publication before transition:", err)
+					}
+					if err := n.archive.SyncThrough(ctx, core, slot); err != nil {
+						t.Fatal(err)
+					}
+					publishedBefore, ok, err = core.LatestManagedCheckpointSeal()
+					if err != nil || !ok || publishedBefore.DecisionSlot != slot || publishedBefore.ConfigID != 1 {
+						t.Fatal("before-transition checkpoint certificate missing", err)
+					}
 				}
 				target := quepaxa.Cluster{ConfigID: 2, Members: initial.Members[:2]}
 				if add {
@@ -104,16 +125,57 @@ func TestManagedAppendOnlyPublisherMembershipInterleavings(t *testing.T) {
 					if _, found, err := core.LatestManagedCheckpointSeal(); err != nil || found {
 						t.Fatalf("refusal certified a QCKP: found=%t err=%v", found, err)
 					}
-					t.Logf("cut=%d freeze=%d terminal=%d cut_config=%d current_config=2 membership_read_refused=%v", cut, freeze, terminal, seal.ConfigID, err)
-					return
+				} else {
+					encoded, err := quepaxa.EncodeCheckpointSeal(seal)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, _, err := core.Propose(ctx, encoded); err == nil || !strings.Contains(err.Error(), "managed checkpoint cut and decision configurations differ") {
+						t.Fatalf("old-cut proposal was not safely rejected: cut=%d freeze=%d terminal=%d err=%v", cut, freeze, terminal, err)
+					}
+					latest, found, err := core.LatestManagedCheckpointSeal()
+					if err != nil || !found || latest.DecisionSlot != publishedBefore.DecisionSlot || latest.RootHash != publishedBefore.RootHash {
+						t.Fatalf("old-cut refusal changed prior certificate: found=%t err=%v", found, err)
+					}
+					decision, ok := core.CertifiedValue(publishedBefore.DecisionSlot)
+					if !ok {
+						t.Fatal("before-transition certificate disappeared")
+					}
+					if err := core.ValidateManagedCheckpointRoot(ctx, quepaxa.ManagedCheckpointCandidate{Seal: publishedBefore.CheckpointSeal, Value: decision.Value, Hash: decision.Hash, DecisionSlot: publishedBefore.DecisionSlot, ConfigID: 1}); err != nil {
+						t.Fatal("same seal's pre-transition certificate became invalid:", err)
+					}
+					provePublisherInterleavingColdRestore(t, ctx, n, bucket, initial, publishedBefore, "before-transition")
 				}
+				// Keep both original race positions, then prove refusal did not
+				// wedge publication or lose the previously committed application data.
+				page, _, err := core.DecisionsFrom(2, 128)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, decision := range page {
+					if err := n.material.Apply(ctx, uint64(decision.Slot), decision.Value); err != nil {
+						t.Fatal(err)
+					}
+				}
+				freshValue, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "after-transition", SQL: "INSERT INTO checkpoint_rows VALUES(2)"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				freshCut, _, err := core.Propose(ctx, freshValue)
+				if err != nil {
+					t.Fatal("fresh application proposal after refusal:", err)
+				}
+				if err := n.material.Apply(ctx, uint64(freshCut), freshValue); err != nil {
+					t.Fatal(err)
+				}
+				seal = publisherInterleavingFreshSeal(t, ctx, n)
 				encoded, err := quepaxa.EncodeCheckpointSeal(seal)
 				if err != nil {
 					t.Fatal(err)
 				}
 				decisionSlot, _, err := core.Propose(ctx, encoded)
 				if err != nil {
-					t.Fatalf("old-cut proposal after transition: cut=%d freeze=%d terminal=%d config=%d err=%v", cut, freeze, terminal, seal.ConfigID, err)
+					t.Fatal("fresh checkpoint proposal after refusal:", err)
 				}
 				if err := n.archive.SyncThrough(ctx, core, decisionSlot); err != nil {
 					t.Fatal(err)
@@ -127,18 +189,123 @@ func TestManagedAppendOnlyPublisherMembershipInterleavings(t *testing.T) {
 					t.Fatal("QCKP certificate absent")
 				}
 				if err := core.ValidateManagedCheckpointRoot(ctx, quepaxa.ManagedCheckpointCandidate{Seal: selected.CheckpointSeal, Value: decision.Value, Hash: decision.Hash, DecisionSlot: decisionSlot, ConfigID: core.ConfigIDForSlot(decisionSlot)}); err != nil {
-					t.Fatal("certified old-cut root rejected:", err)
+					t.Fatal("certified fresh root rejected:", err)
 				}
 				if _, _, err := n.selectManagedAppendOnlyRoot(ctx); err != nil {
-					t.Fatal("old-cut selector rejected:", err)
+					t.Fatal("fresh selector rejected:", err)
 				}
-				t.Logf("cut=%d freeze=%d terminal=%d decision=%d cut_config=%d certificate_config=%d membership_transitions=%d root_verified=true archive_verified=true", cut, freeze, terminal, decisionSlot, seal.ConfigID, core.ConfigIDForSlot(decisionSlot), len(seal.Membership.Transitions))
+				provePublisherInterleavingColdRestore(t, ctx, n, bucket, initial, selected, "before-transition", "after-transition")
 			})
 		}
 	}
 }
 
-func newManagedPublisherInterleavingFixture(t *testing.T, ctx context.Context) (*Node, graphReviewTransport, func(quepaxa.NodeID, bool) *quepaxa.Core) {
+func publisherInterleavingFreshSeal(t *testing.T, ctx context.Context, n *Node) quepaxa.CheckpointSeal {
+	t.Helper()
+	files, cut, release, err := n.material.CheckpointFilesAt(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var sources []checkpoint.Source
+	for _, file := range files {
+		sources = append(sources, checkpoint.Source{Role: string(file.Role), Path: file.Path})
+	}
+	root, err := n.checkpoints.CreateManagedAppendOnlyCandidate(ctx, sources, cut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.archive.SyncThrough(ctx, n.core, quepaxa.Slot(cut)); err != nil {
+		t.Fatal(err)
+	}
+	prefix, ok := n.core.PrefixHash(quepaxa.Slot(cut))
+	if !ok {
+		t.Fatal("fresh prefix missing")
+	}
+	next, following, err := n.core.CheckpointLeaderOrders(quepaxa.Slot(cut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := n.core.CheckpointMembership(quepaxa.Slot(cut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return quepaxa.CheckpointSeal{ConfigID: n.core.ConfigIDForSlot(quepaxa.Slot(cut) + 1), Index: quepaxa.Slot(cut), RootHash: root.RootHash, StateHash: root.Hash, PrefixHash: prefix, NextLeaderOrder: next, FollowingLeaderOrder: following, Membership: &history}
+}
+
+func provePublisherInterleavingColdRestore(t *testing.T, ctx context.Context, n *Node, bucket objstore.Bucket, initial quepaxa.Cluster, selected quepaxa.SealedCheckpoint, ids ...string) {
+	t.Helper()
+	// Independent managers/observer have no source Core or warm archive state.
+	archive, err := recovery.NewAppendOnlyManagerWithValueValidator(bucket, "publisher-interleaving", 1, types.ValidateManagedGraphExecutionPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if err := archive.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, _, err := archive.DecisionsFrom(ctx, selected.DecisionSlot, 1)
+	if err != nil || len(page) != 1 || page[0].Slot != selected.DecisionSlot {
+		t.Fatalf("cold archive lacks exact checkpoint decision: len=%d err=%v", len(page), err)
+	}
+	manager, err := checkpoint.NewAppendOnlyManagerForPolicy(bucket, "publisher-interleaving", t.TempDir(), sqlpolicy.ManagedGraphRequestMaterializationPolicy, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	observer, err := quepaxa.NewObserver(quepaxa.Config{NodeID: "cold-observer", Cluster: initial, WAL: wal, EnableReconfiguration: true, ValidateValue: types.ValidateManagedGraphExecutionPolicy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+		return manager.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
+	})
+	if err := observer.RestoreCheckpointBase(ctx, selected.CheckpointSeal, page[0]); err != nil {
+		t.Fatal("independent cold observer rejected checkpoint:", err)
+	}
+	if observer.ConfigID() != selected.ConfigID || observer.Tip() != selected.Index {
+		t.Fatal("cold observer did not restore exact cut membership")
+	}
+	files, err := manager.DownloadRootFiles(ctx, uint64(selected.Index), selected.RootHash, t.TempDir())
+	if err != nil {
+		t.Fatal("download cold checkpoint files:", err)
+	}
+	cold, err := materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals(filepath.Join(t.TempDir(), "sqlite.db"), 1, types.DefaultIdempotencyWindowSlots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if err := cold.RestoreCheckpoint(ctx, checkpointMaterializerFiles(files)); err != nil {
+		t.Fatal("cold application checkpoint restore:", err)
+	}
+	if cold.Tip() != uint64(selected.Index) {
+		t.Fatal("cold application restored wrong tip")
+	}
+	wantRows := make([][]any, len(ids))
+	for i, id := range ids {
+		wantRows[i] = []any{int64(i + 1)}
+		want, found, err := n.material.MutationReceipt(ctx, types.MutationSQL, id)
+		if err != nil || !found || want.Status != types.MutationCommitted || want.ErrorCode != "" || want.RowsAffected != 1 || want.Slot == 0 || want.Slot > uint64(selected.Index) {
+			t.Fatalf("missing committed source receipt: id=%s receipt=%+v err=%v", id, want, err)
+		}
+		got, found, err := cold.MutationReceipt(ctx, types.MutationSQL, id)
+		if err != nil || !found || got != want {
+			t.Fatalf("cold receipt changed: id=%s receipt=%+v err=%v", id, got, err)
+		}
+	}
+	for _, application := range []*materializer.Materializer{n.material, cold} {
+		result, err := application.QueryResult(ctx, "SELECT id FROM checkpoint_rows ORDER BY id", nil)
+		if err != nil || !reflect.DeepEqual(result.Rows, wantRows) {
+			t.Fatalf("committed rows changed across cold restore: %+v %v", result, err)
+		}
+	}
+}
+
+func newManagedPublisherInterleavingFixture(t *testing.T, ctx context.Context) (*Node, graphReviewTransport, func(quepaxa.NodeID, bool) *quepaxa.Core, objstore.Bucket) {
 	t.Helper()
 	bucket := objstore.NewInMemBucket()
 	t.Cleanup(func() { _ = bucket.Close() })
@@ -197,5 +364,5 @@ func newManagedPublisherInterleavingFixture(t *testing.T, ctx context.Context) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = n.material.Close() })
-	return n, peers, makePeer
+	return n, peers, makePeer, bucket
 }

@@ -210,6 +210,87 @@ func TestManagedAppendOnlyRejectsLocallyWrongCutConfig(t *testing.T) {
 	}
 }
 
+func TestManagedAppendOnlyRecordAlternateTerminalProof(t *testing.T) {
+	ctx := t.Context()
+	source, _, initial, seal, root := checkpointMembershipSource(t)
+	for _, peer := range source.transport.(*clusterTransport).cores {
+		t.Cleanup(func() { _ = peer.wal.Close() })
+	}
+	page, _, err := source.DecisionsFrom(1, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal := seal.Membership.Transitions[0].Terminal
+	configID, proof, err := decodeCertificate(terminal.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Summaries[0], proof.Summaries[1] = proof.Summaries[1], proof.Summaries[0]
+	cert, err := encodeCertificate(configID, proof)
+	if err != nil || bytes.Equal(cert, terminal.Certificate) {
+		t.Fatal("missing alternate certificate", err)
+	}
+	page[terminal.Slot-1].Certificate = cert
+	calls := 0
+	config, wal := managedAppendOnlyTestConfig(t, managedRequestAppendOnlyApplicationProtocol, func(ctx context.Context, candidate ManagedCheckpointCandidate) error {
+		calls++
+		return source.ValidateCheckpointBase(ctx, candidate.Seal, root)
+	})
+	t.Cleanup(func() { _ = wal.Close() })
+	config.NodeID, config.Cluster, config.Transport, config.EnableReconfiguration = "a", initial, source.transport, true
+	receiver, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.AcceptCertifiedValues(page[:seal.Index]); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.ValidateManagedCheckpointMembership(ctx, seal); err != nil {
+		t.Fatal(err)
+	}
+	record := func(value []byte) error {
+		_, err := receiver.Record(ctx, RecordRequest{Slot: root.Slot, Step: 4, ConfigID: seal.ConfigID, Proposal: newProposal(highestPriority, "a", value)})
+		return err
+	}
+	for _, edit := range []func(*ConfigTransition){
+		func(r *ConfigTransition) { r.Terminal.Certificate = r.Freeze.Certificate },
+		func(r *ConfigTransition) { r.Freeze.Hash[0] ^= 1 },
+	} {
+		bad := cloneManagedCheckpointSeal(seal)
+		edit(&bad.Membership.Transitions[0])
+		value, err := EncodeCheckpointSeal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := record(value); err == nil || calls != 0 || receiver.recorders[root.Slot].FirstCurrent != nil {
+			t.Fatal("invalid history admitted", err, calls)
+		}
+	}
+	verify := receiver.managedAppendOnly.Verify
+	receiver.managedAppendOnly.Verify = func(ctx context.Context, candidate ManagedCheckpointCandidate) error {
+		if err := verify(ctx, candidate); err != nil {
+			return err
+		}
+		receiver.mu.Lock()
+		receiver.decided[terminal.Slot] = cloneDecidedValue(terminal)
+		receiver.mu.Unlock()
+		return nil
+	}
+	if err := record(root.Value); err == nil || !strings.Contains(err.Error(), "membership changed during candidate verification") || receiver.recorders[root.Slot].FirstCurrent != nil {
+		t.Fatal("accepted changed local history", err)
+	}
+	receiver.mu.Lock()
+	receiver.decided[terminal.Slot] = cloneDecidedValue(page[terminal.Slot-1])
+	receiver.mu.Unlock()
+	receiver.managedAppendOnly.Verify = verify
+	if err := record(root.Value); err != nil {
+		t.Fatal("equivalent verified certificate rejected:", err)
+	}
+	if got := receiver.recorders[root.Slot].FirstCurrent; got == nil || got.Hash != root.Hash || calls != 2 {
+		t.Fatal("missing verified receipt", calls)
+	}
+}
+
 func TestManagedAppendOnlyRejectsLocallyWrongCutMembership(t *testing.T) {
 	config, wal := managedAppendOnlyTestConfig(t, "rhiza-managed-request-append-only/v1", func(context.Context, ManagedCheckpointCandidate) error { return nil })
 	config.EnableReconfiguration = true

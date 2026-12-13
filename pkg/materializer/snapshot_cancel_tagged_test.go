@@ -5,6 +5,7 @@ package materializer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,82 @@ import (
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/types"
 )
+
+func TestGraphCheckpointDoesNotPoisonGrowingWrite(t *testing.T) {
+	testGraphGrowingWrite(t, "materializer:checkpoint:after-unlock")
+}
+
+func TestGraphQueryDoesNotPoisonGrowingWrite(t *testing.T) {
+	testGraphGrowingWrite(t, "materializer:graph:read-open")
+}
+
+func testGraphGrowingWrite(t *testing.T, pinEvent string) {
+	m, err := Open(filepath.Join(t.TempDir(), "db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ctx := t.Context()
+	write := func(slot uint64) error {
+		id := fmt.Sprint(slot)
+		value, err := types.EncodeGraphCommand(types.GraphCommand{RequestID: id, Cypher: "CREATE (:Vfy {name: $name, value: $value})", Args: map[string]any{"name": id, "value": "value-" + id}})
+		if err != nil {
+			return err
+		}
+		return m.Apply(ctx, slot, value)
+	}
+	for slot := uint64(1); slot <= 40; slot++ {
+		if err := write(slot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pinned, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unpin := func() { once.Do(func() { close(release) }) }
+	defer unpin()
+	restore := localtesthooks.Set(func(event string) {
+		switch event {
+		case pinEvent:
+			close(pinned)
+			<-release
+		case "materializer:graph:before-snapshot-wait":
+			unpin()
+		}
+	})
+	defer restore()
+	backup := make(chan error, 1)
+	go func() {
+		if pinEvent == "materializer:graph:read-open" {
+			_, err := m.GraphQuery(ctx, "MATCH (n:Vfy) RETURN n.name", nil)
+			backup <- err
+			return
+		}
+		_, tip, cleanup, err := m.CheckpointFilesAt(ctx)
+		if cleanup != nil {
+			cleanup()
+		}
+		if err == nil && tip != 40 {
+			err = fmt.Errorf("checkpoint tip %d, want 40", tip)
+		}
+		backup <- err
+	}()
+	select {
+	case <-pinned:
+	case err := <-backup:
+		t.Fatalf("reader returned before snapshot: %v", err)
+	}
+	err = write(41)
+	unpin()
+	if backupErr := <-backup; backupErr != nil {
+		t.Fatal(backupErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt, found, err := m.GraphMutationReceipt(ctx, "41"); err != nil || !found || receipt.Slot != 41 {
+		t.Fatalf("receipt=%+v found=%v err=%v", receipt, found, err)
+	}
+}
 
 func TestCheckpointCanceledAfterGraphBackup(t *testing.T) {
 	m, err := Open(filepath.Join(t.TempDir(), "db"), 1, 1024)

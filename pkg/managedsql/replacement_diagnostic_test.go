@@ -7,10 +7,49 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mrchypark/rhiza/pkg/network"
 )
+
+// Host background loops can still log while the test inspects its capture.
+// The standard logger serializes Write calls, but does not lock our reads.
+type repairDiagnosticCapture struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (c *repairDiagnosticCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buffer.Write(p)
+}
+
+func (c *repairDiagnosticCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buffer.String()
+}
+
+func TestRepairDiagnosticCaptureConcurrentSnapshot(t *testing.T) {
+	var capture repairDiagnosticCapture
+	var writers sync.WaitGroup
+	writers.Add(1)
+	go func() {
+		defer writers.Done()
+		for range 100 {
+			_, _ = capture.Write([]byte("fixed diagnostic\n"))
+		}
+	}()
+	for range 100 {
+		_ = capture.String()
+	}
+	writers.Wait()
+	if strings.Count(capture.String(), "fixed diagnostic\n") != 100 {
+		t.Fatal("concurrent capture lost diagnostic output")
+	}
+}
 
 func TestRepairResumeFailureIsBoundedAndUnwraps(t *testing.T) {
 	oldWriter, oldFlags, oldPrefix := log.Writer(), log.Flags(), log.Prefix()
@@ -28,9 +67,21 @@ func TestRepairResumeFailureIsBoundedAndUnwraps(t *testing.T) {
 		repairResumeMembership,
 		repairResumeVerification,
 		repairResumeCompletion,
+		repairResumeLeaveSnapshot,
+		repairResumeLeaveTerminal,
+		repairResumeLeaveConfig,
+		repairResumeLeaveDeployment,
+		repairResumeLeavePods,
+		repairResumeLeaveVictim,
+		repairResumeLeaveFrozenTarget,
+		repairResumeLeaveHealth,
+		repairResumeLeaveAuthority,
+		repairResumeLeaveIntent,
+		repairResumeLeaveFrozenResume,
+		repairResumeLeaveMutation,
 	} {
 		t.Run(string(stage), func(t *testing.T) {
-			var output bytes.Buffer
+			var output repairDiagnosticCapture
 			log.SetOutput(&output)
 			err := repairResumeFailure(stage, secret)
 			if err != secret {

@@ -1013,6 +1013,8 @@ func TestMaterializerRejectsMigrationVersionGapAtApply(t *testing.T) {
 		Migration:  &types.SQLMigration{Version: 2, Name: "gap", Checksum: strings.Repeat("a", 64)},
 		Statements: []types.SQLStatement{{SQL: "CREATE TABLE gap_was_applied (id INTEGER)"}},
 	}
+	digest := types.MigrationChecksum(types.Migration{Version: 2, Name: "gap", Statements: command.Statements})
+	command.Migration.Checksum = fmt.Sprintf("%x", digest)
 	value, err := types.EncodeSQLBatch([]types.SQLCommand{command})
 	if err != nil {
 		t.Fatal(err)

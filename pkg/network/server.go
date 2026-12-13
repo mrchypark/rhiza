@@ -128,6 +128,7 @@ type Server struct {
 	syncMu                   sync.Mutex
 	syncSources              map[quepaxa.NodeID]chan struct{}
 	checkpointPrepare        func(context.Context, quepaxa.NodeID, quepaxa.CheckpointSeal) error
+	diskCheckpointFetch      func(context.Context, quepaxa.NodeID, []byte) ([]byte, error)
 	compactedHandler         func()
 	readAdmissionMu          sync.RWMutex
 	readAdmission            *readAdmission
@@ -1380,6 +1381,8 @@ type ExecuteRequest struct {
 	WantRows   bool                 `json:"want_rows,omitempty"`
 	RequireOne bool                 `json:"require_one,omitempty"`
 	Statements []types.SQLStatement `json:"statements,omitempty"`
+	// Migration is engine metadata for an atomic schema migration and ledger entry.
+	Migration *types.SQLMigration `json:"migration,omitempty"`
 }
 
 // ExecuteResponse contains the bounded aggregate receipt and requested rows.
@@ -1463,7 +1466,7 @@ func (s *Server) validateReplicatedMutation(value []byte) error {
 			return err
 		}
 		for _, command := range commands {
-			if command.RequestID == "" || command.Migration != nil {
+			if command.RequestID == "" || command.Migration != nil && s.expectedPolicy != sqlpolicy.ManagedRequestMaterializationPolicy && s.expectedPolicy != sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				return ErrInvalidRequest
 			}
 			if err := materializer.ValidateSQLCommand(command); err != nil {

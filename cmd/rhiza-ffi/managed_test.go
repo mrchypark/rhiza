@@ -83,3 +83,41 @@ func TestManagedCleanupSharesDrainedHandleLifecycle(t *testing.T) {
 		t.Fatal("owned cleanup omitted")
 	}
 }
+
+func TestManagedCleanupWaitsForReplacementLoop(t *testing.T) {
+	handle := openTestDB(t)
+	entry, release, err := acquire(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairDone := make(chan struct{})
+	cleaned := make(chan struct{})
+	entry.repairDone = repairDone
+	entry.cleanup = func() error { close(cleaned); return nil }
+	release()
+
+	done := make(chan []byte, 1)
+	go func() { done <- goClose(handle) }()
+	select {
+	case <-entry.ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not cancel the runtime")
+	}
+	select {
+	case <-cleaned:
+		t.Fatal("cleanup ran before the replacement loop exited")
+	default:
+	}
+	close(repairDone)
+	select {
+	case result := <-done:
+		requireData(t, mustResponse(t, result))
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not wait for replacement loop shutdown")
+	}
+	select {
+	case <-cleaned:
+	default:
+		t.Fatal("cleanup was not called")
+	}
+}

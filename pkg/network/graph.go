@@ -117,7 +117,7 @@ func (s *Server) GraphExecute(ctx context.Context, command types.GraphCommand) (
 		return GraphExecuteResponse{}, err
 	}
 	defer unlock()
-	receipt, found, matches, err := s.material.GraphRequestStatus(ctx, command)
+	receipt, found, matches, err := s.graphRequestStatus(ctx, command)
 	if err != nil {
 		return GraphExecuteResponse{}, err
 	}
@@ -134,7 +134,7 @@ func (s *Server) GraphExecute(ctx context.Context, command types.GraphCommand) (
 	if err != nil {
 		return GraphExecuteResponse{}, commitUnknown(submitSlot, command.RequestID, err)
 	}
-	receipt, found, matches, err = s.material.GraphRequestStatus(ctx, command)
+	receipt, found, matches, err = s.graphRequestStatus(ctx, command)
 	if err != nil {
 		return GraphExecuteResponse{}, commitUnknown(submitSlot, command.RequestID, err)
 	}
@@ -145,6 +145,20 @@ func (s *Server) GraphExecute(ctx context.Context, command types.GraphCommand) (
 		return GraphExecuteResponse{}, ErrRequestConflict
 	}
 	return GraphExecuteResponse{MutationReceipt: receipt}, nil
+}
+
+func (s *Server) graphRequestStatus(ctx context.Context, command types.GraphCommand) (types.MutationReceipt, bool, bool, error) {
+	receipt, found, matches, err := s.material.GraphRequestStatus(ctx, command)
+	if !errors.Is(err, materializer.ErrGraphApplyPending) || s.core.LocalMode() {
+		return receipt, found, matches, err
+	}
+	// A learned stream can be cancelled after the graph commit but before
+	// SQLite publishes the same slot. Replay only the already certified prefix;
+	// the graph journal checks its hashes without executing the mutation again.
+	if err := s.applyDecisions(ctx, s.core.Tip()); err != nil {
+		return types.MutationReceipt{}, false, false, err
+	}
+	return s.material.GraphRequestStatus(ctx, command)
 }
 
 func (s *Server) graphExecuteManaged(ctx context.Context, command types.GraphCommand) (GraphExecuteResponse, error) {

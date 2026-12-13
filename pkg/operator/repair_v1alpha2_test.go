@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -185,6 +186,7 @@ func TestRepairV1Alpha2AddAbortAllowsMissingHandoff(t *testing.T) {
 	}
 	f.plan.FinalVoterIDs = append(f.plan.FinalVoterIDs, f.plan.Replacement.NodeID)
 	slices.Sort(f.plan.FinalVoterIDs)
+	old = approveTestEnrollment(t, ctx, f)
 	closed, _, err := BeginV1Alpha2Repair(ctx, f.store, old, old.Authority(), f.plan)
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +199,29 @@ func TestRepairV1Alpha2AddAbortAllowsMissingHandoff(t *testing.T) {
 	if record, ok := finished.Repair(); !ok || record.State != "Aborted" || record.PreparedHandoff != nil {
 		t.Fatalf("missing-handoff ADD abort was not retained: %+v present=%t", record, ok)
 	}
+}
+
+func approveTestEnrollment(t *testing.T, ctx context.Context, f *repairFixture) V1Alpha2AdmissionSnapshot {
+	t.Helper()
+	spec, err := jsonObject(f.cluster["spec"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec["replicas"] = mustManagedJSON(4)
+	f.cluster["spec"] = mustManagedJSON(spec)
+	old, err := LoadV1Alpha2Admission(ctx, f.store, phase2Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, err := old.TargetVoterCount(); err != nil || target != 3 {
+		t.Fatalf("proposal changed certified size: %d %v", target, err)
+	}
+	step := &V1Alpha2ReplicaStep{Generation: old.Authority().Generation, DeploymentUID: old.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "91", ConfigID: f.plan.ExpectedConfigID, From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute)}
+	old, _, err = CommitV1Alpha2ReplicaStep(ctx, f.store, old, old.Authority(), step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return old
 }
 
 func TestRepairV1Alpha2AccessorDeepCopiesEverySlice(t *testing.T) {
@@ -427,7 +452,7 @@ func TestRepairV1Alpha2SchemaIsBoundedIntentNotHandoff(t *testing.T) {
 		t.Fatal("unexpected ledger or prepared handoff")
 	}
 	rules := string(b)
-	for _, message := range []string{"voterCount may decrease by at most one per update", "repair record cannot be removed", "repair intent is immutable per operation", "terminal repair is immutable per operation", "replacement repair requires a terminal predecessor and advanced position", "closed repair forbids new application reservations", "REMOVE alone is not final repair completion", "closed repair must match authority and cannot overlap a transition"} {
+	for _, message := range []string{"replicas cannot change before genesis", "repair record cannot be removed", "repair intent is immutable per operation", "terminal repair is immutable per operation", "replacement repair requires a terminal predecessor and advanced position", "closed repair forbids new application reservations", "REMOVE alone is not final repair completion", "closed repair must match authority and cannot overlap a transition"} {
 		if !strings.Contains(rules, message) {
 			t.Fatalf("missing CEL invariant %s", message)
 		}

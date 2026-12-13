@@ -347,11 +347,6 @@ func managedApplicationValue(value []byte) (bool, error) {
 	if commands, ok, err := types.DecodeSQLBatch(value); err != nil {
 		return false, err
 	} else if ok {
-		for _, command := range commands {
-			if command.Migration != nil {
-				return false, fmt.Errorf("migrations are unsupported in mixed materialization")
-			}
-		}
 		return len(commands) > 0, nil
 	}
 	if ok, err := types.DecodeReadBarrier(value); err != nil {
@@ -495,8 +490,36 @@ func validateManagedReceipts(ctx context.Context, tx *sql.Tx, tip, window uint64
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM _rhiza_migrations`).Scan(&migrations); err != nil {
 		return err
 	}
-	if migrations != 0 {
+	if migrations != 0 && (len(protocols) == 0 || !originalsProtocol(protocols[0])) {
 		return fmt.Errorf("mixed migrations are unsupported")
+	}
+	if migrations != 0 {
+		rows, err := tx.QueryContext(ctx, `SELECT version,name,checksum FROM _rhiza_migrations ORDER BY version`)
+		if err != nil {
+			return err
+		}
+		var expected int64 = 1
+		for rows.Next() {
+			var version int64
+			var name, checksum string
+			if err := rows.Scan(&version, &name, &checksum); err != nil {
+				rows.Close()
+				return err
+			}
+			digest, err := hex.DecodeString(checksum)
+			if version != expected || name == "" || err != nil || len(digest) != 32 {
+				rows.Close()
+				return fmt.Errorf("invalid migration ledger")
+			}
+			expected++
+		}
+		err = rows.Err()
+		if closeErr := rows.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT kind,request_id,fingerprint,commit_slot,status,error_code,rows_affected,last_insert_id,applied,sql_result FROM _rhiza_idempotency`)
 	if err != nil {

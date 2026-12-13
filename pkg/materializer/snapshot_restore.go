@@ -324,8 +324,12 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 		err = fmt.Errorf("checkpoint stores disagree at slot %d", index)
 	}
 	var graphSnap *graphSnapshot
+	graphStore := m.graph
 	if err == nil {
 		graphSnap, err = m.beginGraphSnapshot(relay.ctx)
+		if err == nil {
+			graphStore.readPins.Add(1)
+		}
 	}
 	m.mu.Unlock()
 	if localtesthooks.Enabled {
@@ -347,20 +351,24 @@ func (m *Materializer) CheckpointFilesAt(ctx context.Context) ([]CheckpointFile,
 		cleanup()
 		return nil, 0, nil, err
 	}
-	if err = sqliteSnapshot.Backup(sqlitePath); err == nil {
-		err = ctx.Err()
-	}
-	if err == nil {
-		err = graphSnap.Backup(graphPath)
-		if localtesthooks.Enabled {
-			localtesthooks.Hit("materializer:graph:after-backup")
-		}
-		if err == nil {
-			err = ctx.Err()
-		}
+	// Release the native pin before SQLite copying or caller context
+	// callbacks. Both snapshots already represent the same frozen slot.
+	err = graphSnap.Backup(graphPath)
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:after-backup")
 	}
 	if closeErr := graphSnap.Close(); err == nil {
 		err = closeErr
+	}
+	graphStore.readPins.Done()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = sqliteSnapshot.Backup(sqlitePath)
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if closeErr := sqliteSnapshot.Close(); err == nil {
 		err = closeErr

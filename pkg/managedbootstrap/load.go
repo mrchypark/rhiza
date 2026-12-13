@@ -21,6 +21,10 @@ type ConfigRequest struct {
 // LoadConfig returns verified configuration and an owned SDK cleanup function.
 // Cleanup must run after Host.Close; failed/partial local evidence is preserved.
 func LoadConfig(ctx context.Context, r ConfigRequest) (managedsql.Config, func() error, error) {
+	ctx, r, err := r.resolvePVC(ctx)
+	if err != nil {
+		return managedsql.Config{}, func() error { return nil }, err
+	}
 	cfg, err := ManagedConfig(ctx, r.Kube, r.Ref, r.PodName, r.PodUID, r.IdentityPath, r.BootstrapPath, r.Profile)
 	if errors.Is(err, ErrLearnerAdmissionPending) {
 		return ManagedRepairConfig(ctx, r.Kube, r.Ref, r.PodName, r.PodUID, r.IdentityPath, r.BootstrapPath, r.RepairPath, r.Profile)

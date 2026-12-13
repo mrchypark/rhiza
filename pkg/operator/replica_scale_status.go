@@ -33,8 +33,8 @@ type V1Alpha2ReplicaCheck struct {
 }
 
 func validateV1Alpha2ReplicaGenesis(c V1Alpha2Cluster) error {
-	if c.Spec.Replicas != nil && *c.Spec.Replicas != c.Spec.VoterCount {
-		return fmt.Errorf("initial replicas must equal voterCount")
+	if c.Spec.FixedPVC() || c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
+		return fmt.Errorf("managed genesis requires replicas between 3 and 64")
 	}
 	return nil
 }
@@ -58,6 +58,9 @@ func replicaProposal(s V1Alpha2StatusSnapshot) (int32, bool, error) {
 	}
 	raw, ok := spec["replicas"]
 	if !ok {
+		if _, managed := spec["genesisIntent"]; managed {
+			return 0, false, fmt.Errorf("managed cluster requires replicas")
+		}
 		return 0, false, nil
 	}
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -170,32 +173,23 @@ func replicaCheck(s V1Alpha2StatusSnapshot) (V1Alpha2ReplicaCheck, bool, error) 
 }
 
 func effectiveVoterTarget(s V1Alpha2StatusSnapshot) (int, error) {
-	spec, err := jsonObject(s.object["spec"])
+	step, applied, err := parseV1Alpha2ReplicaStep(s)
 	if err != nil {
 		return 0, err
 	}
-	var voterCount int
-	if json.Unmarshal(spec["voterCount"], &voterCount) != nil || voterCount < 3 || voterCount > 64 {
-		return 0, fmt.Errorf("invalid target voter count")
-	}
-	_, external, err := replicaProposal(s)
-	if err != nil {
-		return 0, err
-	}
-	if !external {
-		return voterCount, nil
-	}
-	if step, _, err := parseV1Alpha2ReplicaStep(s); err != nil {
-		return 0, err
-	} else if step != nil {
+	if step != nil {
 		return int(step.To), nil
 	}
-	if s.appliedVoterCount != nil {
-		return int(*s.appliedVoterCount), nil
+	if applied != nil {
+		return int(*applied), nil
 	}
-	// The initial external target is the existing voterCount. A later
-	// completed step persists its certified To in appliedVoterCount.
-	return voterCount, nil
+	// A /scale update is only a proposal. Before the first approved step
+	// the immutable bootstrap roster is the sole source of membership size.
+	plan, err := s.BootstrapPlan()
+	if err != nil || len(plan.Members) < 3 || len(plan.Members) > 64 {
+		return 0, fmt.Errorf("invalid initial replica roster")
+	}
+	return len(plan.Members), nil
 }
 
 func replicaMovesToward(from, to, proposal int32) bool {

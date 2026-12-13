@@ -110,7 +110,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.30.4"` in your Cargo dependencies.
+Use `rhizadb = "0.31.0"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer
@@ -122,25 +122,22 @@ the SDK README.
 Start with the [managed operator guide](deploy/operator/README.md) and
 [first-install overlay instructions](deploy/operator-managed/README.md). See the
 [recovery boundaries](docs/recovery.md); a [Korean introduction](docs/embedded-operator.md)
-is also available. The v1alpha2 route is an explicit no-PVC reference-host
-integration, not a turnkey conversion of arbitrary applications that update
-the library. The operator validates profiles and commits initial genesis and
-bootstrap authority. It supports two explicit replica-control modes. Manual mode
-omits `spec.replicas`; deployment tooling changes `spec.voterCount` and the
-Deployment together. External mode sets `spec.replicas == spec.voterCount` at
-creation and then uses the `RhizaCluster` scale subresource, with the operator as
-the sole Deployment `/scale` writer. HPA and KEDA must target the CR, never the
-Deployment. The count is bounded to 3-64. See the
-[operator replica-control guide](deploy/operator/README.md#replica-control).
+is also available. Set `spec.replicas` (3–64) once at creation to seed the
+initial membership. After bootstrap it is the desired size, not proof that
+the voters have joined. For managed clusters choose one writer: scale the
+`RhizaCluster` manually or target it with HPA or KEDA. Keep the operator
+running to apply Host-approved steps; never scale the generated workload.
+See the [replica-control guide](deploy/operator/README.md#replica-control).
 
-Managed HA uses two init containers and shared `emptyDir`, explicit append-only
-profiles 9/10, before-ack durability, and a voter count of 3–64. In external mode,
-keep the operator loop running: it applies CR replica targets one step at a time
-while the Rhiza Host certifies membership through QuePaxa. Manual mode changes
-`voterCount` and the Deployment together. Pod loss alone never removes
-membership. Ordinary requests do not reserve a Kubernetes CR per mutation. HA
-object data is append-only with no online delete GC or reclamation. Recreate rollout enforcement
-and peer/client Service management are not supplied by the initializer.
+Managed HA uses an append-only protocol (9 for SQL/KV, 10 for Graph) and
+shared object storage. Without a PVC the operator creates a Deployment;
+with `persistentVolume` it creates a StatefulSet. A PVC without
+`applicationProtocol` selects a fixed roster instead: its replica count is
+immutable and the archive is optional. See the [embedded PVC guide](docs/embedded-pvc-ha.md).
+Pod loss alone never removes membership. Ordinary requests do not reserve a
+Kubernetes CR per mutation. HA object data is append-only with no online
+delete GC or reclamation. The NoPVC initializer does not enforce Recreate
+rollouts or manage peer/client Services.
 Whole-generation DR is not implemented by the operator: recovery API/schema fields
 are not an executor. Preserve pending/UNKNOWN evidence and restore the original
 quorum when quorum is lost. Local single-writer backup/restore is a separate

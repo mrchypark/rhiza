@@ -141,7 +141,7 @@ func TestManagedFFIInClusterGraphQualification(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	var clients, totalKube, normalKube, proposals atomic.Int64
+	var clients, totalKube, normalKube, controlKube, proposals atomic.Int64
 	var normal atomic.Bool
 	restoreClient := localtesthooks.SetManagedKubeClient(func(client *http.Client) {
 		clients.Add(1)
@@ -151,7 +151,9 @@ func TestManagedFFIInClusterGraphQualification(t *testing.T) {
 		}
 		client.Transport = graphQualificationRoundTrip(func(r *http.Request) (*http.Response, error) {
 			totalKube.Add(1)
-			if normal.Load() {
+			if localtesthooks.IsManagedControlLoop(r.Context()) {
+				controlKube.Add(1)
+			} else if normal.Load() {
 				normalKube.Add(1)
 			}
 			return base.RoundTrip(r)
@@ -332,6 +334,7 @@ func TestManagedFFIInClusterGraphQualification(t *testing.T) {
 		t.Fatal("actual SDK Delete/HTTP observation failed")
 	}
 	if proposals.Load() != 0 || normalKube.Load() != 0 {
+		log.Printf("MANAGED_QUALIFICATION_FORBIDDEN_PATH application_proposals=%d request_kube=%d control_kube=%d", proposals.Load(), normalKube.Load(), controlKube.Load())
 		t.Fatalf("normal C-ABI recovery touched forbidden path: application_proposals=%d kube=%d", proposals.Load(), normalKube.Load())
 	}
 	normal.Store(false)
@@ -357,6 +360,7 @@ func TestManagedFFIInClusterGraphQualification(t *testing.T) {
 		GraphSuffix       int    `json:"graph_suffix"`
 		NativeOriginals   int    `json:"native_originals"`
 		Kube              int64  `json:"normal_kube_requests"`
+		ControlKube       int64  `json:"control_kube_requests"`
 		RecoveryProposals int64  `json:"recovery_application_proposal_entries"`
 		PositiveProposals int64  `json:"positive_graph_proposal_entries"`
 		PositiveKV        int64  `json:"positive_kv_proposal_entries"`
@@ -365,7 +369,7 @@ func TestManagedFFIInClusterGraphQualification(t *testing.T) {
 		HTTPDeletes       uint64 `json:"http_deletes"`
 		SDKRequests       uint64 `json:"sdk_http_requests"`
 		StartupKube       int64  `json:"startup_kube_requests"`
-	}{Version: 1, Scope: "go-cabi-incluster", PodUID: uid, Base: last.Archive.Base, Tip: last.Archive.Tip, RootHash: fmt.Sprintf("%x", last.Archive.Locator.RootHash), SealSlot: last.Archive.Locator.SealDecisionSlot, SealHash: fmt.Sprintf("%x", last.Archive.Locator.SealDecisionHash), GraphSuffix: last.Archive.GraphSuffixDecisions, NativeOriginals: len(tuple.Cases), Kube: normalKube.Load(), RecoveryProposals: proposals.Load(), PositiveProposals: positive, PositiveKV: kvPositive, PositiveSQL: sqlPositive, LogicalDeletes: last.Stats.Deletes, HTTPDeletes: last.Stats.HTTPDeleteRequests, SDKRequests: last.Stats.HTTPRequests, StartupKube: startupKube}
+	}{Version: 1, Scope: "go-cabi-incluster", PodUID: uid, Base: last.Archive.Base, Tip: last.Archive.Tip, RootHash: fmt.Sprintf("%x", last.Archive.Locator.RootHash), SealSlot: last.Archive.Locator.SealDecisionSlot, SealHash: fmt.Sprintf("%x", last.Archive.Locator.SealDecisionHash), GraphSuffix: last.Archive.GraphSuffixDecisions, NativeOriginals: len(tuple.Cases), Kube: normalKube.Load(), ControlKube: controlKube.Load(), RecoveryProposals: proposals.Load(), PositiveProposals: positive, PositiveKV: kvPositive, PositiveSQL: sqlPositive, LogicalDeletes: last.Stats.Deletes, HTTPDeletes: last.Stats.HTTPDeleteRequests, SDKRequests: last.Stats.HTTPRequests, StartupKube: startupKube}
 	encoded, err := json.Marshal(marker)
 	if err != nil {
 		t.Fatal("encode bounded qualification marker")

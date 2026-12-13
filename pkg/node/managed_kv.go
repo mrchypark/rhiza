@@ -91,6 +91,9 @@ func (n *Node) ExecuteManagedKV(ctx context.Context, operation string, req netwo
 func (n *Node) ResolveManagedKV(ctx context.Context, operation string, req network.KVMutationRequest) (network.ResolveKVResult, error) {
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
+		if errors.Is(err, errInternalApplicationExpired) {
+			return network.ResolveKVResult{State: network.ResolveKVUnknownOrExpired, Durability: network.ResolveKVDurabilityUnknown}, &network.CommitUnknownError{RequestID: req.RequestID, Cause: err}
+		}
 		if err != nil {
 			return network.ResolveKVResult{}, err
 		}

@@ -130,7 +130,7 @@ func managedHTTPQuorum(t *testing.T) (*managedsql.Host, managedsql.Config, *http
 	assertEndpointsHeld()
 	var mu sync.Mutex
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &obj); err != nil {
+	if err := json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &obj); err != nil {
 		t.Fatal(err)
 	}
 	blockFinalize := new(atomic.Bool)

@@ -141,7 +141,7 @@ func TestV1Alpha2ReplicaScaleAPIServerContract(t *testing.T) {
 		return cmd.CombinedOutput()
 	}
 	cluster := func(name string, replicas *int32) string {
-		spec := map[string]any{"logicalID": "external-scale", "voterCount": 3, "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "example.invalid/app"}}}}}}
+		spec := map[string]any{"logicalID": "external-scale", "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "example.invalid/app"}}}}}}
 		if replicas != nil {
 			spec["replicas"] = *replicas
 		}
@@ -165,12 +165,12 @@ func TestV1Alpha2ReplicaScaleAPIServerContract(t *testing.T) {
 	}
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	invalid := "replica-scale-invalid-" + suffix
-	if out, err := kubectl(cluster(invalid, phase1Int32(4)), "create", "-f", "-"); err == nil || !strings.Contains(strings.ToLower(string(out)), "initial replicas must equal votercount") {
+	if out, err := kubectl(cluster(invalid, nil), "create", "-f", "-"); err == nil || !strings.Contains(strings.ToLower(string(out)), "replicas") {
 		t.Fatalf("invalid initial replicas accepted: %v: %s", err, out)
 	}
 	pre := "replica-scale-pre-" + suffix
 	create(pre, phase1Int32(3))
-	if out, err := kubectl("", "scale", "rhizacluster/"+pre, "--replicas=5"); err == nil || !strings.Contains(strings.ToLower(string(out)), "initial replicas must equal votercount") {
+	if out, err := kubectl("", "scale", "rhizacluster/"+pre, "--replicas=5"); err == nil || !strings.Contains(strings.ToLower(string(out)), "replicas cannot change before genesis") {
 		t.Fatalf("pre-genesis scale proposal accepted: %v: %s", err, out)
 	}
 	name := "replica-scale-" + suffix
@@ -231,16 +231,14 @@ func TestV1Alpha2ReplicaScaleAPIServerContract(t *testing.T) {
 	}
 	afterSpec := after["spec"].(map[string]any)
 	afterStatus := after["status"].(map[string]any)
-	if afterSpec["replicas"] != float64(6) || afterSpec["voterCount"] != float64(3) || afterSpec["logicalID"] != "external-scale" {
+	if afterSpec["replicas"] != float64(6) || afterSpec["voterCount"] != nil || afterSpec["logicalID"] != "external-scale" {
 		t.Fatalf("scale changed more than the proposal: %v", afterSpec)
 	}
 	if !sameJSON(mustManagedJSON(afterStatus["replicaStep"]), mustManagedJSON(step)) || !sameJSON(mustManagedJSON(afterStatus["bootstrapPlan"]), mustManagedJSON(bootstrap)) || !sameJSON(mustManagedJSON(afterStatus["genesis"]), mustManagedJSON(genesis)) {
 		t.Fatal("scale reinterpreted durable membership or bootstrap state")
 	}
-	manual := "replica-scale-manual-" + suffix
-	create(manual, nil)
-	manualScale := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + ns + "/rhizaclusters/" + manual + "/scale"
-	if out, err := kubectl("", "get", "--raw", manualScale); err == nil {
-		t.Fatalf("manual cluster unexpectedly exposed usable scale: %s", out)
+	legacy := strings.Replace(cluster(invalid, phase1Int32(3)), "replicas", "voterCount", 1)
+	if out, err := kubectl(legacy, "create", "--validate=strict", "--dry-run=server", "-f", "-"); err == nil || !strings.Contains(string(out), "voterCount") {
+		t.Fatalf("expected unknown voterCount: %v %s", err, out)
 	}
 }

@@ -17,6 +17,7 @@ import (
 func replicaStatusObject(t *testing.T, proposal int32, step *V1Alpha2ReplicaStep, applied *int32) map[string]json.RawMessage {
 	t.Helper()
 	status := map[string]any{
+		"appliedVoterCount": 3,
 		"authority": map[string]any{
 			"owner":                   map[string]any{"namespace": "ns", "name": "cluster", "uid": "uid", "logicalID": "logical"},
 			"generation":              2,
@@ -31,6 +32,7 @@ func replicaStatusObject(t *testing.T, proposal int32, step *V1Alpha2ReplicaStep
 	}
 	if step != nil {
 		status["replicaStep"] = step
+		status["appliedVoterCount"] = step.From
 	}
 	if applied != nil {
 		status["appliedVoterCount"] = *applied
@@ -39,7 +41,7 @@ func replicaStatusObject(t *testing.T, proposal int32, step *V1Alpha2ReplicaStep
 		"apiVersion": mustManagedJSON(V1Alpha2APIVersion),
 		"kind":       mustManagedJSON("RhizaCluster"),
 		"metadata":   mustManagedJSON(map[string]any{"name": "cluster", "namespace": "ns", "uid": "uid", "resourceVersion": "1", "labels": map[string]string{"keep": "yes"}}),
-		"spec":       mustManagedJSON(map[string]any{"logicalID": "logical", "voterCount": 3, "replicas": proposal, "keep": true}),
+		"spec":       mustManagedJSON(map[string]any{"logicalID": "logical", "replicas": proposal, "keep": true}),
 		"status":     mustManagedJSON(status),
 	}
 }
@@ -119,21 +121,6 @@ func TestV1Alpha2ReplicaStepCASPreservesAndReapproves(t *testing.T) {
 	reapproved.ExpiresAt = step.ExpiresAt.Add(time.Minute)
 	if _, observation, err := CommitV1Alpha2ReplicaStep(ctx, store, committed, committed.Authority(), &reapproved); err != nil || observation != V1Alpha2CASApplied {
 		t.Fatalf("reapprove: %s %v", observation, err)
-	}
-}
-
-func TestV1Alpha2ReplicaGenesisStartsAtVoterCount(t *testing.T) {
-	valid, invalid, manual := phase1Cluster(), phase1Cluster(), phase1Cluster()
-	valid.Spec.Replicas = phase1Int32(3)
-	invalid.Spec.Replicas = phase1Int32(4)
-	if err := validateV1Alpha2ReplicaGenesis(valid); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateV1Alpha2ReplicaGenesis(invalid); err == nil {
-		t.Fatal("accepted an external target different from the initial voter count")
-	}
-	if err := validateV1Alpha2ReplicaGenesis(manual); err != nil {
-		t.Fatalf("manual cluster changed: %v", err)
 	}
 }
 
@@ -255,7 +242,7 @@ func TestV1Alpha2ReplicaStepSafeCancelAndStaleAbandon(t *testing.T) {
 
 func TestV1Alpha2ReplicaRepairStepGuard(t *testing.T) {
 	guard := func(proposal *int32, step *V1Alpha2ReplicaStep) V1Alpha2AdmissionSnapshot {
-		spec := map[string]any{"logicalID": "logical", "voterCount": 3}
+		spec := map[string]any{"logicalID": "logical"}
 		status := map[string]any{}
 		if proposal != nil {
 			spec["replicas"] = *proposal
@@ -277,7 +264,6 @@ func TestV1Alpha2ReplicaRepairStepGuard(t *testing.T) {
 		plan     V1Alpha2RepairPlan
 		wantErr  bool
 	}{
-		{"manual add", guard(nil, nil), plan(V1Alpha2RepairAdd, 5, make([]types.NodeID, 4)), false},
 		{"no step add", guard(phase1Int32(4), nil), plan(V1Alpha2RepairAdd, 5, make([]types.NodeID, 4)), true},
 		{"no step leave", guard(phase1Int32(3), nil), plan(V1Alpha2RepairLeave, 5, make([]types.NodeID, 3)), true},
 		{"no step replacement", guard(phase1Int32(3), nil), plan(V1Alpha2RepairAddThenRemove, 5, make([]types.NodeID, 3)), false},

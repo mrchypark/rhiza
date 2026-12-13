@@ -1,0 +1,44 @@
+name: PVC HA embedded recovery
+on:
+  push:
+    branches: [feature/pvc-ha]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pvc-ha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install pinned Kind and Kubernetes tools
+        shell: sh
+        run: |
+          set -eu
+          go install sigs.k8s.io/kind@v0.32.0
+          tools=$(mktemp -d "$RUNNER_TEMP/pvc-tools.XXXXXX")
+          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz -o "$tools/helm.tgz"
+          printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 "$tools/helm.tgz" | sha256sum --check
+          tar -xzf "$tools/helm.tgz" -C "$tools" linux-amd64/helm
+          mv "$tools/linux-amd64/helm" "$tools/helm"
+          chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Verify PVC provisioning, one PodChaos kill and recovery
+        env:
+          RHIZA_RUNNER: ${{ runner.environment }}
+        run: timeout -k 120s 27m sh scripts/test-pvc-ha.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pvc-ha-${{ github.sha }}
+          path: ${{ runner.temp }}/pvc-ha
+          if-no-files-found: warn

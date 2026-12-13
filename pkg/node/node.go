@@ -66,6 +66,8 @@ type Node struct {
 	localRestoreSuffixPending    bool
 	recoveryPhases               nodeRecoveryPhases
 	ready                        atomic.Bool
+	initialCatchUpDone           chan struct{}
+	initialCatchUpOnce           sync.Once
 	membershipMu                 sync.Mutex
 	opened                       atomic.Bool
 	cancel                       context.CancelFunc
@@ -74,6 +76,8 @@ type Node struct {
 	recoveryMu                   sync.Mutex
 	replayMu                     sync.Mutex
 	compactionMu                 sync.Mutex
+	diskOnly                     bool
+	diskRecoveryErr              error // replayMu; only a fresh Open may clear a failed installation
 	catchUpWake                  chan struct{}
 	shutdownMu                   sync.Mutex
 	membershipWorkMu             sync.RWMutex
@@ -128,6 +132,7 @@ type nodeRecoveryPhases struct {
 func New(config *types.ExecutionConfig) *Node {
 	n := &Node{
 		managedGraphInitialRootDone: make(chan struct{}),
+		initialCatchUpDone:          make(chan struct{}),
 		config:                      config,
 	}
 	n.checkpointValidation.Store(newCheckpointValidationLifetime())
@@ -137,7 +142,7 @@ func New(config *types.ExecutionConfig) *Node {
 func validateObjectStoreConfig(config *types.ExecutionConfig) (bool, error) {
 	configured := config.ObjStoreProvider != "" || config.ObjStoreEndpoint != "" || config.ObjStoreBucket != "" || config.ObjStoreDir != ""
 	provider := objectstore.Provider(config.ObjStoreProvider)
-	if len(config.Members) > 1 && configured {
+	if len(config.Members) > 1 && (configured || config.ObjStoreAzureConnectionString != "") {
 		if provider == "" || provider == objectstore.ProviderFilesystem || config.ObjStoreDir != "" {
 			return false, fmt.Errorf("multi-node clusters require explicit shared object storage")
 		}
@@ -151,7 +156,7 @@ func validateObjectStoreConfig(config *types.ExecutionConfig) (bool, error) {
 	if provider != "" {
 		if err := objectstore.ValidateConfig(objectstore.Config{
 			Provider: provider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket, Insecure: config.ObjStoreInsecure,
-			AzureStorageAccount: config.ObjStoreAzureStorageAccount,
+			AzureStorageAccount: config.ObjStoreAzureStorageAccount, AzureConnectionString: config.ObjStoreAzureConnectionString,
 		}); err != nil {
 			return false, err
 		}
@@ -342,8 +347,16 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && !objectStoreConfigured {
 		return fmt.Errorf("before-ack durability requires object storage")
 	}
-	if len(n.config.Members) > 1 && !objectStoreConfigured {
-		return fmt.Errorf("multi-node clusters require shared object storage")
+	diskOnly := len(n.config.Members) > 1 && !objectStoreConfigured
+	n.diskOnly = diskOnly
+	n.diskRecoveryErr = nil
+	if diskOnly {
+		if enroll || n.managedStartup != nil || n.config.EnableReconfiguration || n.config.Learner != nil {
+			return fmt.Errorf("managed or reconfigurable clusters require shared object storage")
+		}
+		if err := validatePersistentRoster(n.config); err != nil {
+			return err
+		}
 	}
 	if n.config.MaxWALBytes < 0 {
 		return fmt.Errorf("max WAL bytes must not be negative")
@@ -401,6 +414,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	localVoter, err := loadVoterIdentity(n.config)
 	if err != nil {
 		return err
+	}
+	if diskOnly && (localVoter.identity == nil || localVoter.identity.Nonce != string(n.config.NodeID)) {
+		return fmt.Errorf("%w: original persistent voter registration required", ErrVoterStateLost)
 	}
 	if n.managedStartup != nil {
 		n.managedStartup.existingRegisteredWAL = localVoter.identity != nil && localVoter.identity.Registered
@@ -630,7 +646,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return recovery.ErrArchiveSealed
 		}
 	}
-	if !objectStoreConfigured && !n.config.Local {
+	if diskOnly {
+		if err := bindPersistentRoster(n.config, n.wal, localVoter); err != nil {
+			return err
+		}
+	} else if !objectStoreConfigured && !n.config.Local {
 		if err := ensureVoterIdentity(ctx, n.config, nil, n.wal, localVoter, enroll); err != nil {
 			return err
 		}
@@ -763,7 +783,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		localtesthooks.Hit("node:managed-graph-startup:core_open")
 	}
 	coreConfig := quepaxa.Config{
-		NodeID: n.config.NodeID, Cluster: *cluster, WAL: wal, Transport: coreTransport, LocalMode: n.config.Local,
+		ProtectDiskWAL: diskOnly,
+		NodeID:         n.config.NodeID, Cluster: *cluster, WAL: wal, Transport: coreTransport, LocalMode: n.config.Local,
 		EnableReconfiguration:    n.config.EnableReconfiguration,
 		ReconfigurationAdmission: n.verifyMembershipAdmission,
 		VerifyMembershipAnchor:   n.verifyMembershipAnchor,
@@ -832,6 +853,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		return fmt.Errorf("materializer was not opened before Core initialization")
 	}
 	n.material = material
+	if diskOnly {
+		core.SetCheckpointValidator(n.validateDiskCheckpoint)
+		if err := n.recoverDiskCheckpoint(ctx); err != nil {
+			return fmt.Errorf("recover persistent voter checkpoint: %w", err)
+		}
+	}
 	if localRestoreAuthority != nil {
 		if err := materializer.FinalizeLocalRestore(filepath.Join(n.config.DataDir, "sqlite.db"), *localRestoreAuthority); err != nil {
 			return fmt.Errorf("finalize exact-base Local restore before WAL suffix replay: %w", err)
@@ -1026,6 +1053,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if n.checkpoints != nil {
 		server.SetCheckpointPrepare(n.preparePeerCheckpoint)
+	} else if diskOnly {
+		server.SetCheckpointPrepare(n.prepareDiskCheckpoint)
+		server.SetDiskCheckpointFetch(n.serveDiskCheckpoint)
 	}
 	server.SetObjectStoreStats(func() (map[string]uint64, bool) {
 		stats, ok := n.ObjectStoreStats()
@@ -1473,12 +1503,17 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if len(cluster.Members) == 1 {
 		n.ready.Store(true)
+		n.markInitialCatchUpComplete()
 	} else {
 		n.wg.Add(1)
 		go func() {
 			defer n.wg.Done()
 			n.startCatchUp(ctx, n.catchUp, cluster)
 		}()
+	}
+	if diskOnly {
+		n.wg.Add(1)
+		go n.runDiskCheckpoints(ctx)
 	}
 	if n.localBackupReady {
 		openStage = "runtime_post_local_backup"

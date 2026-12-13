@@ -637,12 +637,12 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	for i := range configs {
 		configs[i].Runtime.Members = members
 	}
-	_ = json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","voterCount":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &f.obj)
+	_ = json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &f.obj)
 	var spec map[string]json.RawMessage
 	if err := json.Unmarshal(f.obj["spec"], &spec); err != nil {
 		t.Fatal(err)
 	}
-	spec["voterCount"], _ = json.Marshal(voterCount)
+	spec["replicas"], _ = json.Marshal(voterCount)
 	if protocol != "" {
 		spec["applicationProtocol"], _ = json.Marshal(protocol)
 	}

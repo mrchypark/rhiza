@@ -46,6 +46,51 @@ func TestInternalApplicationRequiresActualRuntime(t *testing.T) {
 	}
 }
 
+func TestInternalApplicationRejectsBorrowAfterLifetimeCancellation(t *testing.T) {
+	n := New(&types.ExecutionConfig{})
+	n.managedStartup = &ManagedStartupConfig{expectedPolicy: sqlpolicy.ManagedRequestMaterializationPolicy}
+	lifetime, cancel := context.WithCancel(t.Context())
+	n.internalApplication.Store(&internalApplicationBinding{lifetime: lifetime, cancel: cancel})
+	cancel()
+
+	_, _, release, err := n.borrowInternalApplication(t.Context())
+	if release != nil {
+		release()
+		t.Fatal("borrowed a runtime whose lifetime had already ended")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("borrow error = %v, want context.Canceled", err)
+	}
+}
+
+func TestInternalApplicationExpiredResolutionRemainsUnknown(t *testing.T) {
+	n := New(&types.ExecutionConfig{})
+	n.managedStartup = &ManagedStartupConfig{expectedPolicy: sqlpolicy.ManagedRequestMaterializationPolicy}
+	lifetime, cancel := context.WithCancel(t.Context())
+	n.internalApplication.Store(&internalApplicationBinding{lifetime: lifetime, cancel: cancel})
+	cancel()
+	check := func(id string, err error) {
+		t.Helper()
+		var unknown *network.CommitUnknownError
+		if !errors.As(err, &unknown) || unknown.RequestID != id || !errors.Is(err, context.Canceled) || !errors.Is(err, network.ErrCommitUnknown) {
+			t.Fatalf("lost original request identity or lifetime cause: %v", err)
+		}
+	}
+	kv, err := n.ResolveManagedKV(t.Context(), "put", network.KVMutationRequest{RequestID: "expired-kv", Key: "k"})
+	check("expired-kv", err)
+	if kv.State != network.ResolveKVUnknownOrExpired || kv.Durability != network.ResolveKVDurabilityUnknown || kv.Receipt != nil {
+		t.Fatal(kv)
+	}
+	sql, err := n.ResolveManagedSQL(t.Context(), network.ExecuteRequest{RequestID: "expired-sql", SQL: "DELETE FROM items"})
+	check("expired-sql", err)
+	if sql.State != network.ResolveExecuteUnknownOrExpired || sql.Durability != network.ResolveExecuteDurabilityUnknown || sql.Receipt != nil {
+		t.Fatal(sql)
+	}
+	if _, err := n.ResolveManagedKV(lifetime, "put", network.KVMutationRequest{RequestID: "caller-canceled", Key: "k"}); !errors.Is(err, context.Canceled) || errors.Is(err, network.ErrCommitUnknown) {
+		t.Fatalf("pre-canceled caller misclassified: %v", err)
+	}
+}
+
 func TestInternalApplicationShutdownDrainsBorrowedResources(t *testing.T) {
 	// This private lifetime test uses actual WAL/SQLite objects but does not
 	// claim consensus, bootstrap permission or successful application admission.

@@ -76,7 +76,7 @@ type graphState struct {
 	failureError      func() error
 	idempotencyWindow uint64
 	streamWake        chan struct{}
-	queryWG           sync.WaitGroup
+	readPins          sync.WaitGroup
 	originals         bool
 	history           GraphHistory
 }
@@ -436,7 +436,7 @@ func (g *graphState) close() {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.queryWG.Wait()
+	g.readPins.Wait()
 	if g.db != nil {
 		close(g.streamWake)
 		_ = g.db.Close()
@@ -517,6 +517,13 @@ func (m *Materializer) applyGraph(ctx context.Context, slot uint64, value []byte
 		return nil
 	}
 
+	// Read transactions and checkpoint snapshots can prevent mmap growth
+	// after the write callback succeeds. Holding m.mu excludes new pins;
+	// existing readers release theirs without taking m.mu or g.mu.
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:before-snapshot-wait")
+	}
+	g.readPins.Wait()
 	// The ordered transaction invokes Context methods under the LatticeDB lock.
 	// Use only standard roots or contexts made by our internal safe factory;
 	// arbitrary caller contexts must retain the sequential path.
@@ -1225,10 +1232,10 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 		return types.GraphCommandResult{}, err
 	}
 	appliedSlot := m.tip
-	g.queryWG.Add(1)
+	g.readPins.Add(1)
 	m.mu.RUnlock()
 	defer func() {
-		g.queryWG.Done()
+		g.readPins.Done()
 		resultErr = relay.mapError(resultErr)
 		if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 			if stateErr := m.graphHealth(); stateErr != nil {
@@ -1325,10 +1332,10 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 		return types.GraphReachableResult{}, err
 	}
 	appliedSlot := m.tip
-	g.queryWG.Add(1)
+	g.readPins.Add(1)
 	m.mu.RUnlock()
 	defer func() {
-		g.queryWG.Done()
+		g.readPins.Done()
 		resultErr = relay.mapError(resultErr)
 		if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
 			if stateErr := m.graphHealth(); stateErr != nil {
@@ -1672,7 +1679,10 @@ func (m *Materializer) graphReadableLocked() error {
 	if g.pending != nil {
 		return fmt.Errorf("%w: slot %d", ErrGraphApplyPending, g.pending.Slot)
 	}
-	if g.tip != m.tip {
+	if g.tip > m.tip {
+		return fmt.Errorf("%w: graph materializer tip %d ahead of SQLite tip %d", ErrGraphApplyPending, g.tip, m.tip)
+	}
+	if g.tip < m.tip {
 		return fmt.Errorf("graph materializer tip %d does not match SQLite tip %d", g.tip, m.tip)
 	}
 	if graphProtocol(m.managedProtocol) {

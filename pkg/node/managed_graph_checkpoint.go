@@ -308,6 +308,23 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 	if progress.RecorderTip > progress.CertifiedTip {
 		target = progress.RecorderTip
 	}
+	slot, err := n.waitManagedControlAt(ctx, binding, target)
+	if !errors.Is(err, errManagedControlShortProof) {
+		return slot, err
+	}
+	// The owner we joined was already certified when this waiter saw a
+	// later recorder gap. Obtain one new proof for the original minimum;
+	// never chase a moving recorder or resubmit an application command.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() {
+		return 0, network.ErrNotReady
+	}
+	return n.waitManagedControlAt(ctx, binding, target)
+}
+
+func (n *Node) waitManagedControlAt(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot) (quepaxa.Slot, error) {
 	n.managedGraphControlMu.Lock()
 	if op := n.managedGraphControl; op != nil {
 		select {
@@ -419,6 +436,8 @@ func (n *Node) waitManagedAppendOnlyBarrier(ctx context.Context, target quepaxa.
 	return err
 }
 
+var errManagedControlShortProof = errors.New("certified control barrier below observed recorder target")
+
 func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) (quepaxa.Slot, error) {
 	localtesthooks.Hit("node:managed-control:waiter-entered")
 	select {
@@ -440,12 +459,14 @@ func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target que
 	if op.binding == nil || op.binding != n.internalApplication.Load() || op.binding.core != n.core || op.binding.lifetime.Err() != nil {
 		return 0, network.ErrNotReady
 	}
-	if op.slot == 0 || op.slot < target {
-		return 0, logManagedControlWaitFailure("waiter_slot", n.refuseManagedGraphAdmissionAtReason("observed_control_barrier_failed_or_short", target, n.core.RuntimeProgressSnapshot()))
-	}
 	decision, ok := n.core.CertifiedValue(op.slot)
-	if !ok || !managedGraphControlCertificateMatches(n.core, op, decision) {
+	if op.slot == 0 || !ok || !managedGraphControlCertificateMatches(n.core, op, decision) {
+		log.Printf("MANAGED_CONTROL_PROOF_MISMATCH reason=certificate slot=%d target=%d", op.slot, target)
 		return 0, logManagedControlWaitFailure("waiter_slot", n.refuseManagedGraphAdmissionAtReason("observed_control_certificate_mismatch", target, n.core.RuntimeProgressSnapshot()))
+	}
+	if op.slot < target {
+		log.Printf("MANAGED_CONTROL_PROOF_MISMATCH reason=short slot=%d target=%d", op.slot, target)
+		return 0, errManagedControlShortProof
 	}
 	return op.slot, nil
 }

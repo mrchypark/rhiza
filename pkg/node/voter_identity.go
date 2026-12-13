@@ -123,6 +123,100 @@ type localVoterState struct {
 	hadWAL   bool
 }
 
+// PreparePersistentVoter creates a new disk identity, never a replacement for
+// an existing voter. A failed preparation leaves an unusable directory.
+func PreparePersistentVoter(dataDir string) (id types.NodeID, err error) {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) != 0 {
+		return "", errors.New("persistent voter requires an empty data directory")
+	}
+	dir := filepath.Join(dataDir, "qlog")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return "", err
+	}
+	_, lock, err := qlog.Acquire(dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, lock.Release()) }()
+	wal, err := qlog.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, wal.Close()) }()
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", err
+	}
+	if err := wal.BindIdentity(nonce[:]); err != nil {
+		return "", err
+	}
+	name := hex.EncodeToString(nonce[:])
+	if err := writeVoterIdentity(dataDir, voterIdentity{Version: voterIdentityVersion, Node: name, Nonce: name}); err != nil {
+		return "", err
+	}
+	return types.NodeID(name), nil
+}
+
+// PersistentClusterID binds the fixed roster before deriving cluster-specific
+// peer keys. Each WAL then seals that full key set on its first Open.
+func PersistentClusterID(ids []types.NodeID) (string, error) {
+	if len(ids) < 2 {
+		return "", errors.New("persistent cluster requires multiple voters")
+	}
+	sorted := slices.Clone(ids)
+	slices.Sort(sorted)
+	h := sha256.New()
+	h.Write([]byte("rhiza-fixed-voters\x00"))
+	for i, id := range sorted {
+		raw, err := hex.DecodeString(string(id))
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != string(id) || (i > 0 && id == sorted[i-1]) {
+			return "", errors.New("expected distinct prepared voter IDs")
+		}
+		h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func validatePersistentRoster(config *types.ExecutionConfig) error {
+	ids := make([]types.NodeID, len(config.Members))
+	for i, member := range config.Members {
+		if member.WALIdentity != string(member.ID) {
+			return errors.New("multi-node clusters require shared object storage or explicitly prepared persistent voters")
+		}
+		ids[i] = member.ID
+	}
+	cluster, err := PersistentClusterID(ids)
+	if err != nil || cluster != string(config.ClusterID) || !slices.Contains(ids, config.NodeID) {
+		return errors.New("multi-node clusters require shared object storage or a matching persistent cluster ID")
+	}
+	return nil
+}
+
+func bindPersistentRoster(config *types.ExecutionConfig, wal *qlog.WAL, local localVoterState) error {
+	bound, ok := wal.Identity()
+	if !ok || hex.EncodeToString(bound) != string(config.NodeID) || local.identity == nil {
+		return fmt.Errorf("%w: persistent WAL binding mismatch", ErrVoterStateLost)
+	}
+	want := voterIdentityFor(config)
+	want.Nonce = want.Node
+	want.Registered = true
+	if sameVoterIdentity(*local.identity, want) {
+		return nil
+	}
+	prepared := voterIdentity{Version: voterIdentityVersion, Node: want.Node, Nonce: want.Node}
+	if !sameVoterIdentity(*local.identity, prepared) {
+		return fmt.Errorf("%w: persistent voter roster mismatch", ErrVoterStateLost)
+	}
+	return writeVoterIdentity(config.DataDir, want)
+}
+
 // Read before qlog.Open, which can create a new empty WAL manifest.
 func loadVoterIdentity(config *types.ExecutionConfig) (localVoterState, error) {
 	dir := filepath.Join(config.DataDir, "qlog")
@@ -207,6 +301,21 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 		}
 	} else if hasBinding {
 		return fmt.Errorf("%w: bound WAL has no local identity; preserve the original registration", ErrVoterStateLost)
+	}
+	// A freshly provisioned disk has a WAL nonce but no storage binding yet.
+	// Only that exact marker may enter normal remote registration. Seal the
+	// full pending binding before publishing anything, just as on first Open.
+	if bucket != nil && profile == nil && !enroll && !preparedLearner && !config.EnableReconfiguration && config.Learner == nil &&
+		local.identity != nil && sameVoterIdentity(*local.identity, voterIdentity{Version: voterIdentityVersion, Node: want.Node, Nonce: want.Node}) {
+		if !hasBinding || validatePersistentRoster(config) != nil {
+			return fmt.Errorf("%w: invalid persistent voter registration", ErrVoterStateLost)
+		}
+		pending := want
+		pending.Nonce = pending.Node
+		if err := writeVoterIdentity(config.DataDir, pending); err != nil {
+			return err
+		}
+		local.identity = &pending
 	}
 	if local.identity != nil {
 		got := *local.identity

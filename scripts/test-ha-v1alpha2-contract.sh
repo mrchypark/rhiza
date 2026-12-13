@@ -155,7 +155,7 @@ reject() {
   fi
 }
 cluster_json() {
-  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"%s","namespace":"%s"},"spec":{"logicalID":"test","voterCount":%s,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}%s}}' "$1" "$namespace" "$2" "$3"
+  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"%s","namespace":"%s"},"spec":{"logicalID":"test","replicas":%s,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}%s}}' "$1" "$namespace" "$2" "$3"
 }
 recovery_json() {
   printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s","namespace":"%s"},"spec":{"target":{"name":"cluster","uid":"uid"}%s}}' "$1" "$namespace" "$2"
@@ -179,12 +179,12 @@ reject genesis-remove 'genesisIntent' patch rhizacluster genesis-admission -n "$
 reject genesis-change 'genesisIntent' patch rhizacluster genesis-admission -n "$namespace" --type=merge -p '{"spec":{"genesisIntent":"other"}}'
 ok genesis-mutable-spec patch rhizacluster genesis-admission -n "$namespace" --type=merge -p '{"spec":{"automaticRecovery":"A"}}'
 reject cluster-logical 'logicalID is immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"logicalID":"other"}}'
-ok cluster-voters-grow-to-5 patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":5}}'
-reject cluster-voters-decrease-too-far 'voterCount may decrease by at most one per update' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":3}}'
-ok cluster-voters-decrease-one patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"voterCount":4}}'
-reject cluster-container-name 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"other","image":"example.invalid/app"}]}}}}}'
-reject cluster-container-image 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
-reject cluster-container-list 'workload updates are unsupported' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
+reject cluster-scale-before-genesis 'replicas cannot change before genesis' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"replicas":5}}'
+cluster_json legacy 3 '' | sed 's/"replicas":/"voterCount":/' > "$logs/legacy.json"
+reject cluster-legacy-size 'voterCount' create --validate=strict --dry-run=server -f "$logs/legacy.json"
+reject cluster-container-name 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"other","image":"example.invalid/app"}]}}}}}'
+ok cluster-container-image patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
+reject cluster-container-list 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
 ok cluster-status patch rhizacluster cluster -n "$namespace" --subresource=status --type=merge -p '{"status":{"authority":{"everApplicationReserved":false,"opaque":"keep"}}}'
 ok cluster-metadata patch rhizacluster cluster -n "$namespace" --type=merge -p '{"metadata":{"labels":{"test":"updated"}}}'
 ok cluster-authority get rhizacluster cluster -n "$namespace" -o jsonpath='{.status.authority.opaque}'
@@ -193,7 +193,7 @@ ok cluster-defaults get rhizacluster cluster -n "$namespace" -o jsonpath='{.spec
 if [ "$(cat "$logs/cluster-defaults.txt")" != 'OFF 172800 Orphan' ]; then echo 'cluster defaults mismatch' >&2; exit 1; fi
 for voters in 2 64 65; do
   cluster_json "voters-$voters" "$voters" '' > "$logs/voters-$voters.json"
-  if [ "$voters" = 64 ]; then ok voters-64 create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; else reject "voters-$voters" 'spec.voterCount' create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; fi
+  if [ "$voters" = 64 ]; then ok voters-64 create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; else reject "voters-$voters" 'spec.replicas' create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; fi
 done
 recovery_json request ',"expectedGeneration":0' > "$logs/recovery.json"
 ok recovery-create create --validate=strict -f "$logs/recovery.json"
@@ -234,7 +234,7 @@ reject target-typo 'spec.target.typo' create --validate=strict --dry-run=server 
 cluster_json unknown 3 '' | sed 's/"containers":/"securityContext":{},"containers":/' > "$logs/security-context.json"
 reject security-context 'spec.workload.podTemplate.spec.securityContext' create --validate=strict --dry-run=server -f "$logs/security-context.json"
 cluster_json command 3 '' | sed 's/"image":"example.invalid\/app"/"image":"example.invalid\/app","command":["x"]/' > "$logs/command.json"
-reject command 'spec.workload.podTemplate.spec.containers[0].command' create --validate=strict --dry-run=server -f "$logs/command.json"
+ok command create --validate=strict --dry-run=server -f "$logs/command.json"
 if k get --raw "/apis/rhiza.mrchypark.dev/v1alpha1" > "$logs/v1alpha1.txt" 2>&1; then
   echo 'unexpected v1alpha1 endpoint' >&2; exit 1
 fi

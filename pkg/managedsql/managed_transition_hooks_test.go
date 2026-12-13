@@ -164,11 +164,12 @@ func TestHostExecuteAndLinearizableQueryRetryAfterReconfigurationDrain(t *testin
 				defer proposalDoneOnce.Do(func() { close(proposalDone) })
 				releaseDecision()
 				waitSQLCertifiedApplication(t, ctx, hosts[0], seedSlot)
-				setManagedTarget(t, fixture, 3)
+				setManagedReplicas(t, fixture, 3)
+				approveManagedStep(t, ctx, configs[1], 4, 3, 1)
 				holdTerminal.Store(true)
 				watchFreeze.Store(true)
 				go func() {
-					leaveErrCh <- hosts[1].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID})
+					leaveErrCh <- runApprovedLeave(ctx, hosts[1], configs[3].Runtime.NodeID)
 				}()
 				select {
 				case <-freezeApplied:

@@ -537,23 +537,35 @@ func (c *Core) installVerifiedBaseLocked(base consensusBase, v *Core) {
 	c.generationAnchorHash = v.generationAnchorHash
 	c.installBaseLocked(base)
 	for slot, val := range v.decided {
-		if _, exists := c.decided[slot]; !exists {
-			c.putDecidedLocked(slot, val)
-			c.values[val.Hash] = append([]byte(nil), val.Value...)
-			c.valueDurable[val.Hash] = true
-			c.updateHashIndexLocked(val.Hash, slot)
+		if _, exists := c.decided[slot]; exists {
+			continue
 		}
+		// Only previously evicted WAL-backed decisions need rehydration.
+		c.putDecidedLocked(slot, val)
+		c.values[val.Hash] = append([]byte(nil), val.Value...)
+		c.valueDurable[val.Hash] = true
+		c.updateHashIndexLocked(val.Hash, slot)
 		c.durable[slot] = true
 		c.logged[slot] = true
 	}
 	if c.wal != nil {
 		if err := c.wal.ScanWithLocation(func(entry qlog.Entry, loc qlog.EntryLocation) error {
-			if entry.Type == qlog.EntryDecide && entry.Slot > uint64(base.ClosedThrough) {
-				if c.decisionLocs == nil {
-					c.decisionLocs = make(map[Slot]qlog.EntryLocation)
-				}
-				c.decisionLocs[Slot(entry.Slot)] = loc
+			if entry.Type != qlog.EntryDecide || entry.Slot <= uint64(base.ClosedThrough) {
+				return nil
 			}
+			slot := Slot(entry.Slot)
+			value, ok := c.decided[slot]
+			if !ok || value.Hash != entry.Hash {
+				return nil
+			}
+			// Compaction synced this decision even if it was pending before
+			// the rewrite. A retained proposal alone cannot promote a hint.
+			c.markDecisionLoggedLocked(slot)
+			c.durable[slot] = true
+			if c.decisionLocs == nil {
+				c.decisionLocs = make(map[Slot]qlog.EntryLocation)
+			}
+			c.decisionLocs[slot] = loc
 			return nil
 		}); err != nil {
 			clear(c.decisionLocs)
@@ -721,9 +733,31 @@ func (c *Core) RecoveryRoot() (Slot, [32]byte, bool) {
 	return c.floor, c.floorRoot, c.floor != 0 && c.floorRoot != ([32]byte{})
 }
 
+// RecoverySealDecision returns the certificate for the installed floor, not
+// a newer candidate which may still be waiting for local compaction.
+func (c *Core) RecoverySealDecision() (DecidedValue, bool) {
+	c.mu.RLock()
+	seal, ok := c.sealedRoots[c.floorRoot]
+	valid := ok && c.floor != 0 && seal.Index == c.floor && seal.DecisionSlot > c.floor && seal.DecisionSlot <= c.durableThrough
+	c.mu.RUnlock()
+	if !valid {
+		return DecidedValue{}, false
+	}
+	return c.CertifiedValue(seal.DecisionSlot)
+}
+
 func (c *Core) installBaseLocked(base consensusBase) {
 	before := c.tip
 	c.floor = base.ClosedThrough
+	if c.diskWAL != nil {
+		// A peer checkpoint may subsume unfinished local recorder votes.
+		// Their slots can no longer consume space on the rewritten WAL.
+		for slot := range c.diskWAL.pending {
+			if slot <= c.floor {
+				delete(c.diskWAL.pending, slot)
+			}
+		}
+	}
 	c.durableThrough = base.ClosedThrough
 	c.floorRoot = base.RecoveryRoot
 	c.baseLeaderEpoch = base.LeaderEpoch

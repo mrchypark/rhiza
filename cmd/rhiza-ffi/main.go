@@ -41,6 +41,7 @@ type ffiEntry struct {
 	db            *rhiza.DB
 	managed       *managedsql.Host
 	cleanup       func() error
+	repairDone    <-chan struct{}
 	ctx           context.Context
 	cancel        context.CancelFunc
 	mu            sync.Mutex

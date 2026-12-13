@@ -31,6 +31,7 @@ type V1Alpha2RuntimeProfile struct {
 	EvidenceFormat      string
 	Storage             types.ExecutionConfig
 	ProfileSecretName   string
+	EmbeddedRuntime     bool `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.
@@ -138,6 +139,9 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
+	if c.Spec.FixedPVC() {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
+	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("installed application protocol differs from cluster")
 	}
@@ -237,8 +241,18 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err := ApplyV1Alpha2PodTemplateMetadata(templateMeta, c.Spec.Workload.PodTemplate); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxSurge": 1, "maxUnavailable": 0}}, "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
-	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments"
+	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": *c.Spec.Replicas, "strategy": managedRolloutStrategy(), "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
+	kind, resource := c.Spec.managedWorkload()
+	if c.Spec.ManagedPVC() {
+		desired["kind"] = kind
+		podSpec["securityContext"] = managedStatefulPodSecurity()
+		podSpec["volumes"] = podSpec["volumes"].([]any)[1:] // rhiza-data comes from volumeClaimTemplates
+		configureStatefulIdentity(podSpec["initContainers"].([]map[string]any))
+		if err = prepareManagedStateful(ctx, kube, ref, c.Spec, name, labels, desired, profile.PeerPort); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
+	}
+	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/" + resource
 	var created map[string]json.RawMessage
 	postErr := kube.Post(ctx, base, desired, &created)
 	var apiErr *APIError
@@ -255,7 +269,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 			return live.Metadata, e
 		}
 		want, _ := json.Marshal(desired["spec"])
-		if live.APIVersion != "apps/v1" || live.Kind != "Deployment" || live.Metadata.Name != name || live.Metadata.Namespace != ref.Namespace || live.Metadata.UID == "" || live.Metadata.ResourceVersion == "" || live.Metadata.DeletionTimestamp != nil || !bootstrapOwner(live.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) || !managedCandidateSpecMatches(live.Spec, want) {
+		if live.APIVersion != "apps/v1" || live.Kind != kind || live.Metadata.Name != name || live.Metadata.Namespace != ref.Namespace || live.Metadata.UID == "" || live.Metadata.ResourceVersion == "" || live.Metadata.DeletionTimestamp != nil || !bootstrapOwner(live.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) || !managedCandidateSpecMatches(live.Spec, want) {
 			return live.Metadata, fmt.Errorf("managed candidate template or identity mismatch")
 		}
 		return live.Metadata, nil
@@ -271,7 +285,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		}
 	}
 	collect := func() ([]V1Alpha2BootstrapMember, error) {
-		return CollectV1Alpha2BootstrapMembers(ctx, kube, ref, name, d.UID, profile.InitImage, int(c.Spec.VoterCount), profile.PeerPort, profile)
+		return CollectV1Alpha2BootstrapMembers(ctx, kube, ref, name, d.UID, profile.InitImage, int(*c.Spec.Replicas), profile.PeerPort, profile)
 	}
 	members, err := collect()
 	if err != nil {
@@ -322,7 +336,7 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 			}
 		}
 	}
-	strip(spec, map[string]string{"progressDeadlineSeconds": "600", "revisionHistoryLimit": "10", "strategy": `{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}}`})
+	strip(spec, map[string]string{"progressDeadlineSeconds": "600", "revisionHistoryLimit": "10"})
 	var template map[string]json.RawMessage
 	if json.Unmarshal(spec["template"], &template) != nil {
 		return false
@@ -341,6 +355,9 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 	strip(pod, map[string]string{"serviceAccount": `"rhiza-managed-host"`})
 	var expectedSpec map[string]json.RawMessage
 	if json.Unmarshal(expected, &expectedSpec) != nil {
+		return false
+	}
+	if len(expectedSpec["volumeClaimTemplates"]) != 0 && !normalizeStatefulDefaults(spec, expectedSpec) {
 		return false
 	}
 	var expectedTemplate map[string]json.RawMessage
@@ -384,7 +401,19 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 		if json.Unmarshal(expectedPod[key], &want) != nil || !normalizeManagedResourceContainers(containers, want) {
 			return false
 		}
-		for _, c := range containers {
+		for i, c := range containers {
+			// Compare HTTP probe and environment defaults exactly as bootstrap
+			// Pod validation does. The API server materializes these defaults
+			// on the Deployment before any Pod can finish initialization.
+			if key == "containers" {
+				var probe map[string]json.RawMessage
+				if json.Unmarshal(want[i]["readinessProbe"], &probe) == nil && len(probe["httpGet"]) > 0 && embeddedReadinessJSONEqual(c["readinessProbe"], want[i]["readinessProbe"]) {
+					c["readinessProbe"] = want[i]["readinessProbe"]
+				}
+				if embeddedEnvironmentJSONEqual(c["env"], want[i]["env"]) {
+					c["env"] = want[i]["env"]
+				}
+			}
 			defaults := map[string]string{"resources": "{}"}
 			if key == "containers" {
 				defaults["terminationMessagePath"] = `"/dev/termination-log"`
@@ -499,6 +528,9 @@ func ReconcileV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, ref 
 	c, err := DecodeV1Alpha2Cluster(b)
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("invalid cluster: %w", err)
+	}
+	if c.Spec.PersistentVolume != nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
 	}
 	var name, ns, uid, rv string
 	_ = json.Unmarshal(c.Metadata["name"], &name)
@@ -695,14 +727,22 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 }
 
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
-	if _, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile); err != nil {
+	snapshot, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
+	if err != nil {
 		return err
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
 		return err
 	}
-	if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+	var spec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
 		return err
+	}
+	// Persistent workloads have an immutable template and no Deployment.
+	if !spec.ManagedPVC() {
+		if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+			return err
+		}
 	}
 	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 }

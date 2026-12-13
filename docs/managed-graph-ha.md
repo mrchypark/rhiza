@@ -111,10 +111,10 @@ discovers candidates and coordinates ADD-first healthy-quorum repair; the
 engine checks certified membership and restores/replays verified history.
 This does not require a separate fencer for normal quorum membership changes.
 The current initializer does not create peer/client Services or set a
-Deployment `Recreate` strategy. Managed scale-up and staged leave are explicit:
-leave lowers `voterCount` by one (minimum 3), scales down one replica, verifies
-the actual removed Pod ID, calls authenticated private `POST /leave-voter` from a
-surviving Host, and waits for the certified exact target plus live write/readback.
+Deployment `Recreate` strategy. Set `spec.replicas` (3–64) on the RhizaCluster.
+After bootstrap, change this target manually or through HPA or KEDA; do not
+scale the generated Deployment directly. The operator applies Host-approved
+steps one replica at a time. Verify the certified target and live readback.
 Pod disappearance is not leave; removed IDs cannot re-enroll, and leave makes no
 storage-completion or DR claim. Existing direct embedded membership APIs are
 unchanged.

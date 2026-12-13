@@ -947,7 +947,7 @@ func managedProviderStatusStore(t *testing.T, ref operator.V1Alpha2ClusterRef, p
 		cluster: map[string]any{
 			"apiVersion": "rhiza.mrchypark.dev/v1alpha2", "kind": "RhizaCluster",
 			"metadata": map[string]any{"name": ref.Name, "namespace": ref.Namespace, "uid": ref.UID, "resourceVersion": "1"},
-			"spec":     map[string]any{"logicalID": "managed-provider-logical", "genesisIntent": "Create", "voterCount": 3, "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "fixture"}}}}}},
+			"spec":     map[string]any{"logicalID": "managed-provider-logical", "genesisIntent": "Create", "replicas": 3, "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "fixture"}}}}}},
 			"status":   map[string]any{},
 		},
 		deployment: map[string]any{

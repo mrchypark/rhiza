@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -83,6 +84,10 @@ func ManagedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref op
 	cfg.NodeID = id
 	cfg.PeerToken = secret
 	cfg.DataDir = "/var/lib/rhiza/data"
+	_, persistent := ctx.Value(livePVCKey{}).(livePVC)
+	if persistent {
+		cfg.DataDir = filepath.Join(filepath.Dir(identityPath), "data")
+	}
 	cfg.ObjStorePrefix = namespace.ConfigPrefix
 	cfg.BindAddr = ""
 	cfg.PeerAddr = net.JoinHostPort("0.0.0.0", fmt.Sprint(profile.PeerPort))
@@ -98,7 +103,9 @@ func ManagedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref op
 			if e != nil || port != fmt.Sprint(profile.PeerPort) {
 				return result, errors.New("peer port mismatch")
 			}
-			cfg.PeerAddr = u.Host
+			if !persistent {
+				cfg.PeerAddr = u.Host
+			}
 		}
 	}
 	if cfg.AdminToken == "" || cfg.AdminToken == secret {
