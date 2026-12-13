@@ -11,7 +11,11 @@ import (
 
 func TestArchiveRoundStaggersWithinSyncInterval(t *testing.T) {
 	members := []quepaxa.Member{{ID: "c"}, {ID: "a"}, {ID: "b"}}
-	for _, interval := range []time.Duration{100 * time.Millisecond, time.Minute} {
+	for _, tc := range []struct{ interval, spacing time.Duration }{
+		{100 * time.Millisecond, 12500 * time.Microsecond},
+		{time.Minute, 16 * time.Millisecond},
+	} {
+		interval := tc.interval
 		now := time.Unix(1700000000, 0)
 		first, zero := archiveRound(now, interval, "a", members)
 		if first <= 0 || zero != 0 {
@@ -22,7 +26,7 @@ func TestArchiveRoundStaggersWithinSyncInterval(t *testing.T) {
 			a, _ := archiveRound(cut, interval, "a", members)
 			b, middle := archiveRound(started, interval, "b", members)
 			c, last := archiveRound(started, interval, "c", members)
-			if !cut.Add(a).Equal(started.Add(b)) || c != b || middle <= 0 || last <= middle || a+last > interval {
+			if !cut.Add(a).Equal(started.Add(b)) || c != b || middle != tc.spacing || last != 2*middle || a+last > interval {
 				t.Fatalf("misaligned or late round: a=%v b=%v+%v c=%v+%v", a, b, middle, c, last)
 			}
 		}

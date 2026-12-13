@@ -27,7 +27,7 @@ import (
 // checks within one interval of the prior cut if every other publisher fails.
 // Clock skew can cause extra publications but never authorizes skipping one.
 func archiveRound(now time.Time, interval time.Duration, id quepaxa.NodeID, members []quepaxa.Member) (next, stagger time.Duration) {
-	budget := min(interval/8, 20*time.Millisecond)
+	budget := min(interval/4, 32*time.Millisecond)
 	period := interval - budget
 	rank := 0
 	found := false
