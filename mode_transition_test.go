@@ -140,7 +140,10 @@ func TestModeTransitionRoundTrip(t *testing.T) {
 	toHA := filepath.Join(t.TempDir(), "to-ha")
 	toLocal := filepath.Join(t.TempDir(), "to-local")
 	var first, second, third modeWrite
-	withModeDBs(t, ctx, []rhiza.Config{local()}, toHA, func(dbs []*rhiza.DB) {
+	source := local()
+	source.ObjStoreProvider, source.ObjStoreDir = "filesystem", t.TempDir()
+	source.ObjStoreDurability, source.ObjStoreSyncInterval = rhiza.ObjectStoreDurabilityAsync, time.Hour
+	withModeDBs(t, ctx, []rhiza.Config{source}, toHA, func(dbs []*rhiza.DB) {
 		if _, err := dbs[0].Execute(ctx, rhiza.ExecuteRequest{RequestID: "schema", SQL: "CREATE TABLE items (name TEXT PRIMARY KEY)"}); err != nil {
 			t.Fatal(err)
 		}
@@ -148,11 +151,20 @@ func TestModeTransitionRoundTrip(t *testing.T) {
 		checkModeData(t, ctx, dbs, first)
 	})
 	ha := modeVoterConfigs(t)
+	if err := rhiza.RestoreModeCheckpoint(ctx, toHA, ha[:2]...); err == nil {
+		t.Fatal("accepted incomplete HA target roster")
+	}
 	if err := rhiza.RestoreModeCheckpoint(ctx, toHA, ha...); err != nil {
 		t.Fatalf("restore HA: %v", err)
 	}
 	withModeDBs(t, ctx, ha, "", func(dbs []*rhiza.DB) {
+		if err := rhiza.CloseForTransition(ctx, toLocal, dbs[:2]...); err == nil {
+			t.Fatal("exported a partial source roster")
+		}
 		checkModeData(t, ctx, dbs, first)
+		if retry := writeModeData(t, ctx, dbs[1], first.name); retry != first {
+			t.Fatalf("Local retry changed receipts: %+v vs %+v", retry, first)
+		}
 		second = writeModeData(t, ctx, dbs[0], "ha")
 		if second.sql.Slot <= first.graph.Slot {
 			t.Fatal("HA reused a Local slot")
@@ -166,14 +178,24 @@ func TestModeTransitionRoundTrip(t *testing.T) {
 	if err := rhiza.RestoreModeCheckpoint(ctx, toLocal, target); err != nil {
 		t.Fatalf("restore Local: %v", err)
 	}
+	target.ObjStoreProvider, target.ObjStoreDir = "filesystem", t.TempDir()
 	withModeDBs(t, ctx, []rhiza.Config{target}, "", func(dbs []*rhiza.DB) {
 		checkModeData(t, ctx, dbs, first, second)
+		if retry := writeModeData(t, ctx, dbs[0], second.name); retry != second {
+			t.Fatalf("HA retry changed receipts: %+v vs %+v", retry, second)
+		}
 		third = writeModeData(t, ctx, dbs[0], "returned")
 		if third.sql.Slot <= second.graph.Slot {
 			t.Fatal("Local reused an HA slot")
 		}
 		checkModeData(t, ctx, dbs, first, second, third)
 	})
+	withModeDBs(t, ctx, []rhiza.Config{target}, "", func(dbs []*rhiza.DB) {
+		checkModeData(t, ctx, dbs, first, second, third)
+	})
+
+	// Recover solely from the new Local archive without access to the old WAL.
+	target.DataDir = t.TempDir()
 	withModeDBs(t, ctx, []rhiza.Config{target}, "", func(dbs []*rhiza.DB) {
 		checkModeData(t, ctx, dbs, first, second, third)
 	})
