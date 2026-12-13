@@ -139,7 +139,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	if c.Spec.PersistentVolume != nil {
+	if c.Spec.FixedPVC() {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
 	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
@@ -242,7 +242,16 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	desired := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": name, "namespace": ref.Namespace, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}}, "spec": map[string]any{"replicas": c.Spec.VoterCount, "strategy": managedRolloutStrategy(), "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": templateMeta, "spec": podSpec}}}
-	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments"
+	kind, resource := c.Spec.managedWorkload()
+	if c.Spec.ManagedPVC() {
+		desired["kind"] = kind
+		podSpec["volumes"] = podSpec["volumes"].([]any)[1:] // rhiza-data comes from volumeClaimTemplates
+		configureStatefulIdentity(podSpec["initContainers"].([]map[string]any))
+		if err = prepareManagedStateful(ctx, kube, ref, c.Spec, name, labels, desired, profile.PeerPort); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
+	}
+	base := "/apis/apps/v1/namespaces/" + ref.Namespace + "/" + resource
 	var created map[string]json.RawMessage
 	postErr := kube.Post(ctx, base, desired, &created)
 	var apiErr *APIError
@@ -259,7 +268,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 			return live.Metadata, e
 		}
 		want, _ := json.Marshal(desired["spec"])
-		if live.APIVersion != "apps/v1" || live.Kind != "Deployment" || live.Metadata.Name != name || live.Metadata.Namespace != ref.Namespace || live.Metadata.UID == "" || live.Metadata.ResourceVersion == "" || live.Metadata.DeletionTimestamp != nil || !bootstrapOwner(live.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) || !managedCandidateSpecMatches(live.Spec, want) {
+		if live.APIVersion != "apps/v1" || live.Kind != kind || live.Metadata.Name != name || live.Metadata.Namespace != ref.Namespace || live.Metadata.UID == "" || live.Metadata.ResourceVersion == "" || live.Metadata.DeletionTimestamp != nil || !bootstrapOwner(live.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) || !managedCandidateSpecMatches(live.Spec, want) {
 			return live.Metadata, fmt.Errorf("managed candidate template or identity mismatch")
 		}
 		return live.Metadata, nil
@@ -345,6 +354,9 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 	strip(pod, map[string]string{"serviceAccount": `"rhiza-managed-host"`})
 	var expectedSpec map[string]json.RawMessage
 	if json.Unmarshal(expected, &expectedSpec) != nil {
+		return false
+	}
+	if len(expectedSpec["volumeClaimTemplates"]) != 0 && !normalizeStatefulDefaults(spec, expectedSpec) {
 		return false
 	}
 	var expectedTemplate map[string]json.RawMessage
@@ -714,14 +726,32 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 }
 
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
-	if _, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile); err != nil {
+	snapshot, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
+	if err != nil {
 		return err
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
 		return err
 	}
-	if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+	var spec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
 		return err
+	}
+	// Persistent workloads have an immutable template and no Deployment.
+	if !spec.ManagedPVC() {
+		if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+			return err
+		}
+	} else if step, ok, err := replicaStep(snapshot); err != nil {
+		return err
+	} else if ok && step.To == step.From+1 {
+		name, err := V1Alpha2GenesisDeploymentName(ref.UID)
+		if err != nil {
+			return err
+		}
+		if _, _, err := managedPeerService(ctx, kube, ref, fmt.Sprintf("%s-%d", name, step.From), profile.PeerPort); err != nil {
+			return err
+		}
 	}
 	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 }

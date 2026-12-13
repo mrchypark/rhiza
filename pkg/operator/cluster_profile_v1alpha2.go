@@ -89,7 +89,7 @@ func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 		return empty, fmt.Errorf("cluster runtime profile requires a live same-namespace Secret")
 	}
 	data := secret.Data[runtimeProfileKey(profileRef)]
-	if cluster.Spec.PersistentVolume != nil {
+	if cluster.Spec.FixedPVC() {
 		if persistent == nil || !secret.Immutable || len(secret.Data["RHIZA_PVC_PEER_TOKEN"]) < 32 {
 			return empty, fmt.Errorf("persistent voters require namespaced initialization and an immutable Secret")
 		}
@@ -134,7 +134,7 @@ func initializeV1Alpha2Namespaces(ctx context.Context, kube *Kubernetes, namespa
 			if err != nil {
 				return err
 			}
-			if persistent.Spec.PersistentVolume != nil {
+			if persistent.Spec.FixedPVC() {
 				return reconcilePVC(ctx, &scoped, ref, persistent, profile)
 			}
 			return reconcileV1Alpha2ManagedCluster(ctx, &scoped, ref, profile)

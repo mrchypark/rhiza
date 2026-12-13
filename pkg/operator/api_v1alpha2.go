@@ -41,7 +41,17 @@ type V1Alpha2ClusterSpec struct {
 	DeletionPolicy              string                     `json:"deletionPolicy,omitempty"`
 }
 
-// V1Alpha2PersistentVolume requests one retained claim per fixed voter.
+// ManagedPVC selects quorum-managed membership and a retained claim per ordinal.
+func (s V1Alpha2ClusterSpec) ManagedPVC() bool {
+	return s.PersistentVolume != nil && s.Replicas != nil
+}
+
+// FixedPVC keeps clusters without scale opt-in on the disk-bound roster.
+func (s V1Alpha2ClusterSpec) FixedPVC() bool {
+	return s.PersistentVolume != nil && s.Replicas == nil
+}
+
+// V1Alpha2PersistentVolume requests one retained claim per voter.
 type V1Alpha2PersistentVolume struct {
 	Size             string `json:"size"`
 	StorageClassName string `json:"storageClassName,omitempty"`
@@ -144,9 +154,17 @@ var v1alpha2EnvName = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
 
 func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
-	if c.Spec.PersistentVolume != nil {
+	if c.Spec.FixedPVC() {
 		if err := validatePVCSpec(c.Spec); err != nil {
 			return err
+		}
+	} else if c.Spec.ManagedPVC() {
+		v := c.Spec.PersistentVolume
+		if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
+			return fmt.Errorf("invalid persistent volume size or storage class")
+		}
+		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) != 1 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
+			return fmt.Errorf("managed persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
 		}
 	}
 	if ref := c.Spec.RuntimeProfileRef; ref != nil {
@@ -456,7 +474,11 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 	if err := validateV1Alpha2MetadataUpdate(old.Metadata, next.Metadata); err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(old.Spec, next.Spec) {
+	previous := old.Spec
+	if previous.ManagedPVC() && next.Spec.ManagedPVC() {
+		previous.Replicas = next.Spec.Replicas
+	}
+	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, next.Spec) {
 		return fmt.Errorf("persistent voter configuration is immutable")
 	}
 	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || next.Spec.VoterCount < old.Spec.VoterCount-1 || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (old.Spec.Replicas != nil) != (next.Spec.Replicas != nil) {

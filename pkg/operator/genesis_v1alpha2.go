@@ -204,7 +204,8 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 			} `json:"ownerReferences"`
 		} `json:"metadata"`
 	}
-	if err = s.Kube.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/deployments/"+deploymentName, &deployment); err != nil {
+	workloadKind, resource := cluster.Spec.managedWorkload()
+	if err = s.Kube.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/"+resource+"/"+deploymentName, &deployment); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	d := deployment.Metadata
@@ -220,7 +221,7 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 			}
 		}
 	}
-	if deployment.APIVersion != "apps/v1" || deployment.Kind != "Deployment" || d.Name != deploymentName || d.Namespace != ref.Namespace || !v1alpha2NonBlank.MatchString(d.UID) || utf8.RuneCountInString(d.UID) > 256 || !v1alpha2NonBlank.MatchString(d.ResourceVersion) || d.DeletionTimestamp != nil || owners != 1 || d.Labels["rhiza.mrchypark.dev/cluster-uid"] != ref.UID || d.Labels["rhiza.mrchypark.dev/generation"] != "0" {
+	if deployment.APIVersion != "apps/v1" || deployment.Kind != workloadKind || d.Name != deploymentName || d.Namespace != ref.Namespace || !v1alpha2NonBlank.MatchString(d.UID) || utf8.RuneCountInString(d.UID) > 256 || !v1alpha2NonBlank.MatchString(d.ResourceVersion) || d.DeletionTimestamp != nil || owners != 1 || d.Labels["rhiza.mrchypark.dev/cluster-uid"] != ref.UID || d.Labels["rhiza.mrchypark.dev/generation"] != "0" {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("deployment identity or generation mismatch")
 	}
 	storageID := genesisStorageID(ref.UID)

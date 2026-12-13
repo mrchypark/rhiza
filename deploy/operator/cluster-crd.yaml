@@ -56,17 +56,17 @@ spec:
               message: persistent voter roster cannot be changed or removed
             - rule: '!has(self.status) || (has(self.status.persistentClaims) == has(self.status.persistentRoster) && (!has(self.status.persistentClaims) || size(self.status.persistentClaims) == self.spec.voterCount))'
               message: persistent roster must bind every voter claim
-            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.status.genesis) && !has(self.status.authority))'
+            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.spec.replicas) && !has(self.status.genesis) && !has(self.status.authority))'
               message: persistent roster requires dedicated storage without managed authority
           properties:
             spec:
               type: object
               required: [logicalID, voterCount, workload]
               x-kubernetes-validations:
-                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || self == oldSelf)'
-                  message: persistent voter configuration is immutable
-                - rule: '!has(self.persistentVolume) || (has(self.genesisIntent) && has(self.runtimeProfileRef) && !has(self.applicationProtocol) && !has(self.replicas) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
-                  message: persistent voters require one embedded app, fixed membership and recovery OFF
+                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || (!has(self.replicas) ? self == oldSelf : (self.persistentVolume == oldSelf.persistentVolume && self.voterCount == oldSelf.voterCount && self.workload == oldSelf.workload && has(self.automaticRecovery) == has(oldSelf.automaticRecovery) && (!has(self.automaticRecovery) || self.automaticRecovery == oldSelf.automaticRecovery) && has(self.deletionPolicy) == has(oldSelf.deletionPolicy) && (!has(self.deletionPolicy) || self.deletionPolicy == oldSelf.deletionPolicy) && has(self.provisionalRetentionSeconds) == has(oldSelf.provisionalRetentionSeconds) && (!has(self.provisionalRetentionSeconds) || self.provisionalRetentionSeconds == oldSelf.provisionalRetentionSeconds))))'
+                  message: persistent voter configuration is immutable except for opted-in replicas
+                - rule: '!has(self.persistentVolume) || (has(self.genesisIntent) && has(self.runtimeProfileRef) && has(self.applicationProtocol) == has(self.replicas) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
+                  message: persistent voters require one app, recovery OFF and either fixed membership or both replicas and applicationProtocol
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
                 - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'

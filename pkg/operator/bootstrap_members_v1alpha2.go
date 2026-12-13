@@ -480,6 +480,9 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	if err != nil {
 		return nil, err
 	}
+	if cluster.Spec.ManagedPVC() {
+		configureStatefulIdentity(init)
+	}
 	expected, _ := json.Marshal(init)
 	var expectedMain map[string]any
 	var expectedProfileVolume json.RawMessage
@@ -497,10 +500,11 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 	}
-	if err := kube.Get(ctx, base+"/deployments/"+deploymentName, &dep); err != nil {
+	kind, resource := cluster.Spec.managedWorkload()
+	if err := kube.Get(ctx, base+"/"+resource+"/"+deploymentName, &dep); err != nil {
 		return nil, err
 	}
-	if dep.APIVersion != "apps/v1" || dep.Kind != "Deployment" || dep.Metadata.Name != deploymentName || dep.Metadata.Namespace != ref.Namespace || dep.Metadata.UID != deploymentUID || dep.Metadata.ResourceVersion == "" || dep.Metadata.DeletionTimestamp != nil || !bootstrapOwner(dep.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) {
+	if dep.APIVersion != "apps/v1" || dep.Kind != kind || dep.Metadata.Name != deploymentName || dep.Metadata.Namespace != ref.Namespace || dep.Metadata.UID != deploymentUID || dep.Metadata.ResourceVersion == "" || dep.Metadata.DeletionTimestamp != nil || !bootstrapOwner(dep.Metadata, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) {
 		return nil, fmt.Errorf("invalid bootstrap deployment")
 	}
 	type pod struct {
@@ -616,28 +620,39 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		if p.APIVersion != "v1" || p.Kind != "Pod" {
 			return nil, fmt.Errorf("invalid bootstrap pod type")
 		}
-		var rsOwner *v1alpha2BootstrapOwner
-		for i := range p.Metadata.OwnerReferences {
-			o := &p.Metadata.OwnerReferences[i]
-			if o.Controller != nil && *o.Controller {
-				if rsOwner != nil {
-					return nil, fmt.Errorf("ambiguous pod owner")
-				}
-				rsOwner = o
+		var binding ManagedStatefulPodBinding
+		if cluster.Spec.ManagedPVC() {
+			if !statefulOrdinal(deploymentName, p.Metadata.Name, int32(count)) || !bootstrapOwner(p.Metadata, "apps/v1", "StatefulSet", deploymentName, deploymentUID) {
+				return nil, fmt.Errorf("invalid StatefulSet voter owner")
 			}
-		}
-		if rsOwner == nil || rsOwner.Kind != "ReplicaSet" || rsOwner.APIVersion != "apps/v1" || rsOwner.Name == "" || rsOwner.UID == "" {
-			return nil, fmt.Errorf("invalid pod owner")
-		}
-		var rs struct {
-			APIVersion, Kind string
-			Metadata         v1alpha2BootstrapMetadata
-		}
-		if err := kube.Get(ctx, base+"/replicasets/"+rsOwner.Name, &rs); err != nil {
-			return nil, err
-		}
-		if rs.APIVersion != "apps/v1" || rs.Kind != "ReplicaSet" || rs.Metadata.Name != rsOwner.Name || rs.Metadata.Namespace != ref.Namespace || rs.Metadata.UID != rsOwner.UID || rs.Metadata.ResourceVersion == "" || rs.Metadata.DeletionTimestamp != nil || !bootstrapOwner(rs.Metadata, "apps/v1", "Deployment", deploymentName, deploymentUID) {
-			return nil, fmt.Errorf("invalid replica set owner")
+			binding, err = ManagedStatefulPod(ctx, kube, ref, deploymentUID, p.Metadata.Name, p.Metadata.UID)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			var rsOwner *v1alpha2BootstrapOwner
+			for i := range p.Metadata.OwnerReferences {
+				o := &p.Metadata.OwnerReferences[i]
+				if o.Controller != nil && *o.Controller {
+					if rsOwner != nil {
+						return nil, fmt.Errorf("ambiguous pod owner")
+					}
+					rsOwner = o
+				}
+			}
+			if rsOwner == nil || rsOwner.Kind != "ReplicaSet" || rsOwner.APIVersion != "apps/v1" || rsOwner.Name == "" || rsOwner.UID == "" {
+				return nil, fmt.Errorf("invalid pod owner")
+			}
+			var rs struct {
+				APIVersion, Kind string
+				Metadata         v1alpha2BootstrapMetadata
+			}
+			if err := kube.Get(ctx, base+"/replicasets/"+rsOwner.Name, &rs); err != nil {
+				return nil, err
+			}
+			if rs.APIVersion != "apps/v1" || rs.Kind != "ReplicaSet" || rs.Metadata.Name != rsOwner.Name || rs.Metadata.Namespace != ref.Namespace || rs.Metadata.UID != rsOwner.UID || rs.Metadata.ResourceVersion == "" || rs.Metadata.DeletionTimestamp != nil || !bootstrapOwner(rs.Metadata, "apps/v1", "Deployment", deploymentName, deploymentUID) {
+				return nil, fmt.Errorf("invalid replica set owner")
+			}
 		}
 		if !bootstrapInitMatches(p.Spec.InitContainers, expected) {
 			return nil, fmt.Errorf("unexpected bootstrap init template")
@@ -654,6 +669,10 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		projectionName := ""
 		seenAuxVolumes := map[string]bool{}
 		for _, raw := range p.Spec.Volumes {
+			if cluster.Spec.ManagedPVC() && managedClaimVolume(raw, p.Metadata.Name) {
+				dataVolumes++
+				continue
+			}
 			if expectedMain != nil && sameJSON(raw, expectedProfileVolume) {
 				profileVolumes++
 				continue
@@ -676,7 +695,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			if decodeV1Alpha2(raw, &v) != nil {
 				return nil, fmt.Errorf("invalid bootstrap volume")
 			}
-			if v.Name == V1Alpha2BootstrapVolume && sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+V1Alpha2ManagedDataSizeLimit+`"}`)) && len(v.Projected) == 0 {
+			if !cluster.Spec.ManagedPVC() && v.Name == V1Alpha2BootstrapVolume && sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+V1Alpha2ManagedDataSizeLimit+`"}`)) && len(v.Projected) == 0 {
 				dataVolumes++
 				continue
 			}
@@ -797,24 +816,35 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				return nil, fmt.Errorf("bootstrap main already started")
 			}
 		}
-		key, err := DecodeV1Alpha2BootstrapReport(p.Status.InitContainerStatuses[0].State.Terminated.Message)
+		report, err := DecodeV1Alpha2BootstrapIdentity(p.Status.InitContainerStatuses[0].State.Terminated.Message)
 		if err != nil {
 			return nil, err
 		}
+		key := report.PublicKey
 		ip := net.ParseIP(p.Status.PodIP)
 		if ip == nil || ip.IsUnspecified() {
 			return nil, fmt.Errorf("invalid bootstrap pod IP")
+		}
+		registrationUID := p.Metadata.UID
+		if cluster.Spec.ManagedPVC() {
+			if report.RegistrationUID == "" || report.ClaimUID != binding.ClaimUID || peerPort != binding.PeerPort {
+				return nil, fmt.Errorf("invalid managed bootstrap claim or endpoint")
+			}
+			ip = net.ParseIP(binding.PeerIP)
+			registrationUID = report.RegistrationUID
+		} else if report.RegistrationUID != "" || report.ClaimUID != "" {
+			return nil, fmt.Errorf("unexpected persistent identity report")
 		}
 		endpoint := "quic://" + net.JoinHostPort(ip.String(), strconv.Itoa(peerPort))
 		if seenKey[key] || seenEndpoint[endpoint] {
 			return nil, fmt.Errorf("duplicate bootstrap identity")
 		}
-		id, err := types.ManagedNodeID(p.Metadata.UID)
+		id, err := types.ManagedNodeID(registrationUID)
 		if err != nil {
 			return nil, err
 		}
 		seenUID[p.Metadata.UID], seenKey[key], seenEndpoint[endpoint] = true, true, true
-		members = append(members, V1Alpha2BootstrapMember{PodUID: p.Metadata.UID, Member: quepaxa.Member{ID: id, PeerURL: endpoint, PublicKey: key}})
+		members = append(members, V1Alpha2BootstrapMember{PodUID: registrationUID, Member: quepaxa.Member{ID: id, PeerURL: endpoint, PublicKey: key}})
 	}
 	sort.Slice(members, func(i, j int) bool {
 		return strings.Compare(string(members[i].Member.ID), string(members[j].Member.ID)) < 0
@@ -907,7 +937,19 @@ type V1Alpha2BootstrapPlan struct {
 // DecodeV1Alpha2BootstrapReport accepts only the bounded version-one public
 // termination message. It is discovery data, not authorization.
 func DecodeV1Alpha2BootstrapReport(message string) (quepaxa.PublicKey, error) {
-	var result quepaxa.PublicKey
+	report, err := DecodeV1Alpha2BootstrapIdentity(message)
+	return report.PublicKey, err
+}
+
+type V1Alpha2BootstrapIdentity struct {
+	PublicKey                 quepaxa.PublicKey
+	RegistrationUID, ClaimUID string
+}
+
+// DecodeV1Alpha2BootstrapIdentity returns the disk binding for managed PVCs.
+// Callers must match it against a fresh API observation.
+func DecodeV1Alpha2BootstrapIdentity(message string) (V1Alpha2BootstrapIdentity, error) {
+	var result V1Alpha2BootstrapIdentity
 	if len(message) == 0 || len(message) > 512 {
 		return result, fmt.Errorf("invalid bootstrap report size")
 	}
@@ -929,6 +971,10 @@ func DecodeV1Alpha2BootstrapReport(message string) (quepaxa.PublicKey, error) {
 		switch key {
 		case "version":
 			err = decoder.Decode(&version)
+		case "registrationUID":
+			err = decoder.Decode(&result.RegistrationUID)
+		case "claimUID":
+			err = decoder.Decode(&result.ClaimUID)
 		case "publicKey":
 			err = decoder.Decode(&publicKey)
 		default:
@@ -945,12 +991,15 @@ func DecodeV1Alpha2BootstrapReport(message string) (quepaxa.PublicKey, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return result, fmt.Errorf("trailing bootstrap report data")
 	}
+	if seen["registrationUID"] != seen["claimUID"] || seen["registrationUID"] && (!validRepairText(result.RegistrationUID, 128) || !validRepairText(result.ClaimUID, 128)) {
+		return result, fmt.Errorf("invalid persistent identity report")
+	}
 	decoded, err := base64.StdEncoding.Strict().DecodeString(publicKey)
-	if err != nil || len(decoded) != len(result) || base64.StdEncoding.EncodeToString(decoded) != publicKey {
+	if err != nil || len(decoded) != len(result.PublicKey) || base64.StdEncoding.EncodeToString(decoded) != publicKey {
 		return result, fmt.Errorf("invalid bootstrap public key")
 	}
-	copy(result[:], decoded)
-	if result == (quepaxa.PublicKey{}) {
+	copy(result.PublicKey[:], decoded)
+	if result.PublicKey == (quepaxa.PublicKey{}) {
 		return result, fmt.Errorf("invalid bootstrap public key")
 	}
 	return result, nil
