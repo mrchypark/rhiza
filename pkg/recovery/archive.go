@@ -553,7 +553,7 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 
 func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, refs []Extent, candidates ...Extent) error {
 	name := m.key("archive/head.bin")
-	attributes, data, _, err := m.readStableObject(ctx, name, nil, false, maxArchiveHeadSize)
+	attributes, data, err := m.readPublishedHead(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -599,6 +599,27 @@ func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead
 		remember(ref)
 	}
 	return nil
+}
+
+// A version returned with the GET replaces only the first Attributes call.
+// Keep the final check: another publisher can advance HEAD during readback.
+func (m *Manager) readPublishedHead(ctx context.Context, name string) (objstore.ObjectAttributes, []byte, error) {
+	r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
+	if err != nil {
+		return objstore.ObjectAttributes{}, nil, err
+	}
+	if r != nil {
+		data, err := readLimitedObject(r, name, maxArchiveHeadSize)
+		if err = errors.Join(err, r.Close()); err != nil {
+			return objstore.ObjectAttributes{}, nil, err
+		}
+		after, err := m.bucket.Attributes(ctx, name)
+		if err != nil || sameObjectVersion(version, after.Version) {
+			return after, data, err
+		}
+	}
+	attrs, data, _, err := m.readStableObject(ctx, name, nil, false, maxArchiveHeadSize)
+	return attrs, data, err
 }
 
 func extentRef(extent Extent) Extent {
@@ -2615,6 +2636,10 @@ func (m *Manager) readObject(ctx context.Context, name string, limit int64) ([]b
 		return nil, err
 	}
 	defer r.Close()
+	return readLimitedObject(r, name, limit)
+}
+
+func readLimitedObject(r io.Reader, name string, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
