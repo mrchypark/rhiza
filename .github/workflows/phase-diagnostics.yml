@@ -2,6 +2,11 @@ name: QuePaxa phase diagnostics
 
 on:
   workflow_dispatch:
+    inputs:
+      durability_only:
+        description: Compare WAL sync and batching against 8903bf47 instead of running fault diagnostics
+        type: boolean
+        default: false
   push:
     branches:
       - feature/quepaxa-phase-diagnostics
@@ -10,7 +15,86 @@ permissions:
   contents: read
 
 jobs:
+  durability-lanes:
+    if: inputs.durability_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE_SHA: 8903bf475bdb26ac50f56250fa4365b4732b5c30
+      GOMAXPROCS: 2
+      CGO_ENABLED: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: candidate/go.mod
+          cache-dependency-path: candidate/go.sum
+      - name: Compare healthy three-voter durability lanes in ABBA order
+        shell: sh
+        run: |
+          set -eu
+          mkdir evidence
+          test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          {
+            printf 'base=%s candidate=%s GOMAXPROCS=%s\n' "$BASE_SHA" "$GITHUB_SHA" "$GOMAXPROCS"
+            go version
+            go env GOOS GOARCH CGO_ENABLED
+            uname -a
+          } > evidence/environment.txt
+          cmp base/pkg/network/durability_lane_bench_test.go candidate/pkg/network/durability_lane_bench_test.go
+          for rev in base candidate; do
+            go -C "$rev" test -c -o "$RUNNER_TEMP/$rev.test" ./pkg/network
+          done
+          {
+            printf 'Base %s vs candidate %s. Healthy, in-memory transport, shared disk, 16 workers. Raw samples, not significance tests.\n\n' "$BASE_SHA" "$GITHUB_SHA"
+            echo '|Run|Lane|fsync/op|commands/slot|ops/s|p50 ms|p95 ms|p99 ms|'
+            echo '|---|---|---:|---:|---:|---:|---:|---:|'
+          } > evidence/results.md
+          for run in base-1 candidate-1 candidate-2 base-2; do
+            rev=${run%-*}
+            code=0
+            "$RUNNER_TEMP/$rev.test" -test.run '^$' -test.bench '^BenchmarkDurabilityLane$' \
+              -test.benchtime 4096x -test.count 1 > "evidence/$run.txt" 2>&1 || code=$?
+            echo "$code" > "evidence/$run.exit"
+            cat "evidence/$run.txt"
+            if [ "$code" -ne 0 ]; then exit "$code"; fi
+            awk -v run="$run" '
+              /^BenchmarkDurabilityLane\/(async|before-ack)\/(sql|kv|graph)-2[[:space:]]/ {
+                if ($2 != 4096 || seen[$1]++) exit 1
+                for (i = 4; i <= NF; i += 2) metric[$1, $i] = $(i-1)
+                line = "|" run "|" $1 "|"
+                n = split("fsync/op commands/slot ops/s p50-ms p95-ms p99-ms", keys)
+                for (i = 1; i <= n; i++) {
+                  if (!(($1, keys[i]) in metric)) exit 1
+                  line = line metric[$1, keys[i]] "|"
+                }
+                print line
+                rows++
+              }
+              END { if (rows != 6) exit 1 }
+            ' "evidence/$run.txt" >> evidence/results.md
+          done
+          cat evidence/results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: durability-lanes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+
   phase-diagnostics:
+    if: ${{ !inputs.durability_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -97,6 +181,7 @@ jobs:
           retention-days: 30
 
   ingress-fault:
+    if: ${{ !inputs.durability_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
