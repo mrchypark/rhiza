@@ -29,6 +29,11 @@ func (n *Node) diskSeal(index quepaxa.Slot) (quepaxa.CheckpointSeal, error) {
 		return quepaxa.CheckpointSeal{}, err
 	}
 	seal := quepaxa.CheckpointSeal{ConfigID: n.core.ConfigIDForSlot(index + 1), Index: index, PrefixHash: prefix, StateHash: prefix, NextLeaderOrder: order, FollowingLeaderOrder: following, GenerationAnchorHash: n.core.GenerationAnchorHash()}
+	return n.bindDiskSeal(seal)
+}
+
+func (n *Node) bindDiskSeal(seal quepaxa.CheckpointSeal) (quepaxa.CheckpointSeal, error) {
+	seal.RootHash = [32]byte{}
 	encoded, err := quepaxa.EncodeCheckpointSeal(seal)
 	if err != nil {
 		return seal, err
@@ -76,6 +81,16 @@ func (n *Node) diskFiles(seal quepaxa.CheckpointSeal) ([]materializer.Checkpoint
 
 func (n *Node) validateDiskCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Only RestoreCheckpointBase can validate a cut ahead of our own
+	// history. In that case it checks the quorum certificate, fixed
+	// configuration and both leader orders before invoking this validator.
+	if seal.Index > n.core.Tip() {
+		if err := n.validateIncomingDiskSeal(seal); err != nil {
+			return err
+		}
+		_, err := n.diskFiles(seal)
 		return err
 	}
 	expected, err := n.diskSeal(seal.Index)
@@ -235,21 +250,17 @@ func (n *Node) snapshotDiskCut(ctx context.Context, seal quepaxa.CheckpointSeal)
 	return err
 }
 
-func (n *Node) diskCoordinator() quepaxa.NodeID {
-	id := n.core.NodeID()
-	for _, member := range n.core.CurrentCluster().Members {
-		id = min(id, member.ID)
-	}
-	return id
-}
-
 func (n *Node) prepareDiskCheckpoint(ctx context.Context, sender quepaxa.NodeID, seal quepaxa.CheckpointSeal) error {
 	if !n.Ready() {
 		return fmt.Errorf("disk checkpoint requires ready voter")
 	}
 	n.compactionMu.Lock()
 	defer n.compactionMu.Unlock()
-	if sender != n.diskCoordinator() || n.core.CompactionFloor() == seal.Index {
+	cluster := n.core.CurrentCluster()
+	if _, ok := cluster.MemberSet()[sender]; !ok {
+		return fmt.Errorf("disk checkpoint sender is not a voter")
+	}
+	if n.core.CompactionFloor() == seal.Index {
 		return n.confirmDiskCut(ctx, seal)
 	}
 	err := n.validateDiskCheckpoint(ctx, seal)
@@ -302,7 +313,15 @@ func (n *Node) runDiskCheckpoints(ctx context.Context) {
 		tail = 512 << 20
 	}
 	tail = min(tail, n.wal.Capacity().Limit/2)
-	tick := time.NewTicker(max(100*time.Millisecond, min(interval, time.Second)))
+	// Stagger initiation in roster order. This is only a contention hint:
+	// no one voter must be alive for the remaining majority to progress.
+	var rank int
+	for _, member := range n.core.CurrentCluster().Members {
+		if member.ID < n.core.NodeID() {
+			rank++
+		}
+	}
+	tick := time.NewTicker(max(100*time.Millisecond, min(interval, time.Second)) + time.Duration(rank)*50*time.Millisecond)
 	defer tick.Stop()
 	last := time.Now()
 	for {
@@ -340,9 +359,9 @@ func (n *Node) advanceDiskCheckpoint(ctx context.Context, due bool) error {
 		if n.material.Tip() < uint64(latest.Index) {
 			return nil
 		}
-		// Do not hold the file lock across peer requests: all voters may arrive
-		// here at once. A quorum seal by itself is never permission to truncate.
-		if err := n.transport.PrepareCheckpointAll(ctx, latest.CheckpointSeal); err != nil {
+		// A voter may learn a certified seal without having voted for it.
+		// Rebuild its own exact snapshot before truncating anything.
+		if err := n.prepareDiskCheckpoint(ctx, n.core.NodeID(), latest.CheckpointSeal); err != nil {
 			return err
 		}
 		n.compactionMu.Lock()
@@ -354,9 +373,6 @@ func (n *Node) advanceDiskCheckpoint(ctx context.Context, due bool) error {
 			return err
 		}
 		n.collectOldDiskCuts()
-		return nil
-	}
-	if n.core.NodeID() != n.diskCoordinator() {
 		return nil
 	}
 	cut := prepared
@@ -373,7 +389,15 @@ func (n *Node) advanceDiskCheckpoint(ctx context.Context, due bool) error {
 	if err := n.prepareDiskCheckpoint(ctx, n.core.NodeID(), seal); err != nil {
 		return err
 	}
-	if err := n.transport.PrepareCheckpointAll(ctx, seal); err != nil {
+	if err := n.transport.PrepareCheckpointQuorum(ctx, seal); err != nil {
+		return err
+	}
+	// Concurrent initiators are allowed; a newly learned seal already
+	// authorizes the next pass, so avoid an unnecessary extra proposal.
+	if latest, ok, err := n.core.LatestCheckpointSeal(); err != nil || ok && latest.Index >= cut {
+		return err
+	}
+	if err := n.core.RequirePreparedCheckpoint(seal); err != nil {
 		return err
 	}
 	value, err := quepaxa.EncodeCheckpointSeal(seal)

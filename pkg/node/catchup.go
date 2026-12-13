@@ -294,6 +294,9 @@ func (n *Node) replayLocalDecisionsTo(ctx context.Context, through quepaxa.Slot)
 	// state concurrently.
 	n.replayMu.Lock()
 	defer n.replayMu.Unlock()
+	if n.diskRecoveryErr != nil {
+		return 0, n.diskRecoveryErr
+	}
 	for {
 		from := quepaxa.Slot(n.material.Tip() + 1)
 		if through != 0 && from > through {
@@ -582,7 +585,7 @@ func logOperationSyncFailure(local quepaxa.NodeID, round uint64, attempts []catc
 		var failure *catchUpDiagnosticError
 		if errors.As(attempt.err, &failure) {
 			switch failure.stage {
-			case "local-replay", "fetch", "restore-archive", "validate", "accept", "apply":
+			case "local-replay", "fetch", "restore-archive", "restore-disk", "validate", "accept", "apply":
 				stage = failure.stage
 			}
 			from, remoteTip, known = failure.from, failure.remoteTip, failure.remoteTipKnown
@@ -685,6 +688,7 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 		}
 		applied := quepaxa.Slot(n.material.Tip())
 		type result struct {
+			source   quepaxa.NodeID
 			response network.DecisionsResponse
 			err      error
 		}
@@ -700,12 +704,12 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 			pending++
 			go func(source quepaxa.NodeID) {
 				response, err := transport.FetchDecisions(roundCtx, source, applied+1, 128)
-				results <- result{response: response, err: err}
+				results <- result{source: source, response: response, err: err}
 			}(member.ID)
 		}
 		successes := 1 // local recorder
 		var best *network.DecisionsResponse
-		compacted := false
+		var compacted []quepaxa.NodeID
 		var grace *time.Timer
 		for pending > 0 {
 			var graceC <-chan time.Time
@@ -723,7 +727,7 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 			case result := <-results:
 				pending--
 				if errors.Is(result.err, quepaxa.ErrCompacted) {
-					compacted = true
+					compacted = append(compacted, result.source)
 				} else if result.err == nil {
 					successes++
 					if best == nil || result.response.Tip > best.Tip {
@@ -738,7 +742,20 @@ func (n *Node) catchUpQuorum(ctx context.Context, transport *network.Transport, 
 		}
 		cancel()
 		peerSuffix := hasUsablePeerSuffix(applied, successes, cluster.QuorumSize(), best)
-		if compacted && !peerSuffix {
+		if len(compacted) != 0 && !peerSuffix {
+			if n.diskOnly {
+				var err error
+				for _, source := range compacted {
+					err = n.restoreDiskPeer(ctx, transport, source)
+					if err == nil {
+						break
+					}
+				}
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			if err := n.restoreArchiveCatchUp(ctx); err != nil {
 				return err
 			}
@@ -796,6 +813,13 @@ func (n *Node) catchUpPeer(ctx context.Context, transport *network.Transport, so
 		cancel()
 		if err != nil {
 			if errors.Is(err, quepaxa.ErrCompacted) {
+				if n.diskOnly {
+					stage = "restore-disk"
+					if err := n.restoreDiskPeer(ctx, transport, source); err != nil {
+						return err
+					}
+					continue
+				}
 				if n.managedStartup != nil && n.archive != nil {
 					stage = "archive-catchup"
 					page, observedTip, archErr := n.archive.DecisionsFrom(ctx, from, 128)

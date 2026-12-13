@@ -76,6 +76,8 @@ type Node struct {
 	recoveryMu                   sync.Mutex
 	replayMu                     sync.Mutex
 	compactionMu                 sync.Mutex
+	diskOnly                     bool
+	diskRecoveryErr              error // replayMu; only a fresh Open may clear a failed installation
 	catchUpWake                  chan struct{}
 	shutdownMu                   sync.Mutex
 	membershipWorkMu             sync.RWMutex
@@ -346,6 +348,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		return fmt.Errorf("before-ack durability requires object storage")
 	}
 	diskOnly := len(n.config.Members) > 1 && !objectStoreConfigured
+	n.diskOnly = diskOnly
+	n.diskRecoveryErr = nil
 	if diskOnly {
 		if enroll || n.managedStartup != nil || n.config.EnableReconfiguration || n.config.Learner != nil {
 			return fmt.Errorf("managed or reconfigurable clusters require shared object storage")
@@ -1051,6 +1055,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		server.SetCheckpointPrepare(n.preparePeerCheckpoint)
 	} else if diskOnly {
 		server.SetCheckpointPrepare(n.prepareDiskCheckpoint)
+		server.SetDiskCheckpointFetch(n.serveDiskCheckpoint)
 	}
 	server.SetObjectStoreStats(func() (map[string]uint64, bool) {
 		stats, ok := n.ObjectStoreStats()
@@ -1148,8 +1153,6 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		peerServer.SetCompactedHandler(n.wakeCatchUp)
 		if n.checkpoints != nil {
 			peerServer.SetCheckpointPrepare(n.preparePeerCheckpoint)
-		} else if diskOnly {
-			peerServer.SetCheckpointPrepare(n.prepareDiskCheckpoint)
 		}
 		n.peerControl = peerServer
 	}
