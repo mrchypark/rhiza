@@ -983,6 +983,19 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		}
 		return tip >= through, nil
 	}
+	publish := func(ctx context.Context) error {
+		if batch != nil {
+			// Honor late waiters, but don't start a new publication for an
+			// unrequested suffix if a peer already covered the whole batch.
+			m.batchMu.Lock()
+			through = max(through, batch.target)
+			m.batchMu.Unlock()
+			if tip := core.Tip(); tip > through && m.Tip() < through {
+				through = tip
+			}
+		}
+		return m.syncNowLocked(ctx, core, through)
+	}
 	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
@@ -1014,19 +1027,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 				return err
 			}
 		}
-		if batch != nil {
-			// Callers may join while remote admission is in progress. Include
-			// their certified decisions in this already-fenced publication.
-			m.batchMu.Lock()
-			if batch.target > through {
-				through = batch.target
-			}
-			m.batchMu.Unlock()
-			if tip := core.Tip(); tip > through {
-				through = tip
-			}
-		}
-		return m.syncNowLocked(ctx, core, through)
+		return publish(ctx)
 	}
 	if m.cas {
 		err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
@@ -1044,17 +1045,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			if err := m.Load(ctx); err != nil {
 				return err
 			}
-			if batch != nil {
-				m.batchMu.Lock()
-				if batch.target > through {
-					through = batch.target
-				}
-				m.batchMu.Unlock()
-				if tip := core.Tip(); tip > through {
-					through = tip
-				}
-			}
-			return m.syncNowLocked(ctx, core, through)
+			return publish(ctx)
 		}
 		return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, lockedWork)
 	}

@@ -733,6 +733,46 @@ func TestArchiveSyncThroughBusyRecheckDoesNotFalseSucceed(t *testing.T) {
 	}
 }
 
+func TestArchiveSyncThroughPeerCoveredBatchLeavesUnrequestedSuffix(t *testing.T) {
+	ctx, base, core, stale, writer := newArchiveSyncAdmissionManagers(t)
+	for i := range 2 {
+		if _, _, err := core.Propose(ctx, []byte{byte(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.SyncThrough(ctx, core, core.Tip()); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := stale.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !stale.cas || stale.headCAS == nil {
+		t.Fatal("expected a cached CAS version before peer publication")
+	}
+	// The batch has already sampled the decided tip. During admission another
+	// decision arrives, but no caller has requested its publication yet.
+	target := core.Tip()
+	if _, _, err := core.Propose(ctx, []byte("next batch")); err != nil {
+		t.Fatal(err)
+	}
+	counts := &countingBucket{Bucket: base}
+	stale.bucket = counts
+	if err := stale.syncNowBatch(ctx, core, target, &syncBatch{target: target}); err != nil {
+		t.Fatal(err)
+	}
+	if stale.Tip() != target || counts.puts.Load() != 0 {
+		t.Fatalf("peer covered %d, got tip=%d uploads=%d", target, stale.Tip(), counts.puts.Load())
+	}
+	if err := stale.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Load(ctx); err != nil || writer.Tip() != core.Tip() {
+		t.Fatalf("next batch: durable tip=%d want=%d err=%v", writer.Tip(), core.Tip(), err)
+	}
+}
+
 func TestArchiveSyncThroughCoveredBatchRetriesLateHigherWaiter(t *testing.T) {
 	ctx, base, core, stale, writer := newArchiveSyncAdmissionManagers(t)
 	if _, _, err := core.Propose(ctx, []byte("covered lower target")); err != nil {
