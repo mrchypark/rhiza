@@ -79,7 +79,57 @@ spec:
   축소로 탈퇴가 확정된 순번을 다시 늘리면 이전 디렉터리를 남기고 새 신원을 쓴다.
   초기 등록이 중단됐거나 멤버 변경 결과가 확정되지 않은 경우, 마지막 변경이 중단된
   경우(`Aborted`)에는 자동 재합류가 막힐 수 있다. 등록 파일·WAL을 삭제해 우회하지 않는다.
+  마운트 정책 변경 전에 이미 `0660`으로 바뀐 등록·신원 파일은 계속 거부한다.
+  정책 변경은 기존 파일의 무결성이나 비밀성을 복원하지 않는다.
   `automaticRecovery: "OFF"`는 쿼럼 상실 시 자동 세대 복구를 끄는 설정이다.
+
+### 관리형 PVC의 목표 수 제어
+
+기본은 수동이다. **수동·HPA·KEDA 중 하나만** `RhizaCluster/scale`의 목표 수를 관리한다.
+고정 PVC에는 적용하지 않는다. 예제의 네임스페이스와 CR 이름은 모두 `orders`다.
+
+```sh
+kubectl -n orders scale rhizacluster/orders --replicas=5
+```
+
+자동 조정은 선택 사항이다. 아래 두 예제 모두 Metrics Server 등으로
+`metrics.k8s.io`의 Pod 메모리 지표를 제공해야 한다(`kubectl -n orders top pods`로 확인).
+Pod당 평균 목표 `256Mi`는 실제 부하에 맞춰 조정한다. 자동 조정 중에는 수동 명령이나
+GitOps로 `spec.replicas`를 덮어쓰지 않는다.
+
+**HPA 직접 사용**
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: orders-memory, namespace: orders}
+spec:
+  scaleTargetRef: {apiVersion: rhiza.mrchypark.dev/v1alpha2, kind: RhizaCluster, name: orders}
+  minReplicas: 3
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: memory
+        target: {type: AverageValue, averageValue: 256Mi}
+```
+
+**KEDA 사용** — KEDA가 HPA를 생성하므로 위 HPA는 배포하지 않는다.
+KEDA 설치와 대상 CR의 `/scale` 접근 권한이 필요하다.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: orders-memory, namespace: orders}
+spec:
+  scaleTargetRef: {apiVersion: rhiza.mrchypark.dev/v1alpha2, kind: RhizaCluster, name: orders}
+  minReplicaCount: 3
+  maxReplicaCount: 5
+  triggers:
+    - type: memory
+      metricType: AverageValue
+      metadata: {value: "256Mi"}
+```
 
 ## 고정 PVC HA 배포
 
