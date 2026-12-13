@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/node"
 )
 
@@ -31,25 +32,32 @@ func RestoreModeCheckpoint(ctx context.Context, dir string, targets ...Config) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		cfg, err := executionConfig(c)
-		if err != nil {
-			return err
+		if err := installModeTarget(ctx, c, files, cut); err != nil {
+			return fmt.Errorf("target %d: %w", i, err)
 		}
-		if c.Local {
-			if err := os.Mkdir(c.DataDir, 0700); err != nil {
-				return fmt.Errorf("create fresh Local target: %w", err)
-			}
+	}
+	return nil
+}
+
+func installModeTarget(ctx context.Context, c Config, files []materializer.CheckpointFile, cut node.ModeCut) error {
+	cfg, err := executionConfig(c)
+	if err != nil {
+		return err
+	}
+	if c.Local {
+		if err := os.Mkdir(c.DataDir, 0700); err != nil {
+			return fmt.Errorf("create fresh Local target: %w", err)
 		}
-		if err := node.InstallModeCheckpoint(ctx, cfg, files, cut.Tip, cut.Prefix); err != nil {
-			return fmt.Errorf("install mode checkpoint on target %d: %w", i, err)
-		}
-		parent, err := os.Open(filepath.Dir(c.DataDir))
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
-			return fmt.Errorf("sync target %d parent: %w", i, err)
-		}
+	}
+	if err := node.InstallModeCheckpoint(ctx, cfg, files, cut.Tip, cut.Prefix); err != nil {
+		return fmt.Errorf("install mode checkpoint: %w", err)
+	}
+	parent, err := os.Open(filepath.Dir(c.DataDir))
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
+		return fmt.Errorf("sync target parent: %w", err)
 	}
 	return nil
 }

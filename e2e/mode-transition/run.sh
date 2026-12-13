@@ -70,7 +70,13 @@ marker() {
 signal() { printf '%s\n' "$3" | k exec -i "$1" -- /fixture signal "$2"; }
 
 source_record() {
-  k wait --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s "pod/$1" >&2
+  for attempt in $(seq 1 180); do
+    case "$(k get pod "$1" -o jsonpath='{.status.phase}')" in
+      Succeeded) break ;;
+      Failed) return 1 ;;
+    esac
+    sleep 1
+  done
   k get pod "$1" -o json | jq -ce --arg node "$2" '
     select(.spec.restartPolicy=="Never" and (.metadata.ownerReferences // [] | length)==0 and
            (.status.containerStatuses | length)==1 and .status.containerStatuses[0].restartCount==0 and
@@ -125,7 +131,7 @@ case "${CI:-false}" in
     port=4566
     args='[]' ;;
   false|0)
-    image=ghcr.io/versity/versitygw:v1.8.0
+    image=versity/versitygw:v1.8.0
     port=9000
     args='["--port",":9000","posix","/data"]' ;;
   *) echo "Unsupported CI flag" >&2; exit 2 ;;
@@ -188,4 +194,3 @@ pod returned returned "$second" "$acks"
 source_record returned local >/dev/null
 marker returned PASS
 echo "PASS Local -> three persistent voters -> Local ($image)"
-
