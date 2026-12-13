@@ -131,7 +131,7 @@ metadata: {name: example}
 spec:
   logicalID: pvc-ci
   genesisIntent: Create
-  voterCount: 3
+  replicas: 3
   persistentVolume: {size: 1Gi, storageClassName: standard}
   runtimeProfileRef: {name: runtime}
   workload:
@@ -180,6 +180,12 @@ verify() {
   done
 }
 snapshot before
+if ns scale rhizacluster/example --replicas=4 > "$logs/fixed-scale.txt" 2>&1; then
+  echo 'fixed PVC accepted a replica change' >&2
+  exit 1
+fi
+grep -E 'persistent voter configuration is immutable|replicas cannot change before genesis' "$logs/fixed-scale.txt" >/dev/null || { cat "$logs/fixed-scale.txt" >&2; exit 1; }
+ns get rhizacluster example -o json | jq -e '.spec.replicas==3 and (.spec|has("applicationProtocol")|not)' >/dev/null
 sql "$target" execute '{"request_id":"pvc-ack","sql":"INSERT INTO application_items (id,value) VALUES (1,?)","args":["keep"]}' > "$logs/ack.json"
 managed_initial_ack_oracle "$logs/ack.json" insert_ack
 verify before

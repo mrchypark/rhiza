@@ -286,7 +286,8 @@ func TestReplicaFiveToFourClosedLeaveWithOfflineFirstVoter(t *testing.T) {
 	defer cancel()
 	configs, fixture := sqlClusterForProtocolVoters(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 5, true)
 	hosts := openManagedLeaveHosts(t, configs, fixture)
-	setManagedTarget(t, fixture, 4)
+	setManagedReplicas(t, fixture, 4)
+	approveManagedStep(t, ctx, configs[1], 5, 4, 1)
 	if err := fixture.closeHost(hosts[0]); err != nil {
 		t.Fatal(err)
 	}

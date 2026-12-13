@@ -17,7 +17,7 @@ spec:
   runtimeProfileRef:
     name: orders-runtime
     key: runtime.json
-  voterCount: 3
+  replicas: 3
   automaticRecovery: "OFF"
   deletionPolicy: Orphan
   workload:

@@ -407,15 +407,15 @@ func TestReconcileV1Alpha2ReplicaScaleRejectsUnsafeStep(t *testing.T) {
 	}
 }
 
-func TestReconcileV1Alpha2ReplicaScaleRequiresOptIn(t *testing.T) {
+func TestReconcileV1Alpha2ReplicaScaleRequiresTarget(t *testing.T) {
 	cluster, _, name := replicaScaleFixture(t)
 	delete(asObject(cluster["spec"]), "replicas")
 	s, store := replicaScaleServerFor(t, cluster, name)
-	if err := ReconcileV1Alpha2ReplicaScale(context.Background(), store, phase2Ref); err != nil {
-		t.Fatal(err)
+	if err := ReconcileV1Alpha2ReplicaScale(context.Background(), store, phase2Ref); err == nil {
+		t.Fatal("accepted missing replicas")
 	}
 	if s.scalePuts != 0 || s.statusPuts != 0 {
-		t.Fatalf("non-opt-in wrote scale=%d status=%d", s.scalePuts, s.statusPuts)
+		t.Fatalf("missing target wrote scale=%d status=%d", s.scalePuts, s.statusPuts)
 	}
 }
 

@@ -129,7 +129,7 @@ func testV1Alpha2ClusterWithArchive(t *testing.T, durability types.ObjectStoreDu
 		"apiVersion": V1Alpha2APIVersion,
 		"kind":       "RhizaCluster",
 		"metadata":   map[string]any{"name": ref.Name, "namespace": ref.Namespace, "uid": ref.UID, "resourceVersion": "1"},
-		"spec":       map[string]any{"logicalID": "logical", "genesisIntent": "Create", "voterCount": 3, "applicationProtocol": protocol, "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "img:v1"}}}}}},
+		"spec":       map[string]any{"logicalID": "logical", "genesisIntent": "Create", "replicas": 3, "applicationProtocol": protocol, "workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "img:v1"}}}}}},
 		"status":     map[string]any{},
 	}
 	scaleObj := map[string]any{

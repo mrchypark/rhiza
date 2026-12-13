@@ -4,7 +4,7 @@ package managedsql
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -43,29 +43,54 @@ func managedLeaveFixture(t *testing.T) ([]Config, *sqlStatusFixture, []*Host) {
 	return configs, fixture, openManagedLeaveHosts(t, configs, fixture)
 }
 
-func setManagedTarget(t *testing.T, fixture *sqlStatusFixture, target int) {
+func approveManagedStep(t *testing.T, ctx context.Context, c Config, from, to int32, configID uint64) {
 	t.Helper()
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	var spec map[string]json.RawMessage
-	if json.Unmarshal(fixture.obj["spec"], &spec) != nil {
-		t.Fatal("invalid fixture spec")
+	a, err := operator.LoadV1Alpha2Admission(ctx, c.Store, c.Ref)
+	if err != nil {
+		t.Fatal(err)
 	}
-	spec["voterCount"], _ = json.Marshal(target)
-	fixture.obj["spec"], _ = json.Marshal(spec)
+	step := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "host-test-rv", ConfigID: configID, From: from, To: to, ExpiresAt: time.Now().Add(time.Minute)}
+	if _, outcome, err := operator.CommitV1Alpha2ReplicaStep(ctx, c.Store, a, a.Authority(), step); err != nil || outcome != operator.V1Alpha2CASApplied {
+		t.Fatalf("approve %d -> %d: %s %v", from, to, outcome, err)
+	}
+}
+
+// Exercise the consensus coordinator after step approval. Public LeaveVoter
+// without a fresh observation is independently required to fail closed.
+func runApprovedLeave(ctx context.Context, h *Host, id quepaxa.NodeID) error {
+	a, err := operator.LoadV1Alpha2Admission(ctx, h.cfg.Store, h.cfg.Ref)
+	if err != nil {
+		return err
+	}
+	step, ok, err := a.ReplicaStep()
+	if err != nil || !ok || step.To != step.From-1 {
+		return fmt.Errorf("missing approved down step: %v", err)
+	}
+	record, ok := a.Repair()
+	if !ok {
+		record, err = h.beginLeave(ctx, a, LeaveVoterRequest{NodeID: id}, int(step.To))
+		if err != nil {
+			return err
+		}
+	}
+	if record.Plan.OldNodeID != id {
+		return fmt.Errorf("wrong retired voter")
+	}
+	return h.resumeLeave(ctx, record)
 }
 
 func TestManagedExplicitLeaveReplaysAndRejectsRetiredRunningVoter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	configs, fixture, hosts := managedLeaveFixture(t)
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err == nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err == nil {
 		t.Fatal("leave was accepted without a desired-count reduction")
 	}
-	setManagedTarget(t, fixture, 3)
+	setManagedReplicas(t, fixture, 3)
+	approveManagedStep(t, ctx, configs[0], 4, 3, 1)
 	want := []quepaxa.NodeID{configs[0].Runtime.NodeID, configs[1].Runtime.NodeID, configs[2].Runtime.NodeID}
 	slices.Sort(want)
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err != nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err != nil {
 		t.Fatalf("explicit leave: %v", err)
 	}
 	stateBefore, err := hosts[0].node.ManagedState()
@@ -76,7 +101,7 @@ func TestManagedExplicitLeaveReplaysAndRejectsRetiredRunningVoter(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err != nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err != nil {
 		t.Fatalf("exact leave replay: %v", err)
 	}
 	after, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
@@ -98,12 +123,12 @@ func TestManagedExplicitLeaveReplaysAndRejectsRetiredRunningVoter(t *testing.T) 
 	if plan, err := hosts[0].PlanVoterReplacement(ctx, retired, append(slices.Clone(want), retired.NodeID)); err == nil || plan != nil {
 		t.Fatalf("still-running retired voter was accepted: plan=%+v err=%v", plan, err)
 	}
-	setManagedTarget(t, fixture, 4)
+	setManagedReplicas(t, fixture, 4)
 	afterScale, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err != nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err != nil {
 		t.Fatalf("completed leave replay after desired-count increase: %v", err)
 	}
 	replayed, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
@@ -120,11 +145,12 @@ func TestManagedExplicitLeaveUsesSurvivingOldAndNewQuorum(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	configs, fixture, hosts := managedLeaveFixture(t)
-	setManagedTarget(t, fixture, 3)
+	setManagedReplicas(t, fixture, 3)
+	approveManagedStep(t, ctx, configs[0], 4, 3, 1)
 	if err := fixture.closeHost(hosts[3]); err != nil {
 		t.Fatal(err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err != nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err != nil {
 		t.Fatalf("leave with unavailable retiree: %v", err)
 	}
 	for i := 0; i < 3; i++ {
@@ -140,11 +166,12 @@ func TestManagedTenVoterLeaveCompletesWithUnavailableRetiree(t *testing.T) {
 	defer cancel()
 	configs, fixture := sqlClusterForProtocolVoters(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 10, true)
 	hosts := openManagedLeaveHosts(t, configs, fixture)
-	setManagedTarget(t, fixture, 9)
+	setManagedReplicas(t, fixture, 9)
+	approveManagedStep(t, ctx, configs[0], 10, 9, 1)
 	if err := fixture.closeHost(hosts[9]); err != nil {
 		t.Fatal(err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[9].Runtime.NodeID}); err != nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[9].Runtime.NodeID); err != nil {
 		snapshot, snapshotErr := hosts[0].node.ManagedRepairSnapshot(context.Background(), "", quepaxa.PublicKey{})
 		t.Fatalf("10-to-9 leave: %v; config=%d voters=%d pending=%t snapshot_error=%v", err, snapshot.Current.ConfigID, len(snapshot.Current.Members), snapshot.PendingOK, snapshotErr)
 	}
@@ -162,14 +189,15 @@ func TestManagedExplicitLeaveRequiresOldQuorum(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	configs, fixture, hosts := managedLeaveFixture(t)
-	setManagedTarget(t, fixture, 3)
+	setManagedReplicas(t, fixture, 3)
+	approveManagedStep(t, ctx, configs[0], 4, 3, 1)
 	if err := fixture.closeHost(hosts[2]); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.closeHost(hosts[3]); err != nil {
 		t.Fatal(err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[2].Runtime.NodeID}); err == nil {
+	if err := runApprovedLeave(ctx, hosts[0], configs[2].Runtime.NodeID); err == nil {
 		t.Fatal("leave committed without the old quorum")
 	}
 	snapshot, err := hosts[0].node.ManagedRepairSnapshot(context.Background(), "", quepaxa.PublicKey{})
@@ -182,7 +210,8 @@ func TestManagedExplicitLeaveClosedPlanSurvivesDesiredCountChange(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	configs, fixture, hosts := managedLeaveFixture(t)
-	setManagedTarget(t, fixture, 3)
+	setManagedReplicas(t, fixture, 3)
+	approveManagedStep(t, ctx, configs[0], 4, 3, 1)
 	a, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
 	if err != nil {
 		t.Fatal(err)
@@ -240,8 +269,8 @@ func TestManagedExplicitLeaveClosedPlanSurvivesDesiredCountChange(t *testing.T) 
 	for _, i := range []int{0, 1, 2} {
 		waitCurrent(hosts[i], 2, 3)
 	}
-	setManagedTarget(t, fixture, 4)
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[3].Runtime.NodeID}); err != nil {
+	setManagedReplicas(t, fixture, 4)
+	if err := runApprovedLeave(ctx, hosts[0], configs[3].Runtime.NodeID); err != nil {
 		t.Fatalf("resume post-REMOVE leave after desired-count change: %v", err)
 	}
 	snapshot, err := hosts[0].node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})

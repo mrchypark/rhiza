@@ -33,14 +33,19 @@ func TestManagedPVCScaleContract(t *testing.T) {
 	}
 	next := c
 	next.Spec.Replicas = new(int32(5))
+	if ValidateV1Alpha2ClusterUpdate(c, next) == nil {
+		t.Fatal("scaled before genesis")
+	}
+	c.Status = mustManagedJSON(map[string]any{"genesis": map[string]any{}})
+	next.Status = c.Status
 	if err := ValidateV1Alpha2ClusterUpdate(c, next); err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*V1Alpha2ClusterSpec){
 		func(s *V1Alpha2ClusterSpec) { s.PersistentVolume = nil },
 		func(s *V1Alpha2ClusterSpec) { s.PersistentVolume = &V1Alpha2PersistentVolume{Size: "2Gi"} },
-		func(s *V1Alpha2ClusterSpec) { s.Replicas = nil; s.ApplicationProtocol = "" },
-		func(s *V1Alpha2ClusterSpec) { s.VoterCount++ },
+		func(s *V1Alpha2ClusterSpec) { s.ApplicationProtocol = "" },
+		func(s *V1Alpha2ClusterSpec) { s.Replicas = nil },
 		func(s *V1Alpha2ClusterSpec) { s.Replicas = new(int32(2)) },
 	} {
 		next = c

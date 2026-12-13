@@ -369,7 +369,7 @@ func TestManagedInitializerDoesNotDriveHealthyMembership(t *testing.T) {
 		s.mu9.Lock()
 		defer s.mu9.Unlock()
 		obj := jsonDecode(s.t, s.cluster)
-		asObject(obj["spec"])["voterCount"] = count
+		asObject(obj["spec"])["replicas"] = count
 		s.cluster = string(mustManagedJSON(obj))
 	}
 	replicas := func() int {

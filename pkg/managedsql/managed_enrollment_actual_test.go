@@ -113,13 +113,14 @@ func TestManagedScaleEnrollsLearnersSerially3To4To5(t *testing.T) {
 	if _, err := writer.Execute(ctx, ExecuteRequest{RequestID: "scale-base", SQL: "CREATE TABLE scale_base (id INTEGER)"}); err != nil {
 		t.Fatalf("establish enrollment source tip: %v", err)
 	}
-	setManagedScaleTarget(t, fixture, 5)
+	setManagedReplicas(t, fixture, 5)
 
 	present := make([]types.NodeID, 0, 5)
 	for _, member := range configs[0].Runtime.Members {
 		present = append(present, member.ID)
 	}
 	for _, ordinal := range []int{4, 5} {
+		approveManagedStep(t, ctx, configs[0], int32(ordinal-1), int32(ordinal), uint64(ordinal-3))
 		podName, podUID := fmt.Sprintf("scale-%d", ordinal), fmt.Sprintf("scale-%d-uid", ordinal)
 		nodeID, err := types.ManagedNodeID(podUID)
 		if err != nil {
@@ -198,24 +199,15 @@ func TestManagedScaleEnrollsLearnersSerially3To4To5(t *testing.T) {
 		if !ok || record.State != "Completed" || record.Completion == nil || record.Completion.ConfigID != uint64(ordinal-2) || !slices.Equal(record.Completion.FinalVoterIDs, plan.FinalVoterIDs) {
 			t.Fatalf("completed enrollment %d: %+v", ordinal, record)
 		}
+		if _, outcome, err := operator.CommitV1Alpha2ReplicaStep(ctx, writerStore, completed, completed.Authority(), nil); err != nil || outcome != operator.V1Alpha2CASApplied {
+			t.Fatalf("complete %d: %s %v", ordinal, outcome, err)
+		}
 		present = append(present, nodeID)
 	}
 	state, err := writer.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 	if err != nil || state.Current.ConfigID != 3 || len(state.Current.Members) != 5 {
 		t.Fatalf("final membership: config=%d voters=%d err=%v", state.Current.ConfigID, len(state.Current.Members), err)
 	}
-}
-
-func setManagedScaleTarget(t *testing.T, fixture *sqlStatusFixture, target int) {
-	t.Helper()
-	fixture.mu.Lock()
-	defer fixture.mu.Unlock()
-	var spec map[string]json.RawMessage
-	if json.Unmarshal(fixture.obj["spec"], &spec) != nil {
-		t.Fatal("invalid cluster spec")
-	}
-	spec["voterCount"], _ = json.Marshal(target)
-	fixture.obj["spec"], _ = json.Marshal(spec)
 }
 
 func prepareManagedEnrollment(t *testing.T, ctx context.Context, cfg *Config, handoff operator.V1Alpha2RepairHandoff, binding operator.V1Alpha2RepairPodBinding) {

@@ -29,20 +29,20 @@ func TestPersistentVoterProjection(t *testing.T) {
 	ref := V1Alpha2ClusterRef{Namespace: "test", Name: "cluster", UID: "uid"}
 	name, _ := V1Alpha2GenesisDeploymentName(ref.UID)
 	intent := "Create"
-	c := V1Alpha2Cluster{APIVersion: V1Alpha2APIVersion, Kind: "RhizaCluster", Spec: V1Alpha2ClusterSpec{LogicalID: "test", GenesisIntent: &intent, VoterCount: 3, PersistentVolume: &V1Alpha2PersistentVolume{Size: "1Gi"}, RuntimeProfileRef: &V1Alpha2RuntimeProfileRef{Name: "runtime"}}}
+	c := V1Alpha2Cluster{APIVersion: V1Alpha2APIVersion, Kind: "RhizaCluster", Spec: V1Alpha2ClusterSpec{LogicalID: "test", GenesisIntent: &intent, Replicas: phase1Int32(3), PersistentVolume: &V1Alpha2PersistentVolume{Size: "1Gi"}, RuntimeProfileRef: &V1Alpha2RuntimeProfileRef{Name: "runtime"}}}
 	c.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{Name: "app", Image: "example:1"}}
 	if err := ValidateV1Alpha2Cluster(c); err != nil {
 		t.Fatal(err)
 	}
 	changed := c
-	changed.Spec.VoterCount++
+	changed.Spec.Replicas = phase1Int32(4)
 	if ValidateV1Alpha2ClusterUpdate(c, changed) == nil {
 		t.Fatal("accepted PVC membership change")
 	}
 	changed = c
-	changed.Spec.Replicas = &changed.Spec.VoterCount
-	if ValidateV1Alpha2Cluster(changed) == nil {
-		t.Fatal("accepted PVC autoscaling")
+	changed.Spec.ApplicationProtocol = managedPVCFixture(t).Spec.ApplicationProtocol
+	if !c.Spec.FixedPVC() || c.Spec.ManagedPVC() || ValidateV1Alpha2ClusterUpdate(c, changed) == nil {
+		t.Fatal("fixed PVC allowed switching to managed membership")
 	}
 	profile := V1Alpha2RuntimeProfile{InitImage: "init:1", PeerPort: 9090, ProfileSecretName: "runtime"}
 	objects := map[string]map[string]any{}

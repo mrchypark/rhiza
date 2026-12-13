@@ -61,34 +61,6 @@ func TestNoPVCBootstrapRetainsPeerCredentials(t *testing.T) {
 	}
 }
 
-// The CRD schema accepts the supported voterCount range and no longer exposes
-// the removed authoritative voter list.
-func TestClusterCRDAcceptsVoterCountRange(t *testing.T) {
-	data, err := os.ReadFile("cluster-crd.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var crd map[string]any
-	if err := yaml.Unmarshal(data, &crd); err != nil {
-		t.Fatal(err)
-	}
-	versions, _ := crd["spec"].(map[string]any)["versions"].([]any)
-	if len(versions) != 1 {
-		t.Fatalf("expected one served version, got %d", len(versions))
-	}
-	spec, _ := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)
-	schema, ok := spec["voterCount"].(map[string]any)
-	if !ok {
-		t.Fatal("voterCount is missing from the RhizaCluster schema")
-	}
-	if min, _ := schema["minimum"].(int); min != 3 {
-		t.Fatalf("voterCount minimum=%v, want 3", schema["minimum"])
-	}
-	if capped, _ := schema["maximum"].(int); capped != 64 {
-		t.Fatalf("voterCount maximum=%v, want the 64-target fence bound", schema["maximum"])
-	}
-}
-
 func TestClusterCRDReplicaScaleContract(t *testing.T) {
 	data, err := os.ReadFile("cluster-crd.yaml")
 	if err != nil {
@@ -105,12 +77,16 @@ func TestClusterCRDReplicaScaleContract(t *testing.T) {
 	}
 	schema := version["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
 	spec := schema["properties"].(map[string]any)["spec"].(map[string]any)
+	requiredReplicas := false
 	for _, required := range spec["required"].([]any) {
 		if required == "replicas" {
-			t.Fatal("replicas must remain optional by presence")
+			requiredReplicas = true
 		}
 	}
 	props := spec["properties"].(map[string]any)
+	if !requiredReplicas || props["voterCount"] != nil {
+		t.Fatal("replicas must be the only required size field")
+	}
 	replicas := props["replicas"].(map[string]any)
 	if replicas["minimum"] != 3 || replicas["maximum"] != 64 {
 		t.Fatalf("replicas bounds: %v", replicas)
@@ -207,10 +183,10 @@ func TestHAContractSchemas(t *testing.T) {
 		}
 		if name == "cluster-crd.yaml" {
 			foundRules := map[string]bool{}
-			for _, raw := range rules {
+			for _, raw := range v["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["x-kubernetes-validations"].([]any) {
 				foundRules[raw.(map[string]any)["rule"].(string)] = true
 			}
-			for _, rule := range []string{"self.voterCount >= oldSelf.voterCount - 1"} {
+			for _, rule := range []string{"self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))"} {
 				if !foundRules[rule] {
 					t.Fatalf("missing cluster transition rule %q", rule)
 				}

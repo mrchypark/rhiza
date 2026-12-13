@@ -271,7 +271,7 @@ for auth_case in own cross; do
 done
 
 make_cluster() {
-  jq -n --arg image "$image" --arg name "$1" --arg profile "$2" --arg key "$3" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},spec:{logicalID:("multins-"+$name),genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:$profile,key:$key},voterCount:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}'
+  jq -n --arg image "$image" --arg name "$1" --arg profile "$2" --arg key "$3" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},spec:{logicalID:("multins-"+$name),genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:$profile,key:$key},replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}'
 }
 # A bad cluster precedes the healthy same-name clusters and must not block them.
 mark_phase clusters
