@@ -480,9 +480,12 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	if err != nil {
 		return nil, err
 	}
+	podSecurity := V1Alpha2ManagedPodSecurity()
 	if cluster.Spec.ManagedPVC() {
+		podSecurity = managedStatefulPodSecurity()
 		configureStatefulIdentity(init)
 	}
+	security, _ := json.Marshal(podSecurity)
 	expected, _ := json.Marshal(init)
 	var expectedMain map[string]any
 	var expectedProfileVolume json.RawMessage
@@ -657,7 +660,6 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		if !bootstrapInitMatches(p.Spec.InitContainers, expected) {
 			return nil, fmt.Errorf("unexpected bootstrap init template")
 		}
-		security, _ := json.Marshal(V1Alpha2ManagedPodSecurity())
 		topology, _ := json.Marshal(V1Alpha2ManagedTopology(ref.UID))
 		if p.Spec.HostNetwork || p.Spec.HostPID || p.Spec.HostIPC || !sameJSON(p.Spec.SecurityContext, security) || !sameJSON(p.Spec.TopologySpreadConstraints, topology) || len(p.Spec.Containers) != len(cluster.Spec.Workload.PodTemplate.Spec.Containers) {
 			return nil, fmt.Errorf("invalid managed pod security")

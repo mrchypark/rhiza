@@ -114,6 +114,13 @@ func TestManagedPVCBootstrapBindings(t *testing.T) {
 	stsUID := sts["metadata"].(map[string]any)["uid"].(string)
 	spec := sts["spec"].(map[string]any)
 	template := spec["template"].(map[string]any)["spec"]
+	security := template.(map[string]any)["securityContext"].(map[string]any)
+	if security["fsGroupChangePolicy"] != "OnRootMismatch" || security["fsGroup"] != float64(65532) {
+		t.Fatalf("unsafe PVC remount security: %v", security)
+	}
+	if _, ok := V1Alpha2ManagedPodSecurity()["fsGroupChangePolicy"]; ok {
+		t.Fatal("PVC remount policy leaked into the default Pod profile")
+	}
 	claim := spec["volumeClaimTemplates"].([]any)[0].(map[string]any)
 	claimSpec := claim["spec"].(map[string]any)
 	claimSpec["volumeName"] = "pv"
@@ -153,6 +160,17 @@ func TestManagedPVCBootstrapBindings(t *testing.T) {
 		}
 	}
 	n := name + "-0"
+	liveSecurity := pods[0].(map[string]any)["spec"].(map[string]any)["securityContext"].(map[string]any)
+	for _, policy := range []string{"Always", ""} {
+		liveSecurity["fsGroupChangePolicy"] = policy
+		if policy == "" {
+			delete(liveSecurity, "fsGroupChangePolicy")
+		}
+		if _, err := collect(); err == nil || !strings.Contains(err.Error(), "invalid managed pod security") {
+			t.Fatalf("expected refusal for fsGroupChangePolicy %q, got %v", policy, err)
+		}
+	}
+	liveSecurity["fsGroupChangePolicy"] = "OnRootMismatch"
 	b, err := ManagedStatefulPod(t.Context(), k, ref, "", n, "pod-"+n)
 	if err != nil || b.WorkloadUID != stsUID || b.ClaimUID != "disk-"+n || b.PeerIP != "10.43.0.10" {
 		t.Fatalf("unexpected binding %+v: %v", b, err)

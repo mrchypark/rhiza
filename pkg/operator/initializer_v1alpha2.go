@@ -245,6 +245,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	kind, resource := c.Spec.managedWorkload()
 	if c.Spec.ManagedPVC() {
 		desired["kind"] = kind
+		podSpec["securityContext"] = managedStatefulPodSecurity()
 		podSpec["volumes"] = podSpec["volumes"].([]any)[1:] // rhiza-data comes from volumeClaimTemplates
 		configureStatefulIdentity(podSpec["initContainers"].([]map[string]any))
 		if err = prepareManagedStateful(ctx, kube, ref, c.Spec, name, labels, desired, profile.PeerPort); err != nil {

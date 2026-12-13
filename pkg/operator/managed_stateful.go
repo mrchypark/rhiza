@@ -21,6 +21,13 @@ func (s V1Alpha2ClusterSpec) managedWorkload() (kind, resource string) {
 
 func managedClaimName(pod string) string { return V1Alpha2BootstrapVolume + "-" + pod }
 
+func managedStatefulPodSecurity() map[string]any {
+	security := V1Alpha2ManagedPodSecurity()
+	// Avoid recursively granting group access to private voter files on remount.
+	security["fsGroupChangePolicy"] = "OnRootMismatch"
+	return security
+}
+
 func configureStatefulIdentity(init []map[string]any) {
 	init[0]["args"] = append(init[0]["args"].([]string), "--managed-pvc", "--namespace", "$(POD_NAMESPACE)", "--cr-name", "$(RHIZA_CLUSTER_NAME)", "--pod-name", "$(POD_NAME)")
 }
