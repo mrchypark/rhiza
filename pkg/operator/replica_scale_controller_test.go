@@ -24,6 +24,7 @@ type replicaScaleTestServer struct {
 	proofReady bool
 	stateful   bool
 	nextClaim  map[string]any
+	nextPeer   map[string]any
 }
 
 func (s *replicaScaleTestServer) roundTrip(r *http.Request) (*http.Response, error) {
@@ -58,6 +59,26 @@ func (s *replicaScaleTestServer) roundTrip(r *http.Request) (*http.Response, err
 			return replicaScaleResponse(http.StatusNotFound, map[string]any{}), nil
 		}
 		return replicaScaleResponse(http.StatusOK, s.nextClaim), nil
+	}
+	if strings.Contains(r.URL.Path, "/services") {
+		path := "/api/v1/namespaces/" + phase2Ref.Namespace + "/services"
+		name := str(nested(s.deployment, "metadata", "name")) + "-3-peer"
+		if !s.stateful || s.scalePuts != 0 {
+			s.t.Fatal("unexpected peer provisioning")
+		}
+		if r.Method == http.MethodGet && r.URL.Path == path+"/"+name {
+			if s.nextPeer == nil {
+				return replicaScaleResponse(http.StatusNotFound, map[string]any{}), nil
+			}
+			return replicaScaleResponse(http.StatusOK, s.nextPeer), nil
+		}
+		if r.Method != http.MethodPost || r.URL.Path != path || s.nextPeer != nil || json.NewDecoder(r.Body).Decode(&s.nextPeer) != nil || str(nested(s.nextPeer, "metadata", "name")) != name {
+			s.t.Fatal("unexpected peer creation")
+		}
+		meta := asObject(s.nextPeer["metadata"])
+		meta["uid"], meta["resourceVersion"] = "peer-3", "6"
+		asObject(s.nextPeer["spec"])["clusterIP"] = "10.43.0.10"
+		return replicaScaleResponse(http.StatusCreated, s.nextPeer), nil
 	}
 	if r.Method == http.MethodGet {
 		if s.proofReady && s.proof != nil {
@@ -415,7 +436,7 @@ func TestManagedPVCScaleUsesStatefulSetAndHostProof(t *testing.T) {
 	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err != nil {
 		t.Fatal(err)
 	}
-	if s.scalePuts != 0 || number(nested(s.cluster, "status", "replicas")) != 3 {
+	if s.scalePuts != 0 || s.nextPeer != nil || number(nested(s.cluster, "status", "replicas")) != 3 {
 		t.Fatal("a proposal alone must only publish observed counts")
 	}
 	asObject(s.cluster["status"])["replicaStep"] = V1Alpha2ReplicaStep{
@@ -427,8 +448,16 @@ func TestManagedPVCScaleUsesStatefulSetAndHostProof(t *testing.T) {
 		t.Fatal("adopted a foreign PVC at the next ordinal")
 	}
 	s.nextClaim = nil
+	s.nextPeer = map[string]any{"kind": "Service", "metadata": map[string]any{"uid": "foreign"}}
+	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err == nil || s.scalePuts != 0 {
+		t.Fatal("adopted a foreign peer Service at the next ordinal")
+	}
+	s.nextPeer = nil
 	if err := ReconcileV1Alpha2ReplicaScale(ctx, store, phase2Ref); err != nil {
 		t.Fatal(err)
+	}
+	if str(nested(s.nextPeer, "spec", "selector", "statefulset.kubernetes.io/pod-name")) != name+"-3" {
+		t.Fatal("next ordinal was scaled before provisioning its peer service")
 	}
 	if s.scalePuts != 1 || number(nested(s.deployment, "spec", "replicas")) != 4 {
 		t.Fatal("did not apply exactly one authorized StatefulSet step")

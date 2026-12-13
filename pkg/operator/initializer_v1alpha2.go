@@ -742,16 +742,6 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
 			return err
 		}
-	} else if step, ok, err := replicaStep(snapshot); err != nil {
-		return err
-	} else if ok && step.To == step.From+1 {
-		name, err := V1Alpha2GenesisDeploymentName(ref.UID)
-		if err != nil {
-			return err
-		}
-		if _, _, err := managedPeerService(ctx, kube, ref, fmt.Sprintf("%s-%d", name, step.From), profile.PeerPort); err != nil {
-			return err
-		}
 	}
 	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 }

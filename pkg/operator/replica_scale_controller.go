@@ -447,8 +447,25 @@ func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, 
 		if _, err := readManagedClaim(ctx, store.Kube, ref, pod, *volume); err != nil && !apiNotFound(err) {
 			return fmt.Errorf("check next ordinal before scaling: %w", err)
 		}
+		// Provision only the approved ordinal. A proposal alone must never
+		// allocate resources. All peers use the committed bootstrap port.
+		plan, err := admission.status.BootstrapPlan()
+		if err != nil || len(plan.Members) == 0 {
+			return fmt.Errorf("missing managed PVC bootstrap endpoints")
+		}
+		endpoint, err := url.Parse(plan.Members[0].Member.PeerURL)
+		if err != nil {
+			return fmt.Errorf("invalid managed PVC bootstrap endpoint")
+		}
+		port, err := strconv.Atoi(endpoint.Port())
+		if err != nil || port <= 0 || port > 65535 {
+			return fmt.Errorf("invalid managed PVC bootstrap port")
+		}
+		if _, _, err := managedPeerService(ctx, store.Kube, ref, pod, port); err != nil {
+			return fmt.Errorf("check next ordinal peer Service before scaling: %w", err)
+		}
 		if !step.ExpiresAt.After(time.Now()) {
-			return fmt.Errorf("replica step expired while checking the next claim")
+			return fmt.Errorf("replica step expired while preparing the next ordinal")
 		}
 	}
 	body := map[string]any{
