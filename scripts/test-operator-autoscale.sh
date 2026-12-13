@@ -308,7 +308,7 @@ autoscale_start_watch() {
   functional_replica_watch_pid=$!
   register_owned_pid "$functional_replica_watch_pid"
   watch_deadline=$(( $(date +%s) + 30 ))
-  until jq -s -e 'any(.[];(.status.appliedVoterCount//.spec.voterCount)==3)' "$functional_replica_watch_log" >/dev/null 2>&1; do
+  until jq -s -e 'any(.[];(.status.appliedVoterCount // (.status.bootstrapPlan.members | length))==3)' "$functional_replica_watch_log" >/dev/null 2>&1; do
     kill -0 "$functional_replica_watch_pid"; [ "$(date +%s)" -lt "$watch_deadline" ]; sleep 1
   done
 }
@@ -485,7 +485,7 @@ printf '%s\n' "$rc" > "$logs/bucket.exit"
 [ "$rc" = 0 ] && [ "$(cat "$logs/bucket.http-code")" = 200 ]
 jq -n --arg image "$image" --arg token "$admin" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:"versity.rhiza.svc.cluster.local:9000",objstore_bucket:$bucket,objstore_prefix:"cluster",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
 k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json"
-jq -n --arg image "$image" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"autoscale",genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:"runtime"},voterCount:3,replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}' > "$logs/requested-cluster.json"
+jq -n --arg image "$image" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"autoscale",genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:"runtime"},replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image}]}}}}}' > "$logs/requested-cluster.json"
 k apply --validate=strict -n "$namespace" -f "$logs/requested-cluster.json"
 uid=$(k -n "$namespace" get rhizacluster sql -o jsonpath='{.metadata.uid}')
 nsuid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')

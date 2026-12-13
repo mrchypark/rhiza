@@ -194,10 +194,7 @@ k() {
       return
       ;;
     *" apply --validate=strict -f $logs/requested-cluster.json "*)
-      case "$functional_scenario" in external-scale|external-high)
-        managed_functional_external_opt_in "$logs/requested-cluster.json"
-        ;;
-      esac
+      managed_functional_initial_target "$logs/requested-cluster.json" || return 1
       ;;
   esac
   kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" --request-timeout=30s "$@"

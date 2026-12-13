@@ -138,7 +138,7 @@ wait_phase() {
   intermediate=0
   while :; do
     snapshot_state
-    applied=$(jq -r '.status.appliedVoterCount // .spec.voterCount' "$prefix-cr.json")
+    applied=$(jq -r '.status.appliedVoterCount // (.status.bootstrapPlan.members | length)' "$prefix-cr.json")
     if [ "$applied" = 4 ] && [ "$intermediate" = 0 ]; then
       if checkpoint "$wait_tag-intermediate-4" 4 "$wait_sequence" "$wait_target"; then
         intermediate=1
