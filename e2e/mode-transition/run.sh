@@ -10,6 +10,7 @@ inbound=demote-$nonce
 first=origin-$nonce
 second=return-$nonce
 voters="ha-1 ha-2 ha-3"
+pod_uids='{}'
 k() { kubectl --kubeconfig="$KUBECONFIG" --request-timeout=200s -n "$ns" "$@"; }
 
 cleanup() {
@@ -35,7 +36,7 @@ cleanup() {
 }
 
 pod() {
-  jq -n --arg name "$1" --arg phase "$2" --arg bucket "$3" --arg acks "${4:-}" --arg image "$RHIZA_MODE_IMAGE" '
+  created_uid=$(jq -n --arg name "$1" --arg phase "$2" --arg bucket "$3" --arg acks "${4:-}" --arg image "$RHIZA_MODE_IMAGE" '
     {apiVersion:"v1",kind:"Pod",metadata:{name:$name},spec:{
       restartPolicy:"Never",activeDeadlineSeconds:660,automountServiceAccountToken:false,enableServiceLinks:false,
       volumes:[{name:"work",emptyDir:{}}],
@@ -43,19 +44,30 @@ pod() {
         envFrom:[{secretRef:{name:"settings"}}],
         env:[{name:"POD_UID",valueFrom:{fieldRef:{fieldPath:"metadata.uid"}}},
              {name:"RHIZA_TRANSITION_BUCKET",value:$bucket},{name:"ACKS",value:$acks}],
-        volumeMounts:[{name:"work",mountPath:"/work"}]}]}}' | k create -f -
+        volumeMounts:[{name:"work",mountPath:"/work"}]}]}}' | k create -f - -o jsonpath='{.metadata.uid}')
+  [ -n "$created_uid" ]
+  pod_uids=$(printf '%s' "$pod_uids" | jq -ce --arg pod "$1" --arg uid "$created_uid" '.[$pod]=$uid')
+}
+
+pinned_pod() {
+  observed=$(k get pod "$1" -o json) || return 1
+  printf '%s' "$observed" | jq -ce --arg name "$1" --argjson uids "$pod_uids" '
+    if .metadata.name==$name and ($uids[$name] | length)>0 and .metadata.uid==$uids[$name] and .metadata.deletionTimestamp==null
+    then . else error("source Pod identity changed: "+$name) end'
 }
 
 marker() {
   # Fail on terminal errors and on missing or ambiguous receipts.
   for attempt in $(seq 1 180); do
-    phase=$(k get pod "$1" -o jsonpath='{.status.phase}')
+    current=$(pinned_pod "$1") || return 1
+    phase=$(printf '%s' "$current" | jq -er '.status.phase') || return 1
     case "$phase" in
       Failed) return 1 ;;
       Running|Succeeded)
         if line=$(k logs "$1" | jq -Rser --arg tag "$2 " '
           [split("\n")[] | select(startswith($tag)) | ltrimstr($tag)] |
           if length==1 then .[0] else false end'); then
+          pinned_pod "$1" >/dev/null || return 1
           echo "$line"
           return
         fi
@@ -67,18 +79,23 @@ marker() {
   return 1
 }
 
-signal() { printf '%s\n' "$3" | k exec -i "$1" -- /fixture signal "$2"; }
+signal() {
+  pinned_pod "$1" >/dev/null || return 1
+  printf '%s\n' "$3" | k exec -i "$1" -- /fixture signal "$2" || return 1
+  pinned_pod "$1" >/dev/null
+}
 
 source_record() {
   for attempt in $(seq 1 180); do
-    case "$(k get pod "$1" -o jsonpath='{.status.phase}')" in
+    current=$(pinned_pod "$1") || return 1
+    case "$(printf '%s' "$current" | jq -r '.status.phase')" in
       Succeeded) break ;;
       Failed) return 1 ;;
     esac
     sleep 1
   done
-  k get pod "$1" -o json | jq -ce --arg node "$2" '
-    select(.spec.restartPolicy=="Never" and (.metadata.ownerReferences // [] | length)==0 and
+  printf '%s' "$current" | jq -ce --arg node "$2" '
+    select(.status.phase=="Succeeded" and .spec.restartPolicy=="Never" and (.metadata.ownerReferences // [] | length)==0 and
            (.status.containerStatuses | length)==1 and .status.containerStatuses[0].restartCount==0 and
            .status.containerStatuses[0].state.terminated.exitCode==0) |
     {pod:.metadata.name,podUID:.metadata.uid,nodeID:$node}'
@@ -94,7 +111,7 @@ operator() {
         restartPolicy:"Never",serviceAccountName:"transition",enableServiceLinks:false,
         volumes:[{name:"plan",configMap:{name:$name}}],
         containers:[{name:"operator",image:$image,imagePullPolicy:"IfNotPresent",command:["/operator","transition"],
-          envFrom:[{secretRef:{name:"settings"}}],
+          envFrom:[{secretRef:{name:"settings"}},{secretRef:{name:"transition-signer"}}],
           env:[{name:"POD_NAMESPACE",valueFrom:{fieldRef:{fieldPath:"metadata.namespace"}}},
                {name:"RHIZA_TRANSITION_BUCKET",value:$bucket}],
           volumeMounts:[{name:"plan",mountPath:"/plan",readOnly:true}]}]}}}}' | k create -f -
@@ -118,7 +135,17 @@ echo "Isolated namespace $ns"
 k create serviceaccount transition
 k create role transition --verb=get --resource=pods
 k create rolebinding transition --role=transition --serviceaccount="$ns:transition"
+# Keep the private key out of argv, logs and the fixture's settings.
+signer=$(openssl genpkey -algorithm ED25519)
+signing_key=$(printf '%s\n' "$signer" | openssl pkcs8 -topk8 -nocrypt -outform DER | openssl base64 -A)
+verify_key=$(printf '%s\n' "$signer" | openssl pkey -pubout -outform DER | openssl base64 -A)
+[ -n "$signing_key" ] && [ -n "$verify_key" ] || exit 1
+printf '%s' "$signing_key" | jq -Rs '
+  {apiVersion:"v1",kind:"Secret",metadata:{name:"transition-signer"},
+   stringData:{RHIZA_TRANSITION_SIGNING_KEY:.}}' | k create -f -
+unset signer signing_key
 k create secret generic settings \
+  --from-literal=RHIZA_TRANSITION_VERIFY_KEY="$verify_key" \
   --from-literal=RHIZA_TRANSITION_ENDPOINT=http://store:9000 \
   --from-literal=RHIZA_TRANSITION_ACCESS_KEY=fixture-local \
   --from-literal=RHIZA_TRANSITION_SECRET_KEY=fixture-local-secret \
@@ -156,8 +183,9 @@ for p in $voters; do pod "$p" ha "$first"; done
 members='[]'
 for p in $voters; do
   id=$(marker "$p" PREPARED)
-  ip=$(k get pod "$p" -o jsonpath='{.status.podIP}')
-  members=$(jq -cn --argjson list "$members" --arg id "$id" --arg ip "$ip" '$list + [{ID:$id,IP:$ip}]')
+  current=$(pinned_pod "$p")
+  ip=$(printf '%s' "$current" | jq -er '.status.podIP')
+  members=$(jq -cn --argjson list "$members" --arg id "$id" --arg ip "$ip" --arg pod "$p" '$list + [{ID:$id,IP:$ip,Pod:$pod}]')
 done
 roster=$(jq -cn --argjson voters "$members" --argjson original "$original" '{Voters:$voters,Original:$original}')
 for p in $voters; do signal "$p" roster "$roster"; done
@@ -184,7 +212,7 @@ for pid in $pids; do wait "$pid" || failed=1; done
 [ "$failed" = 0 ]
 sources='[]'
 for p in $voters; do
-  id=$(marker "$p" PREPARED)
+  id=$(printf '%s' "$members" | jq -er --arg pod "$p" '.[] | select(.Pod==$pod) | .ID')
   record=$(source_record "$p" "$id")
   sources=$(jq -cn --argjson list "$sources" --argjson record "$record" '$list + [$record]')
 done
