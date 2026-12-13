@@ -169,7 +169,11 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(input.Marker, data, 0600); err != nil {
+	// The parent can kill us as soon as the marker exists.
+	if err := os.WriteFile(input.Marker+".tmp", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(input.Marker+".tmp", input.Marker); err != nil {
 		t.Fatal(err)
 	}
 	<-ctx.Done()
