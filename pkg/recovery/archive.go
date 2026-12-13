@@ -244,7 +244,7 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 	oldExtents, oldHead, oldCAS := m.extents, m.head, m.headCAS
 	m.mu.Unlock()
 	name := m.key("archive/head.bin")
-	attributes, headData, unchanged, err := m.readStableObject(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize)
+	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize, !fixed)
 	if err != nil {
 		if fixed {
 			return fmt.Errorf("read required archive head: %w", err)
@@ -388,6 +388,10 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 }
 
 func (m *Manager) readStableObject(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64) (objstore.ObjectAttributes, []byte, bool, error) {
+	return m.readObjectSnapshot(ctx, name, known, allowMissing, limit, false)
+}
+
+func (m *Manager) readObjectSnapshot(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64, callerRechecks bool) (objstore.ObjectAttributes, []byte, bool, error) {
 	for range maxPublishRetries {
 		beforeCtx := ctx
 		if allowMissing {
@@ -399,6 +403,24 @@ func (m *Manager) readStableObject(ctx context.Context, name string, known *objs
 		}
 		if sameObjectVersion(known, before.Version) {
 			return before, nil, true, nil
+		}
+		// A live refresh rechecks HEAD after validating the block chain.
+		// Bind the changed body to the first HEAD without an intermediate HEAD.
+		if callerRechecks && known != nil && before.Version != nil {
+			r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
+			if err != nil {
+				return objstore.ObjectAttributes{}, nil, false, err
+			}
+			if r != nil {
+				data, err := readLimitedObject(r, name, limit)
+				if err = errors.Join(err, r.Close()); err != nil {
+					return objstore.ObjectAttributes{}, nil, false, err
+				}
+				if !sameObjectVersion(before.Version, version) {
+					continue
+				}
+				return before, data, false, nil
+			}
 		}
 		data, err := m.readObject(ctx, name, limit)
 		if err != nil {
