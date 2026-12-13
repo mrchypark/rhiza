@@ -8,6 +8,41 @@ import (
 	"github.com/mrchypark/rhiza/pkg/qlog"
 )
 
+func TestDiskWALCompetingRecordAfterDecision(t *testing.T) {
+	cores, _ := newTestCluster(t)
+	c := cores["n1"]
+	if err := c.wal.SetMaxBytes(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.initDiskWAL(); err != nil {
+		t.Fatal(err)
+	}
+	slot, _, err := c.Propose(t.Context(), []byte("winner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, ok := c.CertifiedValue(slot)
+	if !ok {
+		t.Fatal("missing winner")
+	}
+	other := newProposal(Priority{}, "n2", []byte("late competitor"))
+	req := RecordRequest{Slot: slot, Step: 4, ConfigID: 1, Proposal: other}
+	got, err := c.Record(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FirstCurrent == nil || got.FirstCurrent.Hash != winner.Hash || !bytes.Equal(got.FirstCurrent.Value, winner.Value) {
+		t.Fatalf("did not return certified winner: %+v", got)
+	}
+	if _, ok := c.stagedValue(other.Hash); ok {
+		t.Fatal("late competitor consumed WAL")
+	}
+	req.Proposal.Value = []byte("bad hash")
+	if _, err := c.Record(t.Context(), req); err == nil {
+		t.Fatal("invalid hash accepted")
+	}
+}
+
 func TestDiskWALConcurrentProposals(t *testing.T) {
 	cores, _ := newTestCluster(t)
 	c := cores["n1"]

@@ -2126,6 +2126,14 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 			return Summary{}, loadErr
 		}
 		exactCertified := exists && len(request.Proposal.Value) != 0 && decided.Hash == request.Proposal.Hash && bytes.Equal(decided.Value, request.Proposal.Value)
+		if c.diskWAL != nil && exists && len(request.Proposal.Value) != 0 {
+			// A late ordinary proposal cannot change this slot. Return the
+			// certified winner below without staging the losing value or
+			// requiring it to be present in the checkpoint validator's cache.
+			if _, checkpoint, err := DecodeCheckpointSeal(request.Proposal.Value); !checkpoint && err == nil {
+				break
+			}
+		}
 		if c.diskWAL != nil && !exists && len(request.Proposal.Value) != 0 {
 			// Stage the peer value and admit its recorder vote under the same
 			// lock. A second slot must not spend the first slot's decision room.
