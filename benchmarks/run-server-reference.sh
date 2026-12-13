@@ -95,6 +95,28 @@ count_runtime_failure_lines() {
 	printf '%s\n' "$matches" | grep -c . || true
 }
 
+object_stats() {
+	local node index raw row
+	local -a rows=()
+	for node in "${metric_nodes[@]}"; do
+		index=${node#n}
+		raw=$(curl -fsS "http://127.0.0.1:$((base_http_port + index))/metrics/object-store") || {
+			printf 'object stats unavailable: %s\n' "$node" >&2
+			return 1
+		}
+		row=$(jq -cse --arg node "$node" '
+			if length == 1 and (.[0] | type == "object" and has("http_requests")
+				and all(.[]; type == "number" and . >= 0 and . == floor))
+			then {node:$node,stats:.[0]} else error("invalid object stats: " + $node) end' <<<"$raw") || return 1
+		rows+=("$row")
+	done
+	printf '%s\n' "${rows[@]}" | jq -cse --arg failed "$failed_node" --argjson baseline "${1:-null}" '
+		(($baseline // .[0].stats) | keys) as $fields
+		| if map(.node) != (["n0","n1","n2"] - [$failed]) or any(.[]; (.stats|keys) != $fields)
+		  then error("object stats voter or field mismatch") else . end
+		| reduce .[] as $item ({}; reduce ($item.stats | to_entries[]) as $entry (. ; .[$entry.key] = ((.[$entry.key] // 0) + $entry.value)))'
+}
+
 # Unit mocks source only the same small helpers used by the actual runner.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 
@@ -426,14 +448,6 @@ case "$failed_node" in
 	n1) metric_nodes=(n0 n2) ;;
 	n2) metric_nodes=(n0 n1) ;;
 esac
-object_stats() {
-	local node index
-	for node in "${metric_nodes[@]}"; do
-		index=${node#n}
-		curl -fsS "http://127.0.0.1:$((base_http_port + index))/metrics/object-store" \
-			| jq -c --arg node "$node" '{node:$node,stats:.}'
-	done | jq -sc 'reduce .[] as $item ({}; reduce ($item.stats | to_entries[]) as $entry (. ; .[$entry.key] = ((.[$entry.key] // 0) + $entry.value)))'
-}
 object_before=$(object_stats)
 group_stats() {
 	local i
@@ -528,7 +542,7 @@ if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	mv "$run_dir/rss-phase.next" "$run_dir/rss-phase"
 fi
 result=$(<"$result_file")
-object_after_workload=$(object_stats)
+object_after_workload=$(object_stats "$object_before")
 group_after=null
 group_delta=null
 if [[ ${RHIZA_GRAPH_GROUP_WITNESS:-0} == 1 ]]; then
@@ -617,7 +631,7 @@ if [[ ( $profile == graph && ${RHIZA_GRAPH_WAIT_PUBLICATION:-0} == 1 ) || ${RHIZ
 	publication=$(jq -nc --argjson receipt_tip "$max_receipt_slot" --argjson reported_archive_tip "$archive_tip" \
 		'{receipt_tip:$receipt_tip,reported_archive_tip:$reported_archive_tip,verification:"voter-reported archive tip; object readback not performed"}')
 fi
-object_after=$(object_stats)
+object_after=$(object_stats "$object_before")
 object_metric_nodes=$(printf '%s\n' "${metric_nodes[@]}" | jq -R . | jq -sc .)
 resource=null
 if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
@@ -632,7 +646,8 @@ if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 		bench_pid=$!
 		# Keep the write client exit file separate from this second client.
 		output_file="${output_file%.json}-read.json" wait_benchmark_child
-		reads=$(jq -ce --argjson before "$object_after" --argjson after "$(object_stats)" '
+		object_after_reads=$(object_stats "$object_after")
+		reads=$(jq -ce --argjson before "$object_after" --argjson after "$object_after_reads" '
 			select(.scenario=="post-write" and .successes==2000 and .errors==0 and .correctness_verified==true)
 			| .object_delta=(reduce ((($before|keys) + ($after|keys)) | unique[]) as $k
 				({}; .[$k]=(($after[$k]//0)-($before[$k]//0))))' "$run_dir/reads.json")

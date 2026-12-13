@@ -4,6 +4,39 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Sourcing is deliberately limited to the runner's real small helpers: no build,
 # server, Docker or benchmark invocation occurs in this test.
 source "$here/run-server-reference.sh"
+(
+	base_http_port=8000
+	failed_node=none
+	metric_nodes=(n0 n1 n2)
+	curl() {
+		case "$fault:$2" in
+			first:*:8000/*|middle:*:8001/*|last:*:8002/*) return 22 ;;
+			empty:*:8000/*) return 0 ;;
+			twice:*:8001/*) echo '{"http_requests":1,"uploads":2}' ;;
+			fields:*:8001/*) echo '{"http_requests":1}'; return ;;
+			bad:*:8001/*) echo '{"http_requests":1,"uploads":null}'; return ;;
+		esac
+		echo '{"http_requests":1,"uploads":2}'
+	}
+	reject_partial() {
+		local out
+		if out=$(object_stats "$@" 2>/dev/null) || [[ -n $out ]]; then
+			echo "accepted incomplete object metrics: $fault $out" >&2
+			exit 1
+		fi
+	}
+	for fault in first middle last empty twice fields bad; do reject_partial; done
+	fault=none
+	full=$(object_stats)
+	jq -e '. == {http_requests:3,uploads:6}' <<<"$full" >/dev/null
+	reject_partial '{"http_requests":1}'
+	metric_nodes=(n0 n0 n2)
+	reject_partial
+	metric_nodes=(n0 n2)
+	reject_partial
+	failed_node=n1
+	object_stats "$full" | jq -e '. == {http_requests:2,uploads:4}' >/dev/null
+)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/rhiza-server-oracle-test.XXXXXX")
 scratch=$(cd "$scratch" && pwd -P)
 bench_pid=
@@ -209,7 +242,7 @@ case $url in
   done
   exit 1
  fi ;;
-*/metrics/object-store) printf '{"puts":0}\n' ;;
+*/metrics/object-store) printf '{"http_requests":0}\n' ;;
 */recovery/status) printf '{"archive_tip":2}\n' ;;
 */fault)
  case $MOCK_MODE in before-first) exit 22 ;; signal-failure) exit 47 ;; esac
