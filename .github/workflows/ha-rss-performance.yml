@@ -8,7 +8,7 @@ on:
       baseline_sha:
         description: Exact baseline commit (40 hex characters)
         required: true
-        default: 0217ea6a4ca614401d6dedd1a5652e29a0ee919b
+        default: 19bd075a107b271ead6e29f64b1dbf76101b8755
       candidate_sha:
         description: Exact candidate commit (40 hex characters)
         required: true
@@ -58,7 +58,7 @@ jobs:
       - name: Compare three-voter service, CPU and RSS
         shell: bash
         env:
-          BASELINE_SHA: ${{ inputs.baseline_sha || '0217ea6a4ca614401d6dedd1a5652e29a0ee919b' }}
+          BASELINE_SHA: ${{ inputs.baseline_sha || '19bd075a107b271ead6e29f64b1dbf76101b8755' }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
           SQL_FAULT_MATRIX: ${{ inputs.sql_fault_matrix || false }}
           ASYNC_COMPARISON: ${{ inputs.async_comparison || false }}
