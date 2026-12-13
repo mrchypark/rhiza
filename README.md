@@ -49,6 +49,7 @@ writes must survive total local loss; asynchronous backup has a loss window.
 Local mode provides no peer replication. See [embedded object-storage backup](docs/embedded-object-storage.md)
 for reconciliation, failure handling, and integration verification. For a
 Kubernetes init-container handoff, see [Local init-container recovery](docs/local-init-container-recovery.md).
+To switch between Local and fixed persistent HA, see [offline mode transitions](docs/offline-mode-transition.md).
 Automatic GC preserves current state, retained committed snapshots, and live restore pins
 while collecting unreachable eligible objects. The integrated provider suite
 passed on S3, GCS, and Azure Floci emulators: each had 18 passes and two expected
