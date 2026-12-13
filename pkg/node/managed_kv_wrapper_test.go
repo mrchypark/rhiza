@@ -340,6 +340,12 @@ func TestManagedKVWrappersExactAuthorityAndObservation(t *testing.T) {
 	defer n.internalApplication.Store(binding)
 	beforeMismatch := n.core.Tip()
 	beforeMismatchBarriers := barriers.Load()
+	for _, consistency := range []string{"local", "linearizable"} {
+		result, err := n.QueryManagedSQL(ctx, network.QueryRequest{SQL: "SELECT 1", Consistency: consistency})
+		if err == nil || err.Error() != "internal application runtime binding changed" || len(result.Rows) != 0 {
+			t.Fatalf("%s query skipped live binding check: result=%+v err=%v", consistency, result, err)
+		}
+	}
 	if result, err := n.ExecuteManagedKV(ctx, "put", network.KVMutationRequest{RequestID: "wrong-binding", Key: req.Key}); err == nil || err.Error() != "internal application runtime binding changed" || result.Status == types.MutationCommitted {
 		t.Fatal("mismatched captured identity admitted mutation or failed at the wrong boundary", result, err)
 	}
