@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,15 @@ import (
 )
 
 func TestManagedGraphAdmissionAcceptsSuccessfulOwnedBarrierBelowLaterCertifiedTip(t *testing.T) {
+	testManagedOwnerBelowLaterTip(t, false)
+}
+
+func TestManagedGraphControlReplacesShortOwnerAfterRecorderGap(t *testing.T) {
+	testManagedOwnerBelowLaterTip(t, true)
+}
+
+func testManagedOwnerBelowLaterTip(t *testing.T, joinDuringGap bool) {
+	t.Helper()
 	fixture := newManagedGraphAdmissionRaceFixture(t)
 	server, err := network.NewServerForPolicy(fixture.node.core, fixture.node.material, "managed-graph-race", true, nil, sqlpolicy.ManagedGraphRequestMaterializationPolicy)
 	if err != nil {
@@ -72,6 +82,30 @@ func TestManagedGraphAdmissionAcceptsSuccessfulOwnedBarrierBelowLaterCertifiedTi
 		nextNonce[i] = byte(90 + i)
 	}
 	nextValue := types.EncodeReadBarrier(nextNonce)
+	waiterEntered := make(chan struct{})
+	var waiterOnce sync.Once
+	restoreWaiter := localtesthooks.Set(func(event string) {
+		if event == "node:managed-control:waiter-entered" {
+			waiterOnce.Do(func() { close(waiterEntered) })
+		}
+	})
+	t.Cleanup(restoreWaiter)
+	foreground := make(chan error, 1)
+	join := func() {
+		go func() { foreground <- fixture.node.admitInternalApplication(ctx) }()
+		select {
+		case <-waiterEntered:
+		case err := <-foreground:
+			t.Fatalf("foreground returned before joining the successful slot-9 owner: %v", err)
+		case <-ctx.Done():
+			t.Fatal("foreground did not reach the concrete owner waiter", ctx.Err())
+		}
+	}
+	if joinDuringGap {
+		recordRemotePendingControl(t, fixture, ctx, 10, nextValue)
+		awaitManagedGraphActualRecorderGap(t, fixture, 10, nextValue)
+		join()
+	}
 	type proposalResult struct {
 		slot quepaxa.Slot
 		err  error
@@ -100,29 +134,28 @@ func TestManagedGraphAdmissionAcceptsSuccessfulOwnedBarrierBelowLaterCertifiedTi
 	close(shortDone)
 	shortRemoteOperation := &managedGraphControlOperation{
 		value: bytes.Clone(ownedDecision.Value), hash: sha256.Sum256(ownedDecision.Value),
-		done: shortDone, slot: 9,
+		done: shortDone, slot: 9, binding: fixture.node.internalApplication.Load(),
 	}
-	if err := fixture.node.waitManagedAppendOnlyBarrier(ctx, 10, shortRemoteOperation, shortDone); err == nil {
-		t.Fatal("a valid slot-9 certificate satisfied the actual slot-10 remote minimum")
+	if err := fixture.node.waitManagedAppendOnlyBarrier(ctx, 10, shortRemoteOperation, shortDone); !errors.Is(err, errManagedControlShortProof) {
+		t.Fatalf("valid slot-9 certificate cannot cover slot 10: %v", err)
+	}
+	shortRemoteOperation.value = bytes.Clone(nextValue)
+	shortRemoteOperation.hash = sha256.Sum256(nextValue)
+	if err := fixture.node.waitManagedAppendOnlyBarrier(ctx, 10, shortRemoteOperation, shortDone); err == nil || errors.Is(err, errManagedControlShortProof) {
+		t.Fatalf("wrong owner certificate is not eligible for replacement: %v", err)
 	}
 
-	waiterEntered := make(chan struct{})
-	var waiterOnce sync.Once
-	restoreWaiter := localtesthooks.Set(func(event string) {
-		if event == "node:managed-control:waiter-entered" {
-			waiterOnce.Do(func() { close(waiterEntered) })
-		}
-	})
-	t.Cleanup(restoreWaiter)
-	foreground := make(chan error, 1)
-	go func() { foreground <- fixture.node.admitInternalApplication(ctx) }()
-	select {
-	case <-waiterEntered:
-	case err := <-foreground:
-		t.Fatalf("foreground returned before joining the successful slot-9 owner: %v", err)
-	case <-ctx.Done():
-		t.Fatal("foreground did not reach the concrete owner waiter", ctx.Err())
+	if !joinDuringGap {
+		join()
 	}
+	var proposals atomic.Int32
+	var replacement []byte
+	t.Cleanup(localtesthooks.SetProposalEntry(func(value []byte) {
+		if barrier, _ := types.DecodeReadBarrier(value); barrier {
+			proposals.Add(1)
+			replacement = bytes.Clone(value)
+		}
+	}))
 	release()
 	select {
 	case err := <-owner:
@@ -140,7 +173,15 @@ func TestManagedGraphAdmissionAcceptsSuccessfulOwnedBarrierBelowLaterCertifiedTi
 	case <-ctx.Done():
 		t.Fatal("foreground did not finish after owner completion", ctx.Err())
 	}
-	if fixture.node.core.Tip() != 10 || fixture.node.material.Tip() != 10 {
+	if joinDuringGap {
+		cert, found := fixture.node.core.CertifiedValue(11)
+		if proposals.Load() != 1 || !found || !bytes.Equal(cert.Value, replacement) || len(cert.Certificate) == 0 ||
+			bytes.Equal(replacement, nextValue) || bytes.Equal(replacement, ownedDecision.Value) || fixture.node.material.Tip() != 11 {
+			t.Fatalf("missing unique fresh proof above captured slot 10: proposals=%d certified=%t applied=%d", proposals.Load(), found, fixture.node.material.Tip())
+		}
+		return
+	}
+	if proposals.Load() != 0 || fixture.node.core.Tip() != 10 || fixture.node.material.Tip() != 10 {
 		t.Fatalf("successful owner join failed to preserve and replay the later certificate: C=%d A=%d", fixture.node.core.Tip(), fixture.node.material.Tip())
 	}
 }
