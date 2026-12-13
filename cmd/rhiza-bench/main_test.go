@@ -304,6 +304,36 @@ func TestFaultNextSendQualifiesCompletedWitness(t *testing.T) {
 	})
 }
 
+func TestFaultNextSendCancellationIsTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		p := &faultProgress{active: make(map[int]*requestInterval), sendWait: 250 * time.Millisecond}
+		p.signal = func() (time.Time, time.Time, error) {
+			calls.Add(1)
+			return time.Now(), time.Now(), nil
+		}
+		control, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() { result <- p.injectContext(control) }()
+		synctest.Wait()
+		if p.nextSend.Load() == nil {
+			t.Fatal("control request did not arm")
+		}
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("arm cancellation: %v", err)
+		}
+		ctx, finish := p.traceRequest(t.Context(), 1)
+		httptrace.ContextClientTrace(ctx).WroteRequest(httptrace.WroteRequestInfo{})
+		start := time.Now()
+		if p.nextSend.Load() != nil || p.inject() == nil || time.Since(start) != 0 || calls.Load() != 0 || p.window().SignalSucceeded {
+			t.Fatal("canceled arm reused or signal sent", p.window())
+		}
+		finish(time.Now())
+	})
+}
+
 func TestFaultNextSendTimeoutIsTerminal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := &faultProgress{active: make(map[int]*requestInterval), sendWait: 250 * time.Millisecond}

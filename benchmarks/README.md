@@ -85,9 +85,10 @@ Bash-status check, not an exact kernel wait-cause attestation: explicit `exit
 its pidfile are cleared before any failure cleanup can signal it again.
 
 In the HA SQL witness matrix only, the single control POST arms the handler
-for up to 250 ms. The next successful first send of a logical request notifies
-the handler without waiting for it. Neither retries of an existing ID nor
-failed sends trigger it. Timeout leaves the sample unqualified; no second
+for up to 250 ms. A logical request's first successful send notifies the
+handler without waiting for it, even if earlier sends failed. Failed sends
+and retries after that first success do not trigger it. A timeout or
+cancellation while armed leaves the sample unqualified; no second
 attempt is made. This moves the trigger toward the start of a fresh request
 without shortening the measured syscall interval or holding responses.
 
