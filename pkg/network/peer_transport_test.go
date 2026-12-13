@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -20,6 +22,106 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/quic-go/quic-go"
 )
+
+// Reference framing for test peers, independent of the production builder.
+func writePeerFrame(w io.Writer, data []byte) error {
+	frame := make([]byte, 4+len(data))
+	binary.BigEndian.PutUint32(frame, uint32(len(data)))
+	copy(frame[4:], data)
+	return writeFramedPeerMessage(w, frame)
+}
+
+func TestPeerFrameMatchesReference(t *testing.T) {
+	for _, size := range []int{0, 512, 128 << 10} {
+		value := bytes.Repeat([]byte{0xa5}, size)
+		req := &peerfb.RequestT{Operation: peerfb.OperationStageValue, Value: value, Magic: peerWireMagic}
+		resp := &peerfb.ResponseT{Value: value, Magic: peerWireMagic}
+		for _, request := range []bool{true, false} {
+			builder := flatbuffers.NewBuilder(512)
+			var got []byte
+			if request {
+				peerfb.FinishRequestBuffer(builder, req.Pack(builder))
+				got = encodePeerRequestFrame(req)
+			} else {
+				peerfb.FinishResponseBuffer(builder, resp.Pack(builder))
+				got = encodePeerResponseFrame(resp)
+			}
+			var want bytes.Buffer
+			if err := writePeerFrame(&want, builder.FinishedBytes()); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want.Bytes()) {
+				t.Fatalf("wire bytes changed: size=%d request=%t", size, request)
+			}
+		}
+	}
+}
+
+func TestPeerFrameOwnsPayloadAndBounds(t *testing.T) {
+	for _, n := range []int{6, 512} {
+		b := flatbuffers.NewBuilder(n)
+		b.Finish(0)
+		before := bytes.Clone(b.FinishedBytes())
+		frame := peerFrame(b)
+		if !bytes.Equal(frame[4:], before) || binary.BigEndian.Uint32(frame) != uint32(len(before)) {
+			t.Fatalf("prefix overwrote payload: head=%d", b.Head())
+		}
+		if n == 512 && &frame[4] != &b.FinishedBytes()[0] {
+			t.Fatal("framing copied a payload with available headroom")
+		}
+	}
+	for _, size := range []int{0, maxPeerFrame + 1} {
+		var output bytes.Buffer
+		if err := writeFramedPeerMessage(&output, make([]byte, size+4)); err == nil || output.Len() != 0 {
+			t.Fatalf("invalid payload size %d written", size)
+		}
+	}
+}
+
+func TestSendDecisionWithoutRemoteLearner(t *testing.T) {
+	transport := &Transport{localID: "n1", members: map[quepaxa.NodeID]quepaxa.Member{"n1": {ID: "n1"}}}
+	if err := transport.SendDecision(t.Context(), quepaxa.Decision{Slot: 1}); !errors.Is(err, quepaxa.ErrQuorumUnavailable) {
+		t.Fatalf("empty fan-out changed result: %v", err)
+	}
+}
+
+func TestLearnedFrameIndependentOfDecision(t *testing.T) {
+	value := []byte("committed")
+	proposal := quepaxa.Proposal{ProposerID: "p", Hash: sha256.Sum256(value), Value: value}
+	summary := quepaxa.Summary{RecorderID: "r", Step: 4, FirstCurrent: &proposal, AggregatePrior: &proposal}
+	d := quepaxa.Decision{Slot: 1, Step: 4, Proposal: proposal, Summaries: []quepaxa.Summary{summary}}
+	frame := encodePeerRequestFrame(&peerfb.RequestT{Operation: peerfb.OperationLearned, Decision: decisionToWire(d)})
+	record := summaryToWire(summary)
+	if string(record.FirstCurrent.Value) != "committed" || string(record.AggregatePrior.Value) != "committed" {
+		t.Fatal("learned encoding stripped recorder values")
+	}
+	clear(value)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			var out bytes.Buffer
+			if err := writeFramedPeerMessage(&out, frame); err != nil {
+				t.Error(err)
+				return
+			}
+			payload, err := readPeerFrame(&out)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			req, err := decodePeerRequest(payload)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			s := req.Decision.Summaries[0]
+			if string(req.Decision.Proposal.Value) != "committed" || s.FirstCurrent.Value != nil || s.AggregatePrior.Value != nil || !bytes.Equal(s.FirstCurrent.Hash, proposal.Hash[:]) || !bytes.Equal(s.AggregatePrior.Hash, proposal.Hash[:]) {
+				t.Error("learned frame lost original value or certificate identity")
+			}
+		})
+	}
+	wg.Wait()
+}
 
 type testClusterResolver struct {
 	current quepaxa.Cluster
