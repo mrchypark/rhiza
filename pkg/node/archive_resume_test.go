@@ -85,6 +85,12 @@ func TestArchiveCatchUpResumesInterruptedCheckpoint(t *testing.T) {
 		t.Fatal("missing archive base")
 	}
 	seal.RootHash[0] ^= 1
+	// Cancellation must win before even validating the conflicting base.
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if err := n.installArchiveBase(canceled, seal, decision, nil); err != context.Canceled {
+		t.Fatalf("canceled install: %v", err)
+	}
 	if err := n.installArchiveBase(ctx, seal, decision, nil); err == nil || !strings.Contains(err.Error(), "does not match its seal") {
 		t.Fatalf("conflicting base: %v", err)
 	}

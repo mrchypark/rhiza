@@ -255,6 +255,9 @@ func (n *Node) installArchiveBase(ctx context.Context, seal quepaxa.CheckpointSe
 	defer n.compactionMu.Unlock()
 	n.replayMu.Lock()
 	defer n.replayMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n.core.Tip() < seal.Index {
 		if err := n.core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
 			return err
