@@ -7,10 +7,6 @@ on:
         description: Compare WAL sync and batching against 8903bf47 instead of running fault diagnostics
         type: boolean
         default: false
-      isolate_wake:
-        description: With durability_only, compare Sync vs syncBatch wake at the same SHA (four pairs)
-        type: boolean
-        default: false
   push:
     branches:
       - feature/quepaxa-phase-diagnostics
@@ -24,8 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      BASE_SHA: ${{ inputs.isolate_wake && github.sha || '8903bf475bdb26ac50f56250fa4365b4732b5c30' }}
-      ISOLATE_WAKE: ${{ inputs.isolate_wake }}
+      BASE_SHA: 8903bf475bdb26ac50f56250fa4365b4732b5c30
       GOMAXPROCS: 2
       CGO_ENABLED: 1
     steps:
@@ -43,29 +38,13 @@ jobs:
         with:
           go-version-file: candidate/go.mod
           cache-dependency-path: candidate/go.sum
-      - name: Compare healthy three-voter durability lanes
+      - name: Compare healthy three-voter durability lanes in ABBA order
         shell: sh
         run: |
           set -eu
           mkdir evidence
           test "$(git -C base rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          set -- base-1 candidate-1 candidate-2 base-2
-          if [ "$ISOLATE_WAKE" = true ]; then
-            test "$BASE_SHA" = "$GITHUB_SHA"
-            core=pkg/quepaxa/core.go
-            cmp "base/$core" "candidate/$core"
-            awk '
-              { changes += gsub(/c\.commits\.syncBatch\(ctx, true\)/, "c.commits.Sync(ctx)"); print }
-              END { if (changes != 1) exit 1 }
-            ' "base/$core" > "$RUNNER_TEMP/core.go"
-            mv "$RUNNER_TEMP/core.go" "base/$core"
-            git -C base diff -- "$core" > evidence/base-wake.patch
-            cat evidence/base-wake.patch
-            test "$(git -C base diff --numstat -- "$core")" = "$(printf '1\t1\t%s' "$core")"
-            git -C candidate diff --exit-code -- "$core"
-            set -- "$@" candidate-3 base-3 base-4 candidate-4
-          fi
           {
             printf 'base=%s candidate=%s GOMAXPROCS=%s\n' "$BASE_SHA" "$GITHUB_SHA" "$GOMAXPROCS"
             go version
@@ -78,14 +57,10 @@ jobs:
           done
           {
             printf 'Base %s vs candidate %s. Healthy, in-memory transport, shared disk, 16 workers. Raw samples, not significance tests.\n\n' "$BASE_SHA" "$GITHUB_SHA"
-            if [ "$ISOLATE_WAKE" = true ]; then
-              echo 'Wake isolation (ABBA + BAAB, four pairs): A = base with c.commits.Sync(ctx) only at the patched call site; B = unchanged candidate with c.commits.syncBatch(ctx, true). See base-wake.patch.'
-              echo
-            fi
             echo '|Run|Lane|fsync/op|commands/slot|ops/s|p50 ms|p95 ms|p99 ms|'
             echo '|---|---|---:|---:|---:|---:|---:|---:|'
           } > evidence/results.md
-          for run in "$@"; do
+          for run in base-1 candidate-1 candidate-2 base-2; do
             rev=${run%-*}
             code=0
             "$RUNNER_TEMP/$rev.test" -test.run '^$' -test.bench '^BenchmarkDurabilityLane$' \
