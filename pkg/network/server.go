@@ -128,6 +128,7 @@ type Server struct {
 	syncMu                   sync.Mutex
 	syncSources              map[quepaxa.NodeID]chan struct{}
 	checkpointPrepare        func(context.Context, quepaxa.NodeID, quepaxa.CheckpointSeal) error
+	diskCheckpointFetch      func(context.Context, quepaxa.NodeID, []byte) ([]byte, error)
 	compactedHandler         func()
 	readAdmissionMu          sync.RWMutex
 	readAdmission            *readAdmission

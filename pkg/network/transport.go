@@ -781,14 +781,28 @@ func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, request
 // PrepareCheckpoint waits for a durable verified quorum before the small seal
 // value enters normal consensus.
 func (t *Transport) PrepareCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal) error {
-	return t.prepareCheckpoint(ctx, seal, false)
+	return t.prepareCheckpoint(ctx, seal, checkpointOrdinary)
+}
+
+// PrepareCheckpointQuorum requires a digest-bound acknowledgement from a
+// majority of distinct fixed voters, including the caller's prepared disk.
+func (t *Transport) PrepareCheckpointQuorum(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	return t.prepareCheckpoint(ctx, seal, checkpointFixedQuorum)
 }
 
 // PrepareCheckpointAll requires a matching durable preparation response from
 // every other fixed voter. The caller must prepare its local disk separately.
 func (t *Transport) PrepareCheckpointAll(ctx context.Context, seal quepaxa.CheckpointSeal) error {
-	return t.prepareCheckpoint(ctx, seal, true)
+	return t.prepareCheckpoint(ctx, seal, checkpointFixedAll)
 }
+
+type checkpointPolicy uint8
+
+const (
+	checkpointOrdinary checkpointPolicy = iota
+	checkpointFixedQuorum
+	checkpointFixedAll
+)
 
 func (t *Transport) validateCheckpointVoters(seal quepaxa.CheckpointSeal) error {
 	if t.localID == "" || t.configID == 0 || seal.ConfigID != t.configID || seal.Membership != nil ||
@@ -809,7 +823,7 @@ func (t *Transport) validateCheckpointVoters(seal quepaxa.CheckpointSeal) error 
 	return nil
 }
 
-func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal, all bool) error {
+func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.CheckpointSeal, policy checkpointPolicy) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -821,13 +835,16 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		defer closePeer()
 	}
 	if peer != t {
-		return peer.prepareCheckpoint(ctx, seal, all)
+		return peer.prepareCheckpoint(ctx, seal, policy)
 	}
 	required := len(t.members)/2 + 1
-	if all {
+	fixed := policy != checkpointOrdinary
+	if fixed {
 		if err := t.validateCheckpointVoters(seal); err != nil {
 			return err
 		}
+	}
+	if policy == checkpointFixedAll {
 		required = t.memberCount
 	}
 	value, err := quepaxa.EncodeCheckpointSeal(seal)
@@ -835,7 +852,7 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		return err
 	}
 	var digest [sha256.Size]byte
-	if all {
+	if fixed {
 		digest = sha256.Sum256(value)
 	}
 	callCtx, cancel := context.WithCancel(ctx)
@@ -850,11 +867,11 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		go func(member quepaxa.Member) {
 			request := t.request(peerfb.OperationPrepareCheckpoint)
 			request.Value = value
-			if all {
+			if fixed {
 				request.Hash = digest[:]
 			}
 			response, err := t.callWithTimeout(callCtx, member.ID, request, checkpointPrepareTimeout)
-			if all && err == nil {
+			if fixed && err == nil {
 				if response == nil || response.ErrorCode != 0 || response.ClusterId != string(t.clusterID) ||
 					response.ConfigId != uint64(t.configID) || response.ProposerId != string(member.ID) ||
 					subtle.ConstantTimeCompare(response.Value, digest[:]) != 1 {
@@ -880,7 +897,7 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 			return ctx.Err()
 		}
 		if err != nil {
-			if all {
+			if policy == checkpointFixedAll {
 				return fmt.Errorf("%w: prepare checkpoint: %w", quepaxa.ErrQuorumUnavailable, err)
 			}
 			if firstErr == nil {

@@ -7,42 +7,45 @@ import "strconv"
 type Operation byte
 
 const (
-	OperationNone              Operation = 0
-	OperationRecord            Operation = 1
-	OperationReservedPropose   Operation = 2
-	OperationLearned           Operation = 3
-	OperationSync              Operation = 4
-	OperationReadIndex         Operation = 5
-	OperationStageValue        Operation = 6
-	OperationFetchValue        Operation = 7
-	OperationPrepareCheckpoint Operation = 8
-	OperationVerifyPrefix      Operation = 9
+	OperationNone                Operation = 0
+	OperationRecord              Operation = 1
+	OperationReservedPropose     Operation = 2
+	OperationLearned             Operation = 3
+	OperationSync                Operation = 4
+	OperationReadIndex           Operation = 5
+	OperationStageValue          Operation = 6
+	OperationFetchValue          Operation = 7
+	OperationPrepareCheckpoint   Operation = 8
+	OperationVerifyPrefix        Operation = 9
+	OperationFetchDiskCheckpoint Operation = 10
 )
 
 var EnumNamesOperation = map[Operation]string{
-	OperationNone:              "None",
-	OperationRecord:            "Record",
-	OperationReservedPropose:   "ReservedPropose",
-	OperationLearned:           "Learned",
-	OperationSync:              "Sync",
-	OperationReadIndex:         "ReadIndex",
-	OperationStageValue:        "StageValue",
-	OperationFetchValue:        "FetchValue",
-	OperationPrepareCheckpoint: "PrepareCheckpoint",
-	OperationVerifyPrefix:      "VerifyPrefix",
+	OperationNone:                "None",
+	OperationRecord:              "Record",
+	OperationReservedPropose:     "ReservedPropose",
+	OperationLearned:             "Learned",
+	OperationSync:                "Sync",
+	OperationReadIndex:           "ReadIndex",
+	OperationStageValue:          "StageValue",
+	OperationFetchValue:          "FetchValue",
+	OperationPrepareCheckpoint:   "PrepareCheckpoint",
+	OperationVerifyPrefix:        "VerifyPrefix",
+	OperationFetchDiskCheckpoint: "FetchDiskCheckpoint",
 }
 
 var EnumValuesOperation = map[string]Operation{
-	"None":              OperationNone,
-	"Record":            OperationRecord,
-	"ReservedPropose":   OperationReservedPropose,
-	"Learned":           OperationLearned,
-	"Sync":              OperationSync,
-	"ReadIndex":         OperationReadIndex,
-	"StageValue":        OperationStageValue,
-	"FetchValue":        OperationFetchValue,
-	"PrepareCheckpoint": OperationPrepareCheckpoint,
-	"VerifyPrefix":      OperationVerifyPrefix,
+	"None":                OperationNone,
+	"Record":              OperationRecord,
+	"ReservedPropose":     OperationReservedPropose,
+	"Learned":             OperationLearned,
+	"Sync":                OperationSync,
+	"ReadIndex":           OperationReadIndex,
+	"StageValue":          OperationStageValue,
+	"FetchValue":          OperationFetchValue,
+	"PrepareCheckpoint":   OperationPrepareCheckpoint,
+	"VerifyPrefix":        OperationVerifyPrefix,
+	"FetchDiskCheckpoint": OperationFetchDiskCheckpoint,
 }
 
 func (v Operation) String() string {

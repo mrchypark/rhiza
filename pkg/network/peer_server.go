@@ -622,6 +622,12 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			return nil, fmt.Errorf("value is unavailable")
 		}
 		return &peerfb.ResponseT{Value: value}, nil
+	case peerfb.OperationFetchDiskCheckpoint:
+		value, err := s.server.fetchDiskCheckpoint(ctx, quepaxa.NodeID(request.SenderId), request.Value)
+		if err != nil {
+			return nil, err
+		}
+		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: value}, nil
 	case peerfb.OperationVerifyPrefix:
 		if s.promotionReady != nil {
 			select {
@@ -669,11 +675,22 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			}
 			return nil, err
 		}
-		if err := s.server.prepareCheckpoint(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
-			return nil, err
-		}
 		if len(request.Hash) == 0 {
+			if err := s.server.prepareCheckpoint(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
+				return nil, err
+			}
 			return &peerfb.ResponseT{}, nil
+		}
+		// Core.PrepareCheckpoint alone only records the marker. A disk
+		// acknowledgement must come from an explicit snapshot validator.
+		s.server.proposeMu.Lock()
+		prepare := s.server.checkpointPrepare
+		s.server.proposeMu.Unlock()
+		if prepare == nil {
+			return nil, fmt.Errorf("checkpoint snapshot preparation disabled")
+		}
+		if err := prepare(ctx, quepaxa.NodeID(request.SenderId), seal); err != nil {
+			return nil, err
 		}
 		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: digest[:]}, nil
 	default:

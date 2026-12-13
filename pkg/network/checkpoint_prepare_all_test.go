@@ -31,6 +31,16 @@ func TestPrepareCheckpointAllRequiresEveryVoter(t *testing.T) {
 	if err := transport.PrepareCheckpoint(ctx, seal); err != nil {
 		t.Fatalf("ordinary checkpoint lost quorum behavior: %v", err)
 	}
+	if err := transport.PrepareCheckpointQuorum(ctx, seal); err != nil {
+		t.Fatalf("two disks prepared: %v", err)
+	}
+	peers.servers["n2"].SetCheckpointPrepare(func(context.Context, quepaxa.NodeID, quepaxa.CheckpointSeal) error {
+		return errors.New("disk unavailable")
+	})
+	if err := transport.PrepareCheckpointQuorum(ctx, seal); !errors.Is(err, quepaxa.ErrQuorumUnavailable) {
+		t.Fatalf("only caller prepared: %v", err)
+	}
+	peers.servers["n2"].SetCheckpointPrepare(prepare)
 	if err := transport.PrepareCheckpointAll(ctx, seal); !errors.Is(err, quepaxa.ErrQuorumUnavailable) {
 		t.Fatalf("one disk refused: %v", err)
 	}
@@ -41,6 +51,9 @@ func TestPrepareCheckpointAllRequiresEveryVoter(t *testing.T) {
 	for _, order := range [][]quepaxa.NodeID{{"n1", "n2"}, {"n1", "n2", "n2"}, {"n1", "n2", "other"}} {
 		invalid := seal
 		invalid.NextLeaderOrder = order
+		if err := transport.PrepareCheckpointQuorum(ctx, invalid); err == nil {
+			t.Fatalf("accepted quorum with voter order %v", order)
+		}
 		if err := transport.PrepareCheckpointAll(ctx, invalid); err == nil {
 			t.Fatalf("accepted voter order %v", order)
 		}
@@ -49,6 +62,9 @@ func TestPrepareCheckpointAllRequiresEveryVoter(t *testing.T) {
 	duplicate.Members = append(duplicate.Members, duplicate.Members[0])
 	invalid := NewTransport(transport.clusterID, transport.localID, &duplicate, transport.peerToken)
 	defer invalid.Close()
+	if err := invalid.PrepareCheckpointQuorum(ctx, seal); err == nil {
+		t.Fatal("duplicate member collapsed into apparent quorum")
+	}
 	if err := invalid.PrepareCheckpointAll(ctx, seal); err == nil {
 		t.Fatal("duplicate member collapsed into apparent unanimity")
 	}
