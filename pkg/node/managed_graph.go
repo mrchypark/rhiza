@@ -88,7 +88,7 @@ func (n *Node) beginManagedGraphRead(ctx context.Context, consistency string) (c
 			release()
 			return ctx, nil, network.ErrNotReady
 		}
-	} else if err := n.CheckManagedLocalRead(scoped); err != nil {
+	} else if err := n.checkManagedLocalReadBorrowed(scoped); err != nil {
 		appendOnlyNotReady := isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) && errors.Is(err, network.ErrNotReady)
 		if appendOnlyNotReady {
 			localtesthooks.Hit("node:managed-graph:local-read-not-ready")
@@ -117,7 +117,7 @@ func (n *Node) beginManagedGraphRead(ctx context.Context, consistency string) (c
 			// Always take a fresh projection check after the initial-root gate,
 			// including when the publisher completed between the first failed
 			// check and the wait decision above.
-			err = n.CheckManagedLocalRead(scoped)
+			err = n.checkManagedLocalReadBorrowed(scoped)
 		}
 		if err != nil {
 			release()

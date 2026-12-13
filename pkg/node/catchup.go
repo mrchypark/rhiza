@@ -22,6 +22,44 @@ import (
 	sqlite3 "github.com/ncruces/go-sqlite3"
 )
 
+// archiveRound aligns busy Async voters on a common cut. Node order only
+// schedules the remote check; no peer owns publication. Even the last voter
+// checks within one interval of the prior cut if every other publisher fails.
+// Clock skew can cause extra publications but never authorizes skipping one.
+func archiveRound(now time.Time, interval time.Duration, id quepaxa.NodeID, members []quepaxa.Member) (next, stagger time.Duration) {
+	budget := min(interval/4, 32*time.Millisecond)
+	period := interval - budget
+	rank := 0
+	found := false
+	for _, member := range members {
+		if member.ID < id {
+			rank++
+		}
+		found = found || member.ID == id
+	}
+	if !found || len(members) == 1 {
+		return interval, 0
+	}
+	return now.Truncate(period).Add(period).Sub(now), budget * time.Duration(rank) / time.Duration(len(members)-1)
+}
+
+// A busy Async voter captures its target before peers publish. If another
+// voter covered that cut, leave later decisions for the next round. Otherwise
+// the regular SyncThrough batch still picks up the entire decided suffix.
+func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
+	if err := n.catchUpArchive(ctx); err != nil {
+		return fmt.Errorf("catch-up: %w", err)
+	}
+	// Catch-up itself can apply the terminal slot that removed this voter.
+	if n.config.EnableReconfiguration && !n.core.IsVoter() {
+		return nil
+	}
+	if cut == 0 {
+		cut = n.core.Tip()
+	}
+	return n.archive.SyncThrough(ctx, n.core, cut)
+}
+
 func (n *Node) catchUpArchive(ctx context.Context) error {
 	if n.archive == nil || n.core == nil {
 		return nil

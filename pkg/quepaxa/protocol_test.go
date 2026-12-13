@@ -781,6 +781,93 @@ func TestPipelineCompletesConcurrentSlotsDeterministicGapRecovery(t *testing.T) 
 	}
 }
 
+// Hold n3 until n2 has recorded the preferred proposal, then lose the n2
+// reply by cutting either end of that RPC. No quorum can form before the cut.
+type midVoteTransport struct {
+	*clusterTransport
+	failed NodeID
+	cut    chan struct{}
+}
+
+func (m *midVoteTransport) SendRecord(ctx context.Context, to NodeID, req RecordRequest) (Summary, error) {
+	if req.Slot != 1 || req.Step != 4 {
+		return m.clusterTransport.SendRecord(ctx, to, req)
+	}
+	if to == "n2" {
+		s, err := m.clusterTransport.SendRecord(ctx, to, req)
+		if err != nil || s.FirstCurrent == nil || s.FirstCurrent.ProposerID != "n1" || s.FirstCurrent.Priority != highestPriority {
+			return Summary{}, fmt.Errorf("unexpected first vote: %+v err=%v", s, err)
+		}
+		m.fail(m.failed)
+		close(m.cut)
+		return Summary{}, errors.New("vote reply lost")
+	}
+	select {
+	case <-ctx.Done():
+		return Summary{}, ctx.Err()
+	case <-m.cut:
+	}
+	if m.failed == "n1" {
+		return Summary{}, errors.New("proposer down")
+	}
+	return m.clusterTransport.SendRecord(ctx, to, req)
+}
+
+func TestQuorumDuringPreferredVoteLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failed, survivor NodeID
+	}{
+		{"proposer", "n1", "n2"},
+		{"other-voter", "n2", "n1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cores, transport := newTestCluster(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			order, err := cores["n1"].LeaderOrder(1)
+			if err != nil || len(order) == 0 || order[0] != "n1" {
+				t.Fatalf("unexpected leader order %v: %v", order, err)
+			}
+			m := &midVoteTransport{transport, tc.failed, make(chan struct{})}
+			cores["n1"].transport = m
+			value := "in-flight"
+			slot, receipts, err := cores["n1"].Propose(ctx, []byte(value))
+			select {
+			case <-m.cut:
+			default:
+				t.Fatalf("preferred vote not observed: %v", err)
+			}
+			live := cores[tc.survivor]
+			if tc.failed == "n1" {
+				if !errors.Is(err, ErrQuorumUnavailable) || len(receipts) != 0 {
+					t.Fatalf("interrupted proposal receipts=%v err=%v", receipts, err)
+				}
+				// The interrupted value may still be adopted. Require a fresh ACK.
+				value = "after-loss"
+				slot, receipts, err = live.Propose(ctx, []byte(value))
+			}
+			if err != nil || len(receipts) != 2 {
+				t.Fatalf("2/3 receipts=%v err=%v", receipts, err)
+			}
+			for _, id := range []NodeID{tc.survivor, "n3"} {
+				tip, _, err := cores[id].ReadIndex(ctx)
+				d, ok := cores[id].CertifiedValue(slot)
+				if err != nil || tip < slot || !ok || string(d.Value) != value {
+					t.Fatalf("%s read tip=%d slot=%d value=%q err=%v", id, tip, slot, d.Value, err)
+				}
+			}
+			transport.fail("n3")
+			if _, _, err := live.ReadIndex(ctx); !errors.Is(err, ErrQuorumUnavailable) {
+				t.Fatalf("1/3 ReadIndex: %v", err)
+			}
+			if _, got, err := live.Propose(ctx, []byte("no-quorum")); !errors.Is(err, ErrQuorumUnavailable) || len(got) != 0 {
+				t.Fatalf("1/3 receipts=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestNonLeaderDecidesWithPreferredReplicaDown(t *testing.T) {
 	cores, transport := newTestCluster(t)
 	transport.fail("n1")

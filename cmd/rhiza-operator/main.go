@@ -15,6 +15,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "transition" {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runTransition(ctx, os.Args[2:])
+		cancel()
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "operator control namespace for leader election and the default watch")
 	watchNamespaces := flag.String("watch-namespaces", os.Getenv("RHIZA_OPERATOR_WATCH_NAMESPACES"), "comma-separated managed cluster namespaces, or *; defaults to the control namespace")
 	deleteNamespaces := flag.String("delete-namespaces", os.Getenv("RHIZA_OPERATOR_DELETE_NAMESPACES"), "legacy option; initialization does not delete Pods")
@@ -25,6 +34,9 @@ func main() {
 	identity := flag.String("identity", os.Getenv("POD_NAME"), "unique operator identity")
 	healthListen := flag.String("health-listen", ":8081", "HTTP listen address for health and metrics")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected operator arguments")
+	}
 	if *poll <= 0 {
 		log.Fatal("poll interval must be positive")
 	}

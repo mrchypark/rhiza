@@ -1549,19 +1549,49 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
+			var stagger time.Duration
+			var previousBusy bool
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-ticker.C:
-					if n.config.EnableReconfiguration && !core.IsVoter() {
+				case tick := <-ticker.C:
+					active := !n.config.EnableReconfiguration || core.IsVoter()
+					next, delay := interval, time.Duration(0)
+					var cut quepaxa.Slot
+					if active && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
+						if tip := core.Tip(); tip > n.archive.Tip() {
+							if members := core.CurrentCluster().Members; len(members) > 1 {
+								cut = tip
+								if previousBusy {
+									next, delay = archiveRound(time.Now(), interval, core.NodeID(), members)
+								}
+							}
+						}
+					}
+					// Align only sustained traffic: an isolated write must not
+					// schedule another HEAD at a nearly coincident boundary.
+					wait := stagger
+					if previousBusy {
+						ticker.Reset(next)
+					}
+					previousBusy, stagger = cut != 0, delay
+					if !active {
 						continue
 					}
-					if err := n.catchUpArchive(ctx); err != nil {
-						log.Printf("shared archive catch-up error: %v", err)
-					} else if err := n.archive.SyncThrough(ctx, core, core.Tip()); err != nil {
+					if cut != 0 && wait > 0 {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(time.Until(tick.Add(wait))):
+						}
+						if n.config.EnableReconfiguration && !core.IsVoter() {
+							continue
+						}
+					}
+					if err := n.syncArchiveRound(ctx, cut); err != nil {
 						log.Printf("shared archive sync error: %v", err)
-					} else if n.managedStartup == nil {
+					} else if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {
 							log.Printf("certified checkpoint compaction skipped: %v", err)
 						}
@@ -1836,6 +1866,10 @@ func (n *Node) abortOpen() error {
 }
 
 func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) error {
+	return n.shutdownWithCapture(closeBucket, syncArchive, nil)
+}
+
+func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func() error) error {
 	validation := n.checkpointValidation.Load()
 	validation.stop()
 	internal := n.stopInternalApplication()
@@ -1914,6 +1948,11 @@ func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) erro
 		}
 		n.archive.Close()
 		n.archive = nil
+	}
+	// No foreground or background producer remains. A mode export pins
+	// materialized state here, before WAL and materializer ownership ends.
+	if shutdownErr == nil && capture != nil {
+		shutdownErr = capture()
 	}
 	// Close WAL
 	if n.wal != nil {

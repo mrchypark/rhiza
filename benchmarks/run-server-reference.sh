@@ -95,6 +95,44 @@ count_runtime_failure_lines() {
 	printf '%s\n' "$matches" | grep -c . || true
 }
 
+verify_store_disabled() {
+	local response
+	response=$(curl -sS -w '\n%{http_code}' "$1/metrics/object-store") || return 1
+	[[ ${response##*$'\n'} == 404 ]] &&
+		jq -se 'length == 1 and .[0].code == "object_store_disabled"' <<<"${response%$'\n'*}" >/dev/null
+}
+
+object_stats() {
+	local node index raw row
+	local -a rows=()
+	if [[ ${store_mode:-s3} == disk ]]; then
+		for node in "${metric_nodes[@]}"; do
+			index=${node#n}
+			verify_store_disabled "http://127.0.0.1:$((base_http_port + index))" || return 1
+		done
+		# Empty, not a fabricated set of zero-valued provider counters.
+		echo '{}'
+		return
+	fi
+	for node in "${metric_nodes[@]}"; do
+		index=${node#n}
+		raw=$(curl -fsS "http://127.0.0.1:$((base_http_port + index))/metrics/object-store") || {
+			printf 'object stats unavailable: %s\n' "$node" >&2
+			return 1
+		}
+		row=$(jq -cse --arg node "$node" '
+			if length == 1 and (.[0] | type == "object" and has("http_requests")
+				and all(.[]; type == "number" and . >= 0 and . == floor))
+			then {node:$node,stats:.[0]} else error("invalid object stats: " + $node) end' <<<"$raw") || return 1
+		rows+=("$row")
+	done
+	printf '%s\n' "${rows[@]}" | jq -cse --arg failed "$failed_node" --argjson baseline "${1:-null}" '
+		(($baseline // .[0].stats) | keys) as $fields
+		| if map(.node) != (["n0","n1","n2"] - [$failed]) or any(.[]; (.stats|keys) != $fields)
+		  then error("object stats voter or field mismatch") else . end
+		| reduce .[] as $item ({}; reduce ($item.stats | to_entries[]) as $entry (. ; .[$entry.key] = ((.[$entry.key] // 0) + $entry.value)))'
+}
+
 # Unit mocks source only the same small helpers used by the actual runner.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 
@@ -115,6 +153,11 @@ bypass_node=${RHIZA_SERVER_BENCH_BYPASS_NODE:-none}
 slow_ingress=${RHIZA_SERVER_BENCH_SLOW_INGRESS:-0}
 expect_ingress_failure=${RHIZA_SERVER_BENCH_EXPECT_INGRESS_FAILURE:-0}
 durability=${RHIZA_SERVER_BENCH_DURABILITY:-async}
+store_mode=${RHIZA_SERVER_BENCH_STORE:-s3}
+roster_driver=${RHIZA_BENCH_ROSTER_DRIVER:-}
+if [[ $store_mode != s3 && $store_mode != disk ]]; then exit 2; fi
+if [[ $store_mode == disk && -z $roster_driver ]]; then exit 2; fi
+if [[ -n $roster_driver && ( ! -x $roster_driver || $durability != async || ${RHIZA_HA_RESOURCE:-0} != 1 ) ]]; then exit 2; fi
 profile=${RHIZA_SERVER_BENCH_PROFILE:-sql}
 fault_after=${RHIZA_SERVER_BENCH_FAULT_AFTER:-1}
 max_fault_latency_ms=${RHIZA_SERVER_BENCH_MAX_FAULT_LATENCY_MS:-1500}
@@ -222,6 +265,16 @@ cleanup() {
 	if [[ ${RHIZA_SERVICE_READ_EXPERIMENT:-0} == 1 && -f $run_dir/children.tsv ]]; then
 		cp "$run_dir/children.tsv" "${output_file%.json}-children-cleanup.tsv"
 	fi
+	# Only inspect the stopped surviving ingress, and only after the normal
+	# request, receipt, read and fault gates have all succeeded.
+	if [[ $exit_status == 0 && $cleanup_failed == 0 && -n ${RHIZA_WITNESS_READER:-} && $failed_node != none ]]; then
+		RHIZA_WITNESS_WAL="$run_dir/node-$target_index/qlog" RHIZA_WITNESS_MEMBERS="$members" \
+			RHIZA_WITNESS_FAILED="$failed_id" RHIZA_WITNESS_REQUEST="bench-$witness_id" \
+			RHIZA_WITNESS_SLOT="$witness_slot" RHIZA_WITNESS_RESULT="$run_dir/witness.json" \
+			"$RHIZA_WITNESS_READER" -test.run '^TestInspectBenchmarkWitness$' -test.v &&
+			jq -e --slurpfile proof "$run_dir/witness.json" 'select(($proof|length)==1) | .witness=$proof[0]' "$output_file" > "$run_dir/qualified.json" &&
+			mv "$run_dir/qualified.json" "$output_file" || cleanup_failed=1
+	fi
 	if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 		if [[ $container_started == 1 ]]; then
 			docker rm -f "$container_id" >/dev/null 2>&1 || cleanup_failed=1
@@ -238,7 +291,14 @@ cleanup() {
 	if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then printf '%s\n' "$cleanup_failed" > "${output_file%.json}-cleanup.exit"; fi
 	return "$cleanup_failed"
 }
-trap 'exit_status=$?; trap - EXIT; cleanup_status=0; cleanup || cleanup_status=$?; if [[ $exit_status == 0 ]]; then exit_status=$cleanup_status; fi; exit "$exit_status"' EXIT
+finish() {
+	local exit_status=$? cleanup_status=0
+	trap - EXIT
+	cleanup || cleanup_status=$?
+	if [[ $exit_status == 0 ]]; then exit_status=$cleanup_status; fi
+	exit "$exit_status"
+}
+trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -271,39 +331,77 @@ else
 fi
 # Both server revisions use the exact same candidate client/oracle, not each
 # revision's potentially different receipt parser or fault instrumentation.
-(cd "$client_source_dir" && CGO_ENABLED=0 go build -o "$run_dir/rhiza-bench" ./cmd/rhiza-bench)
+client_build=()
+if [[ -n ${RHIZA_WITNESS_READER:-} ]]; then
+	[[ $profile == sql && $bypass_node == none && ${RHIZA_HA_RESOURCE:-0} == 1 && -x $RHIZA_WITNESS_READER ]] || exit 2
+	# Instrument the common benchmark client only. Preserve the exact request
+	# paired with the coordinator's last recorded monotonic interval.
+	source_file="$client_source_dir/cmd/rhiza-bench/main.go"
+	awk '
+		/^type requestInterval struct {/ { print; print "requestID int"; a++; next }
+		/^type faultWindow struct {/ { print; print "WitnessRequestID *int"; b++; next }
+		/interval := &requestInterval[{][}]/ { print "interval := &requestInterval{requestID: id}"; c++; next }
+		/result.Witnesses[+][+]/ { print "result.WitnessRequestID = &interval.requestID"; d++ }
+		{print}
+		END { if (a!=1 || b!=1 || c!=1 || d!=1) exit 1 }
+	' "$source_file" > "$run_dir/client.go"
+	jq -n --arg src "$source_file" --arg dst "$run_dir/client.go" '{Replace:{($src):$dst}}' > "$run_dir/client-overlay.json"
+	client_build=(-overlay "$run_dir/client-overlay.json")
+fi
+(cd "$client_source_dir" && CGO_ENABLED=0 go build "${client_build[@]+"${client_build[@]}"}" -o "$run_dir/rhiza-bench" ./cmd/rhiza-bench)
 if command -v sha256sum >/dev/null; then
 	client_sha256=$(sha256sum "$run_dir/rhiza-bench" | awk '{print $1}')
 else
 	client_sha256=$(shasum -a 256 "$run_dir/rhiza-bench" | awk '{print $1}')
 fi
 
-mkdir -p "$run_dir/s3-data"
-container_id=$(docker run --rm -d --name "$container" -p "$s3_port:9000" --user "$(id -u):$(id -g)" \
-	-v "$run_dir/s3-data:/data" \
-	-e ROOT_ACCESS_KEY=rhiza-e2e -e ROOT_SECRET_KEY=rhiza-e2e-secret \
-	ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499 \
-	--port :9000 --health /_/health posix /data)
-container_started=1
-[[ $container_id =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid created container identity' >&2; exit 1; }
-if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then printf '%s\n' "$container_id" > "${output_file%.json}-container.id"; fi
-for _ in {1..100}; do
-	curl -fsS "http://127.0.0.1:$s3_port/_/health" >/dev/null 2>&1 && break
-	sleep 0.1
-done
-curl -fsS "http://127.0.0.1:$s3_port/_/health" >/dev/null
-docker run --rm --add-host host.docker.internal:host-gateway \
-	-e AWS_ACCESS_KEY_ID=rhiza-e2e -e AWS_SECRET_ACCESS_KEY=rhiza-e2e-secret \
-	-e AWS_DEFAULT_REGION=us-east-1 \
-	amazon/aws-cli@sha256:83f8ffe939569070c5b66d22231862ab78718766d9d8e4c44ca84dd0be5569a5 \
-	--endpoint-url "http://host.docker.internal:$s3_port" s3 mb s3://rhiza >/dev/null
+store_env=()
+if [[ $store_mode == s3 ]]; then
+	mkdir -p "$run_dir/s3-data"
+	container_id=$(docker run --rm -d --name "$container" -p "$s3_port:9000" --user "$(id -u):$(id -g)" \
+		-v "$run_dir/s3-data:/data" \
+		-e ROOT_ACCESS_KEY=rhiza-e2e -e ROOT_SECRET_KEY=rhiza-e2e-secret \
+		ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499 \
+		--port :9000 --health /_/health posix /data)
+	container_started=1
+	[[ $container_id =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid created container identity' >&2; exit 1; }
+	if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then printf '%s\n' "$container_id" > "${output_file%.json}-container.id"; fi
+	for _ in {1..100}; do
+		curl -fsS "http://127.0.0.1:$s3_port/_/health" >/dev/null 2>&1 && break
+		sleep 0.1
+	done
+	curl -fsS "http://127.0.0.1:$s3_port/_/health" >/dev/null
+	docker run --rm --add-host host.docker.internal:host-gateway \
+		-e AWS_ACCESS_KEY_ID=rhiza-e2e -e AWS_SECRET_ACCESS_KEY=rhiza-e2e-secret \
+		-e AWS_DEFAULT_REGION=us-east-1 \
+		amazon/aws-cli@sha256:83f8ffe939569070c5b66d22231862ab78718766d9d8e4c44ca84dd0be5569a5 \
+		--endpoint-url "http://host.docker.internal:$s3_port" s3 mb s3://rhiza >/dev/null
+	store_env=(
+		RHIZA_OBJSTORE_PROVIDER=s3 RHIZA_OBJSTORE_ENDPOINT="127.0.0.1:$s3_port" RHIZA_OBJSTORE_BUCKET=rhiza
+		RHIZA_OBJSTORE_PREFIX=server-bench RHIZA_OBJSTORE_REGION=us-east-1 RHIZA_OBJSTORE_INSECURE=true
+		RHIZA_OBJSTORE_ACCESS_KEY=rhiza-e2e RHIZA_OBJSTORE_SECRET_KEY=rhiza-e2e-secret
+	)
+fi
 
 # The membership record shape follows the revision under test: v2 publishes
 # only the public key each node's private peer token derives for cluster
 # "server-bench", while the pre-v2 record carries the token itself. This script
 # also runs against the base worktree, so emit the shape that revision decodes.
 legacy_membership=0
-if git -C "$source_dir" grep -q 'PublicKey \[32\]byte' -- pkg/quepaxa/types.go; then
+cluster_id=server-bench
+node_ids=(n0 n1 n2)
+clean_env=()
+if [[ -n $roster_driver ]]; then
+	# Never inherit object storage or Local-mode configuration for these lanes.
+	clean_env=(-i PATH="$PATH" GOMAXPROCS="${GOMAXPROCS:-2}")
+	RHIZA_BENCH_ROSTER_DIR="$run_dir" RHIZA_BENCH_HTTP="$base_http_port" RHIZA_BENCH_PEER="$base_peer_port" \
+		"$roster_driver" -test.run '^TestPrepareAsyncRoster$'
+	cluster_id=$(jq -er '.cluster' "$run_dir/roster.json")
+	members=$(jq -ce '.members' "$run_dir/roster.json")
+	for i in 0 1 2; do
+		node_ids[i]=$(jq -er --argjson i "$i" '.[$i].node_id' <<<"$members")
+	done
+elif git -C "$source_dir" grep -q 'PublicKey \[32\]byte' -- pkg/quepaxa/types.go; then
 	members=$(printf '[{"node_id":"n0","url":"http://127.0.0.1:%d","peer_url":"quic://127.0.0.1:%d","public_key":"LTZoxqDu2CGyrI5Wv0OEm29x8p8EJy5VVopcfsiay1Y="},{"node_id":"n1","url":"http://127.0.0.1:%d","peer_url":"quic://127.0.0.1:%d","public_key":"9vOZpf7yRO0hOBDSsvaRFR2I/+YDpy44SoH8Alns6DI="},{"node_id":"n2","url":"http://127.0.0.1:%d","peer_url":"quic://127.0.0.1:%d","public_key":"BA8M2Nuij6qw5VpdNB0R/toOoSI4WnvWN1stW8qh5NQ="}]' \
 		"$base_http_port" "$base_peer_port" "$((base_http_port + 1))" "$((base_peer_port + 1))" "$((base_http_port + 2))" "$((base_peer_port + 2))")
 else
@@ -318,12 +416,10 @@ for i in 0 1 2; do
 	if [[ ${RHIZA_GRAPH_GROUP_WITNESS:-0} == 1 ]]; then
 		graph_metrics_env=(RHIZA_GRAPH_METRICS_ADDR="127.0.0.1:$((base_http_port + 2000 + i))")
 	fi
-	env RHIZA_CLUSTER_ID=server-bench RHIZA_NODE_ID="n$i" \
+	env "${clean_env[@]+"${clean_env[@]}"}" RHIZA_CLUSTER_ID="$cluster_id" RHIZA_NODE_ID="${node_ids[i]}" \
 		RHIZA_BIND_ADDR="127.0.0.1:$((base_http_port + i))" RHIZA_PEER_ADDR="127.0.0.1:$((base_peer_port + i))" \
 		RHIZA_DATA_DIR="$run_dir/node-$i" RHIZA_CLUSTER_MEMBERS="$members" "${peer_token_env[@]+${peer_token_env[@]}}" "${graph_metrics_env[@]+${graph_metrics_env[@]}}" \
-		RHIZA_OBJSTORE_PROVIDER=s3 RHIZA_OBJSTORE_ENDPOINT="127.0.0.1:$s3_port" RHIZA_OBJSTORE_BUCKET=rhiza \
-		RHIZA_OBJSTORE_PREFIX=server-bench RHIZA_OBJSTORE_REGION=us-east-1 RHIZA_OBJSTORE_INSECURE=true \
-		RHIZA_OBJSTORE_ACCESS_KEY=rhiza-e2e RHIZA_OBJSTORE_SECRET_KEY=rhiza-e2e-secret \
+		"${store_env[@]+"${store_env[@]}"}" \
 		RHIZA_OBJSTORE_DURABILITY="$durability" RHIZA_OBJSTORE_SYNC_INTERVAL="${RHIZA_SERVER_BENCH_SYNC_INTERVAL:-1h}" RHIZA_CHECKPOINT_INTERVAL=0 \
 		"$run_dir/rhiza" >"$run_dir/node-$i.log" 2>&1 &
 	printf '%s' "$!" >"$run_dir/node-$i.pid"
@@ -338,6 +434,7 @@ for i in 0 1 2; do
 		sed -n '1,200p' "$run_dir/node-$i.log" >&2
 		exit 1
 	fi
+	if [[ $store_mode == disk ]]; then verify_store_disabled "http://127.0.0.1:$port"; fi
 done
 
 target_index=${target_node#n}
@@ -392,14 +489,6 @@ case "$failed_node" in
 	n1) metric_nodes=(n0 n2) ;;
 	n2) metric_nodes=(n0 n1) ;;
 esac
-object_stats() {
-	local node index
-	for node in "${metric_nodes[@]}"; do
-		index=${node#n}
-		curl -fsS "http://127.0.0.1:$((base_http_port + index))/metrics/object-store" \
-			| jq -c --arg node "$node" '{node:$node,stats:.}'
-	done | jq -sc 'reduce .[] as $item ({}; reduce ($item.stats | to_entries[]) as $entry (. ; .[$entry.key] = ((.[$entry.key] // 0) + $entry.value)))'
-}
 object_before=$(object_stats)
 group_stats() {
 	local i
@@ -416,6 +505,7 @@ control_args=()
 if [[ $slow_ingress == 1 ]]; then control_args=(-timeout 500ms -slow-first-response 2s); fi
 if [[ $failed_node != none ]]; then
 	failed_index=${failed_node#n}
+	failed_id=${node_ids[failed_index]}
 	failed_pid=$(<"$run_dir/node-$failed_index.pid")
 	if ! jobs -pr | grep -qx "$failed_pid"; then printf 'fault target is not a current owned running child; refusing binding\n' >&2; exit 1; fi
 	# Linux fault lanes only; bind exact start-time ticks as well as the PID.
@@ -423,6 +513,7 @@ if [[ $failed_node != none ]]; then
 	read -ra process_fields <<< "${process_stat##*) }"
 	[[ ${process_fields[19]:-} =~ ^[0-9]+$ ]] || { printf 'fault target start identity unavailable\n' >&2; exit 1; }
 	control_args=(-fault-control-file "$run_dir/fault-control.url" -fault-pid "$failed_pid" -fault-start-time "${process_fields[19]}")
+	if [[ -n ${RHIZA_WITNESS_READER:-} ]]; then control_args+=(-fault-next-send); fi
 fi
 if [[ $profile == graph ]]; then
 	bench_path=/graph/execute
@@ -438,10 +529,12 @@ else
 	bench_oracle=(-verify-insert-receipt)
 fi
 if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
-	[[ $failed_node == none && -d ${RHIZA_RSS_PROC_ROOT:-/proc} ]] || { echo 'resource sampling requires healthy Linux processes' >&2; exit 2; }
+	[[ -d ${RHIZA_RSS_PROC_ROOT:-/proc} ]] || { echo 'resource sampling requires Linux procfs' >&2; exit 2; }
+	metric_pids=()
+	for node in "${metric_nodes[@]}"; do metric_pids+=("$(<"$run_dir/node-${node#n}.pid")"); done
 	printf 'workload\n' > "$run_dir/rss-phase"
 	sh "$client_source_dir/benchmarks/sample-voter-rss.sh" "${output_file%.json}-rss.ndjson" "$run_dir/rss-stop" "$run_dir/rss-phase" \
-		"$(<"$run_dir/node-0.pid")" "$(<"$run_dir/node-1.pid")" "$(<"$run_dir/node-2.pid")" &
+		"${metric_pids[@]}" &
 	rss_pid=$!
 	for _ in {1..100}; do
 		[[ -s ${output_file%.json}-rss.ndjson ]] && break
@@ -457,7 +550,7 @@ overlap='null'
 fault_exit_status=null
 if [[ $failed_node != none ]]; then
 	sleep "$fault_after"
-	# Bounded control startup only; never wait/retry for an in-flight request.
+	# Bounded control startup only. The SQL witness client arms once below.
 	for _ in {1..100}; do
 		[[ -s $run_dir/fault-control.url ]] && break
 		kill -0 "$bench_pid" 2>/dev/null || break
@@ -492,7 +585,7 @@ if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	mv "$run_dir/rss-phase.next" "$run_dir/rss-phase"
 fi
 result=$(<"$result_file")
-object_after_workload=$(object_stats)
+object_after_workload=$(object_stats "$object_before")
 group_after=null
 group_delta=null
 if [[ ${RHIZA_GRAPH_GROUP_WITNESS:-0} == 1 ]]; then
@@ -546,6 +639,11 @@ else
 		"$verify_target/sql/query")
 fi
 max_receipt_slot=0
+witness_id=-1
+witness_slot=0
+if [[ -n ${RHIZA_WITNESS_READER:-} && $failed_node != none ]]; then
+	witness_id=$(jq -er --argjson n "$requests" '.WitnessRequestID|select(type=="number" and .>=0 and .<$n and floor==.)' <<<"$overlap")
+fi
 if [[ $profile == graph || $profile == kv || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	for ((i=0; i<requests; i++)); do
 		receipt=$(curl -fsS -H 'Content-Type: application/json' -d "{\"kind\":\"$profile\",\"request_id\":\"bench-$i\"}" "$verify_target/request/status")
@@ -555,11 +653,15 @@ if [[ $profile == graph || $profile == kv || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; th
 			verify_graph_benchmark_receipt <<<"$receipt"
 		fi
 		slot=$(jq -r '.receipt.slot' <<<"$receipt")
+		if (( i == witness_id )); then witness_slot=$slot; fi
 		(( slot <= max_receipt_slot )) || max_receipt_slot=$slot
 	done
 fi
 publication=null
-if [[ ( $profile == graph && ${RHIZA_GRAPH_WAIT_PUBLICATION:-0} == 1 ) || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
+if [[ $store_mode == disk ]]; then
+	curl -fsS "$verify_target/recovery/status" | jq -e --argjson tip "$max_receipt_slot" \
+		'.archive_tip == 0 and .quorum and $tip > 0 and .certified_tip >= $tip' >/dev/null
+elif [[ ( $profile == graph && ${RHIZA_GRAPH_WAIT_PUBLICATION:-0} == 1 ) || ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
 	# A status-reported archive tip is not a substitute for object readback.
 	archive_tip=0
 	for _ in {1..120}; do
@@ -575,25 +677,53 @@ if [[ ( $profile == graph && ${RHIZA_GRAPH_WAIT_PUBLICATION:-0} == 1 ) || ${RHIZ
 	publication=$(jq -nc --argjson receipt_tip "$max_receipt_slot" --argjson reported_archive_tip "$archive_tip" \
 		'{receipt_tip:$receipt_tip,reported_archive_tip:$reported_archive_tip,verification:"voter-reported archive tip; object readback not performed"}')
 fi
+object_after=$(object_stats "$object_before")
+object_metric_nodes=$(printf '%s\n' "${metric_nodes[@]}" | jq -R . | jq -sc .)
 resource=null
 if [[ ${RHIZA_HA_RESOURCE:-0} == 1 ]]; then
+	reads=null
+	parallel_reads=null
+	if [[ -n ${RHIZA_POST_WRITE_READ_DRIVER:-} ]]; then
+		[[ $profile == sql && $requests -gt 42 ]] || exit 2
+		before_reads=$object_after
+		for workers in 1 8; do
+			suffix=''
+			if [[ $workers == 8 ]]; then suffix=-8; fi
+			printf 'linearizable-read%s\n' "$suffix" > "$run_dir/rss-phase.next"
+			mv "$run_dir/rss-phase.next" "$run_dir/rss-phase"
+			RHIZA_READ_PRIMARY="$verify_target" RHIZA_READ_SECONDARY='' RHIZA_READ_SCENARIO=post-write RHIZA_READ_MODE=disabled \
+				RHIZA_READ_REQUESTS=2000 RHIZA_READ_WORKERS="$workers" RHIZA_READ_OUTPUT="$run_dir/reads$suffix.json" \
+				"$RHIZA_POST_WRITE_READ_DRIVER" -test.run '^TestServiceReadDriver$' -test.v &
+			bench_pid=$!
+			output_file="${output_file%.json}-read$suffix.json" wait_benchmark_child
+			object_after_reads=$(object_stats "$before_reads")
+			read_result=$(jq -ce --argjson expected "$workers" --argjson before "$before_reads" --argjson after "$object_after_reads" '
+				select(.scenario=="post-write" and .workers==$expected and .successes==2000 and .errors==0 and .correctness_verified==true)
+				| .object_delta=(reduce ((($before|keys) + ($after|keys)) | unique[]) as $k
+					({}; .[$k]=(($after[$k]//0)-($before[$k]//0))))' "$run_dir/reads$suffix.json")
+			if [[ $workers == 1 ]]; then reads=$read_result; else parallel_reads=$read_result; fi
+			before_reads=$object_after_reads
+		done
+	fi
 	stop_rss_sampler
-	resource=$(jq -sc '
+	resource=$(jq -sc --argjson nodes "$object_metric_nodes" --argjson reads "$reads" --argjson parallel "$parallel_reads" '
 		if length == 0 then error("no RSS samples") else
-		{scope:"three voter processes only; sequential reads then 100ms sleep, actual cycle timestamps recorded; sampled cycle sums are not simultaneous peaks; not cgroup or heap; HWM includes startup",
+		{scope:"surviving voters only, excluding fault target even before kill; sampled CPU between first and last phase samples, 100ms sleep; RSS sums not simultaneous; HWM includes startup",
+		 reads:$reads,parallel_reads:$parallel,
 		 phases: (group_by(.phase) | map({phase:.[0].phase,samples:length,
 		 first_cycle_started_ns:.[0].cycle_started_ns,last_cycle_finished_ns:.[-1].cycle_finished_ns,
 		 first_cluster_rss_bytes:(.[0].rss_bytes|add),last_cluster_rss_bytes:(.[-1].rss_bytes|add),
 		 sampled_cluster_rss_peak_bytes:(map(.rss_bytes|add)|max),
-		 voters:[range(0;3) as $i | {node:("n"+($i|tostring)),
+		 rss_at_sampled_peak:(max_by(.rss_bytes|add) | {anon_bytes:(.rss_anon_bytes|add),file_bytes:(.rss_file_bytes|add),shmem_bytes:(.rss_shmem_bytes|add)}),
+		 sampled_cpu_seconds:(if length>1 then ((.[-1].cpu_ticks|add)-(.[0].cpu_ticks|add))/.[0].ticks_per_second else null end),
+		 voters:[range(0;($nodes|length)) as $i | {node:$nodes[$i],
 		 first_rss_bytes:.[0].rss_bytes[$i],last_rss_bytes:.[-1].rss_bytes[$i],
 		 sampled_rss_peak_bytes:(map(.rss_bytes[$i])|max),
 		 lifetime_hwm_bytes:(map(.lifetime_hwm_bytes[$i])|max)}]}))} end
 	' "${output_file%.json}-rss.ndjson")
-	jq -e '([.phases[].phase] | sort) == ["verification-and-drain","workload"]' <<<"$resource" >/dev/null
+	jq -e '([.phases[].phase] | sort) == (if .reads==null then [] else ["linearizable-read","linearizable-read-8"] end + ["verification-and-drain","workload"])' <<<"$resource" >/dev/null
 	printf '%s\n' "$resource" > "${output_file%.json}-rss.json"
 fi
-object_after=$(object_stats)
 object_delta=$(jq -nc --argjson before "$object_before" --argjson after "$object_after" \
 	'reduce ((($before|keys_unsorted) + ($after|keys_unsorted)) | unique[]) as $key
 		({}; .[$key] = (($after[$key] // 0) - ($before[$key] // 0)))')
@@ -603,7 +733,6 @@ object_workload_delta=$(jq -nc --argjson before "$object_before" --argjson after
 object_post_workload_delta=$(jq -nc --argjson before "$object_after_workload" --argjson after "$object_after" \
 	'reduce ((($before|keys_unsorted) + ($after|keys_unsorted)) | unique[]) as $key
 		({}; .[$key] = (($after[$key] // 0) - ($before[$key] // 0)))')
-object_metric_nodes=$(printf '%s\n' "${metric_nodes[@]}" | jq -R . | jq -sc .)
 if [[ $profile != sql ]]; then
 	jq -e --argjson requests "$requests" '.errors == 0 and .successes == $requests' <<<"$result" >/dev/null
 else
@@ -629,5 +758,10 @@ for log in "$run_dir"/node-*.log; do
 done
 jq -nc --argjson resources "$resource" --argjson result "$result" --argjson count "$count" --argjson overlap "$overlap" --argjson fault_exit_status "$fault_exit_status" --arg client_revision "$client_revision" --arg client_sha256 "$client_sha256" --argjson concurrency "$concurrency" --argjson runtime_failure_lines "$runtime_failure_lines" --argjson max_fault_latency_ms "$max_fault_latency_ms" --argjson object_delta "$object_delta" --argjson object_workload_delta "$object_workload_delta" --argjson object_post_workload_delta "$object_post_workload_delta" --argjson group_delta "$group_delta" --argjson publication "$publication" --argjson object_metric_nodes "$object_metric_nodes" --arg failed_node "$failed_node" --arg target_node "$target_node" --arg bypass_node "$bypass_node" --arg durability "$durability" --arg fault_after "$fault_after" --arg slow_ingress "$slow_ingress" --arg profile "$profile" \
 	'{transport:"HTTP client + three QUIC voters",profile:$profile,client_revision:$client_revision,client_sha256:$client_sha256,receipt_oracle:(if $profile == "graph" then "graph-all-committed-and-id-set-v1" elif $profile == "kv" then "kv-all-committed-and-value-v1" else "sql-insert-id-v1" end),resources:$resources,fault_overlap:$overlap,fault_exit_status:$fault_exit_status,fault_instrumentation:(if $failed_node == "none" then "disabled" else "pidfd-single-coordinator-monotonic-interval-v2" end),durability_mode:$durability,ack_contract:(if $durability == "before-ack" then "quorum WAL sync and object-store durability before acknowledgement" else "quorum WAL sync; object-store publication async" end),failure_mode:(if $slow_ingress == "1" then "committed-response-delay-proxy" elif $failed_node == "none" then "healthy" elif $bypass_node != "none" then "ingress-sigkill-benchmark-client-reroute" else "peer-sigkill-during-load" end),failed_node:$failed_node,target_node:$target_node,bypass_node:$bypass_node,fault_after:(if $failed_node == "none" then null else $fault_after end),max_fault_latency_ms:(if $failed_node == "none" then null else $max_fault_latency_ms end),concurrency:$concurrency,object_metric_nodes:$object_metric_nodes,object_measurement:"workload and post-workload verification/publication separately",object_store_delta:$object_delta,object_workload_delta:$object_workload_delta,object_post_workload_delta:$object_post_workload_delta,ordered_group_during_workload:$group_delta,publication:$publication,runtime_failure_lines:$runtime_failure_lines,result:$result,verification:$count}' \
-	| tee "$output_file"
+	| jq -c --arg store "$store_mode" --arg failed_id "${failed_id:-none}" '
+		.store_mode = $store | .failed_voter_id = $failed_id |
+		if $store == "disk" then
+			.ack_contract = "quorum WAL sync; fixed disk voters without object storage" |
+			.object_measurement = "object_store_disabled verified on every voter; archive tip zero"
+		else . end' | tee "$output_file"
 jq -e '.runtime_failure_lines == 0 and (.failed_node == "none" or .result.max_ms <= .max_fault_latency_ms)' "$output_file" >/dev/null

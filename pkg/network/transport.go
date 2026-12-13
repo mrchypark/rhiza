@@ -668,7 +668,13 @@ func (t *Transport) callQuorum(ctx context.Context, to quepaxa.NodeID, request *
 // callContext always waits for the TLS handshake. Voting authorization is
 // bound to the certificate the peer presents during the handshake, so a
 // request must never be accepted (or sent) as replayable early data.
-func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (response *peerfb.ResponseT, err error) {
+func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, error) {
+	return t.callRPC(ctx, to, request.Operation, func() []byte {
+		return encodePeerRequestFrame(request)
+	})
+}
+
+func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation peerfb.Operation, frame func() []byte) (response *peerfb.ResponseT, err error) {
 	started := time.Now()
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
 	defer func() {
@@ -694,7 +700,7 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 		return nil, err
 	}
 	requestStarted := time.Now()
-	response, err = t.callConnection(ctx, conn, request)
+	response, err = t.callConnection(ctx, conn, frame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
 		t.invalidate(to, conn)
@@ -713,7 +719,7 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 		case peerErrorCompacted:
 			return nil, quepaxa.ErrCompacted
 		case peerErrorRetryable:
-			if request.Operation == peerfb.OperationReadIndex {
+			if operation == peerfb.OperationReadIndex {
 				if err == nil {
 					return nil, fmt.Errorf("peer retryable response omitted error")
 				}
@@ -721,7 +727,7 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 			}
 			return nil, err
 		case peerErrorConfigurationLag:
-			if request.Operation == peerfb.OperationReadIndex {
+			if operation == peerfb.OperationReadIndex {
 				return nil, peerConfigurationLagError{}
 			}
 			return nil, fmt.Errorf("%w: %v", errPeerRejected, err)
@@ -736,7 +742,7 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 	return response, nil
 }
 
-func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, request *peerfb.RequestT) (response *peerfb.ResponseT, err error) {
+func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, frame func() []byte) (response *peerfb.ResponseT, err error) {
 	started, phase := time.Now(), "stream-open"
 	defer func() { err = peerRPCPhaseError(phase, started, err) }()
 	stream, err := conn.OpenStreamSync(ctx)
@@ -758,7 +764,7 @@ func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, request
 		_ = stream.SetDeadline(deadline)
 	}
 	phase = "request-write"
-	if err := writePeerFrame(stream, encodePeerRequest(request)); err != nil {
+	if err := writeFramedPeerMessage(stream, frame()); err != nil {
 		stream.CancelWrite(1)
 		return nil, err
 	}
@@ -1177,13 +1183,10 @@ func (t *Transport) Close() error {
 	return nil
 }
 
-func writePeerFrame(w io.Writer, data []byte) error {
-	if len(data) == 0 || len(data) > maxPeerFrame {
-		return fmt.Errorf("peer frame too large: %d", len(data))
+func writeFramedPeerMessage(w io.Writer, frame []byte) error {
+	if size := len(frame) - 4; size <= 0 || size > maxPeerFrame {
+		return fmt.Errorf("peer frame too large: %d", size)
 	}
-	frame := make([]byte, 4+len(data))
-	binary.BigEndian.PutUint32(frame, uint32(len(data)))
-	copy(frame[4:], data)
 	for len(frame) > 0 {
 		n, err := w.Write(frame)
 		if err != nil {

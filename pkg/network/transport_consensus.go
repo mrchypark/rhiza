@@ -131,6 +131,10 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 	if peer != t {
 		return peer.SendDecision(ctx, decision)
 	}
+	if _, local := t.members[t.localID]; local && len(t.members) == 1 {
+		// No remote learner: preserve the existing empty fan-out result.
+		return quepaxa.ErrQuorumUnavailable
+	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type learnerDiagnosticResult struct {
@@ -146,6 +150,15 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 		}
 	}
 	results := make(chan error, len(t.members)-1)
+	// All learners in this configuration receive the same immutable frame.
+	// Only the stream, authenticated connection and acknowledgment are per peer.
+	req := t.request(peerfb.OperationLearned)
+	req.Decision = decisionToWire(decision)
+	encoded := encodePeerRequestFrame(req)
+	send := func(id quepaxa.NodeID) error {
+		_, err := t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return encoded })
+		return err
+	}
 	pending := 0
 	if diagnosticResults == nil {
 		for _, member := range t.members {
@@ -154,10 +167,7 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 			}
 			pending++
 			go func(member quepaxa.Member) {
-				req := t.request(peerfb.OperationLearned)
-				req.Decision = decisionToWire(decision)
-				_, err := t.callQuorum(callCtx, member.ID, req)
-				results <- err
+				results <- send(member.ID)
 			}(member)
 		}
 	} else {
@@ -170,9 +180,7 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 			index := peerIndex
 			peerIndex++
 			go func(member quepaxa.Member, index int) {
-				req := t.request(peerfb.OperationLearned)
-				req.Decision = decisionToWire(decision)
-				_, err := t.callQuorum(callCtx, member.ID, req)
+				err := send(member.ID)
 				diagnosticResults[index] = learnerDiagnosticResult{id: member.ID, err: err}
 				results <- err
 			}(member, index)

@@ -149,7 +149,7 @@ type Manager struct {
 	configID     uint
 	mu           sync.Mutex
 	transitionMu sync.Mutex
-	extents      []Extent
+	extents      []Extent // Immutable once installed: loadHead retains snapshots outside mu.
 	cache        map[extentObject]Extent
 	cacheLRU     []extentObject
 	cacheMu      sync.Mutex
@@ -241,10 +241,10 @@ func (m *Manager) loadLocked(ctx context.Context, verified map[extentObject]Exte
 
 func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent, fixed bool) error {
 	m.mu.Lock()
-	oldExtents, oldHead, oldCAS := slices.Clone(m.extents), m.head, m.headCAS
+	oldExtents, oldHead, oldCAS := m.extents, m.head, m.headCAS
 	m.mu.Unlock()
 	name := m.key("archive/head.bin")
-	attributes, headData, unchanged, err := m.readStableObject(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize)
+	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize, !fixed)
 	if err != nil {
 		if fixed {
 			return fmt.Errorf("read required archive head: %w", err)
@@ -388,6 +388,10 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 }
 
 func (m *Manager) readStableObject(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64) (objstore.ObjectAttributes, []byte, bool, error) {
+	return m.readObjectSnapshot(ctx, name, known, allowMissing, limit, false)
+}
+
+func (m *Manager) readObjectSnapshot(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64, callerRechecks bool) (objstore.ObjectAttributes, []byte, bool, error) {
 	for range maxPublishRetries {
 		beforeCtx := ctx
 		if allowMissing {
@@ -399,6 +403,24 @@ func (m *Manager) readStableObject(ctx context.Context, name string, known *objs
 		}
 		if sameObjectVersion(known, before.Version) {
 			return before, nil, true, nil
+		}
+		// A live refresh rechecks HEAD after validating the block chain.
+		// Bind the changed body to the first HEAD without an intermediate HEAD.
+		if callerRechecks && known != nil && before.Version != nil {
+			r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
+			if err != nil {
+				return objstore.ObjectAttributes{}, nil, false, err
+			}
+			if r != nil {
+				data, err := readLimitedObject(r, name, limit)
+				if err = errors.Join(err, r.Close()); err != nil {
+					return objstore.ObjectAttributes{}, nil, false, err
+				}
+				if !sameObjectVersion(before.Version, version) {
+					continue
+				}
+				return before, data, false, nil
+			}
 		}
 		data, err := m.readObject(ctx, name, limit)
 		if err != nil {
@@ -553,7 +575,7 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 
 func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, refs []Extent, candidates ...Extent) error {
 	name := m.key("archive/head.bin")
-	attributes, data, _, err := m.readStableObject(ctx, name, nil, false, maxArchiveHeadSize)
+	attributes, data, err := m.readPublishedHead(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -599,6 +621,27 @@ func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead
 		remember(ref)
 	}
 	return nil
+}
+
+// A version returned with the GET replaces only the first Attributes call.
+// Keep the final check: another publisher can advance HEAD during readback.
+func (m *Manager) readPublishedHead(ctx context.Context, name string) (objstore.ObjectAttributes, []byte, error) {
+	r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
+	if err != nil {
+		return objstore.ObjectAttributes{}, nil, err
+	}
+	if r != nil {
+		data, err := readLimitedObject(r, name, maxArchiveHeadSize)
+		if err = errors.Join(err, r.Close()); err != nil {
+			return objstore.ObjectAttributes{}, nil, err
+		}
+		after, err := m.bucket.Attributes(ctx, name)
+		if err != nil || sameObjectVersion(version, after.Version) {
+			return after, data, err
+		}
+	}
+	attrs, data, _, err := m.readStableObject(ctx, name, nil, false, maxArchiveHeadSize)
+	return attrs, data, err
 }
 
 func extentRef(extent Extent) Extent {
@@ -962,6 +1005,19 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		}
 		return tip >= through, nil
 	}
+	publish := func(ctx context.Context) error {
+		if batch != nil {
+			// Honor late waiters, but don't start a new publication for an
+			// unrequested suffix if a peer already covered the whole batch.
+			m.batchMu.Lock()
+			through = max(through, batch.target)
+			m.batchMu.Unlock()
+			if tip := core.Tip(); tip > through && m.Tip() < through {
+				through = tip
+			}
+		}
+		return m.syncNowLocked(ctx, core, through)
+	}
 	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
@@ -993,19 +1049,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 				return err
 			}
 		}
-		if batch != nil {
-			// Callers may join while remote admission is in progress. Include
-			// their certified decisions in this already-fenced publication.
-			m.batchMu.Lock()
-			if batch.target > through {
-				through = batch.target
-			}
-			m.batchMu.Unlock()
-			if tip := core.Tip(); tip > through {
-				through = tip
-			}
-		}
-		return m.syncNowLocked(ctx, core, through)
+		return publish(ctx)
 	}
 	if m.cas {
 		err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
@@ -1023,17 +1067,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			if err := m.Load(ctx); err != nil {
 				return err
 			}
-			if batch != nil {
-				m.batchMu.Lock()
-				if batch.target > through {
-					through = batch.target
-				}
-				m.batchMu.Unlock()
-				if tip := core.Tip(); tip > through {
-					through = tip
-				}
-			}
-			return m.syncNowLocked(ctx, core, through)
+			return publish(ctx)
 		}
 		return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, lockedWork)
 	}
@@ -1043,7 +1077,8 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepaxa.Slot) error {
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
-		tip, head, refs, headCAS := m.tip, m.head, slices.Clone(m.extents), m.headCAS
+		// Append only after publication; Clip prevents reuse of the shared backing array.
+		tip, head, refs, headCAS := m.tip, m.head, slices.Clip(m.extents), m.headCAS
 		m.mu.Unlock()
 		if head.Sealed {
 			return ErrArchiveSealed
@@ -2615,6 +2650,10 @@ func (m *Manager) readObject(ctx context.Context, name string, limit int64) ([]b
 		return nil, err
 	}
 	defer r.Close()
+	return readLimitedObject(r, name, limit)
+}
+
+func readLimitedObject(r io.Reader, name string, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err

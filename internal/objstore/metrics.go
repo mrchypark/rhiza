@@ -12,8 +12,11 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"cloud.google.com/go/storage"
 	minio "github.com/minio/minio-go/v7"
 	thanosobjstore "github.com/thanos-io/objstore"
+	"github.com/thanos-io/objstore/providers/gcs"
+	"github.com/thanos-io/objstore/providers/s3"
 )
 
 // Stats exposes object-store operations at both the logical bucket boundary
@@ -353,6 +356,56 @@ func (b *MeteredBucket) Get(ctx context.Context, name string) (io.ReadCloser, er
 		return nil, err
 	}
 	return b.countingReadCloser(reader, operation), nil
+}
+
+// OpenVersioned returns a metered full GET and the version bound to its body.
+// A nil reader without error means the caller must use its ordinary read path.
+// Never substitute a separate metadata request for the GET's own version.
+func OpenVersioned(ctx context.Context, bucket thanosobjstore.Bucket, name string) (io.ReadCloser, *thanosobjstore.ObjectVersion, error) {
+	b, ok := bucket.(*MeteredBucket)
+	if !ok {
+		return nil, nil, nil
+	}
+	// Inspect only known wrappers. Perform the read through b so namespace
+	// enforcement, byte accounting and reader lifetime tracking stay intact.
+	raw := b.Bucket
+	if ns, ok := raw.(*namespaceBucket); ok {
+		raw = ns.Bucket
+	}
+	switch raw.(type) {
+	case *s3.Bucket, *gcs.Bucket:
+	default:
+		return nil, nil, nil
+	}
+	r, err := b.Get(ctx, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	counted, ok := r.(*countingReadCloser)
+	if !ok {
+		return nil, nil, r.Close()
+	}
+	sized, ok := counted.ReadCloser.(thanosobjstore.ObjectSizerReadCloser)
+	if !ok {
+		return nil, nil, r.Close()
+	}
+	switch stream := sized.ReadCloser.(type) {
+	case *minio.Object:
+		// The pinned Thanos S3 Get calls Read(nil) before returning. Stat
+		// therefore returns the cached GET ObjectInfo, not a new HEAD.
+		info, err := stream.Stat()
+		if err != nil {
+			return nil, nil, errors.Join(err, r.Close())
+		}
+		if info.ETag != "" {
+			return r, &thanosobjstore.ObjectVersion{Type: thanosobjstore.ETag, Value: info.ETag}, nil
+		}
+	case *storage.Reader:
+		if stream.Attrs.Generation > 0 {
+			return r, &thanosobjstore.ObjectVersion{Type: thanosobjstore.Generation, Value: strconv.FormatInt(stream.Attrs.Generation, 10)}, nil
+		}
+	}
+	return nil, nil, r.Close()
 }
 
 func (b *MeteredBucket) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {

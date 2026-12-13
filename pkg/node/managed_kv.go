@@ -204,7 +204,7 @@ func (n *Node) KVGetManaged(ctx context.Context, req network.KVGetRequest) (netw
 	if req.Consistency != "" && req.Consistency != "local" && req.Consistency != "linearizable" {
 		return network.KVGetResponse{}, network.ErrInvalidRequest
 	}
-	if err := n.CheckManagedLocalRead(ctx); err != nil {
+	if err := n.checkManagedLocalReadBorrowed(ctx); err != nil {
 		return network.KVGetResponse{}, err
 	}
 	if req.Consistency == "linearizable" {
@@ -242,7 +242,7 @@ func (n *Node) RequestStatusManaged(ctx context.Context, req network.RequestStat
 	if req.Kind != "sql" && req.Kind != "kv" {
 		return network.RequestStatusResponse{}, network.ErrInvalidRequest
 	}
-	if err := n.CheckManagedLocalRead(ctx); err != nil {
+	if err := n.checkManagedLocalReadBorrowed(ctx); err != nil {
 		return network.RequestStatusResponse{}, err
 	}
 	return n.server.RequestStatus(ctx, req)

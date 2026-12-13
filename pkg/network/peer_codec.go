@@ -3,6 +3,7 @@ package network
 //go:generate flatc --go --gen-object-api -o . peer.fbs
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	flatbuffers "github.com/google/flatbuffers/go"
@@ -16,11 +17,30 @@ const (
 )
 
 func encodePeerRequest(request *peerfb.RequestT) []byte {
+	return encodePeerRequestFrame(request)[4:]
+}
+
+func encodePeerRequestFrame(request *peerfb.RequestT) []byte {
 	builder := flatbuffers.NewBuilder(512)
 	request.Magic = peerWireMagic
 	offset := request.Pack(builder)
 	peerfb.FinishRequestBuffer(builder, offset)
-	return append([]byte(nil), builder.FinishedBytes()...)
+	return peerFrame(builder)
+}
+
+// FlatBuffers builds backwards. Each message owns its builder, so the unused
+// bytes before the payload can carry the big-endian QUIC length prefix.
+func peerFrame(builder *flatbuffers.Builder) []byte {
+	payload := builder.FinishedBytes()
+	var frame []byte
+	if builder.Head() >= 4 {
+		frame = builder.Bytes[builder.Head()-4:]
+	} else {
+		frame = make([]byte, 4+len(payload))
+		copy(frame[4:], payload)
+	}
+	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
+	return frame
 }
 
 func decodePeerRequest(data []byte) (request *peerfb.RequestT, err error) {
@@ -47,11 +67,15 @@ func decodePeerRequest(data []byte) (request *peerfb.RequestT, err error) {
 }
 
 func encodePeerResponse(response *peerfb.ResponseT) []byte {
+	return encodePeerResponseFrame(response)[4:]
+}
+
+func encodePeerResponseFrame(response *peerfb.ResponseT) []byte {
 	builder := flatbuffers.NewBuilder(512)
 	response.Magic = peerWireMagic
 	offset := response.Pack(builder)
 	peerfb.FinishResponseBuffer(builder, offset)
-	return append([]byte(nil), builder.FinishedBytes()...)
+	return peerFrame(builder)
 }
 
 func decodePeerResponse(data []byte) (response *peerfb.ResponseT, err error) {
@@ -96,27 +120,26 @@ func proposalFromWire(value *peerfb.ProposalT) (quepaxa.Proposal, error) {
 }
 
 func summaryToWire(value quepaxa.Summary) *peerfb.SummaryT {
+	return wireSummary(value, true)
+}
+
+func wireSummary(value quepaxa.Summary, includeValue bool) *peerfb.SummaryT {
 	result := &peerfb.SummaryT{RecorderId: string(value.RecorderID), Step: uint64(value.Step)}
 	if value.ReconfigurationID != (quepaxa.ValueHash{}) {
 		result.ReconfigurationId = append([]byte(nil), value.ReconfigurationID[:]...)
 	}
-	if value.FirstCurrent != nil {
-		result.FirstCurrent = proposalToWire(*value.FirstCurrent)
+	encode := func(p *quepaxa.Proposal) *peerfb.ProposalT {
+		if p == nil {
+			return nil
+		}
+		proposal := *p
+		if !includeValue {
+			proposal.Value = nil
+		}
+		return proposalToWire(proposal)
 	}
-	if value.AggregatePrior != nil {
-		result.AggregatePrior = proposalToWire(*value.AggregatePrior)
-	}
-	return result
-}
-
-func certificateSummaryToWire(value quepaxa.Summary) *peerfb.SummaryT {
-	result := summaryToWire(value)
-	if result.FirstCurrent != nil {
-		result.FirstCurrent.Value = nil
-	}
-	if result.AggregatePrior != nil {
-		result.AggregatePrior.Value = nil
-	}
+	result.FirstCurrent = encode(value.FirstCurrent)
+	result.AggregatePrior = encode(value.AggregatePrior)
 	return result
 }
 
@@ -149,7 +172,7 @@ func summaryFromWire(value *peerfb.SummaryT) (quepaxa.Summary, error) {
 func decisionToWire(value quepaxa.Decision) *peerfb.DecisionT {
 	summaries := make([]*peerfb.SummaryT, len(value.Summaries))
 	for i := range value.Summaries {
-		summaries[i] = certificateSummaryToWire(value.Summaries[i])
+		summaries[i] = wireSummary(value.Summaries[i], false)
 	}
 	return &peerfb.DecisionT{Slot: uint64(value.Slot), Step: uint64(value.Step), ConfigId: uint64(value.ConfigID), Proposal: proposalToWire(value.Proposal), Summaries: summaries}
 }

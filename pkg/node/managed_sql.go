@@ -138,6 +138,13 @@ func (n *Node) CheckManagedLocalRead(ctx context.Context) error {
 		defer release()
 		ctx = scoped
 	}
+	return n.checkManagedLocalReadBorrowed(ctx)
+}
+
+// Internal callers hold the application borrow through the entire read.
+// Recheck the live runtime and projection without nesting a second lifetime
+// around this check. Standalone callers must use CheckManagedLocalRead.
+func (n *Node) checkManagedLocalReadBorrowed(ctx context.Context) error {
 	if n.internalApplicationProfile() {
 		if _, err := n.checkInternalApplicationRuntime(ctx); err != nil {
 			return err
@@ -839,7 +846,7 @@ func (n *Node) QueryManagedSQL(ctx context.Context, req network.QueryRequest) (n
 	}
 	graphReplay := req.Consistency == "linearizable" && n.internalApplicationProfile() && n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy
 	if !graphReplay {
-		if err := n.CheckManagedLocalRead(ctx); err != nil {
+		if err := n.checkManagedLocalReadBorrowed(ctx); err != nil {
 			return network.QueryResponse{}, logManagedSQLQueryFailure(ctx, "node_local_read", err)
 		}
 	}
@@ -851,7 +858,7 @@ func (n *Node) QueryManagedSQL(ctx context.Context, req network.QueryRequest) (n
 			if graphReplay {
 				// Certified replay can finish a paired projection that is not
 				// yet readable. Check the complete projection before serving.
-				if err := n.CheckManagedLocalRead(ctx); err != nil {
+				if err := n.checkManagedLocalReadBorrowed(ctx); err != nil {
 					return network.QueryResponse{}, logManagedSQLQueryFailure(ctx, "node_local_read", err)
 				}
 			}

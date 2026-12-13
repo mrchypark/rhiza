@@ -49,6 +49,7 @@ writes must survive total local loss; asynchronous backup has a loss window.
 Local mode provides no peer replication. See [embedded object-storage backup](docs/embedded-object-storage.md)
 for reconciliation, failure handling, and integration verification. For a
 Kubernetes init-container handoff, see [Local init-container recovery](docs/local-init-container-recovery.md).
+To switch between Local and fixed persistent HA, see [offline mode transitions](docs/offline-mode-transition.md).
 Automatic GC preserves current state, retained committed snapshots, and live restore pins
 while collecting unreachable eligible objects. The integrated provider suite
 passed on S3, GCS, and Azure Floci emulators: each had 18 passes and two expected
@@ -110,7 +111,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.31.0"` in your Cargo dependencies.
+Use `rhizadb = "0.32.0"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer

@@ -352,7 +352,7 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			response.ErrorCode = peerErrorConfigurationLag
 		}
 	}
-	writeErr := writePeerFrame(stream, encodePeerResponse(response))
+	writeErr := writeFramedPeerMessage(stream, encodePeerResponseFrame(response))
 	s.diagnosticPhase("response-write", writeErr)
 	if writeErr != nil {
 		stream.CancelWrite(1)

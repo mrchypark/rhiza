@@ -70,6 +70,18 @@ that application-failure count. A run fails when the count is nonzero, or when
 a fault-injection request exceeds the configurable 1,500 ms maximum latency
 gate (`RHIZA_SERVER_BENCH_MAX_FAULT_LATENCY_MS`).
 
+The HA process RSS workflow's optional `async_comparison` input compares
+fixed three-voter clusters with prepared WAL identities. Supply exact
+`baseline_sha` and `candidate_sha` values; leave `sql_fault_matrix` off.
+Each SQL, KV, Graph, and SQL n0-loss job rotates three lanes on one runner:
+candidate disk-only (no gateway), baseline Async and candidate Async (both
+100 ms sync, pinned VersityGW). Each lane runs three times. The disk control
+checks the disabled-store response on all voters and zero archive tip at the
+surviving ingress. It reports empty object counters, not estimated traffic.
+The two S3 lanes wait for the ingress archive tip to cover every receipt.
+Use writes plus verification/drain for call totals, not throughput alone.
+The HTTP counters exclude a killed voter throughout its fault scenario.
+
 Fault lanes are Linux-only and require a kernel pidfd. Before requests start,
 the parent verifies its running child and captures its `/proc` start-time ticks;
 the client checks the same birth/parent identity and pins it with `PidfdOpen`.
@@ -83,6 +95,14 @@ permanent fault metadata and the final JSON (`fault_exit_status`). This is a
 Bash-status check, not an exact kernel wait-cause attestation: explicit `exit
 137` and termination by SIGKILL can both produce 137. The waited PID handle and
 its pidfile are cleared before any failure cleanup can signal it again.
+
+In the HA SQL witness matrix only, the single control POST arms the handler
+for up to 250 ms. A logical request's first successful send notifies the
+handler without waiting for it, even if earlier sends failed. Failed sends
+and retries after that first success do not trigger it. A timeout or
+cancellation while armed leaves the sample unqualified; no second
+attempt is made. This moves the trigger toward the start of a fresh request
+without shortening the measured syscall interval or holding responses.
 
 Only current logical requests and one concurrency-bounded fault snapshot are
 retained. After requests complete, qualification requires a witness with

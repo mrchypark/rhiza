@@ -4,6 +4,57 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Sourcing is deliberately limited to the runner's real small helpers: no build,
 # server, Docker or benchmark invocation occurs in this test.
 source "$here/run-server-reference.sh"
+(
+	store_mode=disk
+	base_http_port=8000
+	metric_nodes=(n0 n1 n2)
+	curl() {
+		case "$fault:${!#}" in
+			wrong:*:8001/*) printf '{"code":"not_found"}\n404' ;;
+			enabled:*:8000/*) printf '{"http_requests":0}\n200' ;;
+			missing:*:8002/*) return 7 ;;
+			*) printf '{"code":"object_store_disabled"}\n404' ;;
+		esac
+	}
+	for fault in wrong enabled missing; do
+		if object_stats >/dev/null; then echo "accepted unverified disk-only voter: $fault" >&2; exit 1; fi
+	done
+	fault=none
+	[[ $(object_stats) == '{}' ]]
+)
+(
+	base_http_port=8000
+	failed_node=none
+	metric_nodes=(n0 n1 n2)
+	curl() {
+		case "$fault:$2" in
+			first:*:8000/*|middle:*:8001/*|last:*:8002/*) return 22 ;;
+			empty:*:8000/*) return 0 ;;
+			twice:*:8001/*) echo '{"http_requests":1,"uploads":2}' ;;
+			fields:*:8001/*) echo '{"http_requests":1}'; return ;;
+			bad:*:8001/*) echo '{"http_requests":1,"uploads":null}'; return ;;
+		esac
+		echo '{"http_requests":1,"uploads":2}'
+	}
+	reject_partial() {
+		local out
+		if out=$(object_stats "$@" 2>/dev/null) || [[ -n $out ]]; then
+			echo "accepted incomplete object metrics: $fault $out" >&2
+			exit 1
+		fi
+	}
+	for fault in first middle last empty twice fields bad; do reject_partial; done
+	fault=none
+	full=$(object_stats)
+	jq -e '. == {http_requests:3,uploads:6}' <<<"$full" >/dev/null
+	reject_partial '{"http_requests":1}'
+	metric_nodes=(n0 n0 n2)
+	reject_partial
+	metric_nodes=(n0 n2)
+	reject_partial
+	failed_node=n1
+	object_stats "$full" | jq -e '. == {http_requests:2,uploads:4}' >/dev/null
+)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/rhiza-server-oracle-test.XXXXXX")
 scratch=$(cd "$scratch" && pwd -P)
 bench_pid=
@@ -140,7 +191,7 @@ if [[ $MOCK_MODE == kv-resource-* ]]; then
  printf '%s (fake) S' "$$" > "$MOCK_HOME/proc/$$/stat"
  for _ in {1..18}; do printf ' 0' >> "$MOCK_HOME/proc/$$/stat"; done
  printf ' 123\n' >> "$MOCK_HOME/proc/$$/stat"
- printf 'Pid: %s\nVmRSS: 10 kB\nVmHWM: 20 kB\n' "$$" > "$MOCK_HOME/proc/$$/status"
+ printf 'Pid: %s\nVmRSS: 10 kB\nVmHWM: 20 kB\nRssAnon: 7 kB\nRssFile: 3 kB\nRssShmem: 0 kB\n' "$$" > "$MOCK_HOME/proc/$$/status"
 fi
 exec sleep 60
 MOCK
@@ -209,7 +260,7 @@ case $url in
   done
   exit 1
  fi ;;
-*/metrics/object-store) printf '{"puts":0}\n' ;;
+*/metrics/object-store) printf '{"http_requests":0}\n' ;;
 */recovery/status) printf '{"archive_tip":2}\n' ;;
 */fault)
  case $MOCK_MODE in before-first) exit 22 ;; signal-failure) exit 47 ;; esac
@@ -279,6 +330,7 @@ for mode in kv-resource-good kv-resource-rm-fail kv-resource-ps-fail kv-resource
   [[ $status == 0 ]]
   jq -e '.profile == "kv" and .receipt_oracle == "kv-all-committed-and-value-v1" and .verification.verified_keys == 4' "$scratch/$mode/result.json" >/dev/null
   if [[ $mode == kv-resource-good ]]; then
+   jq -e 'all(.resources.phases[]; .rss_at_sampled_peak == {anon_bytes:21504,file_bytes:9216,shmem_bytes:0})' "$scratch/$mode/result.json" >/dev/null
    jq -e '.publication.reported_archive_tip == 2 and (.resources.phases|length == 2) and all(.resources.phases[]; .first_cluster_rss_bytes == 30720 and .last_cluster_rss_bytes == 30720 and .sampled_cluster_rss_peak_bytes == 30720)' "$scratch/$mode/result.json" >/dev/null
    grep -qx 0 "$scratch/$mode/result-cleanup.exit"
   fi

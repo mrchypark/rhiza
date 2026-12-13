@@ -99,6 +99,7 @@ type Core struct {
 	reconfigurationMu       sync.Mutex
 	frozenRecoveryMu        sync.Mutex
 	frozenRecoveryAt        time.Time
+	readRounds              readIndexRounds
 	priority                func() (Priority, error)
 	recordBeforeAppend      func()
 
@@ -909,10 +910,51 @@ type readIndexResult struct {
 // A transition return discards every response from this round; it never mixes
 // evidence across configurations or counts quorum while membership is frozen.
 func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership bool) (Slot, NodeID, bool, bool, error) {
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	grouped := followMembership && excluded == ""
+	if grouped {
+		if batch, done := c.readRounds.enter(ctx); batch != nil {
+			select {
+			case <-done:
+				return 0, "", false, false, ctx.Err()
+			case <-batch.done:
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, "", false, false, err
+			}
+			current, _, changedNow, frozen, voter := c.readIndexState()
+			if current != configID || frozen || !voter {
+				return 0, "", true, false, nil
+			}
+			if batch.ok && batch.configID == configID {
+				return batch.tip, batch.source, false, false, nil
+			}
+			// Never inherit another caller's cancellation or recovery path.
+			// Perform our own round, without joining another pending batch.
+			changed = changedNow
+			grouped = false
+		}
+	}
+	return c.collectReadIndexRound(ctx, transport, configID, members, excluded, changed, followMembership, grouped)
+}
+
+func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership, grouped bool) (tip Slot, source NodeID, transition, lagging bool, err error) {
 	results := make(chan readIndexResult, len(members))
 	observed := make([]readIndexResult, 0, len(members))
+	if grouped {
+		// Seal before observing any tip or calling into the context again:
+		// WithCancel can invoke a custom Done method that reenters ReadIndex.
+		batch := c.readRounds.seal()
+		defer func() {
+			if batch != nil {
+				batch.configID, batch.tip, batch.source = configID, tip, source
+				batch.ok = err == nil && !transition && !lagging && source != ""
+				close(batch.done)
+			}
+			c.readRounds.finish()
+		}()
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	for _, member := range members {
 		if member.ID == excluded {
 			results <- readIndexResult{id: member.ID, err: ErrQuorumUnavailable}
