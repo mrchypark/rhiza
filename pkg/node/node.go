@@ -1866,6 +1866,10 @@ func (n *Node) abortOpen() error {
 }
 
 func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) error {
+	return n.shutdownWithCapture(closeBucket, syncArchive, nil)
+}
+
+func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func() error) error {
 	validation := n.checkpointValidation.Load()
 	validation.stop()
 	internal := n.stopInternalApplication()
@@ -1944,6 +1948,11 @@ func (n *Node) shutdownEngineWithArchiveSync(closeBucket, syncArchive bool) erro
 		}
 		n.archive.Close()
 		n.archive = nil
+	}
+	// No foreground or background producer remains. A mode export pins
+	// materialized state here, before WAL and materializer ownership ends.
+	if shutdownErr == nil && capture != nil {
+		shutdownErr = capture()
 	}
 	// Close WAL
 	if n.wal != nil {
