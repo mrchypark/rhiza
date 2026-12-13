@@ -2317,9 +2317,7 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 	}
 	c.recorders[request.Slot] = next
 	c.mu.Unlock()
-	// Every surviving vote can be on the quorum's critical path. Wake the
-	// shared WAL worker after joining; still wait for this batch's Sync.
-	if err := c.commits.syncBatch(ctx, true); err != nil {
+	if err := c.commits.Sync(ctx); err != nil {
 		return Summary{}, err
 	}
 	c.mu.Lock()

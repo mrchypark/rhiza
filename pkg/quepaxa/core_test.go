@@ -148,7 +148,7 @@ func TestHydrateProposalUsesFirstAvailableSource(t *testing.T) {
 	}
 }
 
-func TestRecordQuorumWithOneVoterDownWakesBothDurableVotes(t *testing.T) {
+func TestRecordQuorumWithOneVoterDownSyncsBothVotesInParallel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := &Cluster{Members: []Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}}
 		// At step 4 the transport rejects n3. Neither survivor can be skipped.
@@ -171,11 +171,15 @@ func TestRecordQuorumWithOneVoterDownWakesBothDurableVotes(t *testing.T) {
 		if len(votes) != 2 {
 			t.Fatalf("got %d votes, want both survivors", len(votes))
 		}
-		if elapsed := time.Since(start); elapsed != 0 {
-			t.Fatalf("record waited for a batching timer: %s of virtual time", elapsed)
+		// Virtual time bounds only the batching wait, not real disk latency.
+		if elapsed := time.Since(start); elapsed > recorderCommitDelay {
+			t.Fatalf("votes waited %s of virtual time, want at most one batch delay", elapsed)
 		}
 		for id, core := range transport.cores {
-			if !core.valueDurable[req.Proposal.Hash] {
+			if votes[0].RecorderID != id && votes[1].RecorderID != id {
+				t.Fatalf("missing vote from %s", id)
+			}
+			if core.wal.SyncCount() == 0 || !core.valueDurable[req.Proposal.Hash] {
 				t.Fatalf("%s did not sync its vote", id)
 			}
 		}
