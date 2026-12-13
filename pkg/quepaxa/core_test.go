@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/qlog"
@@ -145,6 +146,40 @@ func TestHydrateProposalUsesFirstAvailableSource(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("slower fetch was not canceled")
 	}
+}
+
+func TestRecordQuorumWithOneVoterDownWakesBothDurableVotes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &Cluster{Members: []Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}}
+		// At step 4 the transport rejects n3. Neither survivor can be skipped.
+		transport := &phaseFaultTransport{cores: make(map[NodeID]*Core)}
+		for _, id := range []NodeID{"n1", "n2"} {
+			wal, err := qlog.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wal.Close()
+			core := newCore(id, cfg, wal, transport)
+			transport.cores[id] = core
+		}
+		req := RecordRequest{Slot: 1, Step: 4, Proposal: newProposal(highestPriority, "n1", []byte("vote"))}
+		start := time.Now()
+		votes, err := transport.cores["n1"].recordQuorum(t.Context(), map[NodeID]RecordRequest{"n1": req, "n2": req, "n3": req})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(votes) != 2 {
+			t.Fatalf("got %d votes, want both survivors", len(votes))
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("record waited for a batching timer: %s of virtual time", elapsed)
+		}
+		for id, core := range transport.cores {
+			if !core.valueDurable[req.Proposal.Hash] {
+				t.Fatalf("%s did not sync its vote", id)
+			}
+		}
+	})
 }
 
 func TestRecordQuorumPreservesUnderlyingError(t *testing.T) {
