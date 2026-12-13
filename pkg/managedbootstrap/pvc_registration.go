@@ -85,7 +85,7 @@ func PreparePVCRegistration(ctx context.Context, kube *operator.Kubernetes, ref 
 		}
 		identity := filepath.Join(dir, filepath.Base(identityPath))
 		if old.RegistrationUID == liveUID {
-			return old, identity, nil
+			return old, identity, ensureRegistrationDirectory(dir)
 		}
 		retained, err := old.current(ctx, kube, ref, identity)
 		if err != nil {
@@ -114,14 +114,27 @@ func PreparePVCRegistration(ctx context.Context, kube *operator.Kubernetes, ref 
 	if err != nil {
 		return zero, "", err
 	}
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return zero, "", fmt.Errorf("new PVC registration directory: %w", err)
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		return zero, "", errors.Join(errors.New("new PVC voter directory must be absent"), err)
 	}
-	// Atomic publish is the only switch. The previous directory remains intact.
-	if err := WriteGateFile(dir, filepath.Join(root, registrationFile), reg); err != nil {
+	// Publish first: a crash cannot leave an unregistered voter directory.
+	if err := WriteGateFile(root, filepath.Join(root, registrationFile), reg); err != nil {
 		return zero, "", err
 	}
-	return reg, filepath.Join(dir, filepath.Base(identityPath)), nil
+	return reg, filepath.Join(dir, filepath.Base(identityPath)), ensureRegistrationDirectory(dir)
+}
+
+func ensureRegistrationDirectory(dir string) error {
+	if err := os.Mkdir(dir, 0700); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("new PVC registration directory: %w", err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return errors.Join(errors.New("invalid PVC voter directory"), err)
+		}
+	}
+	return nil
 }
 
 func (r PVCRegistration) current(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, identity string) (bool, error) {
@@ -177,6 +190,17 @@ func (r PVCRegistration) current(ctx context.Context, kube *operator.Kubernetes,
 		return false, errors.New("PVC registration authority changed")
 	}
 	record, ok := a.Repair()
+	member, err := pvcMemberCurrent(id, initial, record, ok)
+	if err != nil || !member {
+		return false, err
+	}
+	if err := checkPVCWAL(filepath.Join(filepath.Dir(identity), "data", "qlog")); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func pvcMemberCurrent(id types.NodeID, initial bool, record operator.V1Alpha2RepairRecord, ok bool) (bool, error) {
 	if !ok && !initial {
 		return false, errors.New("PVC learner has no current membership record")
 	}
@@ -188,20 +212,24 @@ func (r PVCRegistration) current(ctx context.Context, kube *operator.Kubernetes,
 			return false, nil
 		}
 	}
-	wal, err := qlog.OpenReadOnly(filepath.Join(filepath.Dir(identity), "data", "qlog"))
+	return true, nil
+}
+
+func checkPVCWAL(dir string) error {
+	wal, err := qlog.OpenReadOnly(dir)
 	if err != nil {
-		return false, err
+		return err
 	}
 	_, bound := wal.Identity()
 	if err := wal.Close(); err != nil {
-		return false, err
+		return err
 	}
 	if !bound {
-		return false, errors.New("PVC registration has no bound WAL")
+		return errors.New("PVC registration has no bound WAL")
 	}
 	// Node.OpenManaged verifies the exact local nonce against the remote
 	// registration and certified history before allowing this member to serve.
-	return true, nil
+	return nil
 }
 
 type livePVCKey struct{}
