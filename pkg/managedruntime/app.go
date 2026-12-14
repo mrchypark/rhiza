@@ -74,7 +74,8 @@ func directConfig(path string) (rhiza.Config, error) {
 	decoder := json.NewDecoder(file)
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF ||
-		cfg.Local || cfg.NodeID == "" || cfg.ClusterID == "" || cfg.DataDir == "" || len(cfg.Members) < 3 {
+		cfg.Local || cfg.Learner != nil || cfg.EnableReconfiguration ||
+		cfg.NodeID == "" || cfg.ClusterID == "" || cfg.DataDir == "" || len(cfg.Members) < 3 {
 		return rhiza.Config{}, errors.New("invalid PVC voter configuration")
 	}
 	return cfg, nil

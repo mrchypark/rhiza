@@ -6,6 +6,7 @@ use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Environment selection happens at process startup, including in the Go runtime.
@@ -18,9 +19,17 @@ impl Sandbox {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("rhiza-app-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        Self(root.canonicalize().unwrap())
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = parent.join(format!("rhiza-app-{}-{nonce}-{id}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create sandbox {}: {err}", root.display()),
+            }
+        }
     }
 
     fn run(&self, case: &str, data: &str, vars: &[(&str, &str)]) {

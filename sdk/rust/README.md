@@ -92,6 +92,10 @@ export RHIZA_OBJSTORE_DURABILITY=before-ack RHIZA_DATA_DIR="$PWD/app-backed-data
 cargo run --example app
 ```
 
+Unlike Go's direct app helper, Rust may return a handle before catch-up
+finishes. Check `app.ready()?` before migrations or serving traffic, with
+a startup deadline as in the example.
+
 Do not run concurrent owners. After successful close, reopening with a
 different missing data directory and the same archive identity exercises
 restore; preserve the first directory. The integration test does this in
