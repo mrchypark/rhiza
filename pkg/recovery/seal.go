@@ -3,12 +3,97 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/thanos-io/objstore"
 )
+
+// ErrArchiveHeadMissing is not authority to bootstrap. Only an independently
+// verified, never-published genesis may admit work without an archive HEAD.
+var ErrArchiveHeadMissing = errors.New("archive HEAD not yet observed")
+
+// CheckUnsealed observes the remote HEAD on every call. It is a point-in-time
+// read, not a lease for subsequent writes or a substitute for quorum ReadIndex.
+func (m *Manager) CheckUnsealed(ctx context.Context) error {
+	if m == nil || !m.appendOnly || !m.cas {
+		return fmt.Errorf("managed archive check requires append-only CAS")
+	}
+	if err := m.Load(ctx); err != nil {
+		return fmt.Errorf("check managed archive head: %w", err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.head.Sealed {
+		return ErrArchiveSealed
+	}
+	if m.headCAS == nil {
+		return ErrArchiveHeadMissing
+	}
+	if m.head.Generation == 0 || m.tip == 0 {
+		return fmt.Errorf("empty managed archive head")
+	}
+	return nil
+}
+
+// SealForRecovery permanently closes a managed append-only archive to new
+// publications. Callers must enforce BeforeAck and separately fence other
+// effects. Only the same operation may resume an ambiguous HEAD write.
+func (m *Manager) SealForRecovery(ctx context.Context, operationID string) error {
+	return m.recoverySeal(ctx, operationID, true)
+}
+
+// VerifyRecoverySeal reads the authoritative HEAD without creating or repairing
+// a seal. A loaded Manager's cached Sealed bit is not proof of ownership.
+func (m *Manager) VerifyRecoverySeal(ctx context.Context, operationID string) error {
+	return m.recoverySeal(ctx, operationID, false)
+}
+
+func (m *Manager) recoverySeal(ctx context.Context, operationID string, publish bool) error {
+	if m == nil || !m.appendOnly || !m.cas || strings.TrimSpace(operationID) == "" {
+		return fmt.Errorf("managed archive seal requires append-only CAS and an operation ID")
+	}
+	owner := sha256.Sum256([]byte(operationID))
+	m.transitionMu.Lock()
+	defer m.transitionMu.Unlock()
+	for attempt := 0; ; attempt++ {
+		if err := m.Load(ctx); err != nil {
+			return fmt.Errorf("load managed archive for seal: %w", err)
+		}
+		m.mu.Lock()
+		head, version := m.head, m.headCAS
+		m.mu.Unlock()
+		if version == nil || head.Generation == 0 || head.Tip == 0 {
+			return fmt.Errorf("managed archive requires an authoritative nonempty head")
+		}
+		if head.Sealed {
+			if head.SealOwner != owner {
+				return fmt.Errorf("%w: recovery operation mismatch", ErrArchiveSealed)
+			}
+			return nil
+		}
+		if !publish || attempt >= maxPublishRetries {
+			return fmt.Errorf("managed archive has no matching recovery seal")
+		}
+		head.Sealed, head.SealOwner = true, owner
+		data, err := encodeHead(head)
+		if err != nil {
+			return err
+		}
+		// The same CAS as ordinary publication orders the final batch and seal.
+		// A successful PUT must read back; never re-seal a missing result.
+		err = m.bucket.Upload(ctx, m.key("archive/head.bin"), bytes.NewReader(data), objstore.WithIfMatch(version))
+		if err == nil {
+			publish = false
+		} else if !m.bucket.IsConditionNotMetErr(err) {
+			return fmt.Errorf("seal managed archive: %w", err)
+		}
+	}
+}
 
 type archiveSealIntent struct {
 	Version     int    `json:"version"`
@@ -88,6 +173,12 @@ func acquireSealIntent(ctx context.Context, m *Manager, operationID string) erro
 }
 
 func verifySealIntent(ctx context.Context, m *Manager, operationID string) error {
+	m.mu.Lock()
+	managed := m.head.SealOwner != ([32]byte{})
+	m.mu.Unlock()
+	if managed {
+		return ErrArchiveSealed
+	}
 	r, err := m.bucket.Get(ctx, m.sealIntentKey())
 	if err != nil {
 		return fmt.Errorf("sealed archive lacks matching recovery operation: %w", err)

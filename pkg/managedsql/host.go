@@ -45,6 +45,13 @@ type Config struct {
 	// RepairOrigin carries the exact immutable repair.json bytes, never a path
 	// that could be replaced between verification and adoption.
 	RepairOrigin []byte
+	// ExperimentalGenerationGuard requires live archive authorization for
+	// BeforeAck responses and linearizable reads. Enable on every source host
+	// before any recovery seal; it cannot fence unguarded processes.
+	ExperimentalGenerationGuard bool
+	// RecoveryAnchorHash pins the verified managed append-only fork selected by
+	// the trusted recovery owner. Supply the same pin on every target restart.
+	RecoveryAnchorHash [32]byte
 }
 
 type sqlEvidence struct {
@@ -199,9 +206,22 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	if err != nil || birthAuthority.Assignment().Plan != cfg.Plan || birthAuthority.Authority() != h.authority {
 		return nil, logManagedHostOpenFailure(openStage, errors.Join(fmt.Errorf("birth assignment changed"), err))
 	}
-	emptySource, err := h.node.PrepareManagedSQLSource(ctx, h.identity, birthAuthority.Assignment().State == "Unused" && !birthAuthority.EverApplicationReserved() && cfg.Prepared == nil)
+	restoring := cfg.RecoveryAnchorHash != ([32]byte{})
+	unused := birthAuthority.Assignment().State == "Unused" && !birthAuthority.EverApplicationReserved() && cfg.Prepared == nil
+	if restoring {
+		if !cfg.ExperimentalGenerationGuard || !initialMember || cfg.Prepared != nil || len(cfg.RepairOrigin) != 0 || cfg.Runtime.Learner != nil {
+			return nil, fmt.Errorf("managed generation restore requires an original guarded voter")
+		}
+		if err := h.node.PrepareManagedRecoverySource(ctx, h.identity, cfg.RecoveryAnchorHash, unused); err != nil {
+			return nil, logManagedHostOpenFailure(openStage, err)
+		}
+	}
+	emptySource, err := h.node.PrepareManagedSQLSource(ctx, h.identity, unused && !restoring)
 	if err != nil {
 		return nil, logManagedHostOpenFailure(openStage, err)
+	}
+	if restoring && emptySource {
+		return nil, fmt.Errorf("managed recovery source disappeared")
 	}
 	h.identity.Fresh = emptySource && !ever && cfg.Prepared == nil && initialMember
 	if localtesthooks.Enabled && h.identity.Fresh && cfg.Plan.ApplicationProtocol == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
@@ -236,12 +256,19 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 		if ever {
 			return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("reserved application history prevents E0 consumption"))
 		}
-		if err := h.node.VerifyManagedSQLFreshSource(ctx, h.identity); err != nil {
-			return nil, logManagedHostOpenFailure(openStage, err)
+		if !restoring {
+			if err := h.node.VerifyManagedSQLFreshSource(ctx, h.identity); err != nil {
+				return nil, logManagedHostOpenFailure(openStage, err)
+			}
 		}
 	}
 	openStage = "host_node_open"
-	if err := h.node.OpenManaged(ctx, node.ManagedStartupConfig{StorageRoot: cfg.StorageRoot, PeerRecovery: true, Identity: h.identity, Checker: h, Prepared: cfg.Prepared, RepairOrigin: cfg.RepairOrigin, BootstrapMember: cfg.Runtime.Learner == nil}); err != nil {
+	if err := h.node.OpenManaged(ctx, node.ManagedStartupConfig{
+		StorageRoot: cfg.StorageRoot, PeerRecovery: true, Identity: h.identity, Checker: h,
+		Prepared: cfg.Prepared, RepairOrigin: cfg.RepairOrigin, BootstrapMember: cfg.Runtime.Learner == nil,
+		ExperimentalGenerationGuard: cfg.ExperimentalGenerationGuard,
+		RecoveryAnchorHash:          cfg.RecoveryAnchorHash,
+	}); err != nil {
 		return nil, logManagedHostOpenFailure(openStage, err)
 	}
 	opened = true
@@ -264,7 +291,7 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 			}
 			return h, nil
 		}
-		evidence, err := h.inspectEvidence(ctx, true, false)
+		evidence, err := h.inspectEvidence(ctx, !restoring, false)
 		if err != nil {
 			return h, logManagedHostOpenFailure(openStage, err)
 		}
@@ -275,7 +302,18 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 		if liveInit.EverApplicationReserved() {
 			return h, logManagedHostOpenFailure(openStage, fmt.Errorf("reservation raced initial E0 inspection"))
 		}
-		if err := h.node.VerifyManagedSQLFreshSource(ctx, h.identity); err != nil {
+		if restoring {
+			if err := h.node.VerifyManagedRecoveryCut(ctx); err != nil {
+				return h, logManagedHostOpenFailure(openStage, err)
+			}
+			evidence, err = json.Marshal(struct {
+				Anchor      string
+				Application json.RawMessage
+			}{fmt.Sprintf("%x", cfg.RecoveryAnchorHash), evidence})
+			if err != nil {
+				return h, err
+			}
+		} else if err := h.node.VerifyManagedSQLFreshSource(ctx, h.identity); err != nil {
 			return h, logManagedHostOpenFailure(openStage, err)
 		}
 		_, _, err = operator.CommitV1Alpha2ApplicationInit(ctx, cfg.Store, initial, cfg.Plan, evidence)
@@ -348,6 +386,13 @@ func (h *Host) admissionFromInit(initial operator.V1Alpha2ApplicationInitSnapsho
 	}
 	if a.Authority() != h.authority || len(a.Transition()) > 0 && !bytes.Equal(bytes.TrimSpace(a.Transition()), []byte("null")) {
 		return a, fmt.Errorf("managed authority or transition changed")
+	}
+	if h.cfg.RecoveryAnchorHash != ([32]byte{}) {
+		var evidence struct{ Anchor string }
+		if json.Unmarshal(a.Evidence(), &evidence) != nil || evidence.Anchor != fmt.Sprintf("%x", h.cfg.RecoveryAnchorHash) ||
+			evidenceHash(a.Evidence()) != initial.Assignment().InitialEvidenceDigest {
+			return a, fmt.Errorf("managed recovery anchor differs from consumed assignment")
+		}
 	}
 	return a, nil
 }

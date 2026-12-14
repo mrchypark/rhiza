@@ -1,0 +1,100 @@
+package operator
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestGuardAccessBeforeSeal(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "test", UID: "target"}
+	profile := testGuardProfile()
+	pin := guardPinName(ref)
+	for _, tc := range []struct {
+		name, deny string
+		host, ok   bool
+	}{
+		{"operator complete", "", false, true},
+		{"operator no create", "configmaps/create/", false, false},
+		{"operator cannot route", "services/update/public-sql", false, false},
+		{"operator review unavailable", "unavailable", false, false},
+		{"operator uncertain", "uncertain", false, false},
+		{"operator pin occupied", "occupied", false, false},
+		{"host complete", "", true, true},
+		{"host cannot read", "configmaps/get/" + pin, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := "operator"
+			if tc.host {
+				token = "host"
+			}
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token {
+					t.Error("reviewed wrong principal")
+				}
+				if !tc.host && r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/ns/configmaps/"+pin {
+					if tc.deny == "occupied" {
+						_ = json.NewEncoder(w).Encode(object{})
+						return
+					}
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method != http.MethodPost || r.URL.Path != guardAccessReviewPath || tc.deny == "unavailable" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				var req object
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				attrs := asObject(nested(req, "spec", "resourceAttributes"))
+				key := str(attrs["resource"]) + "/" + str(attrs["verb"]) + "/" + str(attrs["name"])
+				if attrs["namespace"] != ref.Namespace || tc.host && key != "configmaps/get/"+pin {
+					t.Errorf("wrong scope: %s", key)
+				}
+				req["status"] = object{"allowed": key != tc.deny}
+				if tc.deny == "uncertain" {
+					req["status"] = object{"allowed": true, "evaluationError": "unresolved authorizer"}
+				}
+				_ = json.NewEncoder(w).Encode(req)
+			}))
+			defer srv.Close()
+			k := &Kubernetes{Namespace: ref.Namespace, BaseURL: srv.URL, Client: srv.Client(), TokenFile: tokenPath}
+			var err error
+			if tc.host {
+				err = VerifyGuardPinAccess(t.Context(), k, ref)
+			} else {
+				g := guardWriters{kube: k, profile: profile, target: guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref}, Deployment: "candidate"}}
+				err = g.verifyActivationAccess(t.Context())
+			}
+			if (err == nil) != tc.ok {
+				t.Fatalf("allowed=%v error=%v", tc.ok, err)
+			}
+		})
+	}
+}
+
+func TestGuardPinReviewOnlyForStagedHost(t *testing.T) {
+	p := testGuardProfile()
+	for _, name := range []string{"source", guardTargetPrefix + "staged"} {
+		ref := V1Alpha2ClusterRef{Namespace: "ns", Name: name, UID: "uid"}
+		pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.GuardOnly.WriterImage}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := pod["initContainers"].([]map[string]any)[0]["args"].([]string)
+		if slices.Contains(args, "--verify-guard-pin-access") != (name != "source") {
+			t.Fatalf("guard pin preflight: %s", name)
+		}
+	}
+}

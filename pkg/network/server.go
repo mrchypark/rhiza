@@ -90,6 +90,7 @@ type Server struct {
 	mutationMu               sync.Mutex
 	mutationAdmission        mutationAdmission
 	durability               func(context.Context, quepaxa.Slot) error
+	generationCheck          func(context.Context, quepaxa.Slot) error
 	proposeMu                sync.Mutex
 	admissionChanged         chan struct{}
 	admissionEpoch           uint64
@@ -541,6 +542,40 @@ func (s *Server) Close() {
 	})
 }
 
+// SetGenerationCheck installs a live archive check on the managed application
+// server before exposure. Peer replication and local reads do not use it.
+func (s *Server) SetGenerationCheck(check func(context.Context, quepaxa.Slot) error) {
+	s.generationCheck = check
+}
+
+func (s *Server) checkGeneration(ctx context.Context, through quepaxa.Slot) error {
+	if s.generationCheck == nil {
+		return nil
+	}
+	return s.generationCheck(ctx, through)
+}
+
+// Check after materialization, including after a Graph long poll.
+func finishRead[T any](ctx context.Context, s *Server, consistency string, applied uint64, result T, err error) (T, error) {
+	if err == nil && consistency == "linearizable" && s.generationCheck != nil {
+		var zero T
+		// The snapshot can include more than ReadIndex, including a concurrent
+		// write whose BeforeAck publication has not completed yet.
+		if applied != 0 {
+			if s.durability == nil {
+				return zero, ErrDurabilityUnavailable
+			}
+			if err := s.waitDurable(ctx, quepaxa.Slot(applied)); err != nil {
+				return zero, err
+			}
+		}
+		if err := s.checkGeneration(ctx, quepaxa.Slot(applied)); err != nil {
+			return zero, err
+		}
+	}
+	return result, err
+}
+
 // SetDurabilityBarrier installs the mutation ACK barrier before the server is exposed.
 func (s *Server) SetDurabilityBarrier(barrier func(context.Context, quepaxa.Slot) error) {
 	s.durability = barrier
@@ -563,7 +598,11 @@ func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
 // the configured before-ack durability policy before its receipt is returned.
 func (s *Server) waitReceiptDurable(ctx context.Context, receipt types.MutationReceipt, requestID string) error {
 	if !s.localMode {
-		return commitUnknown(quepaxa.Slot(receipt.Slot), requestID, s.waitDurable(ctx, quepaxa.Slot(receipt.Slot)))
+		err := s.waitDurable(ctx, quepaxa.Slot(receipt.Slot))
+		if err == nil {
+			err = s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot))
+		}
+		return commitUnknown(quepaxa.Slot(receipt.Slot), requestID, err)
 	}
 	if err := s.beginLocalLifecycle(); err != nil {
 		return err

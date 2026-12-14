@@ -223,6 +223,11 @@ func TestManagedRequestReadOnlyLocatorAndFixedHandoff(t *testing.T) {
 	selectedHandoff := publish(view)
 	write("after-H")
 	latest := checkpointNow()
+	ddl, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "managed-ddl", SQL: "CREATE TABLE recovered (n INTEGER PRIMARY KEY)"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	propose(ddl)
 	before := requestViewBucketHashes(t, ctx, bucket)
 	t.Run("checkpointless-H-survives-later-current", func(t *testing.T) {
 		load(t, noCheckpointHandoff, noCheckpoint, "before-checkpoint")
@@ -330,6 +335,165 @@ func TestManagedRequestReadOnlyLocatorAndFixedHandoff(t *testing.T) {
 		}
 		if after := requestViewBucketHashes(t, ctx, bucket); !reflect.DeepEqual(before, after) {
 			t.Fatal("read-only restore changed published objects")
+		}
+	})
+	t.Run("managed-generation-physical-bootstrap", func(t *testing.T) {
+		// Isolate the permanent seal and target writes from the locator tests.
+		store := objstore.NewInMemBucket()
+		for key := range requestViewBucketHashes(t, ctx, bucket) {
+			if err := store.Upload(ctx, key, bytes.NewReader(haReadOnlyObject(t, bucket, ctx, key))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		source, err := NewAppendOnlyManager(store, prefix, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.Close()
+		members := []quepaxa.Member{{ID: "restored", PublicKey: testPublicKey("restored")}}
+		o := ForkOptions{SourcePrefix: prefix, SourceBootstrap: bootstrap, OperationID: "recover", ApplicationProtocol: protocol,
+			TargetMembers: members, TargetPrefix: "fresh", TargetMembership: NewMembershipRecord("fresh", members, "before-ack")}
+		if _, err := Fork(ctx, store, o); err == nil {
+			t.Fatal("unsealed source accepted")
+		}
+		if err := source.SealForRecovery(ctx, o.OperationID); err != nil {
+			t.Fatal(err)
+		}
+		before := requestViewBucketHashes(t, ctx, store)
+		if _, err := Fork(ctx, &failArchiveHeadBucket{Bucket: store}, o); err == nil {
+			t.Fatal("reported success before target HEAD publication")
+		}
+		if _, _, err := ReadGenerationAnchor(ctx, store, o.TargetPrefix); err != nil {
+			t.Fatal("missing bootstrap anchor before interrupted installation", err)
+		}
+		result, err := Fork(ctx, store, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Tip != uint64(source.Tip()) {
+			t.Fatal("wrong source tip")
+		}
+		t.Run("verify-managed-fork-target-read-only", func(t *testing.T) {
+			read := &haReadOnlyRecordingBucket{Bucket: store}
+			if err := VerifyManagedForkTarget(ctx, read, o, result); err != nil {
+				t.Fatal(err)
+			}
+			wrong := result
+			wrong.Tip++
+			if err := VerifyManagedForkTarget(ctx, read, o, wrong); err == nil {
+				t.Fatal("wrong cut accepted")
+			}
+			altered := o
+			altered.Reconfiguration = !o.Reconfiguration
+			if err := VerifyManagedForkTarget(ctx, read, altered, result); err == nil {
+				t.Fatal("wrong recovery configuration accepted")
+			}
+			if read.mutations != 0 {
+				t.Fatal("verification attempted writes")
+			}
+			binding := forkKey(o.SourcePrefix, "archive/managed-recovery-target.json")
+			intent := forkIntentKey(o.TargetPrefix)
+			keys := []string{binding, intent, forkResultKey(o.TargetPrefix)}
+			for _, key := range []string{binding, intent} {
+				for _, missing := range []bool{true, false} {
+					copyStore := objstore.NewInMemBucket()
+					for _, name := range keys {
+						data := haReadOnlyObject(t, store, ctx, name)
+						if key == name {
+							if missing {
+								continue
+							}
+							var changed forkIntent
+							if err := json.Unmarshal(data, &changed); err != nil {
+								t.Fatal(err)
+							}
+							changed.OperationID = "other"
+							data = mustJSON(changed)
+						}
+						if err := copyStore.Upload(ctx, name, bytes.NewReader(data)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					observer := &haReadOnlyRecordingBucket{Bucket: copyStore}
+					if err := VerifyManagedForkTarget(ctx, observer, o, result); err == nil || observer.mutations != 0 {
+						t.Fatalf("key %s missing=%t: err=%v mutations=%d", key, missing, err, observer.mutations)
+					}
+				}
+			}
+		})
+		after := requestViewBucketHashes(t, ctx, store)
+		for key, hash := range before {
+			if hash != after[key] {
+				t.Fatal("source changed during bootstrap")
+			}
+		}
+		if got, err := Fork(ctx, store, o); err != nil || got != result {
+			t.Fatalf("resume: %+v %v", got, err)
+		}
+		foreign := o
+		foreign.OperationID = "other"
+		if _, err := Fork(ctx, store, foreign); err == nil {
+			t.Fatal("foreign recovery accepted")
+		}
+		second := o
+		second.TargetPrefix = "second"
+		second.TargetMembers = []quepaxa.Member{{ID: "another", PublicKey: testPublicKey("another")}}
+		second.TargetMembership = NewMembershipRecord("second", second.TargetMembers, "before-ack")
+		if _, err := Fork(ctx, store, second); err == nil {
+			t.Fatal("same operation reused to fork a second cluster")
+		}
+		if err := ensureForkTargetEmpty(ctx, store, second.TargetPrefix); err != nil {
+			t.Fatal("rejected target received writes", err)
+		}
+		second.TargetPrefix = o.TargetPrefix
+		if _, err := Fork(ctx, store, second); err == nil {
+			t.Fatal("same operation reused with a different target roster")
+		}
+		_, hash, err := ReadGenerationAnchor(ctx, store, o.TargetPrefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyGenerationAnchor(ctx, store, o.TargetPrefix, o.TargetMembership, hash); err == nil {
+			t.Fatal("legacy verifier accepted managed anchor")
+		}
+		if _, err := OpenReadOnlyViewForApplicationProtocol(ctx, store, o.TargetPrefix, 1, quepaxa.Cluster{ConfigID: 1, Members: members}, policy, window, protocol, true); err == nil {
+			t.Fatal("wrong bootstrap reconfiguration mode accepted")
+		}
+		targetView, err := OpenReadOnlyViewForApplicationProtocol(ctx, store, o.TargetPrefix, 1, quepaxa.Cluster{ConfigID: 1, Members: members}, policy, window, protocol, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if targetView.Base() != source.Tip() || targetView.Tip() != source.Tip() || len(targetView.Decisions()) != 0 {
+			t.Fatal("source decisions replayed on new cluster")
+		}
+		restore, err := PrepareReadOnlyRestoreForPolicy(ctx, targetView, filepath.Join(t.TempDir(), "restored"), policy, window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mat, err := materializer.OpenManagedSQLKVWithAppendOnlyOriginals(restore.SQLitePath, 1, window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mat.Close()
+		sqlOriginal, found, err := producer.RetainedRequestOriginal(ctx, types.MutationSQL, "managed-ddl")
+		if err != nil || !found || sqlOriginal.Receipt.Status != types.MutationCommitted {
+			t.Fatal("source DDL did not commit", err)
+		}
+		if got, found, err := mat.RetainedRequestOriginal(ctx, types.MutationSQL, "managed-ddl"); err != nil || !found || !reflect.DeepEqual(sqlOriginal, got) {
+			t.Fatal("managed SQL original or receipt changed", err)
+		}
+		for _, id := range []string{"before-checkpoint", "suffix", "after-H"} {
+			want, found, err := producer.RetainedRequestOriginal(ctx, types.MutationKV, id)
+			if err != nil || !found {
+				t.Fatal("source original", err)
+			}
+			got, found, err := mat.RetainedRequestOriginal(ctx, types.MutationKV, id)
+			if err != nil || !found || !reflect.DeepEqual(want, got) {
+				t.Fatalf("retained original and receipt %s: %v", id, err)
+			}
+		}
+		if _, found, err := mat.RetainedRequestOriginal(ctx, types.MutationKV, "unpublished-tail"); err != nil || found {
+			t.Fatal("unpublished tail exposed", err)
 		}
 	})
 	for _, tc := range []struct {

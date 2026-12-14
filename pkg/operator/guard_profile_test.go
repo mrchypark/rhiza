@@ -1,0 +1,111 @@
+package operator
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/mrchypark/rhiza/internal/types"
+)
+
+func testGuardProfile() V1Alpha2RuntimeProfile {
+	p := phase9RuntimeProfile()
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("1", 64)
+	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck
+	p.GuardOnly = &V1Alpha2GuardOnlyProfile{Version: GuardOnlyVersion, WriterImage: "example.com/host@sha256:" + strings.Repeat("2", 64), Service: "public-sql", Policy: AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
+	return p
+}
+
+func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "test", UID: "uid"}
+	p := testGuardProfile()
+	plan, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, pin, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, GuardOnlyVersion)
+	if err != nil || !guarded || pin != ([32]byte{}) {
+		t.Fatalf("guarded genesis: %v", err)
+	}
+	legacy := p
+	legacy.GuardOnly = nil
+	old, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", legacy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.AssignmentID == plan.AssignmentID || old.PhysicalBinding == plan.PhysicalBinding {
+		t.Fatal("legacy namespace reused")
+	}
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, old, GuardOnlyVersion); err == nil {
+		t.Fatal("legacy upgraded")
+	}
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, legacy, plan, ""); err == nil {
+		t.Fatal("guard removed")
+	}
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, ""); err == nil {
+		t.Fatal("missing env accepted")
+	}
+	ref.Name = guardTargetPrefix + "next"
+	plan, _, err = BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, GuardOnlyVersion); err == nil {
+		t.Fatal("replacement without pin accepted")
+	}
+}
+
+func TestGuardWriterContract(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "test", UID: "uid"}
+	p := testGuardProfile()
+	spec, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.GuardOnly.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want object
+	if err := json.Unmarshal(mustMarshal(spec), &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGuardPod(want, want); err != nil {
+		t.Fatal(err)
+	}
+	for _, alter := range []func(object){
+		func(pod object) { pod["containers"] = append(list(pod["containers"]), object{"name": "other"}) },
+		func(pod object) { asObject(list(pod["containers"])[0])["image"] = "host:legacy" },
+		func(pod object) { asObject(list(pod["containers"])[0])["env"] = nil },
+		func(pod object) { pod["initContainers"] = nil },
+	} {
+		var live object
+		if err := json.Unmarshal(mustMarshal(spec), &live); err != nil {
+			t.Fatal(err)
+		}
+		alter(live)
+		if err := checkGuardPod(live, want); err == nil {
+			t.Fatal("unknown writer accepted")
+		}
+	}
+	for _, alter := range []func(*V1Alpha2RuntimeProfile){
+		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync },
+		func(p *V1Alpha2RuntimeProfile) { p.EmbeddedRuntime = true },
+		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.WriterImage = "host:latest" },
+		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.Version = "legacy" },
+	} {
+		q := testGuardProfile()
+		alter(&q)
+		if err := validateGuardProfile(q); err == nil {
+			t.Fatal("invalid profile accepted")
+		}
+	}
+}
+
+func TestGuardServiceRequiresExactControlledSelector(t *testing.T) {
+	selector := object{guardClusterLabel: "uid", guardGenerationLabel: "0"}
+	svc := object{"spec": object{"selector": selector}}
+	if !guardSelector(svc, "uid") || guardSelector(svc, "other") {
+		t.Fatal("service binding mismatch")
+	}
+	selector["app"] = "other"
+	if guardSelector(svc, "uid") {
+		t.Fatal("ambiguous selector accepted")
+	}
+}

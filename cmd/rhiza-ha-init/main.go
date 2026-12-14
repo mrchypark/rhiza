@@ -61,6 +61,7 @@ func run(args []string) error {
 	generation := flags.Int64("generation", -1, "")
 	podUID := flags.String("pod-uid", "", "")
 	persistent := flags.Bool("managed-pvc", false, "")
+	checkPin := flags.Bool("verify-guard-pin-access", false, "")
 	namespace := flags.String("namespace", "", "")
 	crName := flags.String("cr-name", "", "")
 	podName := flags.String("pod-name", "", "")
@@ -72,6 +73,23 @@ func run(args []string) error {
 	cluster, err := types.ManagedClusterID(*crUID, *generation)
 	if err != nil {
 		return err
+	}
+	if *checkPin {
+		ref := operator.V1Alpha2ClusterRef{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("RHIZA_CLUSTER_NAME"), UID: *crUID}
+		if *persistent || *generation != 0 {
+			return errors.New("invalid guarded replacement")
+		}
+		kube, err := operator.NewInCluster(ref.Namespace)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		// Do not emit the public identity report unless this very Pod's
+		// ServiceAccount can read its eventual immutable anchor.
+		if err := operator.VerifyGuardPinAccess(ctx, kube, ref); err != nil {
+			return err
+		}
 	}
 	if *identityPath == "" || *messagePath == "" || *identityPath == *messagePath {
 		return errors.New("distinct identity and termination paths required")
@@ -178,6 +196,9 @@ func runServe(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if (profile.GuardOnly != nil && os.Getenv(operator.GenerationGuardEnv) != operator.GuardOnlyVersion) || (profile.GuardOnly == nil && os.Getenv(operator.GenerationGuardEnv) != "") {
+		return errors.New("managed writer guard differs from installed profile")
+	}
 	cfg, cleanup, err := managedbootstrap.LoadConfig(ctx, managedbootstrap.ConfigRequest{Kube: kube, Ref: ref, PodName: pod, PodUID: podUID, IdentityPath: *identity, BootstrapPath: *handoff, RepairPath: *repairHandoff, Profile: profile})
 	if err != nil {
 		return err

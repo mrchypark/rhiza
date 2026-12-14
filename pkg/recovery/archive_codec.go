@@ -22,6 +22,7 @@ const (
 	headHasBase      = 1
 	headSealed       = 2
 	headHasAnchor    = 4
+	headHasSealOwner = 8
 )
 
 func archiveDecisionSize(decision quepaxa.DecidedValue) int {
@@ -188,7 +189,15 @@ func encodeHead(head archiveHead) ([]byte, error) {
 			flags |= headHasAnchor
 		}
 	}
-	size := headHeaderSize + len(decisionData) + archiveCRCSize
+	ownerSize := 0
+	if head.SealOwner != ([32]byte{}) {
+		if !head.Sealed {
+			return nil, fmt.Errorf("unsealed archive has a recovery owner")
+		}
+		flags |= headHasSealOwner
+		ownerSize = sha256.Size
+	}
+	size := headHeaderSize + len(decisionData) + ownerSize + archiveCRCSize
 	if size > maxArchiveHeadSize {
 		return nil, fmt.Errorf("archive head exceeds %d bytes", maxArchiveHeadSize)
 	}
@@ -208,6 +217,9 @@ func encodeHead(head archiveHead) ([]byte, error) {
 	offset := headHeaderSize
 	copy(buf[offset:], decisionData)
 	offset += len(decisionData)
+	if ownerSize != 0 {
+		offset += copy(buf[offset:], head.SealOwner[:])
+	}
 	binary.BigEndian.PutUint32(buf[offset:], crc32.Checksum(buf[:offset], archiveCRCTable))
 	return buf, nil
 }
@@ -217,7 +229,7 @@ func decodeHead(data []byte) (archiveHead, error) {
 		return archiveHead{}, fmt.Errorf("invalid archive head header")
 	}
 	flags := binary.BigEndian.Uint32(data[12:16])
-	if flags & ^uint32(headHasBase|headSealed|headHasAnchor) != 0 {
+	if flags & ^uint32(headHasBase|headSealed|headHasAnchor|headHasSealOwner) != 0 {
 		return archiveHead{}, fmt.Errorf("unknown archive head flags")
 	}
 	stored := binary.BigEndian.Uint32(data[len(data)-archiveCRCSize:])
@@ -235,6 +247,16 @@ func decodeHead(data []byte) (archiveHead, error) {
 	sealLen := int(binary.BigEndian.Uint32(data[120:124]))
 	decisionLen := int(binary.BigEndian.Uint32(data[124:128]))
 	offset, end := headHeaderSize, len(data)-archiveCRCSize
+	if flags&headHasSealOwner != 0 {
+		if !head.Sealed || end-offset < sha256.Size {
+			return archiveHead{}, fmt.Errorf("invalid archive seal owner")
+		}
+		end -= sha256.Size
+		copy(head.SealOwner[:], data[end:])
+		if head.SealOwner == ([32]byte{}) {
+			return archiveHead{}, fmt.Errorf("empty archive seal owner")
+		}
+	}
 	if sealLen != 0 || decisionLen > end-offset || offset+decisionLen != end {
 		return archiveHead{}, fmt.Errorf("invalid archive head payload length")
 	}

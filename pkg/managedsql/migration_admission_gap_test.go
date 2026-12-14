@@ -116,6 +116,15 @@ func runManagedMigrateInitialProgress(t *testing.T, progressSample int32) {
 		defer tick.Stop()
 		for {
 			state, err := hosts[0].node.ManagedState()
+			// The one-shot sample can straddle the injected 0 -> 1 change.
+			// Only that exact progress can justify a second observation.
+			if err == network.ErrNotReady {
+				state, err = hosts[0].node.ManagedState()
+				if err == nil && state.CertifiedTip != 1 {
+					hookErr = fmt.Errorf("unstable sample without slot 1 progress: %+v", state)
+					return
+				}
+			}
 			if err != nil {
 				hookErr = err
 				return

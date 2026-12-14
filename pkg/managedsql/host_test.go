@@ -395,6 +395,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 }
 
 type sqlStatusFixture struct {
+	identityPrefix      string
 	mu                  sync.Mutex
 	obj                 map[string]json.RawMessage
 	failFinalize        bool
@@ -523,8 +524,8 @@ func (f *sqlStatusFixture) serve(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if strings.Contains(r.URL.Path, "/deployments/") {
-		name, _ := operator.V1Alpha2GenesisDeploymentName("uid")
-		_, _ = fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":%q,"namespace":"ns","uid":"deployment","resourceVersion":"1","labels":{"rhiza.mrchypark.dev/cluster-uid":"uid","rhiza.mrchypark.dev/generation":"0"},"ownerReferences":[{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","name":"cluster","uid":"uid","controller":true}]}}`, name)
+		name, _ := operator.V1Alpha2GenesisDeploymentName(f.identityPrefix + "uid")
+		_, _ = fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":%q,"namespace":"ns","uid":%q,"resourceVersion":"1","labels":{"rhiza.mrchypark.dev/cluster-uid":%q,"rhiza.mrchypark.dev/generation":"0"},"ownerReferences":[{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","name":%q,"uid":%q,"controller":true}]}}`, name, f.identityPrefix+"deployment", f.identityPrefix+"uid", f.identityPrefix+"cluster", f.identityPrefix+"uid")
 		return
 	}
 	if r.Method == http.MethodPut {
@@ -604,6 +605,12 @@ func sqlClusterWithDurability(t *testing.T, durability types.ObjectStoreDurabili
 
 func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string) ([]Config, *sqlStatusFixture) {
 	t.Helper()
+	return sqlClusterWithIdentity(t, protocol, voterCount, durability, enableReconfiguration, reserve, "", "")
+}
+
+func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string) ([]Config, *sqlStatusFixture) {
+	t.Helper()
+	uid := identityPrefix + "uid"
 	format := EvidenceFormat
 	if protocol != "" {
 		format = protocol
@@ -611,33 +618,38 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	if err := operator.ValidateV1Alpha2ApplicationProfile(protocol, format); err != nil {
 		t.Fatal(err)
 	}
-	s3, sourceControl := sqlWireStore(t)
+	sourceControl := &sqlWireControl{}
+	if endpoint == "" {
+		s3, control := sqlWireStore(t)
+		sourceControl, endpoint = control, strings.TrimPrefix(s3.URL, "http://")
+	}
 	configs := make([]Config, voterCount)
 	members := make([]quepaxa.Member, voterCount)
-	clusterID, err := types.ManagedClusterID("uid", 0)
+	clusterID, err := types.ManagedClusterID(uid, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	namespace, err := node.ManagedNamespaceFor("", "uid", 0, "assignment", string(clusterID))
+	namespace, err := node.ManagedNamespaceFor("", uid, 0, "assignment", string(clusterID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sourceControl.finalPrefix = namespace.FinalPrefix
-	f := &sqlStatusFixture{source: sourceControl, cluster: clusterID}
+	f := &sqlStatusFixture{source: sourceControl, cluster: clusterID, identityPrefix: identityPrefix}
 	for i := range members {
-		id, err := types.ManagedNodeID(fmt.Sprintf("pod-%d", i))
+		id, err := types.ManagedNodeID(fmt.Sprintf("%spod-%d", identityPrefix, i))
 		if err != nil {
 			t.Fatal(err)
 		}
 		addr := reserve(f, id, i)
-		token := fmt.Sprintf("peer-%d", i)
+		token := fmt.Sprintf("%speer-%d", identityPrefix, i)
 		members[i] = quepaxa.Member{ID: id, PeerURL: "quic://" + addr, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(clusterID, id, token))}
-		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: strings.TrimPrefix(s3.URL, "http://"), ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: durability, EnableReconfiguration: enableReconfiguration}
+		configs[i].Runtime = RuntimeConfig{NodeID: id, ClusterID: clusterID, ObjStorePrefix: namespace.ConfigPrefix, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token, AdminToken: "admin", ObjStoreProvider: "s3", ObjStoreEndpoint: endpoint, ObjStoreInsecure: true, ObjStoreBucket: "bucket", ObjStoreRegion: "us-east-1", ObjStoreAccessKey: "test", ObjStoreSecretKey: "test", ObjStoreDurability: durability, EnableReconfiguration: enableReconfiguration}
 	}
 	for i := range configs {
 		configs[i].Runtime.Members = members
 	}
 	_ = json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &f.obj)
+	f.obj["metadata"], _ = json.Marshal(map[string]string{"name": identityPrefix + "cluster", "namespace": "ns", "uid": uid, "resourceVersion": "1"})
 	var spec map[string]json.RawMessage
 	if err := json.Unmarshal(f.obj["spec"], &spec); err != nil {
 		t.Fatal(err)
@@ -654,7 +666,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 		t.Fatal(err)
 	}
 	store := &operator.V1Alpha2StatusStore{Kube: &operator.Kubernetes{BaseURL: kube.URL, Namespace: "ns", TokenFile: tokenFile, Client: kube.Client()}}
-	ref := operator.V1Alpha2ClusterRef{Name: "cluster", Namespace: "ns", UID: "uid"}
+	ref := operator.V1Alpha2ClusterRef{Name: identityPrefix + "cluster", Namespace: "ns", UID: uid}
 	n := node.New(&configs[0].Runtime)
 	source, _, err := n.PreparedStartupBindingDigestsForProtocol(protocol)
 	if err != nil {
@@ -664,7 +676,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := operator.NewV1Alpha2ApplicationInitPlan(ref, "logical", "deployment", "assignment", source, common, format)
+	plan, err := operator.NewV1Alpha2ApplicationInitPlan(ref, "logical", identityPrefix+"deployment", "assignment", source, common, format)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +686,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	name, _ := operator.V1Alpha2GenesisDeploymentName(ref.UID)
 	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: clusterID, PhysicalBinding: source, EvidenceFormat: format, Durability: durability, Reconfiguration: enableReconfiguration}
 	for i, member := range members {
-		bootstrap.Members = append(bootstrap.Members, operator.V1Alpha2BootstrapMember{PodUID: fmt.Sprintf("pod-%d", i), Member: member})
+		bootstrap.Members = append(bootstrap.Members, operator.V1Alpha2BootstrapMember{PodUID: fmt.Sprintf("%spod-%d", identityPrefix, i), Member: member})
 	}
 	if _, err := operator.InitializeV1Alpha2AuthorityWithBootstrap(context.Background(), store, ref, name, plan, bootstrap); err != nil {
 		t.Fatal(err)
@@ -683,7 +695,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 		configs[i].Store = store
 		configs[i].Ref = ref
 		configs[i].Plan = plan
-		configs[i].PodUID = fmt.Sprintf("pod-%d", i)
+		configs[i].PodUID = fmt.Sprintf("%spod-%d", identityPrefix, i)
 	}
 	return configs, f
 }

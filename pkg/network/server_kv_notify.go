@@ -83,7 +83,7 @@ func (s *Server) kvGet(ctx context.Context, req KVGetRequest) (KVGetResponse, er
 		return KVGetResponse{}, err
 	}
 	value, found, appliedSlot, err := s.material.KVGetAt(ctx, req.Key, time.Now())
-	return KVGetResponse{Found: found, Value: value, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, err
+	return finishRead(ctx, s, req.Consistency, appliedSlot, KVGetResponse{Found: found, Value: value, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, err)
 }
 
 func (s *Server) handleKVDelete(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +215,9 @@ func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationR
 		}
 		if !matches {
 			return KVMutationResponse{}, ErrRequestConflict
+		}
+		if err := s.checkGeneration(ctx, submitSlot); err != nil {
+			return KVMutationResponse{}, commitUnknown(submitSlot, req.RequestID, err)
 		}
 		return KVMutationResponse{MutationReceipt: receipt}, nil
 	}

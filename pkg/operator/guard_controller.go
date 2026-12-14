@@ -1,0 +1,345 @@
+package operator
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"reflect"
+	"time"
+
+	storage "github.com/mrchypark/rhiza/internal/objstore"
+)
+
+const (
+	guardManual  = "rhiza.mrchypark.dev/recover-source-uid"
+	guardSuspect = "rhiza.mrchypark.dev/quorum-lost-since"
+	guardSource  = "rhiza.mrchypark.dev/recovery-source"
+)
+
+func guardHTTPClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*storage.MeteredBucket, error) {
+	c := p.Storage
+	return storage.NewBucketWithoutProvisioning(ctx, storage.Config{
+		Provider: storage.Provider(c.ObjStoreProvider), Endpoint: c.ObjStoreEndpoint, Bucket: c.ObjStoreBucket, Region: c.ObjStoreRegion,
+		Insecure: c.ObjStoreInsecure, MaxRetries: c.ObjStoreRetries, AccessKey: c.ObjStoreAccessKey, SecretKey: c.ObjStoreSecretKey, SessionToken: c.ObjStoreSessionToken,
+		ServiceAccount: c.ObjStoreServiceAccount, AzureTenantID: c.ObjStoreAzureTenantID, AzureClientID: c.ObjStoreAzureClientID,
+		AzureClientSecret: c.ObjStoreAzureClientSecret, AzureStorageAccount: c.ObjStoreAzureStorageAccount, AzureStorageAccountKey: c.ObjStoreAzureStorageAccountKey,
+		AzureConnectionString: c.ObjStoreAzureConnectionString, AzureUserAssignedID: c.ObjStoreAzureUserAssignedID})
+}
+
+func guardedService(ctx context.Context, k *Kubernetes, path string) (object, error) {
+	var svc object
+	if err := k.Get(ctx, path, &svc); err != nil {
+		return nil, err
+	}
+	if svc["kind"] != "Service" || svc["apiVersion"] != "v1" || nested(svc, "metadata", "deletionTimestamp") != nil ||
+		str(nested(svc, "metadata", "namespace")) != k.Namespace || str(nested(svc, "metadata", "uid")) == "" || str(nested(svc, "metadata", "resourceVersion")) == "" ||
+		nested(svc, "spec", "publishNotReadyAddresses") == true || nested(svc, "spec", "type") == "ExternalName" || len(list(nested(svc, "metadata", "ownerReferences"))) != 0 {
+		return nil, fmt.Errorf("recovery requires a stable independent Service")
+	}
+	return svc, nil
+}
+
+func guardSelector(svc object, uid string) bool {
+	sel := asObject(nested(svc, "spec", "selector"))
+	return len(sel) == 2 && sel[guardClusterLabel] == uid && sel[guardGenerationLabel] == "0"
+}
+
+func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) (guardStage, error) {
+	init, err := parseV1Alpha2ApplicationInit(s)
+	if err != nil {
+		return guardStage{}, err
+	}
+	boot, err := s.BootstrapPlan()
+	if err != nil {
+		return guardStage{}, err
+	}
+	name, err := V1Alpha2GenesisDeploymentName(s.ref.UID)
+	return guardStage{Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix}, Spec: spec, Deployment: name}, err
+}
+
+type guardChecks interface {
+	V1Alpha2GuardVerifier
+	verifyActivationAccess(context.Context) error
+}
+
+// The reservation retains the original Service identity across reconciliation.
+// A replacement may explicitly adopt a verified seal, never initiate that seal.
+type guardIntent struct {
+	guardChecks
+	kube                       *Kubernetes
+	reservedTarget             string
+	path, uid, rv, originalUID string
+	manual                     bool
+	sourceSpec                 json.RawMessage
+	sourceAuthority            V1Alpha2AuthorityView
+}
+
+func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.RawMessage) error {
+	g.uid = str(nested(svc, "metadata", "uid"))
+	g.rv = str(nested(svc, "metadata", "resourceVersion"))
+	intent := nested(svc, "metadata", "annotations", guardManual)
+	if intent != nil && intent != ref.UID {
+		return fmt.Errorf("invalid manual recovery source")
+	}
+	g.originalUID, g.manual = g.uid, intent == ref.UID
+	if hasV1Alpha2Transition(transition) {
+		var saved struct {
+			ServiceUID       string
+			Manual           *bool
+			TargetClusterUID string
+		}
+		if json.Unmarshal(transition, &saved) != nil || saved.ServiceUID == "" || saved.Manual == nil || saved.TargetClusterUID == "" {
+			return fmt.Errorf("missing guarded Service reservation")
+		}
+		if (saved.ServiceUID != g.uid || *saved.Manual) && !g.manual {
+			return fmt.Errorf("explicit source intent required to resume recovery")
+		}
+		g.originalUID, g.manual = saved.ServiceUID, *saved.Manual
+		g.reservedTarget = saved.TargetClusterUID
+	}
+	return nil
+}
+
+func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
+	return hashJSON([]string{GuardOnlyVersion, g.originalUID, ref.UID})
+}
+
+// These are point-in-time checks. Service, status and archive CAS operations
+// do not form one transaction. Never erase a reservation on a failed check.
+func (g *guardIntent) check(ctx context.Context, a V1Alpha2AdmissionSnapshot) error {
+	if g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
+		return fmt.Errorf("source or Service replaced before seal")
+	}
+	live, err := guardedService(ctx, g.kube, g.path)
+	if err != nil {
+		return err
+	}
+	intent := nested(live, "metadata", "annotations", guardManual)
+	if str(nested(live, "metadata", "uid")) != g.uid || str(nested(live, "metadata", "resourceVersion")) != g.rv ||
+		!guardSelector(live, a.status.ref.UID) || (g.manual && intent != a.status.ref.UID) || (!g.manual && intent != nil) {
+		return fmt.Errorf("recovery Service or intent changed before seal")
+	}
+	return nil
+}
+
+func clearGuardClock(ctx context.Context, k *Kubernetes, path string, svc object) error {
+	annotations := asObject(nested(svc, "metadata", "annotations"))
+	if annotations[guardSuspect] == nil {
+		return nil
+	}
+	// Refresh the resourceVersion after a potentially long rehearsal. Preserve
+	// concurrent edits and never clear a newer incident or a replacement.
+	live, err := guardedService(ctx, k, path)
+	if err != nil {
+		return err
+	}
+	current := asObject(nested(live, "metadata", "annotations"))
+	if nested(live, "metadata", "uid") != nested(svc, "metadata", "uid") ||
+		current[guardSuspect] != annotations[guardSuspect] || current[guardSource] != annotations[guardSource] {
+		return fmt.Errorf("recovery incident changed")
+	}
+	delete(current, guardSuspect)
+	delete(current, guardSource)
+	return k.Put(ctx, path, live, nil)
+}
+
+// The stable Service owns the incident clock. Its UID and original source
+// determine one destination even if an automatic attempt is resumed manually.
+func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
+	if err := validateGuardWorkload(spec, p); err != nil {
+		return err
+	}
+	g := p.GuardOnly
+	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + g.Service
+	svc, err := guardedService(ctx, k, path)
+	if err != nil {
+		return err
+	}
+	if !guardSelector(svc, ref.UID) {
+		if str(nested(svc, "metadata", "annotations", guardSource)) == ref.UID {
+			return nil
+		}
+		return fmt.Errorf("unexpected recovery Service selector")
+	}
+	store := &V1Alpha2StatusStore{Kube: k}
+	source, err := guardSourceStage(s, spec, p)
+	if err != nil {
+		return err
+	}
+	writers := &guardWriters{kube: k, profile: p, source: source}
+	if _, err := writers.verifyWriters(ctx, source); err != nil {
+		return err
+	}
+	meta := asObject(svc["metadata"])
+	annotations := asObject(meta["annotations"])
+	if annotations == nil {
+		annotations = object{}
+		meta["annotations"] = annotations
+	}
+	var auto *V1Alpha2AutomaticAttempt
+	admission, err := parseV1Alpha2Admission(s)
+	if err != nil {
+		return err
+	}
+	intent := &guardIntent{guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
+		return err
+	}
+	requestID := intent.requestID(ref)
+	name := guardTargetPrefix + requestID[:40]
+	// An existing reservation closes normal admission. The common executor
+	// checks the exact operation, source and target before resuming.
+	if annotations[guardManual] != ref.UID && !hasV1Alpha2Transition(admission.Transition()) {
+		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+			return nil
+		}
+		now := time.Now().UTC()
+		var since time.Time
+		if str(annotations[guardSource]) == ref.UID {
+			since, _ = time.Parse(time.RFC3339Nano, str(annotations[guardSuspect]))
+		}
+		h, err := AssessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, g.Policy, true, now, since, nil, defaultV1Alpha2RecoveryProbe(guardHTTPClient()))
+		if err != nil {
+			return err
+		}
+		if h.Decision != AutoRecover {
+			if h.Decision == AutoSuspect && (since.IsZero() || since.After(now)) {
+				annotations[guardSuspect] = now.Format(time.RFC3339Nano)
+				annotations[guardSource] = ref.UID
+			} else if h.Decision != AutoSuspect && annotations[guardSuspect] != nil {
+				return clearGuardClock(ctx, k, path, svc)
+			} else {
+				return nil
+			}
+			return k.Put(ctx, path, svc, nil)
+		}
+		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: g.Policy, SuspectedSince: since}
+	}
+	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
+	if err != nil {
+		return err
+	}
+	writers.target = stage
+	t := stage.Target
+	_, prefix, err := storage.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))
+	if err != nil {
+		return err
+	}
+	req := V1Alpha2BeforeAckRequest{Source: ref, SourceRoot: source.Target.StorageRoot, SourcePrefix: prefix, RequestID: requestID, Target: t, Guards: intent, Automatic: auto}
+	bucket, err := guardBucket(ctx, p)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
+	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, defaultV1Alpha2RecoveryProbe(guardHTTPClient()))
+	if auto != nil && errors.Is(err, errGuardObservationReset) {
+		return errors.Join(err, clearGuardClock(ctx, k, path, svc))
+	}
+	if err != nil {
+		return err
+	}
+	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+		return err
+	}
+	if err := installGuardPin(ctx, k, p, t, result.AnchorHash); err != nil {
+		return err
+	}
+	if stage.DeploymentRV != "" {
+		// Release only the same still-gated original candidate. A Pod replacement
+		// between rehearsal and bootstrap must never inherit the old plan.
+		members, err := CollectV1Alpha2BootstrapMembers(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, p.InitImage, len(t.Bootstrap.Members), p.PeerPort, p)
+		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
+			return fmt.Errorf("guarded candidate changed before activation")
+		}
+		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, stage.DeploymentRV, t.Assignment, t.Bootstrap)
+		return err
+	}
+	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+		return err
+	}
+	pods, err := writers.verifyWriters(ctx, stage)
+	if err != nil {
+		return err
+	}
+	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {
+		return err
+	}
+	target, err := LoadV1Alpha2Admission(ctx, store, t.Ref)
+	if err != nil {
+		return err
+	}
+	var evidence struct{ Anchor string }
+	if json.Unmarshal(target.Evidence(), &evidence) != nil || evidence.Anchor != hex.EncodeToString(result.AnchorHash[:]) || hasV1Alpha2Transition(target.Transition()) || target.Authority().Binding.DeploymentUID != t.Assignment.DeploymentUID || target.Authority().Binding.StorageID != t.Assignment.StorageID || target.Authority().Generation != 0 {
+		return fmt.Errorf("target has not consumed verified recovery evidence")
+	}
+	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+		return err
+	}
+	// Retain the original Service resourceVersion: a concurrent edit must win.
+	asObject(svc["spec"])["selector"] = object{guardClusterLabel: t.Ref.UID, guardGenerationLabel: "0"}
+	delete(annotations, guardManual)
+	delete(annotations, guardSuspect)
+	annotations[guardSource] = ref.UID
+	return k.Put(ctx, path, svc, nil)
+}
+
+func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V1Alpha2RuntimeProfile, name, id, reservedTarget string) (guardStage, error) {
+	var stage guardStage
+	ref := source.Target.Ref
+	base := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + ref.Namespace + "/rhizaclusters"
+	spec := source.Spec
+	spec.AutomaticRecovery = "OFF"
+	desired := object{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "metadata": object{"name": name, "namespace": ref.Namespace, "annotations": object{guardSource: id}}, "spec": spec}
+	var live object
+	err := k.Get(ctx, base+"/"+name, &live)
+	var api *APIError
+	if reservedTarget == "" && errors.As(err, &api) && api.StatusCode == http.StatusNotFound {
+		if err := k.Post(ctx, base, desired, nil); err != nil {
+			return stage, err
+		}
+		return stage, ErrV1Alpha2BootstrapPending
+	}
+	if err != nil {
+		return stage, err
+	}
+	targetRef := V1Alpha2ClusterRef{Name: name, Namespace: ref.Namespace, UID: str(nested(live, "metadata", "uid"))}
+	if reservedTarget != "" && targetRef.UID != reservedTarget {
+		return stage, fmt.Errorf("reserved recovery target replaced")
+	}
+	if targetRef.UID == "" || targetRef.UID == ref.UID || str(nested(live, "metadata", "annotations", guardSource)) != id || !sameJSON(mustMarshal(live["spec"]), mustMarshal(spec)) {
+		return stage, fmt.Errorf("guarded target identity or spec mismatch")
+	}
+	committed, err := initializeManagedCandidate(ctx, k, targetRef, p, &stage)
+	if err != nil {
+		return stage, err
+	}
+	if stage.DeploymentRV == "" {
+		return guardSourceStage(committed, spec, p)
+	}
+	return stage, nil
+}
+
+func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfile, t V1Alpha2BeforeAckTarget, hash [32]byte) error {
+	if hash == ([32]byte{}) {
+		return fmt.Errorf("missing verified recovery anchor")
+	}
+	base := "/api/v1/namespaces/" + t.Ref.Namespace + "/configmaps"
+	cm := object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": object{"name": guardPinName(t.Ref), "namespace": t.Ref.Namespace}, "immutable": true, "data": object{"anchor": hex.EncodeToString(hash[:]), "assignment": hashJSON(t.Assignment)}}
+	err := k.Post(ctx, base, cm, nil)
+	var api *APIError
+	if err != nil && (!errors.As(err, &api) || api.StatusCode != http.StatusConflict) {
+		return err
+	}
+	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, GuardOnlyVersion)
+	if err != nil || !guarded || pin != hash {
+		return fmt.Errorf("immutable recovery pin mismatch")
+	}
+	return nil
+}

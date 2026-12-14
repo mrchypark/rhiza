@@ -1,0 +1,327 @@
+#!/bin/sh
+# CI or explicitly approved local run. The caller owns the disposable namespace and MUST remove and verify
+# it in an unconditional finalizer. This script never creates/deletes namespaces
+# or changes contexts. CRDs, Chaos Mesh and namespace permissions are prerequisites.
+# Invoke with sh scripts/guard-recovery-ci.sh. Provide RHIZA_HOST_KUBECONFIG,
+# RHIZA_GUARD_CONTEXT (mandatory locally; no current-context required),
+# RHIZA_HOST_NAMESPACE, RHIZA_HOST_NAMESPACE_UID, RHIZA_RELEASE_IMAGE (operator
+# including rhiza-ha-init), and optionally RHIZA_GUARD_WRITER_IMAGE, all pinned.
+set -eu
+set +x
+umask 077
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+# shellcheck source=/dev/null
+. scripts/ha-managed-bootstrap-fixture.sh
+case "${RHIZA_GUARD_MODE:-ci}" in
+  ci)
+    [ "${GITHUB_ACTIONS-}" = true ] || exit 2
+    : "${RUNNER_TEMP:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
+    scratch=$RUNNER_TEMP
+    run_id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    ;;
+  local)
+    : "${RHIZA_GUARD_CONTEXT:?explicit local context required}"
+    [ -z "${GITHUB_ACTIONS-}" ] && [ -z "${CI-}" ] || exit 2
+    [ "${RHIZA_GUARD_LOCAL_APPROVAL-}" = operator-to-three-voters-50s ] || exit 2
+    scratch=${RHIZA_GUARD_TEMP:?}
+    run_id=local
+    ;;
+  *) exit 2 ;;
+esac
+case "$scratch" in /*) test -d "$scratch" ;; *) exit 2 ;; esac
+: "${RHIZA_HOST_KUBECONFIG:?}" "${RHIZA_HOST_NAMESPACE:?}" "${RHIZA_HOST_NAMESPACE_UID:?}"
+: "${RHIZA_RELEASE_IMAGE:?}" "${RHIZA_GUARD_NAMESPACE_FINALIZER:?}"
+[ "$RHIZA_GUARD_NAMESPACE_FINALIZER" = caller-verified ] || exit 2
+namespace=$RHIZA_HOST_NAMESPACE
+image=$RHIZA_RELEASE_IMAGE
+writer=${RHIZA_GUARD_WRITER_IMAGE:-$image}
+gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
+client=curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
+for ref in "$image" "$writer"; do
+  printf '%s\n' "$ref" | grep -Eq '^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$' || exit 2
+done
+printf '%s\n' "$namespace" | grep -Eq '^rhiza-(guard|ha-chaos)-[a-z0-9-]+$' || exit 2
+[ "${#namespace}" -le 63 ] || exit 2
+printf '%s\n' "$RHIZA_HOST_NAMESPACE_UID" | grep -Eq '^[0-9a-fA-F-]{16,64}$' || exit 2
+protocol=$(managed_fixture_profile_protocol "${RHIZA_MANAGED_FIXTURE_CASE:-internal}")
+kctl() {
+  if [ "${RHIZA_GUARD_MODE:-ci}" = local ]; then
+    set -- --context="$RHIZA_GUARD_CONTEXT" "$@"
+  fi
+  kubectl --kubeconfig "$RHIZA_HOST_KUBECONFIG" "$@"
+}
+k() { kctl --request-timeout=15s -n "$namespace" "$@"; }
+guard() {
+  current=$(k get namespace "$namespace" -o json) || return 1
+  printf '%s\n' "$current" | jq -e --arg uid "$RHIZA_HOST_NAMESPACE_UID" '
+    .metadata.uid==$uid and .status.phase=="Active" and .metadata.deletionTimestamp==null' >/dev/null
+}
+guard
+k get pods,deployments,daemonsets,services,statefulsets,rhizaclusters,networkchaos -o json | jq -e '
+  all(.items[]; (.kind|IN("Pod","DaemonSet","Deployment","Service")) and
+    (.metadata.labels["app.kubernetes.io/name"]=="chaos-mesh" or
+     (.metadata.name|test("^chaos-(daemon|controller-manager|dashboard|dns-server|mesh)(-|$)"))))' >/dev/null
+private=$(mktemp -d "$scratch/guard-private.XXXXXX")
+logs=$(mktemp -d "$scratch/guard-receipts.XXXXXX")
+nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+source_name="source-$nonce"
+bucket="rhiza-managed-$run_id-$nonce"
+phase=setup
+cleanup() {
+  rc=$?
+  trap - EXIT INT TERM HUP
+  set +e
+  fault="partition-$nonce"
+  if [ -f "$private/$fault.owned" ]; then
+    if guard && k get networkchaos "$fault" -o json | jq -e --arg id "$nonce" --rawfile owned "$private/$fault.owned" '.metadata.uid==$owned and .metadata.labels["rhiza-ci-run"]==$id' >/dev/null; then
+      k --request-timeout=85s delete networkchaos "$fault" --wait=true --timeout=75s || rc=1
+      k get networkchaos "$fault" --ignore-not-found -o json > "$private/absent" || rc=1
+      [ ! -s "$private/absent" ] || rc=1
+    else
+      rc=1
+    fi
+  fi
+  case "$private" in "$scratch"/guard-private.??????) rm -rf "$private" || rc=1 ;; *) rc=1;; esac
+  [ ! -e "$private" ] || rc=1
+  printf 'phase=%s\nexit=%s\nnamespace_cleanup=caller_required\n' "$phase" "$rc" > "$logs/result.txt" || rc=1
+  printf 'guard receipts: %s; caller must finalize namespace UID %s\n' "$logs" "$RHIZA_HOST_NAMESPACE_UID"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+create() { guard && k create --validate=strict -f - -o name; }
+random() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+random > "$private/access"
+random > "$private/secret"
+random > "$private/admin"
+printf 'header = "Authorization: Bearer %s"\n' "$(cat "$private/admin")" > "$private/http"
+printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$(cat "$private/access")" "$(cat "$private/secret")" > "$private/s3"
+secret() {
+  k create secret generic "$@" --dry-run=client -o json | jq '.immutable=true' | create
+}
+secret gateway-auth --from-file="$private/access" --from-file="$private/secret"
+secret guard-client --from-file="$private/http" --from-file="$private/s3"
+# Same isolated POSIX gateway and S3 SigV4 setup as test-operator-multins.sh.
+jq -n --arg gw "$gateway" --arg client "$client" '
+  def cred($key): {valueFrom:{secretKeyRef:{name:"gateway-auth",key:$key}}};
+  def pod($name;$container;$volume): {apiVersion:"v1",kind:"Pod",metadata:{name:$name,labels:{app:$name}},spec:{
+    automountServiceAccountToken:false,restartPolicy:"Never",activeDeadlineSeconds:1200,
+    securityContext:{runAsUser:65532,runAsGroup:65532,fsGroup:65532,runAsNonRoot:true,seccompProfile:{type:"RuntimeDefault"}},
+    containers:[($container+{name:$name,securityContext:{allowPrivilegeEscalation:false,capabilities:{drop:["ALL"]}}})],volumes:[$volume]}};
+  {apiVersion:"v1",kind:"List",items:[
+    pod("versity";{image:$gw,args:["--port",":9000","--health","/_/health","posix","/data"],
+       env:[({name:"ROOT_ACCESS_KEY"}+cred("access")),({name:"ROOT_SECRET_KEY"}+cred("secret"))],
+       volumeMounts:[{name:"data",mountPath:"/data"}]};{name:"data",emptyDir:{}}),
+    {apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000}]}},
+    pod("guard-client";{image:$client,command:["sleep","1200"],volumeMounts:[{name:"auth",mountPath:"/auth",readOnly:true}]};
+      {name:"auth",secret:{secretName:"guard-client",defaultMode:288}})
+  ]}' | create
+k --request-timeout=160s wait --for=condition=Ready pod/versity pod/guard-client --timeout=150s
+client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
+client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
+[ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$bucket")" = 200 ]
+jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
+ --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
+ {InitImage:$init,ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
+ GuardOnly:{Version:"before-ack-guard-v1",WriterImage:$writer,Service:"rhiza-sql",Policy:{failureGraceSeconds:8,cooldownSeconds:60,maxRecoveriesPerDay:1}},
+ Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
+ objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
+ objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
+secret runtime --from-file="$private/runtime.json"
+kctl kustomize deploy/operator-managed > "$private/install.yaml"
+yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"
+managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false > "$private/rendered"
+jq -e --arg ns "$namespace" '
+ .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding")) |
+ if all(.items[]; .metadata.namespace==$ns and (.kind|IN("ServiceAccount","Role","RoleBinding","Deployment"))) then .
+ else error("unexpected install scope") end |
+ (.items[]|select(.kind=="Deployment" and .metadata.name=="rhiza-operator")|.spec.template.spec.containers[]|select(.name=="operator")|.args)+=["--poll-interval=1s"]' "$private/rendered" | create
+k --request-timeout=160s rollout status deployment/rhiza-operator --timeout=150s
+jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" '
+ {apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},
+ spec:{logicalID:$name,genesisIntent:"Create",replicas:3,automaticRecovery:"A",applicationProtocol:$protocol,
+ runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer}]}}}}}' | create
+uid=$(k get rhizaclusters "$source_name" -o json | jq -er '.metadata.uid|select(length>0)')
+
+wait_for() {
+  deadline=$(($(date +%s)+$1))
+  shift
+  until "$@"; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 1
+  done
+}
+snapshot() {
+  k get pods -l "rhiza.mrchypark.dev/cluster-uid=$1" -o json > "$private/pods" || return 1
+  jq -e --arg writer "$writer" --arg ready "$2" '
+    .items | select(length==3 and all(.[];
+      .metadata.deletionTimestamp==null and .spec.hostNetwork!=true and .status.phase=="Running" and
+      (.spec.containers|length)==1 and .spec.containers[0].image==$writer and
+      any(.spec.containers[0].env[]?;.name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-guard-v1") and
+      (.status.containerStatuses|length)==1 and (.status.containerStatuses[0] |
+       .name=="sql" and .state.running!=null and .restartCount==0 and
+       (.containerID|length)>0 and ($ready!="ready" or .ready)))) |
+    map({name:.metadata.name,uid:.metadata.uid,ip:.status.podIP,id:.status.containerStatuses[0].containerID}) |
+    select(all(.[];.ip|test("^[0-9.]+$")) and (map(.ip)|unique|length)==3) | sort_by(.name)' "$private/pods" > "$3"
+}
+http() {
+  client_curl --config /auth/http -H 'Content-Type: application/json' --data "$3" \
+    -w '\n%{http_code}\n' "http://$1:8080/$2" > "$private/reply" || return 1
+  [ "$(tail -n1 "$private/reply")" = "$4" ] || return 1
+  sed '$d' "$private/reply" > "$private/body"
+}
+query='{"sql":"SELECT id FROM guard_ci ORDER BY id","consistency":"linearizable"}'
+rows() {
+  http "$1" query "$query" 200 && jq -e --argjson want "$2" '.rows==$want' "$private/body" >/dev/null
+}
+write_row() {
+  http "$1" execute "{\"request_id\":\"guard-$2\",\"sql\":\"INSERT INTO guard_ci VALUES ($2)\"}" 200
+  managed_initial_ack_oracle "$private/body" insert_ack
+  cp "$private/body" "$logs/ack-$2.json"
+}
+phase=bootstrap
+wait_for 240 snapshot "$uid" ready "$logs/old.json"
+old_ips=$(jq -r '.[].ip' "$logs/old.json")
+for ip in $old_ips; do
+  http "$ip" query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
+  jq -e '.rows==[[1]]' "$private/body" >/dev/null
+done
+jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
+ spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
+
+svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
+wait_for 45 http rhiza-sql query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
+http rhiza-sql execute '{"request_id":"guard-create","sql":"CREATE TABLE guard_ci(id INTEGER PRIMARY KEY)"}' 200
+managed_initial_ack_oracle "$private/body" create_ack
+write_row rhiza-sql 1
+for ip in $old_ips; do rows "$ip" '[[1]]'; done
+source_status() {
+  k get rhizacluster "$source_name" -o json | jq -e --arg uid "$uid" --slurpfile old "$logs/old.json" '
+    select(.metadata.uid==$uid and ([.status.bootstrapPlan.members[].podUID]|sort)==($old[0]|map(.uid)|sort)) |
+    {transition:.status.authority.transition}' > "$private/source"
+}
+same_old() {
+  snapshot "$uid" running "$private/current" && cmp "$private/current" "$logs/old.json"
+}
+source_status
+jq -e '.transition==null' "$private/source" >/dev/null
+same_old
+phase=injection
+operator_identity() {
+  k get pods -l app.kubernetes.io/name=rhiza-operator -o json | jq -e --arg image "$image" '
+    .items | select(length==1) | .[0] | select(.metadata.deletionTimestamp==null and
+      .spec.hostNetwork!=true and .spec.serviceAccountName=="rhiza-operator" and (.spec.containers|length)==1 and
+      .spec.containers[0].image==$image and .status.containerStatuses[0].ready and
+      .status.containerStatuses[0].restartCount==0) |
+      {name:.metadata.name,uid:.metadata.uid,id:.status.containerStatuses[0].containerID}'
+}
+operator_identity > "$logs/operator.json"
+operator_pod=$(jq -er '.name' "$logs/operator.json")
+same_operator() {
+  operator_identity > "$private/operator" && cmp "$private/operator" "$logs/operator.json"
+}
+# Only the operator loses contact; the original quorum remains connected.
+inject() {
+  guard
+  same_old
+  same_operator
+  fault="partition-$nonce"
+  jq -n --arg ns "$namespace" --arg id "$nonce" --arg name "$fault" --arg op "$operator_pod" --slurpfile old "$logs/old.json" '
+    def scope($pods): {namespaces:[$ns],pods:{($ns):$pods}};
+    ($old[0]|map(.name)) as $p |
+    {apiVersion:"chaos-mesh.org/v1alpha1",kind:"NetworkChaos",
+     metadata:{name:$name,namespace:$ns,labels:{"rhiza-ci-run":$id}},
+     spec:{action:"partition",direction:"both",duration:"50s",mode:"all",
+       selector:scope([$op]),target:{mode:"all",selector:scope($p)}}}' > "$private/$fault.json"
+  k create -f "$private/$fault.json" -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
+  test -s "$private/$fault.owned"
+}
+check_fault() {
+  fault="partition-$nonce"
+  k get networkchaos "$fault" -o json > "$private/state" || return 1
+  jq -e --arg ns "$namespace" --arg stage "$1" --rawfile uid "$private/$fault.owned" --slurpfile expected "$private/$fault.json" '
+    def condition($name): any(.status.conditions[]?;.type==$name and .status=="True");
+    def ids($key): [.status.experiment.containerRecords[]?|select(.selectorKey==$key)|.id]|sort;
+    def wanted: map($ns+"/"+.)|sort;
+    $expected[0].spec as $s |
+    select(.metadata.uid==$uid and .metadata.deletionTimestamp==null and .spec.duration==$s.duration and
+      .spec.action=="partition" and .spec.direction=="both" and
+      (.status.experiment.containerRecords|length)==4 and
+      ids(".")==($s.selector.pods[$ns]|wanted) and ids(".Target")==($s.target.selector.pods[$ns]|wanted) and
+      condition($stage) and ($stage=="AllRecovered" or (condition("AllRecovered")|not)) and
+      all(.status.experiment.containerRecords[];
+        (.selectorKey=="." or .selectorKey==".Target") and .injectedCount==1 and
+        ([.events[]?|select(.operation=="Apply")]|last.type)=="Succeeded" and
+        (if $stage=="AllRecovered" then .recoveredCount==1 else .phase=="Injected" and .recoveredCount==0 end))) |
+    {uid:.metadata.uid,conditions:.status.conditions,records:.status.experiment.containerRecords}' \
+    "$private/state" > "$private/proof" && cp "$private/proof" "$logs/$fault-$1.json"
+}
+
+reserved() {
+  source_status && jq -e '(.transition.operationID|length)>0 and (.transition.targetClusterUID|length)>0' "$private/source" >/dev/null
+}
+inject
+wait_for 25 check_fault AllInjected
+same_old
+same_operator
+source_status
+jq -e '.transition==null' "$private/source" >/dev/null
+for ip in $old_ips; do
+  rows "$ip" '[[1]]'
+  printf 'during_partition=%s query=200 rows=1\n' "$ip" >> "$logs/direct.txt"
+done
+phase=reservation
+wait_for 40 reserved
+cp "$private/source" "$logs/reserved.json"
+check_fault AllInjected
+same_operator
+same_old
+target=$(jq -er '.transition.targetClusterUID' "$logs/reserved.json")
+[ "$target" != "$uid" ]
+phase=recovery
+wait_for 90 check_fault AllRecovered
+same_operator
+same_old
+switched() {
+  k get svc rhiza-sql -o json | jq -e --arg svc "$svc_uid" --arg old "$uid" --arg new "$target" '
+    select(.metadata.uid==$svc and .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$old and
+    .spec.selector=={"rhiza.mrchypark.dev/cluster-uid":$new,"rhiza.mrchypark.dev/generation":"0"}) |
+    {uid:.metadata.uid,selector:.spec.selector}' > "$logs/service.json"
+}
+phase=activation
+wait_for 180 switched
+wait_for 90 snapshot "$target" ready "$logs/new.json"
+anchor=$(k get rhizaclusters -o json | jq -er --arg target "$target" --slurpfile new "$logs/new.json" '
+  .items | select(length==2) | .[] | select(.metadata.uid==$target and
+  ([.status.bootstrapPlan.members[].podUID]|sort)==($new[0]|map(.uid)|sort)) |
+  .status.authority.evidence.Anchor | select(test("^[a-f0-9]{64}$"))')
+k get configmaps -o json | jq -e --arg anchor "$anchor" '
+  [.items[]|select(.immutable==true and .data.anchor==$anchor and (.metadata.name|startswith("rhiza-anchor-")))]|length==1' >/dev/null
+phase=readback
+wait_for 30 rows rhiza-sql '[[1]]'
+new_ips=$(jq -r '.[].ip' "$logs/new.json")
+for ip in $new_ips; do rows "$ip" '[[1]]'; done
+write_row "$(jq -r '.[0].ip' "$logs/new.json")" 2
+rows rhiza-sql '[[1],[2]]'
+write_row rhiza-sql 3
+n=0
+for ip in $old_ips; do
+  n=$((n+1))
+  http "$ip" query "$query" 503
+  [ "$(cat "$private/body")" = "operation unavailable" ]
+  http "$ip" execute "{\"request_id\":\"stale-$n\",\"sql\":\"INSERT INTO guard_ci VALUES (10$n)\"}" 503
+  [ "$(cat "$private/body")" = "operation unavailable" ]
+  printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
+done
+for ip in $new_ips; do
+  rows "$ip" '[[1],[2],[3]]'
+  printf 'new=%s query=200 rows=1,2,3\n' "$ip" >> "$logs/direct.txt"
+done
+rows rhiza-sql '[[1],[2],[3]]'
+same_old
+snapshot "$target" ready "$private/current"
+cmp "$private/current" "$logs/new.json"
+reserved
+cmp "$private/source" "$logs/reserved.json"
+switched
+phase=verified

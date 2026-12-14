@@ -600,7 +600,16 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 	if fresh && managedSQLKVPolicy(n.materializationPolicy()) && floor != 0 {
 		return fail(fmt.Errorf("compacted application history is not fresh-state proof"))
 	}
-	if floor > 0 {
+	if n.managedStartup.RecoveryAnchorHash != ([32]byte{}) {
+		b := n.managedStartup.recoveryBase
+		base, root, ok := n.core.RecoveryRoot()
+		prefix, known := n.core.PrefixHash(base)
+		if !ok || !known || base == 0 || base != floor || base != b.Index || root != b.RootHash ||
+			prefix != b.PrefixHash || n.core.GenerationAnchorHash() != b.AnchorHash || b.AnchorHash != n.managedStartup.RecoveryAnchorHash ||
+			before.AppliedTip < uint64(base) || before.CertifiedTip < uint64(base) {
+			return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
+		}
+	} else if floor > 0 {
 		adoption := n.managedStartup.verifiedAdoption
 		if adoption == nil || adoption.BaseSeal == nil || adoption.WALIdentity != before.WALIdentity {
 			return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
@@ -744,7 +753,42 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 	return n.server.Execute(ctx, req)
 }
 
+// A retained receipt or an already-synced slot says nothing about whether a
+// different process has sealed this generation since our last publication.
+func (n *Node) checkManagedGeneration(ctx context.Context, through quepaxa.Slot) error {
+	if n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard {
+		return nil
+	}
+	if n.archive == nil {
+		return network.ErrDurabilityUnavailable
+	}
+	// Status can observe a locally applied receipt before its publisher has
+	// finished. Refresh a lagging view, but never publish from a status read.
+	if through > n.archive.Tip() {
+		if err := n.archive.Load(ctx); err != nil {
+			return fmt.Errorf("%w: refresh managed archive: %w", network.ErrDurabilityUnavailable, err)
+		}
+		if through > n.archive.Tip() {
+			return fmt.Errorf("%w: managed archive does not cover response", network.ErrDurabilityUnavailable)
+		}
+	}
+	if err := n.archive.CheckUnsealed(ctx); err != nil {
+		return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, err)
+	}
+	return nil
+}
+
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
+	if err := n.checkManagedGeneration(ctx, 0); err != nil {
+		// Only a verified, freshly initialized original voter can originate
+		// the very first publication. Never apply this exception to an ACK,
+		// receipt, linearizable read, retained WAL or previously seen HEAD.
+		if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.managedStartup.Identity.Fresh ||
+			n.managedStartup.existingRegisteredWAL || n.managedApplicationStartDone.Load() ||
+			n.archive.Tip() != 0 || n.core.RecorderTip() != 0 || n.core.Tip() != 0 || n.material.Tip() != 0 {
+			return err
+		}
+	}
 	if n.managedApplicationStartDone.Load() {
 		return nil
 	}

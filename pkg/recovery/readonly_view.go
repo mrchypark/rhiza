@@ -170,6 +170,7 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 	}
 	v.checkpointManager = cp
 	snapshot := &RecoverySnapshot{manager: m, head: head, refs: m.extents}
+	anchorHash, anchored := snapshot.GenerationAnchor()
 	seal, decision, hasCheckpoint := snapshot.RecoveryBase()
 	graphPolicy := expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy
 	if graphPolicy || expectedPolicy == sqlpolicy.ManagedRequestMaterializationPolicy {
@@ -187,7 +188,10 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			selected := checkpoint.ManagedGraphLocator(locator)
 			v.graphLocator = &selected
 		}
-		if graphPolicy && !found {
+		// A newly forked generation has a physical base but no target
+		// checkpoint decision yet. Only a verified immutable anchor can
+		// substitute for a producer locator, never a bare candidate root.
+		if graphPolicy && !found && !anchored {
 			return nil, fmt.Errorf("managed Graph restore requires a producer checkpoint locator")
 		}
 	}
@@ -201,7 +205,6 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			return nil, err
 		}
 	}
-	anchorHash, anchored := snapshot.GenerationAnchor()
 	var anchor GenerationAnchor
 	if anchored {
 		stored, hash, err := ReadGenerationAnchor(ctx, bucket, prefix)
@@ -213,13 +216,16 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 		if err != nil {
 			return nil, fmt.Errorf("verify source lineage: %w", err)
 		}
+		if appendOnlyPolicy && (anchor.ApplicationProtocol != applicationProtocol || anchor.Reconfiguration != *trustedReconfiguration) {
+			return nil, fmt.Errorf("managed generation bootstrap profile mismatch")
+		}
 	}
 	if hasCheckpoint && !graphPolicy {
 		v.root, err = cp.OpenRoot(ctx, uint64(seal.Index), seal.RootHash)
 		if err == nil && v.root.Hash != seal.StateHash {
 			err = fmt.Errorf("checkpoint state hash mismatch")
 		}
-	} else if anchored && !graphPolicy {
+	} else if anchored {
 		rootHash, hashErr := parseGenerationHash(anchor.Checkpoint.RootHash)
 		if hashErr != nil {
 			return nil, hashErr
@@ -324,7 +330,10 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			}
 		}
 	}
-	if hasCheckpoint {
+	// A certified target locator at the exact installed anchor was already
+	// matched against its floor root, prefix and lineage by ValidateCheckpointBase.
+	sameBase := anchored && v.graphLocator != nil && seal.Index == core.Tip()
+	if hasCheckpoint && !sameBase {
 		if err := core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
 			return nil, err
 		}
