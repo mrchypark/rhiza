@@ -496,7 +496,14 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			log.Printf("MANAGED_GRAPH_ADMISSION_REFUSED target=%d recorded=%d certified=%d applied=%d", target, state.RecorderTip, state.CertifiedTip, state.AppliedTip)
 			logManagedGraphHistoryRefused("admitted", uint64(target), state)
 		}
-		return logManagedSQLQueryFailure(ctx, "admission_unresolved_history", fmt.Errorf("internal application has unresolved certified history: target=%d recorded=%d certified=%d applied=%d", target, state.RecorderTip, state.CertifiedTip, state.AppliedTip))
+		err := fmt.Errorf("internal application has unresolved certified history: target=%d recorded=%d certified=%d applied=%d", target, state.RecorderTip, state.CertifiedTip, state.AppliedTip)
+		// The captured ReadIndex is fully applied but a later recorder slot
+		// appeared. This is not proof of that slot or permission to submit.
+		if verifiedBarrier == 0 && state.CertifiedTip >= uint64(target) &&
+			state.AppliedTip == state.CertifiedTip && state.RecorderTip > state.CertifiedTip {
+			err = &migrationAdmissionPending{cause: err}
+		}
+		return logManagedSQLQueryFailure(ctx, "admission_unresolved_history", err)
 	}
 	return nil
 }

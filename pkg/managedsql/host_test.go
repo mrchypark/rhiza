@@ -57,6 +57,7 @@ type sqlWireControl struct {
 	putReadErrors           chan error
 	putReadFailure          func(*http.Request, error)
 	putReadStarted          func(*http.Request)
+	graphRootStopped        func(*http.Request, error) bool
 	etagCalculated          func(*http.Request, int)
 	// Install before requests; one observer re-reads CURRENT after coalesced commits.
 	currentStored chan struct{}
@@ -343,6 +344,9 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 				control.putReadStarted(r)
 			}
 			body, err := io.ReadAll(r.Body)
+			// Inspect the exact client's cancellation at the failed read, not
+			// after waiting for another writer to release the object-map lock.
+			rootStopped := err != nil && control.putReadFailure == nil && control.graphRootStopped != nil && control.graphRootStopped(r, err)
 			mu.Lock()
 			if err != nil {
 				if control.putReadFailure != nil {
@@ -350,7 +354,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				if expectedOwnedClosePUTReadFailure(control, r, err, gatePut) {
+				if rootStopped || expectedOwnedClosePUTReadFailure(control, r, err, gatePut) {
 					// The body was never copied into objects; only a complete
 					// ReadAll may commit it.
 					w.WriteHeader(http.StatusRequestTimeout)
@@ -662,6 +666,9 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	return sqlClusterWithIdentity(t, protocol, voterCount, durability, enableReconfiguration, reserve, "", "")
 }
 
+// Only tagged builds expose the Node lifecycle cause and SDK transport trace.
+var traceGraphRootPUTs func(*testing.T, string, *sqlWireControl)
+
 func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string) ([]Config, *sqlStatusFixture) {
 	t.Helper()
 	uid := identityPrefix + "uid"
@@ -676,6 +683,9 @@ func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durab
 	if endpoint == "" {
 		s3, control := sqlWireStore(t)
 		sourceControl, endpoint = control, strings.TrimPrefix(s3.URL, "http://")
+		if protocol == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol && traceGraphRootPUTs != nil {
+			traceGraphRootPUTs(t, endpoint, control)
+		}
 	}
 	configs := make([]Config, voterCount)
 	members := make([]quepaxa.Member, voterCount)

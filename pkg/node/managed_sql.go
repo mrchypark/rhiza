@@ -470,7 +470,7 @@ func managedEvidenceRuntimeDiagnostic(reason string, before, after ManagedRuntim
 	switch reason {
 	case "unresolved_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s recorded=%d certified=%d applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip)
-	case "snapshot_changed", "initial_cut_progress", "initial_cut_authority", "initial_cut_anchor_or_history":
+	case "fresh_genesis_progress", "snapshot_changed", "initial_cut_progress", "initial_cut_authority", "initial_cut_anchor_or_history":
 		return fmt.Sprintf("MANAGED_EVIDENCE_RUNTIME_FAILURE reason=%s before_recorded=%d before_certified=%d before_applied=%d after_recorded=%d after_certified=%d after_applied=%d", reason, before.RecorderTip, before.CertifiedTip, before.AppliedTip, after.RecorderTip, after.CertifiedTip, after.AppliedTip)
 	default:
 		return ""
@@ -565,6 +565,29 @@ func (n *Node) ValidateManagedInitialAdmission(ctx context.Context, identity Man
 
 func (n *Node) inspectManagedApplication(ctx context.Context, fresh, localRead bool) ([32]byte, bool, ManagedRuntimeState, error) {
 	return n.inspectManagedApplicationAtCut(ctx, fresh, localRead, nil)
+}
+
+// ErrGuardedFreshInspectionAdvanced invalidates an empty guarded SQL genesis
+// inspection. It is neither an admission proof nor permission to publish E0.
+var ErrGuardedFreshInspectionAdvanced = errors.New("guarded fresh inspection advanced beyond empty genesis")
+
+// A peer can consume E0 and start applying SQL during an empty inspection.
+// Never classify recorder-only motion, a changed anchor or a restart this way.
+func (n *Node) guardedGenesisAdvanced(binding *internalApplicationBinding, before, after ManagedRuntimeState) bool {
+	start := n.managedStartup
+	if binding == nil || start == nil || !start.ExperimentalGenerationGuard ||
+		start.Identity.ApplicationProtocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol ||
+		n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck ||
+		!start.BootstrapMember || !start.Identity.Fresh || start.Prepared != nil || len(start.RepairOrigin) != 0 ||
+		start.RecoveryAnchorHash != ([32]byte{}) || before.ExistingRegisteredWAL {
+		return false
+	}
+	if n.internalApplication.Load() != binding || binding.identity != start.Identity ||
+		binding.lifetime == nil || binding.lifetime.Err() != nil || !n.core.IsVoter() {
+		return false
+	}
+	return before.CertifiedTip == 0 && after.AppliedTip > 0 && after.RecorderTip == after.CertifiedTip &&
+		n.initialAdmissionProgress(managedInitialAdmissionCut{state: before}, before, after)
 }
 
 func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localRead bool, initial *managedInitialAdmissionCut) (digest [32]byte, empty bool, runtime ManagedRuntimeState, resultErr error) {
@@ -707,9 +730,59 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		if initial != nil && !fresh && !localRead && n.initialAdmissionProgress(*initial, before, after) {
 			return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, ErrManagedAdmissionSnapshotChanged))
 		}
+		if fresh && !localRead && initial == nil && ctx.Err() == nil && n.guardedGenesisAdvanced(binding, before, after) {
+			return fail(logManagedEvidenceRuntimeFailure("fresh_genesis_progress", before, after, ErrGuardedFreshInspectionAdvanced))
+		}
 		return fail(logManagedEvidenceRuntimeFailure("snapshot_changed", before, after, fmt.Errorf("history changed during application inspection")))
 	}
 	return digest, empty, before, nil
+}
+
+// Only the two local pre-proposal observations below may request a new
+// admission round. In particular, a wrapped or joined error is never enough.
+type migrationAdmissionPending struct{ cause error }
+
+func (e *migrationAdmissionPending) Error() string { return e.cause.Error() }
+func (e *migrationAdmissionPending) Unwrap() error { return e.cause }
+
+func waitGuardedMigration(ctx context.Context, check func(context.Context) error) error {
+	// Bound the wait even for applications using a process-lifetime context.
+	// Each round needs a new quorum check and live generation check.
+	for round := 0; ; round++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := check(ctx)
+		if err == nil {
+			return ctx.Err()
+		}
+		pending, ok := err.(*migrationAdmissionPending)
+		if !ok {
+			return err
+		}
+		if round == 25 || errors.Is(err, network.ErrCommitUnknown) {
+			return pending.cause
+		}
+		if round == 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (n *Node) admitManagedSQLWrite(ctx context.Context) error {
+	if err := n.admitInternalApplication(ctx); err != nil {
+		return err
+	}
+	return n.recordManagedApplicationStart(ctx)
 }
 
 func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest) (network.ExecuteResponse, error) {
@@ -725,10 +798,15 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 		if err := network.ValidateExecuteRequest(req); err != nil {
 			return network.ExecuteResponse{}, err
 		}
-		if err := n.admitInternalApplication(ctx); err != nil {
-			return network.ExecuteResponse{}, err
+		var err error
+		if req.Migration != nil && n.managedStartup != nil && n.managedStartup.ExperimentalGenerationGuard &&
+			n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck &&
+			n.managedApplicationProtocol() == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
+			err = waitGuardedMigration(ctx, n.admitManagedSQLWrite)
+		} else {
+			err = n.admitManagedSQLWrite(ctx)
 		}
-		if err := n.recordManagedApplicationStart(ctx); err != nil {
+		if err != nil {
 			return network.ExecuteResponse{}, err
 		}
 		return n.server.Execute(ctx, req)
@@ -861,6 +939,13 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 			return err
 		}
 		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
+			// A concurrent genesis writer may still be publishing the first
+			// HEAD. Never create one here or treat its absence as admission.
+			if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck &&
+				n.managedStartup.BootstrapMember && n.managedStartup.RecoveryAnchorHash == ([32]byte{}) &&
+				tip != 0 && n.core.RecorderTip() == tip && n.material.Tip() == uint64(tip) {
+				return &migrationAdmissionPending{cause: err}
+			}
 			// Initial admission may itself certify read barriers before the
 			// first Async publication. Never infer virginity from WAL alone.
 			if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || tip == 0 ||

@@ -77,11 +77,88 @@ nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 source_name="source-$nonce"
 bucket="rhiza-managed-$run_id-$nonce"
 phase=setup
+# Never save log lines, termination messages, free-form reasons, or Pod specs.
+# The only strings derived from log input are exact allowlisted stage tokens.
+guard_log_categories() {
+  LC_ALL=C awk '
+    {
+      sub(/^[0-9\/]+ [0-9:.]+ /,"")
+      if ($1=="MANAGED_HOST_OPEN_FAILURE" && $2 ~ /^stage=(host_(config|binding|plan|bootstrap|authority|prepared_identity|source|node_open|initialization)|runtime_(config|policy|wal_lock|wal_open|source_open|registration|checkpoint_load|archive_load|materializer|core_open|archive_recover|peer_open|post_checkpoint))$/) seen["open." $2]++
+      if ($1=="MANAGED_SQL_QUERY_FAILURE" && $2 ~ /^stage=(host_closed|host_initial_admission|node_borrow|node_local_read|node_admission|node_server|admission_(runtime_pre|pre_control|owned_wait|read_index|wait_tip|replay|runtime_post|fixed_replay|unresolved_history)|server_(read_acquire|read_index|catchup|apply|materialize))$/) seen["query." $2]++
+      if (/^managed SQL not submitted: / && $5 ~ /^stage=(validation|authority|pending|repair|admission|reservation)$/) seen["not_submitted." $5]++
+      if ($1=="MANAGED_INITIAL_ADMISSION_HISTORY_REFUSED" && $2 ~ /^phase=(owned_cut|changed_cut|untrusted_recorder|changed_control|final_state)$/) seen["initial_admission." $2]++
+      if (/^migration [0-9]+ failed:/) seen["migration_failed"]++
+      if (/^commit outcome unknown:/) seen["commit_unknown"]++
+      if (/^initializer scan failed:/) seen["initializer_scan"]++
+      if (/^initializer cluster [^ ]+ failed:/) seen["initializer_cluster"]++
+      if (/^initializer list item [0-9]+ failed:/) seen["initializer_item"]++
+      if (/^operator leader election retry:/) seen["leader_election"]++
+      if (/^panic:/) seen["panic"]++
+      if (/QuePaxa quorum unavailable/) seen["quorum_unavailable"]++
+      if (/context deadline exceeded/) seen["deadline"]++
+      if (/object-store durability unavailable/) seen["durability_unavailable"]++
+      if (/archive is sealed for recovery/) seen["archive_sealed"]++
+      if (/history changed during application inspection/) seen["history_changed"]++
+      if (/managed runtime has unapplied or unresolved history/) seen["history_pending"]++
+    }
+    END {for (key in seen) print key, seen[key]}'
+}
+guard_failure_diagnostics() (
+  # One bounded best-effort pass before cleanup. Skip logs for an active fault.
+  end=$(($(date +%s)+12))
+  diag_k() { kctl --request-timeout=2s -n "$namespace" "$@"; }
+  observed=$(diag_k get namespace "$namespace" -o json |
+    jq -er 'select(.metadata.deletionTimestamp==null)|.metadata.uid') || exit 1
+  [ "$observed" = "$RHIZA_HOST_NAMESPACE_UID" ] || exit 1
+  diag_k get pods -o json | jq -e --arg source "${uid:-}" --arg target "${target:-}" --arg writer "$writer" --arg operator "$image" '
+    def reason: if IN("Completed","Error","OOMKilled","CrashLoopBackOff","ImagePullBackOff","ErrImagePull","ContainerCreating","PodInitializing","CreateContainerConfigError","CreateContainerError","RunContainerError","StartError","Evicted","Unschedulable","ContainersNotReady","PodFailed","NodeLost") then . else "unknown" end;
+    def number_or_null: if type=="number" then . else null end;
+    def status:
+      {container:.name,ready:(.ready==true),restarts:(.restartCount|number_or_null),
+       state:(if .state.running then "running" elif .state.terminated then "terminated" elif .state.waiting then "waiting" else "unknown" end),
+       reason:((.state.waiting.reason // .state.terminated.reason)|reason),
+       exitCode:(.state.terminated.exitCode|number_or_null),
+       previousReason:(.lastState.terminated.reason|reason),previousExitCode:(.lastState.terminated.exitCode|number_or_null)};
+    [.items[] | .metadata.labels as $labels | $labels["rhiza.mrchypark.dev/cluster-uid"] as $id |
+     (if $labels["app.kubernetes.io/name"]=="rhiza-operator" then "operator"
+      elif $source!="" and $id==$source then "source"
+      elif $target!="" and $id==$target then "target" else empty end) as $role |
+     {role:$role,pod:.metadata.name,phase:(.status.phase|if IN("Pending","Running","Succeeded","Failed") then . else "unknown" end),
+      deleting:(.metadata.deletionTimestamp!=null),hostNetwork:(.spec.hostNetwork==true),
+      expectedImage:(.spec.containers[0].image==(if $role=="operator" then $operator else $writer end)),
+      singleContainer:((.spec.containers|length)==1),hasIP:((.status.podIP // "")!=""),
+      guardEnv:any(.spec.containers[0].env[]?;.name=="RHIZA_GENERATION_GUARD" and .value=="before-ack-guard-v1"),
+      ready:any(.status.conditions[]?;.type=="Ready" and .status=="True"),
+      initialized:any(.status.conditions[]?;.type=="Initialized" and .status=="True"),
+      reason:((.status.reason // (.status.conditions // []|map(select(.status=="False"))|.[0].reason))|reason),
+      init:[.status.initContainerStatuses[]?|select(.name|IN("rhiza-prepare-identity","rhiza-await-bootstrap-plan"))|status],
+      main:[.status.containerStatuses[]?|select(.name|IN("operator","sql"))|status]}] |
+    sort_by(.role,.pod)[:7] | to_entries | map(.value+{index:.key})' > "$private/diag" || exit 1
+  jq -e 'map(del(.pod))' "$private/diag" > "$logs/pod-status.json" || exit 1
+  case "$phase" in injection|reservation|recovery) exit 0 ;; esac
+  jq -r '.[] | . as $p | (.main[], .init[]) | select(.reason!="Completed") |
+    [$p.index,$p.pod,.container,(.restarts // 0)] | @tsv' "$private/diag" |
+  while read -r index pod container restarts; do
+    for stream in current previous; do
+      [ "$stream" = current ] || [ "$restarts" -gt 0 ] || continue
+      [ "$(date +%s)" -lt "$end" ] || exit 0
+      printf "index=%s container=%s stream=%s\n" "$index" "$container" "$stream"
+      previous=false
+      if [ "$stream" = previous ]; then previous=true; fi
+      diag_k logs "$pod" -c "$container" --previous="$previous" --tail=80 --limit-bytes=16384 |
+        guard_log_categories
+    done
+  done > "$logs/log-categories.txt"
+)
 cleanup() {
   rc=$?
   trap - EXIT INT TERM HUP
   set +e
   fault="partition-$nonce"
+  if [ "$rc" -ne 0 ]; then
+    printf 'phase=%s step=%s\n' "$phase" "${bootstrap_step:-none}" > "$logs/failure.txt"
+    guard_failure_diagnostics 2>/dev/null || echo 'diagnostics=unavailable' >> "$logs/failure.txt"
+  fi
   if [ -f "$private/$fault.owned" ]; then
     if guard && k get networkchaos "$fault" -o json | jq -e --arg id "$nonce" --rawfile owned "$private/$fault.owned" '.metadata.uid==$owned and .metadata.labels["rhiza-ci-run"]==$id' >/dev/null; then
       k --request-timeout=85s delete networkchaos "$fault" --wait=true --timeout=75s || rc=1
@@ -217,20 +294,27 @@ write_row() {
   cp "$private/body" "$logs/ack-$2.json"
 }
 phase=bootstrap
+bootstrap_step=source_snapshot
 wait_for 240 snapshot "$uid" ready "$logs/old.json"
+bootstrap_step=direct_linearizable
 old_ips=$(jq -r '.[].ip' "$logs/old.json")
 for ip in $old_ips; do
   http "$ip" query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
   jq -e '.rows==[[1]]' "$private/body" >/dev/null
 done
+bootstrap_step=service_create
 jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
  spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
 
 svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
+bootstrap_step=service_query
 wait_for 45 http rhiza-sql query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
+bootstrap_step=create_table
 http rhiza-sql execute '{"request_id":"guard-create","sql":"CREATE TABLE guard_ci(id INTEGER PRIMARY KEY)"}' 200
 managed_initial_ack_oracle "$private/body" create_ack
+bootstrap_step=insert
 write_row rhiza-sql 1
+bootstrap_step=direct_readback
 for ip in $old_ips; do rows "$ip" '[[1]]'; done
 source_status() {
   k get rhizacluster "$source_name" -o json | jq -e --arg uid "$uid" --slurpfile old "$logs/old.json" '
@@ -240,9 +324,12 @@ source_status() {
 same_old() {
   snapshot "$uid" running "$private/current" && cmp "$private/current" "$logs/old.json"
 }
+bootstrap_step=source_authority
 source_status
 jq -e '.transition==null' "$private/source" >/dev/null
+bootstrap_step=source_identity
 same_old
+bootstrap_step=none
 phase=injection
 operator_identity() {
   k get pods -l app.kubernetes.io/name=rhiza-operator -o json | jq -e --arg image "$image" '

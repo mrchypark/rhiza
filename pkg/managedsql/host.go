@@ -292,6 +292,24 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 			return h, nil
 		}
 		evidence, err := h.inspectEvidence(ctx, !restoring, false)
+		if !restoring && err == node.ErrGuardedFreshInspectionAdvanced {
+			// Never publish from the invalidated observation. As above, only
+			// an exact live Consumed assignment permits retaining this Host;
+			// first-use admission and the generation guard still run normally.
+			if _, liveErr := h.live(ctx); liveErr != nil {
+				return h, logManagedHostOpenFailure(openStage, errors.Join(err, liveErr))
+			}
+			// A delivered certificate can precede its Apply. Re-inspect the
+			// actual nonempty prefix once, including replay and tip validation.
+			// A second change or any validation failure is terminal.
+			if _, inspectErr := h.inspectEvidence(ctx, false, false); inspectErr != nil {
+				return h, logManagedHostOpenFailure(openStage, inspectErr)
+			}
+			if _, liveErr := h.live(ctx); liveErr != nil {
+				return h, logManagedHostOpenFailure(openStage, liveErr)
+			}
+			return h, ctx.Err()
+		}
 		if err != nil {
 			return h, logManagedHostOpenFailure(openStage, err)
 		}
