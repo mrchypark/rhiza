@@ -239,6 +239,11 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret differs from installed profile")
 	}
+	if profile.GuardOnly != nil && profile.GuardOnly.Version == GuardOnlyVersion {
+		if err := verifyGuardedSQLSecret(ctx, kube, *profile.GuardOnly.SQLSecret, profile.ProfileSecretName, profile.Storage.AdminToken); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
+	}
 	var account struct {
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata

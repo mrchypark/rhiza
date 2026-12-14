@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log"
@@ -37,6 +38,22 @@ func serveManaged(ctx context.Context, cfg managedsql.Config, listen string) (re
 }
 
 func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths) (resultErr error) {
+	return serveManagedWithAuth(ctx, cfg, listen, paths, nil)
+}
+
+type guardedSQLAuth struct {
+	kube    *operator.Kubernetes
+	profile operator.V1Alpha2RuntimeProfile
+}
+
+func serveManagedGuarded(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths, kube *operator.Kubernetes, profile operator.V1Alpha2RuntimeProfile) error {
+	if !cfg.ExperimentalGenerationGuard || kube == nil || profile.GuardOnly == nil || profile.GuardOnly.SQLSecret == nil || subtle.ConstantTimeCompare([]byte(cfg.Runtime.AdminToken), []byte(profile.Storage.AdminToken)) != 1 {
+		return errors.New("guarded SQL credential binding required")
+	}
+	return serveManagedWithAuth(ctx, cfg, listen, paths, &guardedSQLAuth{kube, profile})
+}
+
+func serveManagedWithAuth(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths, auth *guardedSQLAuth) (resultErr error) {
 	host, err := managedsql.Open(ctx, cfg)
 	if host != nil {
 		defer func() { resultErr = errors.Join(resultErr, host.Close()) }()
@@ -44,7 +61,21 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 	if err != nil {
 		return err
 	}
-	handler, err := managedHandler(host, cfg.Runtime.AdminToken)
+	var handler http.Handler
+	if auth == nil {
+		handler, err = managedHandler(host, cfg.Runtime.AdminToken)
+	} else {
+		path := operator.V1Alpha2GuardSQLSecretPath + "/token"
+		token, readErr := readGuardSQLToken(path)
+		if readErr != nil {
+			return readErr
+		}
+		check := guardSQLCredentialCheck(auth.kube, auth.profile, path, token)
+		if err := check(ctx); err != nil {
+			return err
+		}
+		handler, err = scopedSQLHandlerWithCheck(host, cfg.Runtime.AdminToken, token, check)
+	}
 	if err != nil {
 		return err
 	}
@@ -210,6 +241,9 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 	}
 	mux := http.NewServeMux()
 	registerManagedData(mux, host)
+	registerManagedSQLV1(mux, host)
+	registerManagedSQLBatchV1(mux, host)
+	registerScopedSQLManagement(mux, host)
 	decode := func(w http.ResponseWriter, r *http.Request, dst any) bool {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -217,6 +251,7 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, network.MaxRequestBodyBytes)
 		d := json.NewDecoder(r.Body)
+		d.UseNumber()
 		d.DisallowUnknownFields()
 		if d.Decode(dst) != nil {
 			http.Error(w, "invalid request", http.StatusBadRequest)
@@ -224,6 +259,18 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		}
 		var extra any
 		if d.Decode(&extra) != io.EOF {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return false
+		}
+		return true
+	}
+	decodeSQL := func(w http.ResponseWriter, r *http.Request, dst any) bool {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return false
+		}
+		body := http.MaxBytesReader(w, r.Body, network.MaxRequestBodyBytes)
+		if jsonv2.UnmarshalRead(body, dst, managedNumbers, jsonv2.RejectUnknownMembers(true)) != nil {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return false
 		}
@@ -242,7 +289,7 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 	})
 	mux.HandleFunc("/execute", func(w http.ResponseWriter, r *http.Request) {
 		var req managedsql.ExecuteRequest
-		if !decode(w, r, &req) {
+		if !decodeSQL(w, r, &req) {
 			return
 		}
 		result, err := host.Execute(r.Context(), req)
@@ -252,6 +299,29 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(result)
+	})
+	// A migration plan is not atomic: errors can follow an applied prefix or
+	// an uncertain write. Do not classify host errors as plan-level outcomes.
+	mux.HandleFunc("/migrate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req *struct {
+			Migrations *[]managedsql.Migration `json:"migrations"`
+		}
+		body := http.MaxBytesReader(w, r.Body, network.MaxRequestBodyBytes)
+		if jsonv2.UnmarshalRead(body, &req, managedNumbers, jsonv2.RejectUnknownMembers(true)) != nil || req == nil || req.Migrations == nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if err := host.Migrate(r.Context(), *req.Migrations); err != nil {
+			// Even a typed pre-submission error may follow earlier commits.
+			log.Print("managed SQL unavailable operation=migrate")
+			http.Error(w, "operation unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/recover-pending", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{}
@@ -268,7 +338,7 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 	})
 	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
 		var req managedsql.QueryRequest
-		if !decode(w, r, &req) {
+		if !decodeSQL(w, r, &req) {
 			return
 		}
 		result, err := host.Query(r.Context(), req)

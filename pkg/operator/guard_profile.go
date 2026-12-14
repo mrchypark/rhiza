@@ -27,6 +27,7 @@ type V1Alpha2GuardOnlyProfile struct {
 	WriterImage string
 	Service     string
 	Policy      AutoPolicy
+	SQLSecret   *V1Alpha2GuardSQLSecret `json:",omitempty"`
 }
 
 func pinnedGuardImage(image string) bool {
@@ -55,6 +56,15 @@ func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay <= 0 {
 		return fmt.Errorf("guard-only recovery requires pinned reference images and a bounded policy")
 	}
+	if g.Version == GuardOnlyVersion && (g.SQLSecret == nil || !validGuardSQLSecret(*g.SQLSecret, p.ProfileSecretName)) {
+		return fmt.Errorf("before-ack guard requires a bound SQL Secret")
+	}
+	if g.Version == GuardOnlyVersion && !ValidGuardBearerToken(p.Storage.AdminToken) {
+		return fmt.Errorf("before-ack guard requires a valid admin bearer token")
+	}
+	if g.Version == AsyncGuardVersion && g.SQLSecret != nil {
+		return fmt.Errorf("async guard does not support the before-ack SQL Secret contract")
+	}
 	return ValidateV1Alpha2ApplicationProfile(p.ApplicationProtocol, p.EvidenceFormat)
 }
 
@@ -71,7 +81,12 @@ func validateGuardWorkload(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) e
 }
 
 func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2RuntimeProfile) string {
-	return guardAssignmentPrefix + hashJSON([]string{p.GuardOnly.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, p.GuardOnly.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, p.GuardOnly.Service})
+	g := p.GuardOnly
+	fields := []string{g.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service}
+	if g.Version == GuardOnlyVersion {
+		fields = append(fields, g.SQLSecret.Name, g.SQLSecret.Key, g.SQLSecret.UID, g.SQLSecret.SHA256)
+	}
+	return guardAssignmentPrefix + hashJSON(fields)
 }
 
 func guardPinName(ref V1Alpha2ClusterRef) string { return "rhiza-anchor-" + hashJSON(ref)[:40] }

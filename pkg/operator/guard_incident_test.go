@@ -20,7 +20,8 @@ import (
 
 type incidentChecks struct{ testBeforeAckGuards }
 
-func (incidentChecks) verifyActivationAccess(context.Context) error { return nil }
+func (incidentChecks) verifyActivationAccess(context.Context) error     { return nil }
+func (incidentChecks) verifyTargetHostLiveAccess(context.Context) error { return nil }
 
 const incidentPath = "/api/v1/namespaces/ns/services/sql"
 

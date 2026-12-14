@@ -233,6 +233,24 @@ Guarded Async requires `async-guard-v1` and `allowDataLoss: true`; manual and
 automatic recovery can both lose acknowledged writes beyond the sealed prefix.
 This path excludes embedded runtimes and PVCs.
 
+For the before-ack guard, the `guard-only-rbac.yaml` supplement grants the
+operator `create` on `serviceaccounts/token` for the named managed-host
+ServiceAccount. This is a trust boundary: it lets the operator mint tokens for
+that ServiceAccount, not merely inspect permissions. Restrict the operator
+principal and namespace accordingly. The guard requests short-lived tokens
+bound to the exact staged Pods and authenticates each token before reviewing
+the host's permissions; the host also needs the self-review permissions in the
+supplement. Set the Secret resource name in the supplement to the exact
+SQL-only Secret, and grant the host access to the target RhizaCluster and its
+status, Pods, ReplicaSet and Deployment. Do not grant the SQL client access to
+the host's runtime-profile Secret or admin credentials.
+
+These identity and authorization checks are point-in-time evidence. Permission
+or identity may change between the last review and the archive seal; the check
+is not an authorization lease or an atomic fence. Missing, denied or
+indeterminate evidence blocks a new before-ack seal. AsyncGuard retains its
+separate profile and does not use the before-ack SQL Secret contract.
+
 ## Physical fencing design (not the guarded workflow)
 
 Automatic DR attempts default to OFF. Explicit policy may allow preparation

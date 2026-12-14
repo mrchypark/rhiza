@@ -67,6 +67,7 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 type guardChecks interface {
 	V1Alpha2GuardVerifier
 	verifyActivationAccess(context.Context) error
+	verifyTargetHostLiveAccess(context.Context) error
 }
 
 // The reservation retains the original Service identity across reconciliation.

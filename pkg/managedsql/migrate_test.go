@@ -76,6 +76,27 @@ func TestManagedMigrationChecksOrdinaryChargeBeforePreparation(t *testing.T) {
 	}
 }
 
+func TestMigrationRequestIDMatchesExecutionSelector(t *testing.T) {
+	migration := Migration{Version: 1, Name: "create", Statements: []types.SQLStatement{{SQL: "CREATE TABLE t(id INTEGER)"}}}
+	got, err := MigrationRequestID(migration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := types.MigrationChecksum(migration)
+	if got != hex.EncodeToString(digest[:]) {
+		t.Fatalf("selector mismatch: %q", got)
+	}
+	changed := migration
+	changed.Name = "other"
+	other, err := MigrationRequestID(changed)
+	if err != nil || other == got {
+		t.Fatalf("different definition must have a different selector: %q %v", other, err)
+	}
+	if _, err := MigrationRequestID(Migration{}); err == nil {
+		t.Fatal("invalid definition accepted")
+	}
+}
+
 func TestManagedMigrateUsesAtomicLedger(t *testing.T) {
 	configs, hosts, fixture := concurrentSQLHosts(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)

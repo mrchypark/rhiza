@@ -39,10 +39,11 @@ type Response struct {
 // Client contacts only caller-configured service endpoints. The caller must
 // ensure they belong to the same cluster and provide suitable authentication.
 type Client struct {
-	endpoints []string
-	http      http.Client
-	timeout   time.Duration
-	preferred atomic.Uint64
+	endpoints           []string
+	http                http.Client
+	timeout             time.Duration
+	preferred           atomic.Uint64
+	exactManagedNumbers bool
 }
 
 // New configures the service endpoints and a per-attempt deadline for reads.
@@ -70,8 +71,14 @@ func New(endpoints []string, transport *http.Client, readTimeout time.Duration) 
 // Read retries only explicitly read-only endpoints on transient failures.
 // A local-consistency read on a different replica can return different data.
 func (c *Client) Read(ctx context.Context, path string, body []byte) (Response, error) {
+	managed := path == "/query" || path == "/v1/sql/query"
+	if managed {
+		if err := c.requireManagedReset(); err != nil {
+			return Response{}, err
+		}
+	}
 	switch path {
-	case "/sql/query", "/kv/get", "/graph/query":
+	case "/sql/query", "/query", "/v1/sql/query", "/kv/get", "/graph/query":
 	default:
 		return Response{}, errors.New("unsupported read endpoint")
 	}
@@ -85,6 +92,9 @@ func (c *Client) Read(ctx context.Context, path string, body []byte) (Response, 
 			return Response{}, err
 		}
 		response, last = c.call(ctx, c.endpoints[index], path, body)
+		if managed && (last != nil || response.StatusCode < 200 || response.StatusCode >= 300) {
+			c.http.CloseIdleConnections()
+		}
 		if last == nil {
 			if response.StatusCode >= 200 && response.StatusCode < 300 {
 				c.preferred.CompareAndSwap(state, nextPreference(state, uint32(index)))
@@ -107,15 +117,25 @@ func (c *Client) Read(ctx context.Context, path string, body []byte) (Response, 
 // Mutate makes exactly one application-level request. If delivery or response
 // is uncertain, it returns ErrOutcomeUnknown; never retry based on this alone.
 func (c *Client) Mutate(ctx context.Context, path string, body []byte) (Response, error) {
+	if path == "/execute" || path == "/v1/sql/execute" {
+		if err := c.requireManagedReset(); err != nil {
+			return Response{}, err
+		}
+	}
 	switch path {
-	case "/sql/execute", "/sql/execute-returning", "/sql/execute-returning-one", "/sql/transaction", "/kv/put", "/kv/delete", "/kv/cas", "/graph/execute":
+	case "/sql/execute", "/execute", "/v1/sql/execute", "/sql/execute-returning", "/sql/execute-returning-one", "/sql/transaction", "/kv/put", "/kv/delete", "/kv/cas", "/graph/execute":
 	default:
 		return Response{}, errors.New("unsupported mutation endpoint")
 	}
+	return c.mutate(ctx, path, body)
+}
+
+func (c *Client) mutate(ctx context.Context, path string, body []byte) (Response, error) {
 	state := c.preferred.Load()
 	index := uint32(state) % uint32(len(c.endpoints))
 	response, err := c.call(ctx, c.endpoints[index], path, body)
 	if err != nil {
+		c.http.CloseIdleConnections()
 		if ctx.Err() == nil {
 			c.preferred.CompareAndSwap(state, nextPreference(state, (index+1)%uint32(len(c.endpoints))))
 		}
@@ -128,6 +148,7 @@ func (c *Client) Mutate(ctx context.Context, path string, body []byte) (Response
 		RetryThroughSlot uint64 `json:"retry_through_slot"`
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 || json.Unmarshal(response.Body, &envelope) != nil || envelope.Code != "" || envelope.Slot == 0 || envelope.RetryThroughSlot < envelope.Slot || (envelope.Status != "committed" && envelope.Status != "rejected") {
+		c.http.CloseIdleConnections()
 		if response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 {
 			c.preferred.CompareAndSwap(state, nextPreference(state, (index+1)%uint32(len(c.endpoints))))
 		}

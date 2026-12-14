@@ -26,6 +26,8 @@ const (
 	V1Alpha2ManagedRuntimeProfilePath   = "/etc/rhiza/managed/runtime.json"
 	V1Alpha2ManagedRuntimeProfileKey    = "runtime.json"
 	V1Alpha2ManagedRuntimeProfileVolume = "rhiza-runtime-profile"
+	V1Alpha2GuardSQLSecretVolume        = "rhiza-sql-credential"
+	V1Alpha2GuardSQLSecretPath          = "/etc/rhiza/sql-credential"
 	V1Alpha2BootstrapHandoffPath        = "/var/lib/rhiza/bootstrap.json"
 	V1Alpha2BootstrapHandoffLimit       = 1 << 20
 	V1Alpha2ManagedHostServiceAccount   = "rhiza-managed-host"
@@ -339,8 +341,16 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 			return nil, fmt.Errorf("guard-only writer image mismatch")
 		}
 		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardOnly.Version})
+		if profile.GuardOnly.Version == GuardOnlyVersion {
+			secret := profile.GuardOnly.SQLSecret
+			main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "mountPath": V1Alpha2GuardSQLSecretPath, "readOnly": true})
+			pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "secret": map[string]any{"secretName": secret.Name, "defaultMode": 0440, "items": []any{map[string]any{"key": secret.Key, "path": "token"}}}})
+		}
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")
+			if profile.GuardOnly.Version == GuardOnlyVersion {
+				init[0]["args"] = append(init[0]["args"].([]string), "--guard-sql-secret", profile.GuardOnly.SQLSecret.Name)
+			}
 		}
 	}
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
@@ -501,6 +511,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	expected, _ := json.Marshal(init)
 	var expectedMain map[string]any
 	var expectedProfileVolume json.RawMessage
+	var expectedSQLSecretVolume json.RawMessage
 	if len(profiles) == 1 {
 		pod, err := V1Alpha2ManagedSQLPodSpec(ref, profiles[0], cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 		if err != nil {
@@ -512,6 +523,16 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
+		if profiles[0].GuardOnly != nil && profiles[0].GuardOnly.Version == GuardOnlyVersion {
+			for _, raw := range vols {
+				if asObject(raw)["name"] == V1Alpha2GuardSQLSecretVolume {
+					expectedSQLSecretVolume, _ = json.Marshal(raw)
+				}
+			}
+			if len(expectedSQLSecretVolume) == 0 {
+				return nil, fmt.Errorf("missing SQL Secret projection")
+			}
+		}
 	}
 	base := "/apis/apps/v1/namespaces/" + ref.Namespace
 	var dep struct {
@@ -682,7 +703,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		if expectedMain != nil && (p.Spec.ServiceAccountName != V1Alpha2ManagedHostServiceAccount || p.Spec.ServiceAccount != "" && p.Spec.ServiceAccount != V1Alpha2ManagedHostServiceAccount || p.Spec.AutomountServiceAccountToken == nil || !*p.Spec.AutomountServiceAccountToken) {
 			return nil, fmt.Errorf("invalid managed host service account")
 		}
-		dataVolumes, tmpVolumes, profileVolumes := 0, 0, 0
+		dataVolumes, tmpVolumes, profileVolumes, sqlSecretVolumes := 0, 0, 0, 0
 		projectionName := ""
 		seenAuxVolumes := map[string]bool{}
 		for _, raw := range p.Spec.Volumes {
@@ -692,6 +713,10 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			if expectedMain != nil && sameJSON(raw, expectedProfileVolume) {
 				profileVolumes++
+				continue
+			}
+			if len(expectedSQLSecretVolume) != 0 && sameJSON(raw, expectedSQLSecretVolume) {
+				sqlSecretVolumes++
 				continue
 			}
 			var aux struct {
@@ -728,7 +753,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			projectionName = v.Name
 		}
-		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
+		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(expectedSQLSecretVolume) != 0 && sqlSecretVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
 			return nil, fmt.Errorf("invalid bootstrap volume")
 		}
 		if expectedMain != nil {
@@ -787,10 +812,14 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 					}
 				}
 			}
-			data, tmpMounts, projected, profileMounts := 0, 0, 0, 0
+			data, tmpMounts, projected, profileMounts, sqlMounts := 0, 0, 0, 0, 0
 			matchedAux := make([]bool, len(want.VolumeMounts))
 			auxCount := 0
 			for _, m := range c.VolumeMounts {
+				if len(expectedSQLSecretVolume) != 0 && m.Name == V1Alpha2GuardSQLSecretVolume && m.MountPath == V1Alpha2GuardSQLSecretPath && m.ReadOnly {
+					sqlMounts++
+					continue
+				}
 				if expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
 					profileMounts++
 					continue
@@ -821,7 +850,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				}
 				return nil, fmt.Errorf("invalid managed main mount")
 			}
-			if data != 1 || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
+			if data != 1 || tmpMounts > 1 || projected > 1 || len(expectedSQLSecretVolume) != 0 && sqlMounts != 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
 				return nil, fmt.Errorf("invalid managed main mounts")
 			}
 		}

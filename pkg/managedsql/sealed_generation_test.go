@@ -52,14 +52,23 @@ func TestManagedBeforeAckSealedGenerationLiveQuorum(t *testing.T) {
 		t.Fatalf("KV seed: %+v %v", ack, err)
 	}
 	query := QueryRequest{SQL: "SELECT COUNT(*) FROM seal_source", Consistency: "linearizable"}
+	batch := []ExperimentalBatchQuery{{SQL: "SELECT COUNT(*) FROM seal_source"}, {SQL: "SELECT 9007199254740993"}}
 	read := network.KVGetRequest{Key: kv.Key, Consistency: "linearizable"}
 	for _, h := range hosts {
 		if _, err := h.Query(ctx, query); err != nil {
 			t.Fatal(err)
 		}
+		if result, err := h.ExperimentalQueryBatch(ctx, batch); err != nil || len(result.Results) != 2 || result.Results[0].Rows[0][0] != int64(0) || result.Results[1].Rows[0][0] != int64(9007199254740993) {
+			t.Fatalf("batch before seal: %+v %v", result, err)
+		}
 		if result, err := h.KVGet(ctx, read); err != nil || !result.Found || result.AppliedSlot < ack.Slot {
 			t.Fatalf("KV before seal: %+v %v", result, err)
 		}
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if result, err := hosts[0].ExperimentalQueryBatch(canceled, batch); !errors.Is(err, context.Canceled) || len(result.Results) != 0 {
+		t.Fatalf("canceled batch: %+v %v", result, err)
 	}
 	before := hostApplicationDecisionCount(t, ctx, configs[0])
 	cfg := configs[0].Runtime
@@ -95,6 +104,11 @@ func TestManagedBeforeAckSealedGenerationLiveQuorum(t *testing.T) {
 		}
 		_, err := h.Query(ctx, query)
 		blocked("linearizable SQL", err)
+		batchResult, err := h.ExperimentalQueryBatch(ctx, batch)
+		blocked("linearizable SQL batch", err)
+		if len(batchResult.Results) != 0 || batchResult.AppliedSlot != 0 {
+			t.Fatalf("sealed batch exposed results: %+v", batchResult)
+		}
 		_, err = h.KVGet(ctx, read)
 		blocked("linearizable KV", err)
 		_, err = h.Execute(ctx, sql)
