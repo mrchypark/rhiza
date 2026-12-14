@@ -16,6 +16,36 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
+func TestManagedInitialOwnedCutPendingRecorder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	n, _, f := newKVWrapperFixture(t)
+	n.managedInitiallyAdmitted.Store(false)
+	record := func(nonce byte) {
+		value := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{nonce})
+		recordFreshAdmissionControl(t, ctx, f, n.core.Tip()+1, value, true)
+	}
+	record(1) // Force an owned barrier before initial admission.
+	var pending quepaxa.Slot
+	restore := localtesthooks.Set(func(event string) {
+		if event == "node:managed-admission:before-owned-cut" && pending == 0 {
+			pending = n.core.Tip() + 1
+			record(2) // A peer records the next slot before our cut is sampled.
+		}
+	})
+	defer restore()
+	err := n.EnsureInitialManagedAdmission(ctx)
+	if pending == 0 || n.core.RecorderTip() != pending || n.core.Tip()+1 != pending || n.material.Tip() != uint64(n.core.Tip()) {
+		t.Fatalf("missing owned-cut gap: pending=%d state=%+v err=%v", pending, n.core.RuntimeProgressSnapshot(), err)
+	}
+	if !errors.Is(err, ErrManagedAdmissionHistoryPending) || n.managedInitiallyAdmitted.Load() || n.managedAdmitted.Load() {
+		t.Fatalf("expected retryable refusal before admission, got %v", err)
+	}
+	if err := n.EnsureInitialManagedAdmission(ctx); err != nil || !n.managedInitiallyAdmitted.Load() || n.material.Tip() < uint64(pending) {
+		t.Fatalf("fresh admission did not resolve the recorded slot: %v", err)
+	}
+}
+
 func TestManagedInitialSnapshotAnchorChangeIsNotRetryableProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

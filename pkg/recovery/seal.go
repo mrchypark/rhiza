@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
 )
 
@@ -20,24 +21,31 @@ var ErrArchiveHeadMissing = errors.New("archive HEAD not yet observed")
 // CheckUnsealed observes the remote HEAD on every call. It is a point-in-time
 // read, not a lease for subsequent writes or a substitute for quorum ReadIndex.
 func (m *Manager) CheckUnsealed(ctx context.Context) error {
+	_, err := m.CheckUnsealedTip(ctx)
+	return err
+}
+
+// CheckUnsealedTip returns the coverage of the HEAD validated by CheckUnsealed.
+// Callers must not combine a successful check with a later Tip observation.
+func (m *Manager) CheckUnsealedTip(ctx context.Context) (quepaxa.Slot, error) {
 	if m == nil || !m.appendOnly || !m.cas {
-		return fmt.Errorf("managed archive check requires append-only CAS")
+		return 0, fmt.Errorf("managed archive check requires append-only CAS")
 	}
 	if err := m.Load(ctx); err != nil {
-		return fmt.Errorf("check managed archive head: %w", err)
+		return 0, fmt.Errorf("check managed archive head: %w", err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.head.Sealed {
-		return ErrArchiveSealed
+		return 0, ErrArchiveSealed
 	}
 	if m.headCAS == nil {
-		return ErrArchiveHeadMissing
+		return 0, ErrArchiveHeadMissing
 	}
 	if m.head.Generation == 0 || m.tip == 0 {
-		return fmt.Errorf("empty managed archive head")
+		return 0, fmt.Errorf("empty managed archive head")
 	}
-	return nil
+	return m.tip, nil
 }
 
 // SealForRecovery permanently closes a managed append-only archive to new

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -2261,6 +2262,67 @@ func TestGraphMethodsAfterCloseReturnError(t *testing.T) {
 	}
 	if _, err := m.graphRequestExists("closed"); err == nil {
 		t.Fatal("graphRequestExists succeeded after close")
+	}
+}
+
+func TestManagedGraphReachableStart(t *testing.T) {
+	ctx := t.Context()
+	m := graphOriginalMaterializer(t, filepath.Join(t.TempDir(), "sqlite.db"))
+	const large = int64(9007199254740993)
+	create := func(slot uint64, value any) {
+		t.Helper()
+		cmd := types.GraphCommand{RequestID: fmt.Sprint(slot), Cypher: "CREATE (:Item {key:$v})", Args: map[string]any{"v": value}}
+		if err := m.Apply(ctx, slot, graphOriginalValue(t, cmd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create(1, large)
+	request := types.GraphReachableRequest{StartLabel: "Item", StartProperty: "key", StartValue: large, EdgeType: "REL", ResultProperty: "key", MaxDepth: 2, MaxResults: 2, MaxScannedEdges: 10, MaxBytes: 1024}
+	result, err := m.GraphReachable(ctx, request)
+	if err != nil || !result.StartFound || result.AppliedSlot != 1 {
+		t.Fatalf("exact integer: %+v %v", result, err)
+	}
+	overflow := request
+	overflow.StartValue = json.Number("9223372036854775808")
+	if _, err := m.GraphReachable(ctx, overflow); err == nil {
+		t.Fatal("rounded overflowing integer selector")
+	}
+	for _, v := range []any{"9007199254740993", "x'}) RETURN id(n) //", true} {
+		missing := request
+		missing.StartValue = v
+		if got, err := m.GraphReachable(ctx, missing); err != nil || got.StartFound {
+			t.Fatalf("unexpected match %v: %+v %v", v, got, err)
+		}
+	}
+	for _, name := range []string{"Bad) RETURN id(n) //", "a.b", "x\n", strings.Repeat("a", 256)} {
+		if _, err := managedGraphStarts(ctx, nil, name, "key", large, graphQueryOptions()); err == nil {
+			t.Fatal("unsafe label")
+		}
+		if _, err := managedGraphStarts(ctx, nil, "Item", name, large, graphQueryOptions()); err == nil {
+			t.Fatal("unsafe property")
+		}
+	}
+	stop, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err = m.GraphReachable(stop, request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled: %v", err)
+	}
+	tx, err := m.graph.db.BeginRead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	options := graphQueryOptions()
+	options.MaxWork = 1
+	if _, err := managedGraphStarts(ctx, tx, "Item", "key", large, options); !errors.Is(err, ErrGraphResourceLimit) {
+		t.Fatalf("work bound: %v", err)
+	}
+	create(2, large)
+	if ids, err := managedGraphStarts(ctx, tx, "Item", "key", large, graphQueryOptions()); err != nil || len(ids) != 1 {
+		t.Fatalf("pinned snapshot: %v %v", ids, err)
+	}
+	if _, err := m.GraphReachable(ctx, request); err == nil || !strings.Contains(err.Error(), "more than one node") {
+		t.Fatalf("duplicate: %v", err)
 	}
 }
 

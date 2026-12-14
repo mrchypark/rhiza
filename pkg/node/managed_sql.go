@@ -778,7 +778,7 @@ func (n *Node) installManagedGenerationGuard(server *network.Server) {
 	if n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard {
 		return
 	}
-	server.SetGenerationCheck(n.checkManagedGeneration)
+	server.SetGenerationCheck(n.checkResponseGeneration)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
 		server.SetDurabilityBarrier(n.ensureGuardedAsyncDurability)
 	}
@@ -811,6 +811,14 @@ func (n *Node) ensureGuardedAsyncDurability(ctx context.Context, through quepaxa
 }
 
 func (n *Node) checkManagedGeneration(ctx context.Context, through quepaxa.Slot) error {
+	return n.verifyGeneration(ctx, through, nil)
+}
+
+func (n *Node) checkResponseGeneration(ctx context.Context, through quepaxa.Slot) error {
+	return n.verifyGeneration(ctx, through, &n.responseChecks)
+}
+
+func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, checks *generationChecks) error {
 	if n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard {
 		return nil
 	}
@@ -825,17 +833,20 @@ func (n *Node) checkManagedGeneration(ctx context.Context, through quepaxa.Slot)
 				return fmt.Errorf("%w: guarded Async WAL: %w", network.ErrDurabilityUnavailable, err)
 			}
 		}
-	} else if through > n.archive.Tip() {
-		// BeforeAck requires coverage, but status must never publish.
-		if err := n.archive.Load(ctx); err != nil {
-			return fmt.Errorf("%w: refresh managed archive: %w", network.ErrDurabilityUnavailable, err)
-		}
-		if through > n.archive.Tip() {
-			return fmt.Errorf("%w: managed archive does not cover response", network.ErrDurabilityUnavailable)
-		}
 	}
-	if err := n.archive.CheckUnsealed(ctx); err != nil {
+	var tip quepaxa.Slot
+	var err error
+	if checks == nil {
+		tip, err = n.archive.CheckUnsealedTip(ctx)
+	} else {
+		tip, err = checks.wait(ctx, n.lifetime, &n.wg, n.archive.CheckUnsealedTip)
+	}
+	if err != nil {
 		return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, err)
+	}
+	// BeforeAck coverage is per response, even when the live read was shared.
+	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync && through > tip {
+		return fmt.Errorf("%w: managed archive does not cover response", network.ErrDurabilityUnavailable)
 	}
 	return nil
 }

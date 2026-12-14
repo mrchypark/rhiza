@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1291,6 +1293,55 @@ func ValidateGraphReachableRequest(request types.GraphReachableRequest) error {
 	return err
 }
 
+var graphSelectorName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]{0,254}$")
+
+// Managed graphs have no node-local property indexes. Resolve the start in
+// the traversal's pinned snapshot, never via a second read or an index write.
+func managedGraphStarts(ctx context.Context, tx *latticedb.Tx, label, property string, value any, options latticedb.QueryOptions) ([]uint64, error) {
+	if !graphSelectorName.MatchString(label) || !graphSelectorName.MatchString(property) {
+		return nil, fmt.Errorf("invalid managed graph start identifier")
+	}
+	switch value.(type) {
+	case string, bool, int64, float64:
+	default:
+		return nil, fmt.Errorf("managed graph start requires a scalar value")
+	}
+	query := "MATCH (n:" + label + " {" + property + ": $start}) RETURN id(n) LIMIT 2"
+	// LIMIT bounds matching candidates. MaxRows also covers intermediate
+	// label scans, including nodes that do not match the property.
+	rows, err := tx.QueryContext(ctx, query, map[string]any{"start": value}, options)
+	if err != nil {
+		if errors.Is(err, latticedb.ErrResourceLimit) {
+			return nil, fmt.Errorf("%w: %w", ErrGraphResourceLimit, err)
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(rows.Columns) != 1 {
+		return nil, fmt.Errorf("unexpected graph selector columns")
+	}
+	var starts []uint64
+	for _, row := range rows.Rows {
+		id, ok := row[rows.Columns[0]].(int64)
+		if !ok || id < 0 {
+			return nil, fmt.Errorf("invalid graph selector ID %T", row[rows.Columns[0]])
+		}
+		node, err := tx.GetNode(uint64(id))
+		if err != nil {
+			return nil, err
+		}
+		// Cypher may equate differently typed numbers. Never silently pick
+		// a candidate or assume uniqueness after a coercion.
+		if node == nil || !containsGraphLabel(node.Labels, label) || !reflect.DeepEqual(node.Properties[property], value) {
+			return nil, fmt.Errorf("inexact graph start match")
+		}
+		starts = append(starts, uint64(id))
+	}
+	return starts, nil
+}
+
 // GraphReachable traverses one immutable LatticeDB read transaction. Nodes
 // which fail NodeLabel or NodeFilters are neither returned nor expanded.
 func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphReachableRequest) (_ types.GraphReachableResult, resultErr error) {
@@ -1350,7 +1401,19 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 	if request.RequireAppliedSlot != nil && *request.RequireAppliedSlot != appliedSlot {
 		return types.GraphReachableResult{AppliedSlot: appliedSlot}, fmt.Errorf("%w: required %d, got %d", ErrReadVersionMismatch, *request.RequireAppliedSlot, appliedSlot)
 	}
-	starts, err := tx.FindNodesByLabelProperty(request.StartLabel, request.StartProperty, startValue, 2)
+	var starts []uint64
+	if graphProtocol(m.managedProtocol) {
+		// graphArg also accepts floats. Do not silently round an overflowing
+		// integer literal into a different start selector.
+		if n, ok := request.StartValue.(json.Number); ok && !strings.ContainsAny(string(n), ".eE") {
+			if _, exact := startValue.(int64); !exact {
+				return types.GraphReachableResult{}, fmt.Errorf("graph start integer exceeds int64")
+			}
+		}
+		starts, err = managedGraphStarts(relay.ctx, tx, request.StartLabel, request.StartProperty, startValue, graphQueryOptions())
+	} else {
+		starts, err = tx.FindNodesByLabelProperty(request.StartLabel, request.StartProperty, startValue, 2)
+	}
 	if err != nil {
 		return types.GraphReachableResult{}, err
 	}

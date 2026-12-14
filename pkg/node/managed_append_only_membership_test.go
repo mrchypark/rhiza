@@ -26,7 +26,7 @@ func TestManagedAppendOnlyArchiveMembershipAfterTransitions(t *testing.T) {
 	}
 }
 
-func managedAppendOnlyMembershipCores(t *testing.T) graphReviewTransport {
+func managedAppendOnlyMembershipCores(t testing.TB) graphReviewTransport {
 	t.Helper()
 	peers := graphReviewTransport{}
 	bootstrapMembers := []quepaxa.Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}

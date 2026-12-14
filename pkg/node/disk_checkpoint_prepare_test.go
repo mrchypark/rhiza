@@ -49,6 +49,16 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
 	return voters
 }
 
+func stopDiskCheckpointFollowers(t *testing.T, voters []*Node) {
+	t.Helper()
+	for i := 1; i < len(voters); i++ {
+		if err := voters[i].Shutdown(); err != nil {
+			t.Fatal(err)
+		}
+		voters[i] = nil
+	}
+}
+
 func TestPersistentVoterDiskCheckpointMinorityCannotSeal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -58,12 +68,7 @@ func TestPersistentVoterDiskCheckpointMinorityCannotSeal(t *testing.T) {
 	if err != nil || ack.Slot == 0 {
 		t.Fatalf("seed: %+v err=%v", ack, err)
 	}
-	for i := 1; i < len(voters); i++ {
-		if err := voters[i].Shutdown(); err != nil {
-			t.Fatal(err)
-		}
-		voters[i] = nil
-	}
+	stopDiskCheckpointFollowers(t, voters)
 	// A local snapshot is not a quorum. Drive the actual checkpoint path,
 	// without waiting for the normal maintenance timer.
 	attempt, stop := context.WithTimeout(ctx, 2*time.Second)
@@ -87,23 +92,27 @@ func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
 	defer cancel()
 	voters := openDiskCheckpointVoters(t, ctx)
 	n := voters[0]
-	var cut quepaxa.Slot
+	var cut, last quepaxa.Slot
 	for _, key := range []string{"before", "after"} {
 		ack, err := n.server.KVPut(ctx, network.KVMutationRequest{Key: key, RequestID: key, Value: []byte(key)})
 		if err != nil {
 			t.Fatal(err)
 		}
+		last = quepaxa.Slot(ack.Slot)
 		if cut == 0 {
-			cut = quepaxa.Slot(ack.Slot)
+			cut = last
 		}
 	}
-	for n.material.Tip() <= uint64(cut) {
+	for n.material.Tip() < uint64(last) {
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// Maintenance can propose an already prepared cut on any tick. Remove
+	// quorum before preparation so the missing file belongs to an unsealed cut.
+	stopDiskCheckpointFollowers(t, voters)
 	seal, err := n.diskSeal(cut)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +148,7 @@ func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
 	if err := n.recoverDiskCheckpoint(ctx); err == nil {
 		t.Fatal("restart accepted incomplete prepared root")
 	}
-	if n.core.CompactionFloor() != 0 {
-		t.Fatal("unsealed cut reclaimed WAL")
+	if _, sealed, err := n.core.LatestCheckpointSeal(); err != nil || sealed || n.core.CompactionFloor() != 0 {
+		t.Fatalf("prepared cut: sealed=%v floor=%d err=%v", sealed, n.core.CompactionFloor(), err)
 	}
 }

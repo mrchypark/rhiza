@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,18 +53,16 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 	currentStored := make(chan struct{}, 1)
 	fixture.source.currentStored = currentStored
 	var holdNewRoots atomic.Bool
-	rootRelease := make(chan struct{})
-	var releaseRoots sync.Once
 	if restart {
 		// The existing S3 wire gate is armed only after a real product root.
 		// Subsequent root JSON uploads cannot certify a root containing B;
 		// archive extents/HEAD and before-ACK durability remain unrestricted.
 		fixture.source.putReady = make(chan string, 16)
-		fixture.source.putRelease = rootRelease
+		fixture.source.putRelease = make(chan struct{})
+		fixture.source.drainGateOnClose = true
 		fixture.source.putSuffix = ".json"
-		fixture.source.putPrefix = "/checkpoint/roots/"
+		fixture.source.putPrefix = "/bucket/" + fixture.source.finalPrefix + "/checkpoint/roots/"
 		fixture.source.putEnabled = &holdNewRoots
-		t.Cleanup(func() { holdNewRoots.Store(false); releaseRoots.Do(func() { close(rootRelease) }) })
 	}
 	// Four independent 25s phases permit up to 100s of scenario work, plus
 	// Close/cleanup. This is not a whole-scenario 25s performance assertion.
