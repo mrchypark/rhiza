@@ -44,7 +44,10 @@ cleanup() {
         k delete pod watcher --ignore-not-found --timeout=40s
       else
         k delete job "$outbound" "$inbound" --ignore-not-found --cascade=foreground --timeout=30s
-      fi
+      fi || {
+        echo "Cannot stop transition controller; retaining holds in $ns" >&2
+        exit 1
+      }
       k get pods -o json | jq -r --arg ns "$ns" --arg a "transition.rhiza.io/$outbound" \
         --arg b "transition.rhiza.io/$inbound" '
         .items[].metadata | select(.namespace==$ns and (.uid|length)>0) |
