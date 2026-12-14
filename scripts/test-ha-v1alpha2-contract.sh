@@ -369,3 +369,26 @@ reject genesis-receipt-remove 'genesis receipt cannot be removed or changed and 
 reject genesis-receipt-change 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":{"genesis":{"logicalID":"different"}}}'
 reject genesis-status-wipe 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":null}'
 reject genesis-authority-remove 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":{"authority":null}}'
+
+# Test admission of a first bootstrap, not edits to an immutable live plan.
+# Reuse the three-voter fixture's shape for server dry-runs only; the API
+# server checks the schema, not the operator's bootstrap digest.
+admission_uid=$(k get rhizacluster genesis-admission -n "$namespace" -o jsonpath='{.metadata.uid}')
+: "${admission_uid:?}"
+k get rhizacluster genesis-contract -n "$namespace" -o json > "$logs/genesis-fixture.json"
+for mode in before-ack async unsupported; do
+  patch=$(jq -ec --arg mode "$mode" --arg uid "$admission_uid" '
+    .status | {status:{
+      genesis:(.genesis | .ownerUID=$uid),
+      applicationInit:{state:"Unused",plan:(.applicationInit.plan | .clusterUID=$uid)},
+      authority:{everApplicationReserved:false},
+      bootstrapPlan:(.bootstrapPlan | .durability=$mode)
+    }}' "$logs/genesis-fixture.json")
+  set -- patch rhizacluster genesis-admission -n "$namespace" --subresource=status --type=merge --dry-run=server -p "$patch" -o json
+  if [ "$mode" = unsupported ]; then
+    reject "bootstrap-$mode" 'status.bootstrapPlan.durability: Unsupported value' "$@"
+  else
+    ok "bootstrap-$mode" "$@"
+    jq -e --arg mode "$mode" '.status.bootstrapPlan.durability==$mode' "$logs/bootstrap-$mode.txt" >/dev/null
+  fi
+done
