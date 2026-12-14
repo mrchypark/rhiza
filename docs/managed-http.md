@@ -35,10 +35,23 @@ Use an observed and processed record sequence for offsets. Trimming removes
 records through that sequence; confirm all consumers are done before trimming.
 The example sequence is illustrative, not an initial cursor guarantee.
 
-POST `/graph/reachable` forwards a GraphReachableRequest. It requires a
-property index that the managed reference host does not provision. An
-unindexed traversal returns 503, not an empty result. For an existing
-relationship use `/graph/query`, e.g. `MATCH (a:Item)-[:REL]->(b:Item) RETURN b.n`.
+POST `/graph/reachable` resolves the start node on the same immutable
+snapshot as the traversal. For example, given an existing `REL` edge:
+
+```json
+{"start_label":"Item","start_property":"key","start_value":"a","edge_type":"REL","result_property":"key","max_depth":2,"max_results":10,"max_scanned_edges":100,"max_bytes":1024,"consistency":"linearizable"}
+```
+
+Managed Graph does not provision local indexes. The start lookup uses a
+parameterized query with its own limits: at most two candidate IDs,
+10,000,000 engine work units and 16 MiB of query output. This is separate
+from the traversal's `max_scanned_edges`, `max_results`, `max_depth` and
+`max_bytes`; it is not a wall-clock timeout. Use ASCII identifiers
+matching `[A-Za-z_][A-Za-z0-9_]{0,254}` for the
+start label and property, and a string, boolean, int64 or floating-point
+start value. Duplicate or inexact matches and budget failures return 503
+without partial results. A missing start yields `start_found:false`.
+Non-managed traversal still requires a configured property index.
 
 Requests are limited to 1 MiB including JSON and base64 overhead; smaller
 engine limits still apply. Use UTF-8 strings for HTTP request IDs and keys.

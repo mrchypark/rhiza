@@ -103,10 +103,9 @@ func TestManagedHTTPGraph(t *testing.T) {
 		}
 	}
 	traversal := types.GraphReachableRequest{StartLabel: "Item", StartProperty: "key", StartValue: "a", EdgeType: "REL", NodeLabel: "Item", ResultProperty: "key", MaxDepth: 2, MaxResults: 10, MaxScannedEdges: 10, MaxBytes: 1024, Consistency: "linearizable"}
-	// The managed profile does not create local property indexes. Never
-	// synthesize an empty success or fall back to an unguarded traversal.
-	if code, raw := managedHTTPPost(t, s, "/graph/reachable", traversal); code != 503 || string(raw) != "operation unavailable\n" {
-		t.Fatalf("unindexed traversal: %d %s", code, raw)
+	reached := dataPost[types.GraphReachableResult](t, s, "/graph/reachable", traversal)
+	if !reached.StartFound || len(reached.Nodes) != 1 || reached.Nodes[0].Value != "b" || reached.Nodes[0].Distance != 1 {
+		t.Fatalf("unindexed traversal: %+v", reached)
 	}
 	edges := dataPost[types.GraphCommandResult](t, s, "/graph/query", network.GraphQueryRequest{Cypher: "MATCH (a:Item)-[:REL]->(b:Item) RETURN b.key", Consistency: "linearizable"})
 	if len(edges.Rows) != 1 || len(edges.Rows[0]) != 1 || edges.Rows[0][0] != "b" {
