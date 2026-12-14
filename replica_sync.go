@@ -283,6 +283,9 @@ func (r *ReadReplica) setCheckpointEvidence(seal quepaxa.CheckpointSeal, version
 		}
 	}
 	r.status.RecoveryPinID = pinID
+	if pinID == "" {
+		return
+	}
 	r.status.RecoveryPinsCreated = 1
 	r.status.RecoveryPinsReleased = 1
 	if checkpointPin {

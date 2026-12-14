@@ -52,6 +52,7 @@ jobs:
       - name: Qualify embedded storage against all three pinned Floci providers
         env:
           RHIZA_EMBEDDED_FFI_REQUIRED: "1"
+          RHIZA_MANAGED_REPLICA_BENCHMARK: "1"
         shell: bash
         run: |
           unset RHIZA_EMBEDDED_TEST_PATTERN

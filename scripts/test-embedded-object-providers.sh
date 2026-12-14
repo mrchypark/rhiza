@@ -182,12 +182,20 @@ for provider in $providers; do
  echo "Testing $provider at http://floci:$port ($emulator_image)"
  test_id=$(docker create --label rhiza.embedded-test="$run_name" --network "$network" \
   -e RHIZA_EMBEDDED_CONTAINER=1 -e "RHIZA_EMBEDDED_PROVIDER=$provider" -e "RHIZA_EMBEDDED_ENDPOINT=http://floci:$port" \
+  -e GITHUB_ACTIONS -e RHIZA_MANAGED_REPLICA_BENCHMARK \
   "$image" -test.run "$pattern" -test.v -test.count=1 -test.timeout=8m)
  containers="$containers $test_id"
  docker start "$test_id" >/dev/null
  if [ "$(docker wait "$test_id")" -ne 0 ]; then failed=1; fi
  docker logs "$test_id" >"$run_dir/$provider-tests.log" 2>&1
  cat "$run_dir/$provider-tests.log"
+ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RHIZA_MANAGED_REPLICA_BENCHMARK:-}" = 1 ]; then
+  if ! grep -Fq -- "--- PASS: TestEmbeddedObjectStorageManagedReplica (" "$run_dir/$provider-tests.log" ||
+     ! grep -Fq "BenchmarkManagedReplicaLocalSQL " "$run_dir/$provider-tests.log"; then
+   echo "$provider: managed replica qualification or benchmark missing" >&2
+   failed=1
+  fi
+ fi
  if grep -Fxq "$transition_test" "$run_dir/selected-tests.txt" && ! grep -Fq -- "--- PASS: $transition_test (" "$run_dir/$provider-tests.log"; then
   echo "$provider: Local to HA to Local transition did not PASS" >&2
   failed=1

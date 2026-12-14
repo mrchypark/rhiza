@@ -1,0 +1,233 @@
+package rhiza
+
+import (
+	"context"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/mrchypark/rhiza/internal/objstore"
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/checkpoint"
+	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/qlog"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/mrchypark/rhiza/pkg/recovery"
+	"github.com/quic-go/quic-go"
+)
+
+func TestManagedReplicaBoundObserver(t *testing.T) {
+	ctx := t.Context()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	transport := &quic.Transport{Conn: conn}
+	defer transport.Close()
+	const protocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
+	const cluster = "reader-test"
+	member := Member{ID: "v", PeerURL: "quic://" + conn.LocalAddr().String(), PublicKey: PublicKey(network.PeerPublicKey(cluster, "v", "voter"))}
+	members := []Member{member}
+	store := t.TempDir()
+	binding, err := types.ManagedStorageBinding(types.ExecutionConfig{ClusterID: cluster, ObjStoreDir: store, ObjStoreProvider: "filesystem", ObjStorePrefix: "source"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := types.ManagedBootstrapPlanDigestForProtocol(cluster, members, binding, protocol, ObjectStoreDurabilityBeforeAck, false, protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ManagedReplicaConfig{ReplicaConfig: ReplicaConfig{ClusterID: cluster, ReplicaID: "reader", DataDir: t.TempDir(), AdminToken: "admin", SyncInterval: time.Hour,
+		Members: []ReplicaMember{{ID: member.ID, PeerURL: member.PeerURL, PublicKey: member.PublicKey}}, ObjStoreProvider: "filesystem", ObjStoreDir: store, ObjStorePrefix: "source"},
+		Profile: network.ManagedPeerProfile{ApplicationProtocol: protocol, BootstrapPlanDigest: digest}}
+	for _, change := range []func(*ManagedReplicaConfig){
+		func(c *ManagedReplicaConfig) { c.Profile.Generation++ },
+		func(c *ManagedReplicaConfig) {
+			c.Profile.ApplicationProtocol = sqlpolicy.ManagedRequestApplicationProtocol
+		},
+		func(c *ManagedReplicaConfig) { c.ObjStorePrefix = "other" },
+		func(c *ManagedReplicaConfig) { c.Profile.BootstrapPlanDigest = "" },
+		func(c *ManagedReplicaConfig) { c.EnableReconfiguration = true },
+	} {
+		other := cfg
+		change(&other)
+		if _, err := other.binding(); err == nil {
+			t.Fatal("unbound managed reader configuration accepted")
+		}
+	}
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	core, err := quepaxa.New(quepaxa.Config{NodeID: member.ID, WAL: wal, Cluster: quepaxa.Cluster{ConfigID: 1, Members: members}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := network.NewServerForManagedProfile(core, nil, cluster, true, nil, cfg.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	peer, err := network.StartPeerServerOnTransport(ctx, transport, server, members, "voter", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	propose := func(n byte) {
+		t.Helper()
+		if _, _, err := core.Propose(ctx, types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{n})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	propose(1)
+	reader, err := OpenManagedReadReplica(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if reader.core.IsVoter() || reader.Status().AppliedSlot != 1 || reader.Status().Source != "peer:v" {
+		t.Fatal(reader.Status())
+	}
+	before := reader.ObjectStoreStats()
+	if _, err := reader.Query(ctx, QueryRequest{SQL: "SELECT 1", Consistency: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if reader.ObjectStoreStats() != before {
+		t.Fatal("local SQL read touched archive")
+	}
+	propose(2)
+	bucket, err := objstore.NewBucket(objstore.Config{Provider: objstore.ProviderFilesystem, FilesystemDir: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close()
+	archive, err := recovery.NewAppendOnlyManager(bucket, "source/"+cluster, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if err := archive.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.SyncThrough(ctx, core, core.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*ManagedReplicaConfig){
+		"id":      func(c *ManagedReplicaConfig) { c.Members[0].ID = "other" },
+		"address": func(c *ManagedReplicaConfig) { c.Members[0].PeerURL = "quic://127.0.0.1:1" },
+		"key":     func(c *ManagedReplicaConfig) { c.Members[0].PublicKey[0] ^= 1 },
+		"admin":   func(c *ManagedReplicaConfig) { c.AdminToken = "invalid" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := cfg
+			other.DataDir = t.TempDir()
+			other.BootstrapMembers = members
+			other.Members = append([]ReplicaMember(nil), cfg.Members...)
+			change(&other)
+			if invalid, err := OpenManagedReadReplica(ctx, other); err == nil {
+				invalid.Close()
+				t.Fatal("peer mismatch concealed by valid archive")
+			}
+		})
+	}
+	reader.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+		return network.DecisionsResponse{}, quepaxa.ErrCompacted
+	}
+	if err := reader.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if reader.Status().AppliedSlot != 2 || reader.Status().Source != "object-store" {
+		t.Fatal(reader.Status())
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenManagedReadReplica(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if reopened.Status().AppliedSlot != 2 || reopened.core.IsVoter() {
+		t.Fatal(reopened.Status())
+	}
+	// Publish a certified checkpoint from the same materialized cut using
+	// the producer bucket. Reader credentials never participate in publishing.
+	cp, err := checkpoint.NewAppendOnlyManagerForPolicy(bucket, "source/"+cluster, t.TempDir(), sqlpolicy.ManagedRequestMaterializationPolicy, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+		return cp.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
+	})
+	files, cut, release, err := reopened.material.CheckpointFilesAt(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sources []checkpoint.Source
+	for _, f := range files {
+		sources = append(sources, checkpoint.Source{Role: string(f.Role), Path: f.Path})
+	}
+	root, err := cp.CreateManagedAppendOnlyCandidate(ctx, sources, cut)
+	release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, ok := core.PrefixHash(quepaxa.Slot(cut))
+	if !ok {
+		t.Fatal("missing checkpoint prefix")
+	}
+	next, following, err := core.CheckpointLeaderOrders(quepaxa.Slot(cut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := quepaxa.CheckpointSeal{ConfigID: 1, Index: quepaxa.Slot(cut), RootHash: root.RootHash, StateHash: root.Hash, PrefixHash: hash, NextLeaderOrder: next, FollowingLeaderOrder: following}
+	if err := core.PrepareCheckpoint(ctx, seal); err != nil {
+		t.Fatal(err)
+	}
+	value, err := quepaxa.EncodeCheckpointSeal(seal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot, _, err := core.Propose(ctx, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, ok := core.CertifiedValue(slot)
+	if !ok {
+		t.Fatal("missing certified checkpoint")
+	}
+	if err := archive.SyncThrough(ctx, core, slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.PromoteManagedAppendOnlyLocator(ctx, checkpoint.ManagedAppendOnlyLocator{Policy: int(sqlpolicy.ManagedRequestMaterializationPolicy), Index: cut, RootHash: root.RootHash, SealDecisionSlot: uint64(slot), SealDecisionHash: decision.Hash}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = t.TempDir()
+	deadline, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	cold, err := OpenManagedReadReplica(deadline, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if status := cold.Status(); status.CheckpointBaseSlot != cut || status.AppliedSlot != uint64(slot) || status.RecoveryPinsCreated != 0 || status.Source != "object-store" {
+		t.Fatal(status)
+	}
+	failure := errors.New("peer profile mismatch")
+	reopened.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+		return network.DecisionsResponse{}, failure
+	}
+	if err := reopened.Sync(ctx); !errors.Is(err, failure) || reopened.Ready() {
+		t.Fatalf("masked peer mismatch: %v", err)
+	}
+	if _, err := reopened.Query(ctx, QueryRequest{SQL: "SELECT 1"}); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("served local read after mismatched peer: %v", err)
+	}
+}
