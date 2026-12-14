@@ -144,6 +144,8 @@ type extentObject struct {
 type Manager struct {
 	validateValue func([]byte) error
 
+	requireExistingHead bool
+
 	appendOnly   bool
 	bucket       objstore.Bucket
 	prefix       string
@@ -1075,9 +1077,21 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 	return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, work)
 }
 
+// RequireExistingHeadForSync disables genesis publication for this manager.
+// Configure it before use. Peers can still load a HEAD created by a virgin voter.
+func (m *Manager) RequireExistingHeadForSync() {
+	m.mu.Lock()
+	m.requireExistingHead = true
+	m.mu.Unlock()
+}
+
 func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepaxa.Slot) error {
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
+		if m.requireExistingHead && m.headCAS == nil {
+			m.mu.Unlock()
+			return ErrArchiveHeadMissing
+		}
 		// Append only after publication; Clip prevents reuse of the shared backing array.
 		tip, head, refs, headCAS := m.tip, m.head, slices.Clip(m.extents), m.headCAS
 		m.mu.Unlock()

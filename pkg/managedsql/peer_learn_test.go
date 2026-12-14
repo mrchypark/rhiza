@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -32,14 +33,8 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 			if protocol == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
 				// Hold every SQL candidate before it can certify a checkpoint seal.
 				// BeforeAck archives and the Graph first-root publisher stay live.
-				entered, release := make(chan string), make(chan struct{})
-				rootPrefix := "/bucket/" + fixture.source.finalPrefix + "/checkpoint/roots/"
-				fixture.source.putReady, fixture.source.putRelease = entered, release
-				fixture.source.putPrefix, fixture.source.putSuffix = rootPrefix, ".json"
-				fixture.source.putGate = func(_ context.Context, path string) bool {
-					return strings.HasPrefix(path, rootPrefix)
-				}
-				checkpointRootPUT = entered
+				release := make(chan struct{})
+				checkpointRootPUT = gatePeerLearnRoots(t, fixture, release)
 				// Hosts close and cancel the blocked requests before this cleanup.
 				t.Cleanup(func() { close(release) })
 			}
@@ -263,5 +258,61 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 			}
 			unblock()
 		})
+	}
+}
+
+func gatePeerLearnRoots(t *testing.T, fixture *sqlStatusFixture, release chan struct{}) <-chan string {
+	t.Helper()
+	entered := make(chan string)
+	rootPrefix := "/bucket/" + fixture.source.finalPrefix + "/checkpoint/roots/"
+	// The handler may not read the body until cleanup releases the gate,
+	// after closeHost has returned and its in-progress counter is zero.
+	(&sqlWireCloseLifecycle{}).observePUTFailuresUnder(t, fixture, rootPrefix)
+	fixture.source.putReady, fixture.source.putRelease = entered, release
+	fixture.source.putPrefix, fixture.source.putSuffix = rootPrefix, ".json"
+	fixture.source.putGate = func(_ context.Context, path string) bool {
+		return strings.HasPrefix(path, rootPrefix)
+	}
+	return entered
+}
+
+func TestPeerLearnDelayedCheckpointBodyAfterClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, control := sqlWireStore(t)
+	control.finalPrefix = "peer-learn"
+	fixture := &sqlStatusFixture{source: control}
+	release := make(chan struct{})
+	entered := gatePeerLearnRoots(t, fixture, release)
+	path := "/bucket/peer-learn/checkpoint/roots/delayed.json"
+	// Cancellation at the gate must not fall through to an implicit 200.
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	rec := httptest.NewRecorder()
+	server.Config.Handler.ServeHTTP(rec, httptest.NewRequestWithContext(stopped, http.MethodPut, path, strings.NewReader("partial")))
+	if rec.Code != http.StatusRequestTimeout {
+		t.Fatalf("canceled gated PUT status=%d, want 408", rec.Code)
+	}
+
+	// Model cleanup order: Close has already returned when the test releases
+	// the handler. A real TCP half-close supplies the truncated body.
+	go func() {
+		defer close(release)
+		select {
+		case <-entered:
+			fixture.closeLifecycle.closing.Store(true)
+		case <-ctx.Done():
+		}
+	}()
+	if status, _ := sendTruncatedPut(t, ctx, server, path, []byte("partial"), 96); status != http.StatusBadRequest {
+		t.Fatalf("delayed incomplete PUT status=%d, want 400", status)
+	}
+	resp, err := server.Client().Head(server.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("partial checkpoint HEAD status=%d, want 404", resp.StatusCode)
 	}
 }

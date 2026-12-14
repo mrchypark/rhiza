@@ -539,7 +539,8 @@ type ManagedStartupConfig struct {
 	// continuity instead of a learner adoption receipt. It grants no empty source.
 	BootstrapMember  bool
 	verifiedAdoption *preparedAdoption
-	// ExperimentalGenerationGuard is opt-in for managed append-only BeforeAck.
+	// ExperimentalGenerationGuard is opt-in for managed append-only voters.
+	// Guarded Async requires original voters; restores must pin the fork.
 	ExperimentalGenerationGuard bool
 	// RecoveryAnchorHash is the independently pinned result of a managed fork.
 	RecoveryAnchorHash [32]byte
@@ -658,8 +659,8 @@ func (n *Node) OpenManaged(ctx context.Context, cfg ManagedStartupConfig) (resul
 	if n.config.ObjStoreDurability == "" {
 		n.config.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck
 	}
-	if cfg.ExperimentalGenerationGuard && (n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck || !isManagedAppendOnlyProtocol(i.ApplicationProtocol)) {
-		return fmt.Errorf("experimental generation guard requires managed append-only BeforeAck")
+	if err := validateManagedGenerationGuard(n.config, cfg); err != nil {
+		return err
 	}
 	if cfg.RecoveryAnchorHash != ([32]byte{}) && (!cfg.ExperimentalGenerationGuard || !isManagedAppendOnlyProtocol(i.ApplicationProtocol) ||
 		i.Fresh || !cfg.BootstrapMember || cfg.Prepared != nil || n.config.Learner != nil || len(cfg.RepairOrigin) != 0) {

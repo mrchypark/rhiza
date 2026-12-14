@@ -345,6 +345,11 @@ func TestManagedRequestReadOnlyLocatorAndFixedHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		registrationKey := forkKey(prefix, "voters/membership.json")
+		registration := NewMembershipRecord(prefix, bootstrap.Members, "before-ack")
+		if err := store.Upload(ctx, registrationKey, bytes.NewReader(mustJSON(registration)), objstore.WithIfNotExists()); err != nil {
+			t.Fatal(err)
+		}
 		source, err := NewAppendOnlyManager(store, prefix, 1)
 		if err != nil {
 			t.Fatal(err)
@@ -353,15 +358,15 @@ func TestManagedRequestReadOnlyLocatorAndFixedHandoff(t *testing.T) {
 		members := []quepaxa.Member{{ID: "restored", PublicKey: testPublicKey("restored")}}
 		o := ForkOptions{SourcePrefix: prefix, SourceBootstrap: bootstrap, OperationID: "recover", ApplicationProtocol: protocol,
 			TargetMembers: members, TargetPrefix: "fresh", TargetMembership: NewMembershipRecord("fresh", members, "before-ack")}
-		if _, err := Fork(ctx, store, o); err == nil {
-			t.Fatal("unsealed source accepted")
+		if _, err := Fork(ctx, store, o); err == nil || err.Error() != "managed archive has no matching recovery seal" {
+			t.Fatalf("unsealed fork: want missing recovery seal, got %v", err)
 		}
 		if err := source.SealForRecovery(ctx, o.OperationID); err != nil {
 			t.Fatal(err)
 		}
 		before := requestViewBucketHashes(t, ctx, store)
-		if _, err := Fork(ctx, &failArchiveHeadBucket{Bucket: store}, o); err == nil {
-			t.Fatal("reported success before target HEAD publication")
+		if _, err := Fork(ctx, &failArchiveHeadBucket{Bucket: store}, o); err == nil || err.Error() != "injected archive head upload failure" {
+			t.Fatalf("interrupted fork: want injected HEAD failure, got %v", err)
 		}
 		if _, _, err := ReadGenerationAnchor(ctx, store, o.TargetPrefix); err != nil {
 			t.Fatal("missing bootstrap anchor before interrupted installation", err)
@@ -393,7 +398,7 @@ func TestManagedRequestReadOnlyLocatorAndFixedHandoff(t *testing.T) {
 			}
 			binding := forkKey(o.SourcePrefix, "archive/managed-recovery-target.json")
 			intent := forkIntentKey(o.TargetPrefix)
-			keys := []string{binding, intent, forkResultKey(o.TargetPrefix)}
+			keys := []string{registrationKey, binding, intent, forkResultKey(o.TargetPrefix)}
 			for _, key := range []string{binding, intent} {
 				for _, missing := range []bool{true, false} {
 					copyStore := objstore.NewInMemBucket()

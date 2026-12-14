@@ -196,7 +196,7 @@ func runServe(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if (profile.GuardOnly != nil && os.Getenv(operator.GenerationGuardEnv) != operator.GuardOnlyVersion) || (profile.GuardOnly == nil && os.Getenv(operator.GenerationGuardEnv) != "") {
+	if (profile.GuardOnly != nil && os.Getenv(operator.GenerationGuardEnv) != profile.GuardOnly.Version) || (profile.GuardOnly == nil && os.Getenv(operator.GenerationGuardEnv) != "") {
 		return errors.New("managed writer guard differs from installed profile")
 	}
 	cfg, cleanup, err := managedbootstrap.LoadConfig(ctx, managedbootstrap.ConfigRequest{Kube: kube, Ref: ref, PodName: pod, PodUID: podUID, IdentityPath: *identity, BootstrapPath: *handoff, RepairPath: *repairHandoff, Profile: profile})

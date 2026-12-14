@@ -622,6 +622,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		if loadErr := n.checkpoints.Load(ctx); loadErr != nil {
 			return fmt.Errorf("load checkpoint manifest: %w", loadErr)
 		}
+		n.guardArchiveBootstrap()
 		n.archive.SetGroupDelay(n.config.ObjStoreBatchDelay)
 		if len(n.config.Members) > 1 && !n.archive.CASSupported() {
 			return fmt.Errorf("multi-node shared archive requires conditional object writes")
@@ -1128,10 +1129,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return archive.SyncThrough(ctx, core, core.Tip())
 		})
 	}
+	n.installManagedGenerationGuard(server)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck {
-		if n.managedStartup != nil && n.managedStartup.ExperimentalGenerationGuard {
-			server.SetGenerationCheck(n.checkManagedGeneration)
-		}
 		server.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
 			if err := core.EnsureDurable(slot); err != nil {
 				return err
@@ -1852,6 +1851,15 @@ func (n *Node) Ready() bool {
 // local runtime ready for foreground writes.
 func (n *Node) StartupCaughtUp() bool {
 	return n != nil && n.ready.Load()
+}
+
+func (n *Node) guardArchiveBootstrap() {
+	s := n.managedStartup
+	// Both durability modes can publish outside foreground approval, including
+	// on shutdown after PeerRecovery skipped a missing HEAD.
+	if s != nil && s.ExperimentalGenerationGuard && (!s.Identity.Fresh || s.existingRegisteredWAL) {
+		n.archive.RequireExistingHeadForSync()
+	}
 }
 
 func (n *Node) Shutdown() error {

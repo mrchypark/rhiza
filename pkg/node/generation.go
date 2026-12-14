@@ -20,7 +20,7 @@ import (
 // still-unused deployment assignment may create its immutable registrations.
 func (n *Node) PrepareManagedRecoverySource(ctx context.Context, i ManagedStartupIdentity, pin [32]byte, unused bool) (resultErr error) {
 	if pin == ([32]byte{}) || i.Fresh || !isManagedAppendOnlyProtocol(i.ApplicationProtocol) ||
-		n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck || n.config.Learner != nil {
+		(n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck && n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync) || n.config.Learner != nil {
 		return fmt.Errorf("invalid managed recovery source")
 	}
 	birth, prefix, err := n.managedSQLScope(i)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -20,11 +21,18 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
+// VerifyManagedForkSource checks the immutable source registration and fork
+// options before sealing. It does not reserve a target or verify a sealed cut.
+func VerifyManagedForkSource(ctx context.Context, bucket objstore.Bucket, options ForkOptions) error {
+	_, err := managedForkIntent(ctx, bucket, options)
+	return err
+}
+
 // VerifyManagedForkTarget checks the immutable source election, target intent
 // and completed cut. It never reserves or repairs either namespace. The caller
 // must independently verify the live seal and generation anchor.
 func VerifyManagedForkTarget(ctx context.Context, bucket objstore.Bucket, o ForkOptions, cut ForkResult) error {
-	want, err := managedForkIntent(bucket, o)
+	want, err := managedForkIntent(ctx, bucket, o)
 	if err != nil {
 		return err
 	}
@@ -49,7 +57,11 @@ func VerifyManagedForkTarget(ctx context.Context, bucket objstore.Bucket, o Fork
 	return nil
 }
 
-func managedForkIntent(bucket objstore.Bucket, o ForkOptions) (forkIntent, error) {
+func managedGenerationDurability(mode string) bool {
+	return mode == string(types.ObjectStoreDurabilityBeforeAck) || mode == string(types.ObjectStoreDurabilityAsync)
+}
+
+func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (forkIntent, error) {
 	var zero forkIntent
 	source, target, err := forkPrefixes(o.SourcePrefix, o.TargetPrefix)
 	if err != nil {
@@ -58,8 +70,9 @@ func managedForkIntent(bucket objstore.Bucket, o ForkOptions) (forkIntent, error
 	if bucket == nil || !supportsCAS(bucket) || !managedGenerationProtocol(o.ApplicationProtocol) ||
 		o.SourceBootstrap.ConfigID != 1 || !validForkMemberIDs(forkMemberIDs(o.SourceBootstrap.Members)) ||
 		!validForkMemberIDs(forkMemberIDs(o.TargetMembers)) || len(o.Members) != 0 ||
-		strings.TrimSpace(o.TargetMembership.Cluster) == "" || o.TargetMembership != NewMembershipRecord(o.TargetMembership.Cluster, o.TargetMembers, string(types.ObjectStoreDurabilityBeforeAck)) {
-		return zero, fmt.Errorf("managed generation requires append-only BeforeAck, CAS and exact membership")
+		!managedGenerationDurability(o.TargetMembership.Durability) || strings.TrimSpace(o.TargetMembership.Cluster) == "" ||
+		o.TargetMembership != NewMembershipRecord(o.TargetMembership.Cluster, o.TargetMembers, o.TargetMembership.Durability) {
+		return zero, fmt.Errorf("managed generation requires append-only durability, CAS and exact membership")
 	}
 	keys := make(map[quepaxa.PublicKey]bool)
 	for _, member := range o.SourceBootstrap.Members {
@@ -70,6 +83,22 @@ func managedForkIntent(bucket objstore.Bucket, o ForkOptions) (forkIntent, error
 			return zero, fmt.Errorf("managed target requires distinct new voter keys and no registered WAL")
 		}
 		keys[member.PublicKey] = true
+	}
+	// The certified log authenticates voter keys, not the ACK policy. Verify
+	// the immutable registration written by the source voters independently
+	// of the requested target, before reserving either side of the fork.
+	key := forkKey(source, "voters/membership.json")
+	want := mustJSON(NewMembershipRecord(path.Base(source), o.SourceBootstrap.Members, o.TargetMembership.Durability))
+	r, err := bucket.Get(ctx, key)
+	if err != nil {
+		return zero, fmt.Errorf("read managed source membership: %w", err)
+	}
+	got, err := readLimitedObject(r, key, int64(len(want)))
+	if err := errors.Join(err, r.Close()); err != nil {
+		return zero, fmt.Errorf("verify managed source membership: %w", err)
+	}
+	if !bytes.Equal(got, want) {
+		return zero, fmt.Errorf("managed source membership or durability mismatch")
 	}
 	sourceHash, err := bootstrapHash(o.SourceBootstrap)
 	if err != nil {
@@ -92,10 +121,11 @@ func managedGenerationProtocol(protocol string) bool {
 // forkManagedGeneration never proposes old commands to a new quorum. It
 // installs a physical checkpoint at the authenticated cut, with no source WAL
 // or voter identity. The caller owns exclusive target startup and must bind
-// operationID to the BeforeAck source and fresh target assignments.
+// operationID to the source and fresh target assignments. For Async only
+// the sealed published prefix survives, not a locally durable suffix.
 func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (ForkResult, error) {
 	var zero ForkResult
-	intent, err := managedForkIntent(bucket, o)
+	intent, err := managedForkIntent(ctx, bucket, o)
 	if err != nil {
 		return zero, err
 	}

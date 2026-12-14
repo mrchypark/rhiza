@@ -1,6 +1,7 @@
 package recovery
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"reflect"
@@ -12,12 +13,17 @@ import (
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/qlog"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/thanos-io/objstore"
 )
 
 func TestManagedGraphGenerationPhysicalBootstrap(t *testing.T) {
 	const policy = sqlpolicy.ManagedGraphRequestMaterializationPolicy
 	f := newGraphPreparedFixtureForMembership(t, false)
 	ctx := t.Context()
+	registration := NewMembershipRecord("mixed", f.bootstrap.Members, "before-ack")
+	if err := f.bucket.Upload(ctx, "mixed/voters/membership.json", bytes.NewReader(mustJSON(registration)), objstore.WithIfNotExists()); err != nil {
+		t.Fatal(err)
+	}
 	// Source contains a real paired QCKP and a certified Graph execution
 	// exceeding the legacy archive budget. Also preserve SQL and KV receipts.
 	sql, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "ddl", SQL: "CREATE TABLE restored (id INTEGER PRIMARY KEY)"}})

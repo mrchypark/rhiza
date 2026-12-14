@@ -87,9 +87,13 @@ func (l *sqlWireCloseLifecycle) expectedCanceledPUT(prefix string, r *http.Reque
 
 func (l *sqlWireCloseLifecycle) observePUTFailures(t *testing.T, fixture *sqlStatusFixture) {
 	t.Helper()
+	l.observePUTFailuresUnder(t, fixture, "/bucket/"+fixture.source.finalPrefix+"/")
+}
+
+func (l *sqlWireCloseLifecycle) observePUTFailuresUnder(t *testing.T, fixture *sqlStatusFixture, prefix string) {
+	t.Helper()
 	fixture.closeLifecycle = l
 	control := fixture.source
-	prefix := "/bucket/" + control.finalPrefix + "/"
 	control.putReadFailure = func(r *http.Request, err error) {
 		if !l.expectedCanceledPUT(prefix, r, err) {
 			t.Errorf("unexpected PUT read failure method=%s path=%s canceled=%t owned_close=%t: %v", r.Method, r.URL.Path, errors.Is(r.Context().Err(), context.Canceled), l.closing.Load(), err)
@@ -186,12 +190,14 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 			case control.putReady <- r.URL.Path:
 			case <-control.putRelease:
 			case <-r.Context().Done():
+				w.WriteHeader(http.StatusRequestTimeout)
 				return
 			}
 			select {
 			case <-control.putRelease:
 			case <-r.Context().Done():
 				if control.putReadGateBytes == 0 {
+					w.WriteHeader(http.StatusRequestTimeout)
 					return
 				}
 			}

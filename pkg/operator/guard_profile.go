@@ -11,6 +11,7 @@ import (
 
 const (
 	GuardOnlyVersion      = "before-ack-guard-v1"
+	AsyncGuardVersion     = "async-guard-v1"
 	GenerationGuardEnv    = "RHIZA_GENERATION_GUARD"
 	guardTargetPrefix     = "rhiza-dr-"
 	guardAssignmentPrefix = "guard-v1-"
@@ -33,12 +34,26 @@ func pinnedGuardImage(image string) bool {
 	return ok && name != "" && !strings.ContainsAny(name, " @\t\n") && validInitDigest(digest) && digest != strings.Repeat("0", 64)
 }
 
+func guardVersionFor(d types.ObjectStoreDurability) string {
+	switch d {
+	case types.ObjectStoreDurabilityBeforeAck:
+		return GuardOnlyVersion
+	case types.ObjectStoreDurabilityAsync:
+		return AsyncGuardVersion
+	}
+	return ""
+}
+
 func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 	g := p.GuardOnly
-	if g == nil || g.Version != GuardOnlyVersion || p.EmbeddedRuntime || !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
-		!validNamespace(g.Service) || p.Storage.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck || p.Storage.AdminToken == "" ||
-		g.Policy.AllowDataLoss || g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay <= 0 {
-		return fmt.Errorf("guard-only recovery requires pinned reference images, explicit BeforeAck and a bounded policy")
+	if g == nil || g.Version == "" || g.Version != guardVersionFor(p.Storage.ObjStoreDurability) ||
+		g.Policy.AllowDataLoss != (g.Version == AsyncGuardVersion) {
+		return fmt.Errorf("guard version, explicit durability and loss policy must match")
+	}
+	if p.EmbeddedRuntime || !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
+		!validNamespace(g.Service) || p.Storage.AdminToken == "" ||
+		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay <= 0 {
+		return fmt.Errorf("guard-only recovery requires pinned reference images and a bounded policy")
 	}
 	return ValidateV1Alpha2ApplicationProfile(p.ApplicationProtocol, p.EvidenceFormat)
 }
@@ -74,7 +89,7 @@ func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if err := validateGuardProfile(p); err != nil {
 		return false, pin, err
 	}
-	if env != GuardOnlyVersion || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != guardAssignmentID(ref, plan.DeploymentUID, p) {
+	if env != p.GuardOnly.Version || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != guardAssignmentID(ref, plan.DeploymentUID, p) {
 		return false, pin, fmt.Errorf("guard-only process differs from original deployment")
 	}
 	if !strings.HasPrefix(ref.Name, guardTargetPrefix) {

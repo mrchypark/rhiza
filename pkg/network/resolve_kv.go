@@ -5,6 +5,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 type ResolveKVState string
@@ -64,12 +65,12 @@ func (s *Server) ResolveKV(ctx context.Context, operation string, req KVMutation
 		return ResolveKVResult{}, ErrRequestConflict
 	}
 	if !found {
-		return ResolveKVResult{State: ResolveKVUnknownOrExpired, Durability: ResolveKVDurabilityUnknown}, nil
+		return ResolveKVResult{State: ResolveKVUnknownOrExpired, Durability: ResolveKVDurabilityUnknown}, s.checkGeneration(ctx, 0)
 	}
 	result := ResolveKVResult{State: ResolveKVRetained, Receipt: &receipt, Durability: ResolveKVDurabilityUnknown}
 	if s.durability == nil {
 		result.Durability = ResolveKVDurabilityNotConfigured
-		return result, nil
+		return result, s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot))
 	}
 	if err := s.waitReceiptDurable(ctx, receipt, command.RequestID); err != nil {
 		return result, err
