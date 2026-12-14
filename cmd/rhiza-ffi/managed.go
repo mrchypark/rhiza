@@ -36,7 +36,19 @@ func goOpenManaged(input []byte) []byte {
 	return openManaged(input, false)
 }
 
+// FFI does not own the guarded Go HTTP probe or its lifecycle. Do not let
+// a writer select a different profile or a direct handle inside a guard Pod.
+func rejectGuardedOpen() []byte {
+	if _, present := os.LookupEnv(operator.GenerationGuardEnv); present {
+		return marshalError("invalid_request", "guarded runtime unsupported by FFI")
+	}
+	return nil
+}
+
 func openManaged(input []byte, app bool) []byte {
+	if rejection := rejectGuardedOpen(); rejection != nil {
+		return rejection
+	}
 	var request managedOpenRequest
 	if validInput(input) != nil || bytes.Equal(bytes.TrimSpace(input), []byte("null")) || decodeStrict(input, &request) != nil {
 		return marshalError("invalid_request", "invalid managed open request")
@@ -66,6 +78,9 @@ func openManaged(input []byte, app bool) []byte {
 	err = errors.Join(err, f.Close())
 	if err != nil {
 		return marshalError("invalid_request", "invalid managed profile")
+	}
+	if profile.GuardOnly != nil {
+		return marshalError("invalid_request", "guarded runtime unsupported by FFI")
 	}
 	kube, err := operator.NewInCluster(ref.Namespace)
 	if err != nil {

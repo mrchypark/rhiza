@@ -127,7 +127,7 @@ func run() (resultErr error) {
 	if os.Getenv("RHIZA_APP_MODE") == "direct" && os.Getenv("RHIZA_PVC_CONFIG") == "" {
 		addr = "127.0.0.1:8080"
 	}
-	server := &http.Server{Addr: addr, Handler: applicationHandler, ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Addr: addr, Handler: managedruntime.WithGuardHandler(db, applicationHandler), ReadHeaderTimeout: 5 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.ListenAndServe() }()
 	select {

@@ -13,7 +13,60 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/managedsql"
+	"github.com/mrchypark/rhiza/pkg/operator"
 )
+
+func TestGuardedFFIOpenRejectedBeforeStartup(t *testing.T) {
+	for _, key := range []string{"RHIZA_CLUSTER_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID"} {
+		t.Setenv(key, "fixture")
+	}
+	rejected := func(response []byte) {
+		t.Helper()
+		if responseErrorCode(t, response) != "invalid_request" || !strings.Contains(string(response), "guarded runtime unsupported by FFI") {
+			t.Fatal("missing explicit guard rejection")
+		}
+	}
+	for _, guard := range []string{"", operator.GuardOnlyVersion} {
+		t.Setenv(operator.GenerationGuardEnv, guard)
+		rejected(goOpen([]byte("{}")))
+		rejected(goOpenFromEnv())
+		rejected(goOpenManaged([]byte("{}")))
+		rejected(goOpen([]byte("{\"app_from_env\":true}")))
+	}
+	if err := os.Unsetenv(operator.GenerationGuardEnv); err != nil {
+		t.Fatal(err)
+	}
+	// The profile itself must block opening even without the injected env.
+	var p operator.V1Alpha2RuntimeProfile
+	p.ApplicationProtocol = "rhiza-managed-request-append-only/v1"
+	p.EvidenceFormat = p.ApplicationProtocol
+	p.EmbeddedRuntime = true
+	p.PeerPort = 9090
+	p.ProfileSecretName = "runtime"
+	p.InitImage = "example.invalid/init@sha256:" + strings.Repeat("a", 64)
+	p.GuardOnly = &operator.V1Alpha2GuardOnlyProfile{Version: operator.GuardOnlyVersion, TrustedEmbeddedSQL: true,
+		WriterImage: "example.invalid/app@sha256:" + strings.Repeat("b", 64), Service: "app",
+		Policy: operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
+	p.Storage.AdminToken = "fixture"
+	p.Storage.ObjStoreDurability = "before-ack"
+	p.Storage.ObjStoreProvider = "s3"
+	p.Storage.ObjStoreBucket = "fixture"
+	p.Storage.ObjStoreEndpoint = "s3.example.invalid"
+	profile := filepath.Join(t.TempDir(), "runtime.json")
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := json.Marshal(managedOpenRequest{RuntimeProfile: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected(goOpenManaged(input))
+	rejected(openManaged(input, true))
+}
 
 func TestManagedOpenRejectsOverridesAndMissingIdentity(t *testing.T) {
 	for _, key := range []string{"RHIZA_CLUSTER_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID"} {

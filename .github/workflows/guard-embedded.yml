@@ -1,0 +1,140 @@
+name: Guarded embedded SQL generation switch
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/guard-embedded.yml
+      - scripts/guard-*.sh
+      - pkg/operator/guard*.go
+      - pkg/operator/before_ack_recovery.go
+      - pkg/managedruntime/**
+      - pkg/managedbootstrap/**
+      - cmd/rhiza-ha-init/**
+      - examples/managed-embedded-app/**
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      RHIZA_GUARD_KIND: rhiza-guard-${{ github.run_id }}-${{ github.run_attempt }}
+      RHIZA_HOST_NAMESPACE: rhiza-guard-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install pinned Kind and Kubernetes tools
+        shell: sh
+        run: |
+          set -eu
+          go install sigs.k8s.io/kind@v0.32.0
+          tools=$(mktemp -d "$RUNNER_TEMP/guard-tools.XXXXXX")
+          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
+          printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
+          curl --fail --silent --show-error --location --max-time 60 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz -o "$tools/helm.tgz"
+          printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 "$tools/helm.tgz" | sha256sum --check
+          tar -xzf "$tools/helm.tgz" -C "$tools" linux-amd64/helm
+          mv "$tools/linux-amd64/helm" "$tools/helm"
+          chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
+          echo "$tools" >> "$GITHUB_PATH"
+      - name: Create disposable single-node Kind cluster
+        env:
+          RHIZA_RUNNER: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RHIZA_RUNNER" = github-hosted
+          umask 077
+          private=$(mktemp -d "$RUNNER_TEMP/guard-kind.XXXXXX")
+          cluster=$RHIZA_GUARD_KIND
+          kind get clusters > "$private/prior"
+          if grep -Fxq "$cluster" "$private/prior"; then exit 1; fi
+          {
+            echo "GUARD_DIR=$private"
+            echo "KUBECONFIG=$private/config"
+            echo "RHIZA_HOST_KUBECONFIG=$private/config"
+            echo "RHIZA_RUNNER=$RHIZA_RUNNER"
+          } >> "$GITHUB_ENV"
+          kind create cluster --name "$cluster" --wait 120s --kubeconfig "$private/config" \
+            --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+          kubectl --kubeconfig "$private/config" --context "kind-$cluster" create namespace "$cluster" -o json |
+            jq -er '.metadata.uid | select(length>0)' > "$private/uid"
+          echo "RHIZA_HOST_NAMESPACE_UID=$(cat "$private/uid")" >> "$GITHUB_ENV"
+      - name: Build and pin both local images in containerd without a registry
+        run: |
+          set -euo pipefail
+          cluster=$RHIZA_GUARD_KIND
+          node=$cluster-control-plane
+          ctr() { docker exec "$node" ctr -n k8s.io images "$@"; }
+          build() {
+            repo=local.invalid/$cluster/$1
+            tag=$repo:$GITHUB_SHA
+            docker build --provenance=false -f "$2" -t "$tag" .
+            kind load docker-image --name "$cluster" "$tag"
+            digest=$(ctr ls | awk -v tag="$tag" '$1==tag {print $3}')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            ref=$repo@$digest
+            ctr ls -q > "$GUARD_DIR/images"
+            if ! grep -Fxq "$ref" "$GUARD_DIR/images"; then ctr tag "$tag" "$ref"; fi
+            docker exec "$node" crictl inspecti "$ref" | jq -e --arg pin "$ref" '.status.repoDigests | index($pin) != null' >/dev/null
+            echo "$3=$ref" >> "$GITHUB_ENV"
+            echo "$ref"
+            docker image rm "$tag"
+          }
+          build operator Dockerfile.operator RHIZA_RELEASE_IMAGE
+          build app examples/managed-embedded-app/Dockerfile RHIZA_GUARD_WRITER_IMAGE
+      - name: Install CRDs and namespace-limited NetworkChaos controller
+        run: |
+          set -euo pipefail
+          cluster=$RHIZA_GUARD_KIND
+          test "$(kubectl config current-context)" = "kind-$cluster"
+          curl -fsSL --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$GUARD_DIR/mesh.tgz"
+          echo "c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38  $GUARD_DIR/mesh.tgz" | sha256sum -c
+          helm show crds "$GUARD_DIR/mesh.tgz" | kubectl create -f -
+          kubectl create -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml
+          kubectl wait --for=condition=Established --timeout=90s crd --all
+          sh scripts/guard-chaos-install.sh install "kind-$cluster" "$cluster" "$GUARD_DIR/mesh.jsonl"
+      - name: Partition operator from three live writers for 50s and verify switch
+        env:
+          RHIZA_GUARD_EMBEDDED_SQL: "true"
+          RHIZA_GUARD_NAMESPACE_FINALIZER: caller-verified
+        run: timeout -k 120s 20m sh scripts/guard-recovery-ci.sh
+      - name: Verify rollback and remove only the owned namespace
+        if: always() && env.RHIZA_HOST_NAMESPACE_UID != ''
+        run: |
+          set -euo pipefail
+          ns=$RHIZA_HOST_NAMESPACE
+          test "$(kubectl config current-context)" = "kind-$ns"
+          test "$(kubectl get namespace "$ns" -o jsonpath='{.metadata.uid}')" = "$RHIZA_HOST_NAMESPACE_UID"
+          if test -f "$GUARD_DIR/mesh.jsonl"; then
+            sh scripts/guard-chaos-install.sh cleanup "kind-$ns" "$ns" "$GUARD_DIR/mesh.jsonl"
+          fi
+          jq -n --arg id "$RHIZA_HOST_NAMESPACE_UID" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$id}}' |
+            kubectl delete --raw "/api/v1/namespaces/$ns" -f - >/dev/null
+          kubectl wait --for=delete "namespace/$ns" --timeout=150s
+          kubectl get namespace "$ns" --ignore-not-found -o name > "$GUARD_DIR/remaining"
+          test ! -s "$GUARD_DIR/remaining"
+      - name: Remove disposable cluster even after partial installation
+        if: always() && env.GUARD_DIR != ''
+        run: |
+          set -euo pipefail
+          kind delete cluster --name "$RHIZA_GUARD_KIND" --kubeconfig "$KUBECONFIG"
+          kind get clusters > "$GUARD_DIR/after"
+          if grep -Fxq "$RHIZA_GUARD_KIND" "$GUARD_DIR/after"; then exit 1; fi
+          case "$GUARD_DIR" in "$RUNNER_TEMP"/guard-kind.??????) rm -rf -- "$GUARD_DIR" ;; *) exit 1 ;; esac
+          test ! -e "$GUARD_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guard-embedded-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/guard-receipts.*
+          if-no-files-found: warn
+          retention-days: 7

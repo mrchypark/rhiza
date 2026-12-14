@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
@@ -19,14 +20,17 @@ const (
 	guardGenerationLabel  = "rhiza.mrchypark.dev/generation"
 )
 
-// V1Alpha2GuardOnlyProfile selects a new reference-host-only deployment.
+// V1Alpha2GuardOnlyProfile selects a new fixed, guard-aware deployment.
 // The installer must trust both image digests and isolate storage credentials
 // to this writer set. A mutable tag is never a capability assertion.
 type V1Alpha2GuardOnlyProfile struct {
-	Version     string
-	WriterImage string
-	Service     string
-	Policy      AutoPolicy
+	// TrustedEmbeddedSQL authorizes the pinned app's own entrypoint, not
+	// arbitrary embedded workloads or a retrofit of an existing assignment.
+	TrustedEmbeddedSQL bool `json:",omitempty"`
+	Version            string
+	WriterImage        string
+	Service            string
+	Policy             AutoPolicy
 }
 
 func pinnedGuardImage(image string) bool {
@@ -50,10 +54,14 @@ func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 		g.Policy.AllowDataLoss != (g.Version == AsyncGuardVersion) {
 		return fmt.Errorf("guard version, explicit durability and loss policy must match")
 	}
-	if p.EmbeddedRuntime || !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
+	if p.EmbeddedRuntime != g.TrustedEmbeddedSQL || p.EmbeddedRuntime &&
+		(g.Version != GuardOnlyVersion || p.ApplicationProtocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol || p.Storage.Local || p.Storage.Learner != nil) {
+		return fmt.Errorf("trusted embedded guard requires explicit embedded SQL BeforeAck")
+	}
+	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
 		!validNamespace(g.Service) || p.Storage.AdminToken == "" ||
 		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay <= 0 {
-		return fmt.Errorf("guard-only recovery requires pinned reference images and a bounded policy")
+		return fmt.Errorf("guard-only recovery requires pinned images and a bounded policy")
 	}
 	return ValidateV1Alpha2ApplicationProfile(p.ApplicationProtocol, p.EvidenceFormat)
 }
@@ -65,13 +73,34 @@ func validateGuardWorkload(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) e
 	c := spec.Workload.PodTemplate.Spec.Containers
 	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || spec.RuntimeProfileRef.Name != p.ProfileSecretName || spec.ApplicationProtocol != p.ApplicationProtocol ||
 		len(c) != 1 || c[0].Image != p.GuardOnly.WriterImage || len(c[0].Command)+len(c[0].Args)+len(c[0].Env) != 0 {
-		return fmt.Errorf("guard-only recovery requires a fixed reference host and immutable profile")
+		return fmt.Errorf("guard-only recovery requires a fixed host and immutable profile")
+	}
+	if p.EmbeddedRuntime {
+		if len(spec.Workload.PodTemplate.Spec.Volumes) != 0 {
+			return fmt.Errorf("guarded application cannot add volumes")
+		}
+		return validateGuardApp(c[0])
+	}
+	return nil
+}
+
+func validateGuardApp(c V1Alpha2Container) error {
+	if len(c.Command)+len(c.Args)+len(c.Env)+len(c.VolumeMounts) != 0 ||
+		c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil ||
+		c.ReadinessProbe.HTTPGet.Path != "/readyz" || c.ReadinessProbe.HTTPGet.Port != 8080 ||
+		len(c.Ports) != 1 || c.Ports[0].Name != "http" || c.Ports[0].ContainerPort != 8080 ||
+		c.Ports[0].Protocol != "" && c.Ports[0].Protocol != "TCP" {
+		return fmt.Errorf("guarded app requires image entrypoint, http:8080 and /readyz without overrides")
 	}
 	return nil
 }
 
 func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2RuntimeProfile) string {
-	return guardAssignmentPrefix + hashJSON([]string{p.GuardOnly.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, p.GuardOnly.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, p.GuardOnly.Service})
+	fields := []string{p.GuardOnly.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, p.GuardOnly.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, p.GuardOnly.Service}
+	if p.GuardOnly.TrustedEmbeddedSQL {
+		fields = append(fields, "trusted-embedded-sql-v1")
+	}
+	return guardAssignmentPrefix + hashJSON(fields)
 }
 
 func guardPinName(ref V1Alpha2ClusterRef) string { return "rhiza-anchor-" + hashJSON(ref)[:40] }

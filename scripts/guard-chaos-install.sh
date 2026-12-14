@@ -22,6 +22,13 @@ case $ctx in ''|-*) die "explicit test context required";; esac
 case $ns in default|kube-*|rhiza|chaos-mesh|''|*[!a-z0-9-]*|-*|*-) die "dedicated test namespace required";; esac
 [ "${#ns}" -le 63 ] || die "invalid namespace"
 k() { kubectl --context="$ctx" --namespace="$ns" --request-timeout=30s "$@"; }
+socket_dir=/run/k3s/containerd
+if [ -n "${RHIZA_GUARD_KIND-}" ]; then
+  [ "${GITHUB_ACTIONS-}" = true ] && [ "${RHIZA_RUNNER-}" = github-hosted ] &&
+    [ "$RHIZA_GUARD_KIND" = "rhiza-guard-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] &&
+    [ "$ns" = "$RHIZA_GUARD_KIND" ] && [ "$ctx" = "kind-$ns" ] || die "invalid isolated Kind scope"
+  socket_dir=/run/containerd
+fi
 work=$(mktemp -d)
 trap 'rm -f "$work/chart.tgz" "$work/render" "$work/docs" "$work/plan" "$work/list" "$work/obj" "$work/check"; rmdir "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -156,9 +163,9 @@ render() {
     --set-json "controllerManager.enabledControllers=$controllers" \
     --set-json 'controllerManager.enabledWebhooks=["networkchaos"]' --set-json 'webhook.CRDS=["networkchaos"]' \
     --set dashboard.create=false,dnsServer.create=false,prometheus.create=false,bpfki.create=false,enableProfiling=false \
-    --set chaosDaemon.runtime=containerd,chaosDaemon.socketPath=/run/k3s/containerd/containerd.sock,chaosDaemon.privileged=true > "$work/render"
+    --set "chaosDaemon.runtime=containerd,chaosDaemon.socketPath=$socket_dir/containerd.sock,chaosDaemon.privileged=true" > "$work/render"
   yq -o=json -I=0 'select(.kind != null)' "$work/render" > "$work/docs"
-  jq -se --arg ns "$ns" --arg label "$label" --arg uid "$uid" --arg release "$release" --argjson controllers "$controllers" '
+  jq -se --arg socket "$socket_dir" --arg ns "$ns" --arg label "$label" --arg uid "$uid" --arg release "$release" --argjson controllers "$controllers" '
     map(
       select(.metadata.labels["app.kubernetes.io/component"]!="chaos-dashboard" and
              .metadata.labels["app.kubernetes.io/component"]!="dns-server") |
@@ -187,7 +194,7 @@ render() {
     select([.[]|select(.kind=="Deployment" or .kind=="DaemonSet")]|length==2) |
     select(any(.[]; .kind=="DaemonSet" and .metadata.name=="chaos-daemon" and
       (.spec.template.spec | .hostPID and .containers[0].securityContext.privileged and
-        any(.volumes[]; .name=="socket-path" and .hostPath.path=="/run/k3s/containerd") and
+        any(.volumes[]; .name=="socket-path" and .hostPath.path==$socket) and
         (.containers[0].command|index("/host-run/containerd.sock")!=null and index("containerd")!=null)))) |
     select(any(.[]; .kind=="Deployment" and .metadata.name=="chaos-controller-manager" and
       (.spec.template.spec.containers[0].env|map({key:.name,value:.value})|from_entries|
@@ -203,10 +210,10 @@ verify() {
   check_receipt
   k rollout status daemonset/chaos-daemon --timeout=180s --request-timeout=190s
   k rollout status deployment/chaos-controller-manager --timeout=180s --request-timeout=190s
-  k get daemonset/chaos-daemon -o json | jq -e --arg uid "$uid" --arg label "$label" '
+  k get daemonset/chaos-daemon -o json | jq -e --arg socket "$socket_dir" --arg uid "$uid" --arg label "$label" '
     .metadata.labels[$label]==$uid and .status.numberReady==1 and .status.desiredNumberScheduled==1 and
     (.spec.template.spec | .hostPID and .containers[0].securityContext.privileged and
-      any(.volumes[];.name=="socket-path" and .hostPath.path=="/run/k3s/containerd") and
+      any(.volumes[];.name=="socket-path" and .hostPath.path==$socket) and
       (.containers[0].command|index("/host-run/containerd.sock")!=null and index("containerd")!=null))' >/dev/null
   k get deployment/chaos-controller-manager -o json | jq -e --arg uid "$uid" --arg label "$label" --arg ns "$ns" --argjson controllers "$controllers" '
     .metadata.labels[$label]==$uid and .status.readyReplicas==1 and
@@ -224,7 +231,14 @@ before=$(crds)
 case $action in
   install)
     idle
-    k get nodes -o json | jq -e '(.items|length)==1 and (.items[0].status.nodeInfo | (.kubeletVersion|contains("k3s")) and (.containerRuntimeVersion|startswith("containerd://")))' >/dev/null
+    if [ -n "${RHIZA_GUARD_KIND-}" ]; then
+      k get nodes -o json | jq -e --arg node "$ns-control-plane" '
+        (.items|length)==1 and .items[0].metadata.name==$node and
+        (.items[0].status.nodeInfo.containerRuntimeVersion|startswith("containerd://"))' >/dev/null
+      docker exec "$ns-control-plane" test -S "$socket_dir/containerd.sock"
+    else
+      k get nodes -o json | jq -e '(.items|length)==1 and (.items[0].status.nodeInfo | (.kubeletVersion|contains("k3s")) and (.containerRuntimeVersion|startswith("containerd://")))' >/dev/null
+    fi
     k get deployments.apps,daemonsets.apps -A -o json | jq -e 'all(.items[];.metadata.name!="chaos-controller-manager" and .metadata.name!="chaos-daemon")' >/dev/null
     k get "$hooks" -o json | jq -e 'all(.items[].webhooks[]?.rules[]?.apiGroups[]?; .!="chaos-mesh.org")' >/dev/null
     inventory

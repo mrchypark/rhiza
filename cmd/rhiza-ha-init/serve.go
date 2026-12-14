@@ -2,11 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,7 +46,7 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 		return err
 	}
 	if cfg.ExperimentalGenerationGuard {
-		handler = guardProbeHandler(handler, cfg, host.Query)
+		handler = managedruntime.GuardProbeHandler(handler, cfg, host.Query)
 	}
 	listener, err := net.Listen("tcp", listen)
 	if err != nil {
@@ -89,43 +86,6 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 		return nil
 	}
 	return err
-}
-
-// The private reference host does not expose the node's HTTP server. Prove
-// quorum through a real linearizable managed read, never local readiness.
-func guardProbeHandler(next http.Handler, cfg managedsql.Config, query func(context.Context, managedsql.QueryRequest) (managedsql.QueryResponse, error)) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/recovery/probe" {
-			next.ServeHTTP(w, r)
-			return
-		}
-		token := cfg.Runtime.AdminToken
-		nonce := r.URL.Query().Get("nonce")
-		b, err := hex.DecodeString(nonce)
-		if token == "" || r.Method != http.MethodGet || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 || err != nil || len(b) != 32 || r.URL.Query().Get("exclude") != "" {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		res, err := query(ctx, managedsql.QueryRequest{SQL: "SELECT 1", Consistency: "linearizable"})
-		if err != nil {
-			http.Error(w, "quorum unverified", http.StatusServiceUnavailable)
-			return
-		}
-		probe := network.RecoveryProbe{Nonce: nonce, Status: network.VoterRecoveryStatus{ClusterID: string(cfg.Runtime.ClusterID), NodeID: string(cfg.Runtime.NodeID), Durability: string(cfg.Runtime.ObjStoreDurability), Ready: true, Quorum: true, CertifiedTip: res.ConsensusTip, AppliedTip: res.AppliedSlot}}
-		payload, err := json.Marshal(probe)
-		if err != nil {
-			http.Error(w, "probe unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		mac := hmac.New(sha256.New, []byte(token))
-		mac.Write(payload)
-		probe.MAC = hex.EncodeToString(mac.Sum(nil))
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(probe)
-	})
 }
 
 func checkReady(ctx context.Context, client *http.Client, endpoint, token string) error {

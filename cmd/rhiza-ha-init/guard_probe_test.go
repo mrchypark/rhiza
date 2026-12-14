@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
@@ -20,7 +21,7 @@ func TestGuardProbeUsesLinearizableRead(t *testing.T) {
 	cfg.Runtime.NodeID = "voter"
 	healthy := true
 	calls := 0
-	handler := guardProbeHandler(http.NotFoundHandler(), cfg, func(ctx context.Context, q managedsql.QueryRequest) (managedsql.QueryResponse, error) {
+	handler := managedruntime.GuardProbeHandler(http.NotFoundHandler(), cfg, func(ctx context.Context, q managedsql.QueryRequest) (managedsql.QueryResponse, error) {
 		calls++
 		if q.Consistency != "linearizable" || q.SQL != "SELECT 1" {
 			t.Fatalf("invalid probe read: %+v", q)

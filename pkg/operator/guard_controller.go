@@ -51,6 +51,36 @@ func guardSelector(svc object, uid string) bool {
 	return len(sel) == 2 && sel[guardClusterLabel] == uid && sel[guardGenerationLabel] == "0"
 }
 
+func guardAppService(svc object) bool {
+	ports := list(nested(svc, "spec", "ports"))
+	if len(ports) != 1 || nested(svc, "spec", "type") != "ClusterIP" || nested(svc, "spec", "clusterIP") == "None" {
+		return false
+	}
+	port := asObject(ports[0])
+	return port["protocol"] == "TCP" && number(port["port"]) == 8080 &&
+		(port["targetPort"] == "http" || number(port["targetPort"]) == 8080)
+}
+
+// ReadIndex cannot establish that the application's own dependencies are
+// ready. Conversely, kubelet readiness is not quorum or activation authority.
+func guardAppsReady(pods []object) bool {
+	for _, pod := range pods {
+		ready := false
+		for _, raw := range list(nested(pod, "status", "conditions")) {
+			if condition := asObject(raw); condition["type"] == "Ready" {
+				if ready || condition["status"] != "True" {
+					return false
+				}
+				ready = true
+			}
+		}
+		if !ready || nested(pod, "status", "phase") != "Running" {
+			return false
+		}
+	}
+	return len(pods) > 0
+}
+
 func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) (guardStage, error) {
 	init, err := parseV1Alpha2ApplicationInit(s)
 	if err != nil {
@@ -173,6 +203,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	if p.EmbeddedRuntime && !guardAppService(svc) {
+		return fmt.Errorf("guarded application requires a ClusterIP Service for http:8080")
+	}
 	if !guardSelector(svc, ref.UID) {
 		if str(nested(svc, "metadata", "annotations", guardSource)) == ref.UID {
 			return nil
@@ -278,6 +311,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	pods, err := writers.verifyWriters(ctx, stage)
 	if err != nil {
 		return err
+	}
+	if p.EmbeddedRuntime && !guardAppsReady(pods) {
+		return ErrV1Alpha2BootstrapPending
 	}
 	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {
 		return err

@@ -196,6 +196,9 @@ func runServe(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if profile.GuardOnly != nil && profile.EmbeddedRuntime {
+		return errors.New("guarded embedded application cannot use the reference host")
+	}
 	if (profile.GuardOnly != nil && os.Getenv(operator.GenerationGuardEnv) != profile.GuardOnly.Version) || (profile.GuardOnly == nil && os.Getenv(operator.GenerationGuardEnv) != "") {
 		return errors.New("managed writer guard differs from installed profile")
 	}

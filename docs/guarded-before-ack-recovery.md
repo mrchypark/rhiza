@@ -1,7 +1,8 @@
 # Guarded BeforeAck and Async recovery
 
-Use this only for a **new** managed v1alpha2 reference-host deployment in a
-dedicated namespace. A permanent archive HEAD compare-and-swap seal and
+Use this only for a **new** managed v1alpha2 reference host or the opt-in
+trusted embedded SQL host below, in a dedicated namespace without PVCs.
+A permanent archive HEAD compare-and-swap seal and
 writer admission checks replace physical shutdown **only on this path**.
 A live, healthy source quorum can lose authority. Do not retrofit a legacy
 cluster or use this to skip physical fencing elsewhere.
@@ -39,7 +40,69 @@ The storage backend must support conditional HEAD updates.
 }
 ```
 
-### Async: explicit acceptance of lost acknowledgments
+### Trusted embedded Go SQL host (BeforeAck only)
+
+Start from the SQL profile above. Add top-level `"EmbeddedRuntime": true`
+and `"TrustedEmbeddedSQL": true` **inside** `GuardOnly`. Pin the reviewed
+application digest as `GuardOnly.WriterImage` and use that exact image in the
+source CR. The init digest is still the trusted operator build. The embedded
+role is part of the immutable assignment identity: never convert an existing
+deployment by changing its Secret or flags. Async, Graph profiles, PVCs,
+additional containers, custom commands, args, env, mounts and volumes are
+not supported. Leave the image entrypoint intact. Use this container in
+the source example below:
+
+```yaml
+- name: sql
+  image: "<application>@sha256:<digest>"
+  ports: [{name: http, containerPort: 8080, protocol: TCP}]
+  readinessProbe:
+    httpGet: {path: /readyz, port: 8080}
+    timeoutSeconds: 3
+```
+
+Open exactly one managed runtime for the process lifetime. Use only its
+Host for application SQL. Mount the control handler **outside** the app's
+router and authentication middleware on the Pod's private HTTP port 8080:
+
+```go
+rt, err := managedruntime.OpenFromEnvironment(ctx)
+if err != nil { return err }
+defer rt.Close() // drain app requests first; surface Close errors in production
+app := newApplicationHandler(rt.Host())
+server := &http.Server{Addr: ":8080", Handler: rt.GuardHandler(app)}
+```
+
+Alternatively, with `db, err := managedruntime.OpenAppFromEnvironment(ctx)`,
+pass the original, unwrapped handle to `managedruntime.WithGuardHandler(db, app)`.
+The [test app](../examples/managed-embedded-app/main.go) is unauthenticated
+and for isolated fixtures only. Protect app routes independently. The wrapper
+reserves `GET /recovery/probe` for the operator's bearer-authenticated,
+nonce-bound, signed linearizable SQL read. Never log or proxy its credentials.
+Keep Pod networking private. The app owns `GET /readyz`: check Host readiness
+and your application dependencies. Do not report ready until serving.
+The target requires every Pod Ready **and** every signed quorum/cut check.
+Use a non-headless ClusterIP Service with one TCP port 8080 targeting
+`http` or 8080, and the exact selector below.
+
+The image is a trust boundary, not runtime attestation. Never expose alternate
+writers, direct database access, repair or membership controls. Guarded
+startup skips ordinary replacement. A container restart must retain its Pod
+identity, bootstrap handoff and original assignment; the replacement cluster
+also rechecks its immutable anchor pin. Missing/recreated Pods cannot
+substitute for the original inventory. A seal rejects stale writes and
+linearizable reads even on a live old quorum, not local reads, process
+execution, external effects or previously issued I/O. Fence those separately.
+Preserve pending writes, UNKNOWN outcomes and external anchor evidence;
+neither traffic routing nor this probe satisfies a separate fencing contract.
+
+For isolated CI qualification use `scripts/guard-recovery-ci.sh` with its
+existing scope and cleanup requirements, `RHIZA_GUARD_EMBEDDED_SQL=true`,
+`RHIZA_MANAGED_FIXTURE_CASE=internal` and `RHIZA_GUARD_WRITER_IMAGE` pinned
+to the matching example build. This is a separate run from reference-host
+qualification; do not infer a deployment pass from unit tests.
+
+### Async: explicit acceptance of lost acknowledgments (reference host only)
 
 For a **new** Async deployment only, make all three changes together in
 the immutable profile above:
@@ -137,7 +200,7 @@ Restrict Service edits like recovery commands. Protect CR status, workloads,
 images, Secrets, anchor ConfigMaps and storage credentials. The controller
 checks the original Deployment revision, one owned ReplicaSet, bootstrap
 identities and guarded Pod templates. This cannot exclude out-of-band writers
-with stolen credentials. Mixed writers, ambiguous history, embedded runtimes,
+with stolen credentials. Mixed writers, ambiguous history, untrusted embedded runtimes,
 PVC workloads and custom writer commands or environment are unsupported.
 
 ## Activation and failure handling

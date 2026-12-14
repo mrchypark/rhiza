@@ -44,6 +44,16 @@ printf '%s\n' "$namespace" | grep -Eq '^rhiza-(guard|ha-chaos)-[a-z0-9-]+$' || e
 [ "${#namespace}" -le 63 ] || exit 2
 printf '%s\n' "$RHIZA_HOST_NAMESPACE_UID" | grep -Eq '^[0-9a-fA-F-]{16,64}$' || exit 2
 protocol=$(managed_fixture_profile_protocol "${RHIZA_MANAGED_FIXTURE_CASE:-internal}")
+embedded=${RHIZA_GUARD_EMBEDDED_SQL:-false}
+case "$embedded" in
+  false) unavailable='operation unavailable' ;;
+  true)
+    # Only the managed-embedded-app test image; never point at a live app.
+    [ "$writer" != "$image" ] && [ "$protocol" = rhiza-managed-request-append-only/v1 ] || exit 2
+    unavailable='operation failed or outcome unknown'
+    ;;
+  *) exit 2 ;;
+esac
 kctl() {
   if [ "${RHIZA_GUARD_MODE:-ci}" = local ]; then
     set -- --context="$RHIZA_GUARD_CONTEXT" "$@"
@@ -120,13 +130,14 @@ k --request-timeout=160s wait --for=condition=Ready pod/versity pod/guard-client
 client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
 client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
 [ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$bucket")" = 200 ]
-jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
+jq -n --argjson embedded "$embedded" --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
  {InitImage:$init,ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
  GuardOnly:{Version:"before-ack-guard-v1",WriterImage:$writer,Service:"rhiza-sql",Policy:{failureGraceSeconds:8,cooldownSeconds:60,maxRecoveriesPerDay:1}},
  Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
  objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
- objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
+ objstore_secret_key:$secret,objstore_durability:"before-ack"}} |
+ if $embedded then .EmbeddedRuntime=true | .GuardOnly.TrustedEmbeddedSQL=true else . end' > "$private/runtime.json"
 secret runtime --from-file="$private/runtime.json"
 kctl kustomize deploy/operator-managed > "$private/install.yaml"
 yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"
@@ -137,10 +148,14 @@ jq -e --arg ns "$namespace" '
  else error("unexpected install scope") end |
  (.items[]|select(.kind=="Deployment" and .metadata.name=="rhiza-operator")|.spec.template.spec.containers[]|select(.name=="operator")|.args)+=["--poll-interval=1s"]' "$private/rendered" | create
 k --request-timeout=160s rollout status deployment/rhiza-operator --timeout=150s
-jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" '
+jq -n --argjson embedded "$embedded" --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" '
  {apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},
  spec:{logicalID:$name,genesisIntent:"Create",replicas:3,automaticRecovery:"A",applicationProtocol:$protocol,
- runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer}]}}}}}' | create
+ runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer}]}}}}} |
+ if $embedded then .spec.workload.podTemplate.spec.containers[0] += {
+   ports:[{name:"http",containerPort:8080,protocol:"TCP"}],
+   readinessProbe:{httpGet:{path:"/readyz",port:8080},timeoutSeconds:3}
+ } else . end' | create
 uid=$(k get rhizaclusters "$source_name" -o json | jq -er '.metadata.uid|select(length>0)')
 
 wait_for() {
@@ -308,9 +323,9 @@ n=0
 for ip in $old_ips; do
   n=$((n+1))
   http "$ip" query "$query" 503
-  [ "$(cat "$private/body")" = "operation unavailable" ]
+  [ "$(cat "$private/body")" = "$unavailable" ]
   http "$ip" execute "{\"request_id\":\"stale-$n\",\"sql\":\"INSERT INTO guard_ci VALUES (10$n)\"}" 503
-  [ "$(cat "$private/body")" = "operation unavailable" ]
+  [ "$(cat "$private/body")" = "$unavailable" ]
   printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
 done
 for ip in $new_ips; do

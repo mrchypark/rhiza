@@ -10,9 +10,9 @@
 
 | 구성 요소 | 현재 역할 |
 | --- | --- |
-| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 적용한다. 세대 전환은 아래의 가드가 설정된 참조 호스트에서만 지원한다. |
+| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 일반 구성에서는 Host가 승인한 replica 변경을 적용한다. 세대 전환은 아래의 전용 가드 구성으로 제한한다. |
 | Kubernetes Deployment와 kubelet | 오퍼레이터가 적용한 replica 수를 유지하고 컨테이너를 재시작한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
-| 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
+| 임베디드·참조 managed runtime | 일반 구성에서는 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. GuardOnly에서는 교체 루프를 실행하지 않는다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
 
 실제 경로는 [operator 진입점](../cmd/rhiza-operator/main.go),
@@ -182,17 +182,25 @@ quorum을 잃으면 쓰기와 linearizable 읽기는 실패한다. 준비된 노
 우선 원래 노드·디스크·네트워크를 복원하며 pending state와 UNKNOWN의 원본을 보존한다.
 UNKNOWN을 해결하려고 새 ID나 변경한 payload로 mutation을 다시 제출하지 않는다.
 
-앱이 `managedruntime.OpenFromEnvironment`를 직접 호출하는 구성과 PVC를 사용하는
-구성에서는 `GuardOnly`를 쓸 수 없다. `automaticRecovery` 값만 바꿔도 세대가 전환되지는 않는다.
-
 [가드를 사용하는 세대 복구](guarded-before-ack-recovery.md)는 전용 네임스페이스에
-PVC 없이 새로 배포하는 참조 호스트에서만 지원한다. 변경할 수 없는 프로필과
+PVC 없이 새로 배포하는 참조 호스트 또는 명시적으로 승인한 Go 내장 SQL 앱에만 적용한다.
+v0.37.0의 참조 호스트 전용 구성에는 이 Go 확장이 없다. 기존 배포에 소급 적용하지 않는다.
+변경할 수 없는 프로필과
 추가 RBAC, 전용 Service가 필요하다. 오퍼레이터는 원본 아카이브를 영구 봉인하고
 교체 클러스터를 검증한 뒤 Service가 가리키는 대상을 바꾼다.
 
+Go 앱은 SQL 정책 9와 BeforeAck를 사용하고 `EmbeddedRuntime: true`와
+`GuardOnly.TrustedEmbeddedSQL: true`를 함께 설정한다. `managedruntime.OpenFromEnvironment`로
+열면 `rt.GuardHandler(app)`을, `OpenAppFromEnvironment`로 열면 원래 핸들로
+`managedruntime.WithGuardHandler(db, app)`을 최상위 HTTP 핸들러로 사용한다.
+앱은 8080 포트에서 자체 의존성과 DB를 확인하는 `/readyz`를 제공한다. 가드의
+`/recovery/probe`가 실제 쿼럼을 따로 검증한다. 이 구성에서는 일반 멤버 교체 루프를
+실행하지 않는다. Rust/C FFI, Graph 프로필, PVC, Async는 이 Go 경로에 해당하지 않는다.
+가드는 이전 프로세스 종료나 외부 결제·메시지 발송 중단을 보증하지 않는다.
+
 자동 복구의 기본값은 `OFF`다. `A`나 `B`를 선택하면 기존 노드가 쿼럼을 유지해도
 오퍼레이터가 네트워크에서 격리되어 쿼럼을 확인하지 못할 때 복구가 시작될 수 있다.
-Async로 세대를 복구하려면 `async-guard-v1`과 `allowDataLoss: true`를 함께 지정해야 한다.
+참조 호스트에서 Async로 세대를 복구하려면 `async-guard-v1`과 `allowDataLoss: true`를 함께 지정해야 한다.
 수동 복구와 자동 복구 모두 봉인 시점까지 아카이브에 반영되지 않은 쓰기는
 성공 응답을 받은 뒤에도 잃을 수 있다.
 

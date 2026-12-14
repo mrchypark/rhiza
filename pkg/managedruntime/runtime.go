@@ -36,6 +36,7 @@ type RuntimeRequest struct {
 // Runtime owns an open managed Host and its replacement loop.
 type Runtime struct {
 	host      *managedsql.Host
+	guard     *guardProbe
 	cancel    context.CancelFunc
 	cleanup   func() error
 	done      chan struct{}
@@ -74,6 +75,12 @@ func Open(ctx context.Context, req RuntimeRequest) (*Runtime, error) {
 	}
 	loopCtx, cancel := context.WithCancel(ctx)
 	rt := &Runtime{host: host, cancel: cancel, cleanup: cleanup, done: make(chan struct{})}
+	if cfg.ExperimentalGenerationGuard {
+		// A guarded deployment must retain its exact initial writer set.
+		rt.guard = newGuardProbe(cfg, host.Query)
+		close(rt.done)
+		return rt, nil
+	}
 	go func() {
 		defer close(rt.done)
 		RunReplacementLoop(loopCtx, host, cfg)
@@ -104,6 +111,12 @@ func (r *Runtime) Close() error {
 }
 
 func validate(req RuntimeRequest) error {
+	if req.Profile.GuardOnly == nil && os.Getenv(operator.GenerationGuardEnv) != "" {
+		return errors.New("generation guard profile missing")
+	}
+	if g := req.Profile.GuardOnly; g != nil && (!req.Profile.EmbeddedRuntime || !g.TrustedEmbeddedSQL || os.Getenv(operator.GenerationGuardEnv) != g.Version || g.Version != operator.GuardOnlyVersion) {
+		return errors.New("guarded embedded SQL identity required")
+	}
 	if req.Kube == nil || req.Ref.Name == "" || req.Ref.Namespace == "" || req.Ref.UID == "" {
 		return errors.New("managed cluster identity required")
 	}
@@ -164,6 +177,9 @@ func requestFromEnvironment() (RuntimeRequest, error) {
 // RunReplacementLoop reconciles managed membership until ctx is cancelled.
 // The caller must wait for it to return before closing host.
 func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
+	if cfg.ExperimentalGenerationGuard {
+		return
+	}
 	ctx = localtesthooks.WithManagedControlLoop(ctx)
 	last := ""
 	for {

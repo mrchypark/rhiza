@@ -338,6 +338,11 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		if c.Image != profile.GuardOnly.WriterImage {
 			return nil, fmt.Errorf("guard-only writer image mismatch")
 		}
+		if profile.EmbeddedRuntime {
+			if err := validateGuardApp(c); err != nil {
+				return nil, err
+			}
+		}
 		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardOnly.Version})
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")

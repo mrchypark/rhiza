@@ -167,6 +167,9 @@ func goOpen(input []byte) []byte {
 }
 
 func goOpenContext(parent context.Context, input []byte) []byte {
+	if rejection := rejectGuardedOpen(); rejection != nil {
+		return rejection
+	}
 	if err := validInput(input); err != nil {
 		return errorJSON(err)
 	}
@@ -208,6 +211,9 @@ func openDirect(parent context.Context, config rhiza.Config, app bool) []byte {
 }
 
 func goOpenFromEnv() []byte {
+	if rejection := rejectGuardedOpen(); rejection != nil {
+		return rejection
+	}
 	config, err := rhiza.ConfigFromEnv()
 	if err != nil {
 		return errorJSON(err)

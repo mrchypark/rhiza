@@ -174,6 +174,13 @@ func checkGuardPod(live, expected object) error {
 		}
 		for i, entry := range got {
 			c, w := asObject(entry), asObject(want[i])
+			if key == "containers" && nested(w, "readinessProbe", "httpGet") != nil {
+				if !embeddedReadinessJSONEqual(mustMarshal(c["readinessProbe"]), mustMarshal(w["readinessProbe"])) ||
+					!sameJSON(mustMarshal(c["ports"]), mustMarshal(w["ports"])) ||
+					c["livenessProbe"] != nil || c["startupProbe"] != nil {
+					return fmt.Errorf("guarded application probe or port changed")
+				}
+			}
 			if len(list(c["envFrom"])) != 0 || c["workingDir"] != nil || c["lifecycle"] != nil {
 				return fmt.Errorf("unverified writer environment")
 			}
