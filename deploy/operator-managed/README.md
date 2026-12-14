@@ -1,5 +1,10 @@
 # Cluster-scoped profiles and multi-namespace managed installation
 
+For a single namespace, choose this overlay or the [Helm chart](../helm/rhiza-operator/).
+See the [Korean operator guide](../../docs/operator-guide-ko.md) and the
+[embedded Go application](../../examples/managed-embedded-app/) for an
+in-process alternative to the reference host.
+
 ## Isolated autoscaler functional check
 
 See the [revision-specific validation summary](../../docs/reviews/operator-autoscale-validation.md)
@@ -50,7 +55,7 @@ stabilization or reuse past repair completion certificates.
 
 The profile-reference and multi-namespace options below require v0.30.4 or
 later. The previously published v0.28.0 image predates these options.
-The manifests select v0.36.0 for the operator, profile `InitImage` and workload
+The manifests select v0.37.0 for the operator, profile `InitImage` and workload
 image. For an unreleased candidate, override all three with the same tested
 image.
 
@@ -84,8 +89,9 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    schema illustration, not usable credentials or an automatically provisioned
    endpoint. For S3, use `host[:port]`, not a URL; TLS is the default
    (`objstore_insecure: false`). Use the supported provider-specific fields for
-   GCS/Azure instead of the S3 fields when appropriate. Managed HA requires
-   `before-ack` and rejects explicit `async`.
+   GCS/Azure instead of the S3 fields when appropriate. Managed storage
+   defaults to `before-ack`. With `async`, acknowledged writes may not yet
+   have reached shared storage.
 2. Create namespace `rhiza` if absent, then install the required Secret:
 
    ```sh
@@ -121,12 +127,24 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the public v0.36.0 reference-host image.
-The managed reconciler requires exactly one workload container, although the
-CRD admits a list of up to 64. Its image must provide `rhiza-ha-init`; arbitrary
-app command/env/ports are not supported.
-Pods require direct peer connectivity on the installed `PeerPort`; the reference
-HTTP host listens on 8080. This overlay does not create client/peer Services or
+The example CR selects policy 9 and the v0.37.0 reference-host image.
+Both paths require exactly one workload container, even though the CRD
+permits up to 64. Allow UDP traffic on the profile's `PeerPort`. If
+specified, `peer-quic` must match that port and differ from the HTTP port.
+
+- **Reference host:** the workload image must provide `rhiza-ha-init`. Omit
+  `command`, `args` and `env`. The operator supplies `serve-managed-sql` and
+  an exec readiness probe. HTTP defaults to 8080; use the `http` TCP
+  container port to change it.
+- **Embedded application:** set `EmbeddedRuntime: true` in the private profile
+  and use the [application CR](embedded-application.example.yaml). The
+  operator preserves the app image, command and arguments, and adds the app's
+  environment to the injected identity variables. Do not redefine those
+  variables. Supply `readinessProbe.httpGet` with your app's path and port.
+  The app opens the managed runtime in-process and should report ready only
+  when both the app and Host are ready.
+
+The standard overlay does not create client or peer Services or
 grant service-controller behavior. Observe the generated Deployment and Pod
 readiness before using an explicitly configured client endpoint. The overlay
 installs the existing namespace-scoped Roles, including Service creation for
@@ -147,6 +165,9 @@ kubectl -n rhiza get deployment -l "rhiza.mrchypark.dev/cluster-uid=$uid" \
   -o jsonpath='{range .items[*]}{.metadata.name}{" owner="}{.metadata.ownerReferences[?(@.controller==true)].uid}{"\n"}{end}'
 ```
 
+Even with `deletionPolicy: Orphan`, the Deployment references the CR as
+owner. Deleting the CR can remove the workload.
+
 Check that the Deployment owner is the CR UID, the bootstrap plan is present,
 and the expected three Pods become Ready. If a Pod stalls, use
 `kubectl -n rhiza describe pod POD_NAME` and
@@ -160,8 +181,11 @@ linearizable query through your configured client endpoint.
 
 `--namespace` (default `POD_NAMESPACE`) is the operator's control namespace,
 including its leader-election Lease. `--watch-namespaces=app-a,app-b` selects
-managed namespaces without moving that Lease. An omitted watch option selects
-only the control namespace. `--watch-namespaces=*` selects all namespaces and
+managed namespaces without moving that Lease. The overlay explicitly watches
+`$(POD_NAMESPACE)`. Without the flag, `RHIZA_OPERATOR_WATCH_NAMESPACES`
+applies; if empty, only the control namespace is watched. A nonempty watch
+list cannot be combined with `--managed-runtime-profile` or
+`RHIZA_MANAGED_RUNTIME_PROFILE`. `--watch-namespaces=*` selects all namespaces and
 requires the separate all-namespace grant below. A watch flag selects scope;
 it does not grant Kubernetes permissions or create namespaces.
 
@@ -208,10 +232,13 @@ within a namespace; the target example narrows CR access to the named
 `database` CR. Extend that example deliberately for additional trusted CRs.
 Per-CR/generation storage paths do not themselves replace storage IAM isolation.
 
-After genesis/bootstrap, no running operator is required for
-healthy-quorum join or replacement, which remains the Host/engine's job. The
-operator is retained for separately authorized DR work, but no generation DR
-executor, fencer or lease is added here.
+Healthy-quorum replacement runs in the Host and engine after bootstrap.
+Keep the operator running for replica changes. The standard overlay alone
+does not enable disaster recovery. [Guarded recovery](../../docs/guarded-before-ack-recovery.md)
+requires a new NoPVC reference host, an immutable profile, additional RBAC
+and a dedicated Service. It excludes embedded apps. Guarded Async requires
+explicit consent to lose acknowledged but unpublished writes on manual or automatic
+recovery.
 
 See the [operator contract](../operator/README.md) for ownership and recovery limits.
 

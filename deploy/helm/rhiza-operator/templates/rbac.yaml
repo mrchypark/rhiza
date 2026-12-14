@@ -1,0 +1,138 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rhiza-operator
+  namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-operator
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [rhiza-managed-host]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, create]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get, list, watch]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, create, update]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [update]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizarecoveries]
+    verbs: [get, list, create, update]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizarecoveries/status]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-operator
+  namespace: {{ .Release.Namespace | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ .Release.Namespace | quote }}
+rules:
+  # This host is NOT read-only: E0 commit and reserve/finalize PUT CR status.
+  # This default trusts managed hosts within this namespace. Installers should
+  # add resourceNames: [<installed-cluster-name>] to BOTH CR rules below when
+  # cluster names are known; do not grant main-resource updates or other writes.
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [pods]
+    # Namespace-wide metadata discovery is trusted here; label selection is
+    # not an RBAC restriction. No Pod or Secret mutation is granted.
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [replicasets, deployments]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ .Release.Namespace | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-managed-host
+---
+# Independent fencing evidence binds the captured Pod to its Node UID. This is
+# read-only; the operator still cannot list or mutate Nodes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhiza-operator-node-identity-{{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-operator-node-identity-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-operator-node-identity-{{ .Release.Namespace }}

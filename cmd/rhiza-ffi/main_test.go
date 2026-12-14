@@ -202,6 +202,47 @@ func TestHandleLifetimeAndInputValidation(t *testing.T) {
 	}
 }
 
+func TestAppOpenFromEnvironment(t *testing.T) {
+	for _, key := range []string{"POD_NAME", "POD_NAMESPACE", "POD_UID", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_PVC_CONFIG", "RHIZA_PEER_ADDR", "RHIZA_BIND_ADDR", "RHIZA_CLUSTER_MEMBERS"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("RHIZA_LOCAL", "true")
+	t.Setenv("RHIZA_DATA_DIR", t.TempDir())
+	t.Setenv("RHIZA_APP_MODE", "direct")
+	const app = "{\"app_from_env\":true}"
+	reject := func(input string) {
+		t.Helper()
+		if code := responseErrorCode(t, goOpen([]byte(input))); code != "invalid_request" {
+			t.Fatalf("unexpected error: %s", code)
+		}
+	}
+	for _, input := range []string{"{\"app_from_env\":false}", "{\"app_from_env\":true,\"Local\":true}", "{\"app_from_env\":false,\"app_from_env\":true}"} {
+		reject(input)
+	}
+	for key, value := range map[string]string{"POD_UID": "", "RHIZA_PVC_CONFIG": "", "RHIZA_APP_MODE": "managed"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, value)
+			reject(app)
+		})
+	}
+	t.Run("invalid mode", func(t *testing.T) {
+		t.Setenv("RHIZA_APP_MODE", "unknown")
+		reject(app)
+	})
+	t.Run("missing PVC file", func(t *testing.T) {
+		t.Setenv("RHIZA_PVC_CONFIG", t.TempDir()+"/missing")
+		reject(app)
+	})
+	result := goOpen([]byte(app))
+	openedConfig(t, result)
+	if !bytes.Contains(result, []byte("\"mode\":\"direct\"")) {
+		t.Fatalf("missing direct mode: %s", result)
+	}
+}
+
 func TestOperatorListenerAndEnvOpen(t *testing.T) {
 	t.Setenv("RHIZA_DATA_DIR", t.TempDir())
 	t.Setenv("RHIZA_NODE_ID", "ffi-env")

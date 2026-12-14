@@ -2,7 +2,7 @@ module example.com/managed-embedded-app
 
 go 1.27.5
 
-require github.com/mrchypark/rhiza v0.36.0
+require github.com/mrchypark/rhiza v0.37.0
 
 require (
 	cel.dev/expr v0.25.2 // indirect
@@ -108,6 +108,5 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-// The managed runtime is not released yet. Resolve it from this checkout.
-// Consumers using a release containing managedruntime can remove this replace.
+// Build the example against the matching repository checkout during development.
 replace github.com/mrchypark/rhiza => ../..

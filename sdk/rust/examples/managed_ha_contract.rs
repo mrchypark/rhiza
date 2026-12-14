@@ -1,7 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rhizadb::{
-    ExecuteReturningResult, ManagedDb, ManagedExecuteRequest, ManagedKVReceipt, ManagedKVRequest,
-    ManagedQueryRequest, ManagedRecoveryResult, ManagedRequestReceipt, MutationKind,
+    App, ExecuteReturningResult, ManagedDb, ManagedExecuteRequest, ManagedKVReceipt,
+    ManagedKVRequest, ManagedQueryRequest, ManagedRecoveryResult, ManagedRequestReceipt,
+    MutationKind,
 };
 use rhizadb::{
     ManagedGraphCommand, ManagedGraphEvent, ManagedGraphOffset, ManagedGraphReceipt,
@@ -786,7 +787,9 @@ fn run_mixed(initial: bool) -> Result<(), String> {
     if uid.is_empty() || producer.is_empty() || initial && uid != producer {
         return Err("mixed_producer_identity_mismatch".into());
     }
-    let mut db = ManagedDb::open_from_env().map_err(|e| e.code)?;
+    let App::Managed(mut db) = App::open_from_env().map_err(|e| e.code)? else {
+        return Err("mixed_expected_managed_runtime".into());
+    };
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

@@ -1,0 +1,197 @@
+# Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
+
+대상은 운영자 이미지 v0.37.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+
+v0.37.0 소스에는 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)이 사용하는 `managedruntime.OpenAppFromEnvironment` API가 포함됩니다. 차트와 운영자 이미지는 같은 버전으로 맞추세요.
+
+운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
+
+### Rust 앱 연결
+
+[Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
+[Rust SDK](../sdk/rust/README.md) 0.37.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
+
+1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
+2. 관리형 배포에서는 프로필의 `EmbeddedRuntime`을 켜고 앱 이미지를 지정합니다. 모드를 덮어쓰지 마세요.
+   고정 PVC에서는 운영자가 직접 실행 모드와 설정 파일을 전달합니다. 개발 PC에서만 Local로 실행하려면
+   `RHIZA_APP_MODE=direct`, `RHIZA_LOCAL=true`, `RHIZA_DATA_DIR`을 프로세스 시작 전에 지정하세요.
+3. `app.ready()?`가 참이 된 뒤 요청을 받습니다. 준비 상태가 쿼럼을 보장하지는 않습니다.
+   쓰기 결과가 불명확하면 원래 요청 ID와 내용을 보관하고 상태를 확인하세요. 다른 ID로 다시 쓰지 마세요.
+4. 종료 시 새 요청을 차단하고 진행 중인 요청을 마친 뒤 `app.close()?`의 결과를 확인합니다.
+
+## 1. 배포 방식 선택
+
+| 원하는 구성 | RhizaCluster 설정 | 생성되는 워크로드와 데이터 보관 |
+| --- | --- | --- |
+| 처음 설치하는 관리형 클러스터 | `applicationProtocol` 지정, `persistentVolume` 생략 | Deployment. Pod마다 `emptyDir`(데이터 8Gi, 임시 파일 64Mi 한도)를 사용하며 공유 오브젝트 스토리지가 필수입니다. |
+| 관리형 PVC | 위 구성에 `persistentVolume` 추가 | StatefulSet. 투표 노드(voter)마다 별도 PVC와 피어 Service를 사용합니다. 공유 오브젝트 스토리지도 필요합니다. |
+| 고정 PVC | `persistentVolume` 지정, `applicationProtocol` 생략 | StatefulSet. 디스크 ID와 순번을 고정하고, 앱이 직접 런타임을 엽니다. 원격 아카이브는 선택 사항입니다. 복제본 수를 변경할 수 없습니다. |
+
+아래 절차는 첫 번째 구성에서 제공된 참조 호스트를 실행합니다. 관리형 앱을 직접 만든 경우에만 Secret에 `"EmbeddedRuntime": true`를 넣고 [앱 CR 예시](../deploy/operator-managed/embedded-application.example.yaml)의 이미지와 HTTP 준비 상태 검사를 실제 앱에 맞춥니다. 예시의 `orders` 네임스페이스를 사용하려면 먼저 감시 대상과 권한을 추가하세요.
+
+## 2. 새 클러스터 설치
+
+저장소 루트에서 실행합니다. 현재 Kubernetes 컨텍스트와 CRD 설치 권한을 확인하고, 기존 설치와 이름·저장소가 겹치지 않게 합니다. 아래 예시에서는 운영자와 앱 모두 `rhiza` 네임스페이스를 사용합니다.
+
+### 운영자 설치 방법은 하나만 선택
+
+- [기본 매니페스트](../deploy/operator/kustomization.yaml)는 CRD 두 개와 RBAC, 운영자 Deployment를 포함합니다. 네임스페이스, `rhiza-config` ConfigMap, `rhiza-object-store` Secret, 클러스터에서 가져올 수 있는 이미지가 필요합니다. 기본 이미지 `rhiza-operator:latest`는 로컬 이름입니다. 프로필 파일을 지정하지 않으면 바이너리는 기본적으로 자신의 네임스페이스에서 CR별 Secret을 조회합니다. 기본 매니페스트의 환경 변수만으로 CR별 프로필을 대신할 수 없습니다.
+- [관리형 Kustomize 구성](../deploy/operator-managed/kustomization.yaml)은 기본 구성을 가져와 네임스페이스와 버전이 지정된 이미지를 추가하고 위 두 `envFrom` 의존성을 제거합니다. 운영자 네임스페이스를 감시합니다.
+- Helm을 사용하면 `deploy/helm/rhiza-operator` 차트에서 렌더링한 CRD, RBAC, 네임스페이스, 이미지와 시작 인수를 먼저 검토하세요. 같은 리소스를 Kustomize로도 관리하지 마세요. 기존 CRD가 있는 경우 먼저 배포 대상 스키마와 대조하세요.
+
+**Helm 설치**: [차트](../deploy/helm/rhiza-operator/README.md)는 전용 네임스페이스마다 한 릴리스를 설치하고 그 네임스페이스만 감시합니다. `image.repository`와 `image.tag`로 운영자 이미지를 변경할 수 있고 `replicaCount=2`로 대기 운영자를 둘 수 있습니다. 자격 증명은 Helm 값으로 전달하지 않습니다.
+
+```sh
+helm template rhiza deploy/helm/rhiza-operator -n rhiza --include-crds
+helm install rhiza deploy/helm/rhiza-operator -n rhiza --create-namespace --wait
+kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
+```
+
+Helm은 누락된 CRD를 설치하지만 기존 CRD를 갱신하거나 롤백하지 않습니다. 클러스터 전체의 CRD 소유자와 스키마·저장 버전·백업을 검토하세요. 별도 관리자가 일치하는 CRD를 설치했다면 `--skip-crds`를 사용합니다. 릴리스를 제거하면 호스트 계정과 RBAC도 제거됩니다.
+
+**Kustomize 설치**: Helm으로 설치했다면 다음 단계를 건너뜁니다.
+
+```sh
+kubectl config current-context
+kubectl kustomize deploy/operator-managed
+kubectl apply --validate=strict -k deploy/operator-managed
+kubectl wait --for=condition=Established --timeout=120s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev
+kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
+```
+
+### 저장소와 Secret 준비
+
+기존 버킷 또는 컨테이너에 전용 접두사와 접근 권한을 준비합니다. [프로필 예시](../deploy/operator-managed/profile.example.json)를 저장소 밖의 비공개 파일로 복사하고 모든 자리표시자를 바꿉니다. 파일, Secret 원문, 토큰을 Git이나 로그에 남기지 마세요.
+
+- `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 `/usr/local/bin/rhiza-ha-init`이 있어야 합니다. 운영자, 초기화 이미지, 참조 호스트를 같은 검증 버전으로 맞추세요. 가능하면 다이제스트로 고정합니다. Kustomize 이미지 변경만으로 Secret이나 별도 CR의 이미지가 바뀌지 않습니다.
+- `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
+- `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
+- S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
+- `objstore_durability`를 생략하면 `before-ack`입니다. 이 설정은 응답 전에 해당 결정을 아카이브에 반영해야 합니다. `async`도 허용되지만 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
+
+### 클러스터 생성과 확인
+
+[참조 호스트 CR](../deploy/operator/automatic-example.yaml)은 이름과 달리 자동 재해 복구를 켜지 않습니다. 새 클러스터용입니다. 파일 경로는 실제 비공개 파일로 바꿉니다.
+
+```sh
+kubectl -n rhiza create secret generic runtime --from-file=runtime.json=/private/runtime.json
+kubectl apply --dry-run=server --validate=strict -f deploy/operator/automatic-example.yaml
+kubectl apply --validate=strict -f deploy/operator/automatic-example.yaml
+kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.status.bootstrapPlan.clusterID}{"\n"}{.status.authority.generation}{"\n"}{.status.appliedVoterCount}{"\n"}'
+uid=$(kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.metadata.uid}')
+kubectl -n rhiza get deployment,statefulset,pod,pdb -l "rhiza.mrchypark.dev/cluster-uid=$uid"
+```
+
+초기화에는 여러 번의 조정이 필요합니다. `status.genesis`, `bootstrapPlan`과 `authority`가 생성되고, 워크로드의 소유자 UID가 CR UID와 일치하며, Pod 세 개가 Ready인지 확인합니다. 운영자의 `/readyz`는 데이터베이스 준비 상태가 아닙니다. `status.bootstrapPlan.members`는 초기 구성이지 현재 투표 노드 목록이 아닙니다.
+
+참조 호스트의 기본 HTTP 포트는 8080입니다. 일반 Deployment에 클라이언트 Service가 자동 생성되지는 않습니다. 승인된 환경에서 Ready Pod 하나에 `kubectl -n rhiza port-forward pod/POD_NAME 18080:8080`으로 연결하고, 별도 터미널에서 다음을 확인합니다. `/private/header`에는 `Authorization: Bearer <관리 토큰>` 한 줄만 넣고 읽기 권한을 제한합니다. 확인 후 포트 포워딩을 종료합니다.
+
+```sh
+curl -fsS -H @/private/header http://127.0.0.1:18080/readyz
+curl -fsS -H @/private/header -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT 1","consistency":"linearizable"}' http://127.0.0.1:18080/query
+```
+
+각각 HTTP 204와 값 1을 기대합니다. 이 검사는 쓰기 내구성이나 장애 복구 시험이 아닙니다. 앱을 내장했다면 해당 앱의 상태 검사 및 읽기 API를 사용합니다.
+
+### 다른 네임스페이스와 PVC
+
+- 운영자 `--namespace`는 리더 선출용 Lease가 있는 제어 네임스페이스로 유지합니다. [대상 ClusterRole](../deploy/operator-managed/watch-rbac.yaml)을 설치하고 [대상별 예시](../deploy/operator-managed/target-namespace.example.yaml)의 네임스페이스, 운영자 계정 소속, 호스트의 `resourceNames`를 맞춘 뒤 적용합니다. 대상마다 Secret과 CR을 생성합니다. 운영자 인수는 `--watch-namespaces=app-a,app-b`처럼 전체 목록으로 바꿉니다. 이 옵션은 `--managed-runtime-profile`과 함께 쓸 수 없습니다. `*`와 [전체 범위 권한](../deploy/operator-managed/watch-all.example.yaml)은 모든 네임스페이스의 Secret 접근까지 허용하므로 기본값으로 사용하지 마세요.
+- 관리형 PVC에는 [추가 RBAC](../deploy/operator-managed/managed-pvc-rbac.example.yaml)와 동적 프로비저닝이 가능한 파일시스템 StorageClass를 준비합니다. CR에 예를 들어 `persistentVolume: {size: 20Gi}`를 추가합니다. 각 PVC는 ReadWriteOnce이며 축소·삭제 후에도 보존합니다. 기존 다른 소유자의 PVC를 인수하거나 임의로 연결하지 않습니다.
+- 고정 PVC는 [별도 RBAC](../deploy/operator-managed/pvc-rbac.example.yaml)와 변경 불가능한 Secret이 필요합니다. JSON에는 `InitImage`, `PeerPort`, `ProfileSecretName`만 넣습니다. 같은 Secret에 `RHIZA_PVC_PEER_TOKEN`(최소 32바이트)과 선택적인 `RHIZA_OBJSTORE_*` 키를 별도로 둡니다. 앱은 `RHIZA_PVC_CONFIG`를 읽어야 합니다. `status.persistentRoster`와 `persistentClaims`를 확인하세요. 관리형의 `genesis`나 `authority`는 사용하지 않습니다. [PVC 설치 세부 절차](embedded-pvc-ha.md)를 따르세요.
+
+## 3. 복제본 수 변경과 자동 확장
+
+관리형 클러스터에서 초기화가 끝나면 `kubectl -n rhiza scale rhizacluster/rhiza --replicas=4`처럼 CR의 `/scale`만 변경합니다. 운영자가 생성한 워크로드를 직접 조정하지 마세요. 운영자와 호스트는 한 번에 한 노드씩 멤버십을 변경합니다. 축소하려면 현재 단계에 대응하는 새로운 증명이 필요합니다. 고정 PVC와 아래의 `GuardOnly` 경로에는 이 절차를 적용하지 않습니다.
+
+```sh
+kubectl -n rhiza get rhizacluster rhiza -w \
+  -o custom-columns='TARGET:.spec.replicas,PODS:.status.replicas,VOTERS:.status.appliedVoterCount,STEP:.status.replicaStep.to,REPAIR:.status.repair.state'
+```
+
+`status.replicas`는 워크로드가 보고한 수이며 Ready 수나 인증된 투표 노드 수가 아닙니다. `appliedVoterCount`와 목표가 일치하고 `replicaStep`이 정리되며 실제 Pod와 선형화 가능한 읽기가 정상인지 확인합니다. `status.selector`는 자동 확장기가 메트릭을 수집할 Pod를 선택합니다.
+
+메트릭 API와 대상 CR의 `/scale` 읽기·변경 권한을 준비합니다. 아래 **둘 중 하나만** 별도 파일로 저장하고 임계값을 실제 사용량에 맞춘 뒤 `kubectl apply --validate=strict -f FILE`로 적용합니다. KEDA 방식은 ScaledObject CRD와 KEDA 컨트롤러도 필요합니다. GitOps가 `spec.replicas`를 되돌리거나 별도 HPA가 동시에 쓰지 않게 합니다.
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: rhiza-memory, namespace: rhiza}
+spec:
+  scaleTargetRef: {apiVersion: rhiza.mrchypark.dev/v1alpha2, kind: RhizaCluster, name: rhiza}
+  minReplicas: 3
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: memory
+        target: {type: AverageValue, averageValue: 512Mi}
+```
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: rhiza-memory, namespace: rhiza}
+spec:
+  scaleTargetRef: {apiVersion: rhiza.mrchypark.dev/v1alpha2, kind: RhizaCluster, name: rhiza}
+  minReplicaCount: 3
+  maxReplicaCount: 5
+  triggers:
+    - type: memory
+      metricType: AverageValue
+      metadata: {value: "512Mi"}
+```
+
+`kubectl -n rhiza describe hpa`에서 대상, 메트릭, 이벤트를 확인합니다. KEDA라면 `kubectl -n rhiza describe scaledobject rhiza-memory`도 봅니다. [기존 기능 시험](reviews/operator-autoscale-validation.md)은 특정 리비전에서 두 방식으로 3→4→5→4→3을 확인했습니다. 이 예시의 임계값이나 다른 환경의 처리량을 보장하지 않습니다.
+
+## 4. RhizaCluster 필드
+
+모두 `spec` 아래에 둡니다. 스키마상 필수 필드는 `logicalID`, `replicas`, `workload`입니다. [초기화 코드](../pkg/operator/initializer_v1alpha2.go)가 추가로 요구하는 값도 지정해야 합니다.
+
+| 필드 | 값과 동작 |
+| --- | --- |
+| `logicalID` | 공백만으로 구성되지 않은 1~256자 문자열입니다. 생성 후 변경할 수 없습니다. CR 이름이나 UID를 대신하지 않습니다. |
+| `genesisIntent` | 새로 만들 때 `Create`를 지정합니다. 생성 후 추가·변경·제거할 수 없습니다. |
+| `applicationProtocol` | 관리형은 `rhiza-managed-request-append-only/v1`(정책 9) 또는 `rhiza-managed-request-graph-append-only/v1`(정책 10)을 선택합니다. 생성 후 고정됩니다. 고정 PVC에서만 생략합니다. |
+| `runtimeProfileRef.name`, `.key` | 같은 네임스페이스의 Secret 이름과 키입니다. 기본 키는 `runtime.json`입니다. 참조는 생성 후 고정됩니다. 프로필은 64KiB 이하 JSON 객체이며 알 수 없는 필드와 중복 키를 허용하지 않습니다. |
+| `replicas` | 3~64입니다. 초기화가 끝나기 전에 변경할 수 없습니다. `voterCount`는 사용하지 않습니다. |
+| `persistentVolume.size`, `.storageClassName` | PVC를 사용할 때 크기는 1~999999 뒤에 `Mi`, `Gi` 또는 `Ti`를 붙입니다. 스토리지 클래스 이름은 선택 사항입니다. 생성 후 저장 방식 전환은 불가합니다. 관리형 PVC에서는 `replicas`만, 고정 PVC에서는 어떤 사양도 변경할 수 없습니다. |
+| `workload.podTemplate` | 아래의 제한된 Pod 템플릿을 사용합니다. 완전한 Kubernetes PodSpec이 아닙니다. |
+| `automaticRecovery` | 기본값은 문자열 `"OFF"`입니다. `A`와 `B`는 별도 GuardOnly 경로에서 자동 판단을 요청합니다. PVC에서는 `"OFF"`만 허용합니다. |
+| `provisionalRetentionSeconds` | 0~9223372036초, 기본 172800초입니다. 설정만으로 정리 작업의 실행을 보장하지 않습니다. |
+| `deletionPolicy` | 기본 `Orphan` 또는 `Delete`입니다. 관리형 PDB의 소유자 참조가 달라집니다. 기본값이어도 생성된 워크로드는 CR을 소유자로 참조하므로 CR 삭제가 워크로드 보존을 보장하지 않습니다. 어느 값도 외부 저장소 삭제 권한이 아닙니다. |
+
+### workload.podTemplate 상세
+
+- `metadata.labels`와 `metadata.annotations`는 각각 최대 64개입니다. `rhiza.mrchypark.dev/` 접두사는 예약되어 있습니다.
+- `spec.nodeSelector`, `tolerations`, `affinity`, `priorityClassName`과 `terminationGracePeriodSeconds`(최소 30초)를 지정할 수 있습니다. 기본 분산 규칙은 강제가 아닙니다. 노드·가용 영역 배치를 따로 확인하세요.
+- `spec.containers`는 스키마상 1~64개지만 실행 경로에서는 한 개만 지정합니다. `name`과 `image`는 필수입니다. 이름은 변경할 수 없고 `rhiza-`로 시작할 수 없습니다. `resources.requests`와 `resources.limits`를 지원합니다.
+- `ports`는 최대 4개입니다. HTTP는 `http`/TCP, 피어는 `peer-quic`/UDP로 각각 하나씩 지정하세요. 피어 포트는 프로필과 일치해야 하며 생성 후 번호를 바꿀 수 없습니다. 두 포트는 달라야 합니다.
+- 참조 호스트는 `command`, `args`, `env`를 받지 않습니다. 운영자가 `serve-managed-sql`과 실행형 준비 상태 검사를 지정합니다. 내장 앱에는 `readinessProbe.httpGet.port`와 앱의 경로(`path`)를 지정하세요. `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `successThreshold`, `failureThreshold`를 조정할 수 있습니다.
+- 내장 앱의 `env`는 최대 64개로 이름이 고유해야 합니다. `value` 또는 `valueFrom`의 `secretKeyRef`, `configMapKeyRef`, `fieldRef`를 사용합니다. 주입되는 `POD_UID`, `POD_NAME`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`를 재정의하지 마세요. 고정 PVC에서는 `RHIZA_` 전체가 예약됩니다.
+- 보조 `spec.volumes`는 최대 64개, 컨테이너 `volumeMounts`는 최대 32개입니다. `name`과 절대 경로 `mountPath`를 지정하고 필요하면 `subPath`, `readOnly`를 사용합니다. `mountPropagation`은 생략하거나 `None`으로 둡니다. 고정 PVC는 사용자 볼륨과 마운트를 허용하지 않습니다. `rhiza-data`, `rhiza-runtime-profile`, `tmp`, `kube-api-access-*` 및 데이터·프로필·임시 파일·서비스 계정 경로를 침범하지 마세요. `initContainers`, `ephemeralContainers`, `envFrom`, `volumeDevices`는 지원하지 않습니다.
+
+## 5. 보안, 배포 변경과 장애 진단
+
+- `rhiza-operator`는 기본 권한으로 네임스페이스 안의 Secret을 조회·생성·삭제할 수 있습니다. `rhiza-managed-host`에는 Secret API 권한이 없지만 프로필을 파일로 받고 CR 상태를 갱신할 수 있습니다. 신뢰 경계가 다르면 네임스페이스와 저장소 IAM을 분리하고 호스트의 CR 및 status 권한을 `resourceNames`로 제한합니다. CR과 워크로드 수정 권한도 신뢰할 수 있는 주체로 제한합니다.
+- 피어 간 UDP, Kubernetes API, DNS, 저장소 접근을 허용하고 참조 호스트의 HTTP 관리 인터페이스와 운영자 8081 포트는 외부에 공개하지 않습니다. Bearer 토큰은 전송 내용을 암호화하지 않습니다. 호스트가 사용하는 사설 네트워크와 전송 보호를 별도로 설계합니다.
+- 일반 관리형 Deployment의 이미지를 바꿀 때는 멤버십 변경과 복구가 끝난 뒤 CR의 컨테이너 이미지를 수정합니다. [업데이트 컨트롤러](../pkg/operator/managed_upgrade_v1alpha2.go)가 현재 워크로드의 소유권과 준비 상태를 확인합니다. 관리형 PVC에는 이 경로가 없습니다. Secret 내용 변경은 저장소 이전이나 무중단 키 교체 절차가 아닙니다.
+- 초기화가 멈추면 `kubectl -n rhiza logs deployment/rhiza-operator --tail=100`과 `kubectl -n rhiza describe pod POD_NAME`에서 프로필 불일치, RBAC, 이미지, 스케줄링, 초기화 컨테이너와 볼륨 이벤트를 확인합니다. 운영자는 기본 10초 간격으로 목록을 다시 확인합니다. 운영자의 `/metrics`에서 `rhiza_operator_ready`와 `rhiza_operator_leader`를 구분하세요. 리더 선출용 Lease는 데이터베이스 투표권이나 복구 권한을 주지 않습니다.
+- Pod 하나가 사라졌지만 쿼럼이 살아 있으면 일반 관리형 호스트의 멤버 교체와 따라잡기 진행을 확인합니다. 관리형 PDB의 `maxUnavailable: 1`은 자발적 축출을 제한할 뿐입니다. 새 Pod가 Ready라고 기존 투표 노드가 안전하게 제외됐다고 판단하지 마세요. `status.repair`, `replicaStep`, `replicaCheck`가 멈추면 상태를 직접 지우지 말고 UID·세대·단계와 오류를 기록합니다.
+
+## 6. RhizaRecovery와 재해 복구의 경계
+
+[요청 예시](../deploy/operator/sample-rhizarecovery.yaml)는 형식을 보여 줍니다. **일반 운영자에 RhizaRecovery 요청을 생성해도 복원 작업이 시작되지 않습니다.** [실행 진입점](../cmd/rhiza-operator/main.go)은 초기화 루프를 실행하며 [요청 큐](../pkg/operator/queue_v1alpha2.go)와 finalizer 관련 코드만으로는 복구를 실행하거나 기록을 정리하지 않습니다. 엄격한 서버 검증에 통과해도 복구 승인이나 완료가 아닙니다.
+
+| `spec` 필드 | 계약 |
+| --- | --- |
+| `target.name`, `target.uid` | 같은 네임스페이스에 있는 RhizaCluster의 실제 이름과 현재 UID가 필수입니다. `target.namespace`는 금지되며 대상은 변경할 수 없습니다. |
+| `expectedGeneration` | 필수이며 0 이상입니다. `status.authority.generation`을 확인합니다. `metadata.generation`이나 예시의 0으로 대신하지 않습니다. 생성 후 고정됩니다. |
+| `backoffLimit` | 0 이상, 기본 6입니다. 실효값을 바꿀 수 없습니다. |
+| `activeDeadlineSeconds` | 선택 사항으로 1초 이상입니다. 지정 여부와 값 모두 변경할 수 없습니다. |
+| `ttlSecondsAfterFinished` | 0 이상이며 변경할 수 있습니다. 생략하면 요청을 보존합니다. Complete 또는 Failed 요청 기록에만 적용하는 보존 조건이며, 워크로드나 데이터의 수명을 정하지 않습니다. |
+
+별도의 [GuardOnly 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 전용 참조 호스트에서만 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guard-only-rbac.yaml)가 필요합니다. 내장 앱이나 PVC에는 사용할 수 없습니다. 이 경로는 일반 이미지 변경·자동 확장 루프를 대체하며, 수동 요청은 RhizaRecovery가 아닌 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
+
+일반 구성에서 쿼럼을 잃으면 새 쓰기와 자동 변경을 중지하고 원래의 디스크, 아카이브, 미확정 요청과 권한 증거를 보존하세요. Pod 삭제 응답은 격리된 프로세스의 종료 증거가 아닙니다. 기존 쓰기 주체 전체의 종료, 재생성 방지, 진행 중인 저장소 작업 완료와 복원 범위 및 새 쿼럼의 권한을 확인할 수 없다면 복구를 진행하지 마세요. 상태나 잠금을 직접 편집하거나 같은 이름으로 CR을 다시 만들어 복구하지 않습니다.
