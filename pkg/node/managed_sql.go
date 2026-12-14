@@ -766,11 +766,12 @@ func validateManagedGenerationGuard(c *types.ExecutionConfig, cfg ManagedStartup
 	case types.ObjectStoreDurabilityBeforeAck:
 		return nil
 	case types.ObjectStoreDurabilityAsync:
-		if cfg.BootstrapMember && c.Learner == nil && cfg.Prepared == nil && len(cfg.RepairOrigin) == 0 && cfg.RecoveryAnchorHash == ([32]byte{}) {
+		if cfg.BootstrapMember && c.Learner == nil && cfg.Prepared == nil && len(cfg.RepairOrigin) == 0 &&
+			(cfg.RecoveryAnchorHash == ([32]byte{}) || !cfg.Identity.Fresh) {
 			return nil
 		}
 	}
-	return fmt.Errorf("guarded Async requires an original append-only source voter")
+	return fmt.Errorf("guarded Async requires an original append-only voter or a pinned non-fresh restore")
 }
 
 func (n *Node) installManagedGenerationGuard(server *network.Server) {
@@ -845,9 +846,28 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 		// the very first publication. Never apply this exception to an ACK,
 		// receipt, linearizable read, retained WAL or previously seen HEAD.
 		if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.managedStartup.Identity.Fresh ||
-			n.managedStartup.existingRegisteredWAL || n.managedApplicationStartDone.Load() ||
-			n.archive.Tip() != 0 || n.core.RecorderTip() != 0 || n.core.Tip() != 0 || n.material.Tip() != 0 {
+			n.managedStartup.existingRegisteredWAL || n.managedApplicationStartDone.Load() || n.archive.Tip() != 0 {
 			return err
+		}
+		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
+			// Initial admission may itself certify read barriers before the
+			// first Async publication. Never infer virginity from WAL alone.
+			if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || tip == 0 ||
+				n.core.RecorderTip() != tip || n.material.Tip() != uint64(tip) {
+				return err
+			}
+			for slot := tip; slot > 0; slot-- {
+				decision, ok := n.core.CertifiedValue(slot)
+				if barrier, decodeErr := types.DecodeReadBarrier(decision.Value); !ok || decodeErr != nil || !barrier {
+					return err
+				}
+			}
+			if err := n.archive.SyncThrough(ctx, n.core, tip); err != nil {
+				return err
+			}
+			if err := n.checkManagedGeneration(ctx, tip); err != nil {
+				return err
+			}
 		}
 	}
 	if n.managedApplicationStartDone.Load() {

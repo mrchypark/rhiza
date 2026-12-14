@@ -17,15 +17,19 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
-func TestGuardedAsyncOriginalOnly(t *testing.T) {
+func TestGuardedAsyncOriginalAndPinnedRestore(t *testing.T) {
 	c := &types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityAsync}
 	cfg := ManagedStartupConfig{ExperimentalGenerationGuard: true, BootstrapMember: true,
 		Identity: ManagedStartupIdentity{ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol}}
 	if err := validateManagedGenerationGuard(c, cfg); err != nil {
 		t.Fatal(err)
 	}
+	cfg.RecoveryAnchorHash[0] = 1
+	if err := validateManagedGenerationGuard(c, cfg); err != nil {
+		t.Fatal(err)
+	}
 	for _, change := range []func(*ManagedStartupConfig){
-		func(s *ManagedStartupConfig) { s.RecoveryAnchorHash[0] = 1 },
+		func(s *ManagedStartupConfig) { s.Identity.Fresh = true },
 		func(s *ManagedStartupConfig) { s.BootstrapMember = false },
 		func(s *ManagedStartupConfig) { s.RepairOrigin = []byte("repair") },
 		func(s *ManagedStartupConfig) {
@@ -35,7 +39,7 @@ func TestGuardedAsyncOriginalOnly(t *testing.T) {
 		bad := cfg
 		change(&bad)
 		if validateManagedGenerationGuard(c, bad) == nil {
-			t.Fatal("accepted non-original Async guard")
+			t.Fatal("accepted invalid Async restore")
 		}
 	}
 }

@@ -46,7 +46,7 @@ type Config struct {
 	// that could be replaced between verification and adoption.
 	RepairOrigin []byte
 	// ExperimentalGenerationGuard requires live archive authorization for
-	// BeforeAck responses and linearizable reads. Enable on every source host
+	// BeforeAck or Async responses and linearizable reads. Enable on every source host
 	// before any recovery seal; it cannot fence unguarded processes.
 	ExperimentalGenerationGuard bool
 	// RecoveryAnchorHash pins the verified managed append-only fork selected by

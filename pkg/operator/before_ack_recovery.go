@@ -26,6 +26,7 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 // A request ID alone is not a seal owner. Bind both namespaces, bootstrap
 // rosters and assignments so that even a retry with rotated keys is distinct.
 type beforeAckSealRequest struct {
+	guardVersion     string
 	RequestID        string
 	Source           V1Alpha2AuthorityView
 	SourcePrefix     string
@@ -46,10 +47,29 @@ type V1Alpha2BeforeAckTarget struct {
 }
 
 func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget) (beforeAckSealRequest, error) {
+	return bindGuardedTarget(a, requestID, prefix, sourceRoot, t, GuardOnlyVersion)
+}
+
+// The exported BeforeAck verifier contract cannot authorize losing ACKs.
+// Only the controller's versioned intent can request an Async cut.
+func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (beforeAckSealRequest, error) {
+	if intent, ok := req.Guards.(*guardIntent); ok {
+		if intent.version == AsyncGuardVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {
+			return beforeAckSealRequest{}, fmt.Errorf("invalid Async recovery intent")
+		}
+		return bindGuardedTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version)
+	}
+	return bindBeforeAckTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target)
+}
+
+func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget, version string) (beforeAckSealRequest, error) {
 	var zero beforeAckSealRequest
 	source, err := a.status.BootstrapPlan()
 	if err != nil {
 		return zero, err
+	}
+	if version == "" || version != guardVersionFor(source.Durability) || source.Durability != t.Bootstrap.Durability {
+		return zero, fmt.Errorf("recovery requires identical guarded source and target durability")
 	}
 	init, err := parseV1Alpha2ApplicationInit(a.status)
 	if err != nil {
@@ -98,7 +118,7 @@ func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceR
 			}
 		}
 	}
-	request := beforeAckSealRequest{RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source,
+	request := beforeAckSealRequest{guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source,
 		Target: t.Ref, TargetPrefix: targetPrefix, TargetAssignment: plan, TargetBootstrap: t.Bootstrap}
 	if _, err := request.operationID(); err != nil {
 		return zero, err
@@ -111,14 +131,17 @@ func (r beforeAckSealRequest) operationID() (string, error) {
 		r.SourcePrefix == "" || r.TargetPrefix == "" || r.SourcePrefix == r.TargetPrefix ||
 		r.TargetAssignment.ClusterUID != r.Target.UID || r.TargetAssignment.Generation != 0 ||
 		r.TargetAssignment.DeploymentUID == r.Source.Binding.DeploymentUID ||
-		r.SourceBootstrap.Durability != types.ObjectStoreDurabilityBeforeAck ||
-		r.TargetBootstrap.Durability != types.ObjectStoreDurabilityBeforeAck ||
+		r.guardVersion == "" || r.guardVersion != guardVersionFor(r.SourceBootstrap.Durability) ||
+		r.TargetBootstrap.Durability != r.SourceBootstrap.Durability ||
 		r.TargetAssignment.ApplicationProtocol != r.SourceBootstrap.EvidenceFormat ||
 		r.TargetBootstrap.EvidenceFormat != r.SourceBootstrap.EvidenceFormat {
 		return "", fmt.Errorf("invalid BeforeAck recovery binding")
 	}
 	if err := validateV1Alpha2BootstrapPlan(r.Target, r.TargetAssignment, r.TargetBootstrap, len(r.SourceBootstrap.Members)); err != nil {
 		return "", err
+	}
+	if r.SourceBootstrap.Durability == types.ObjectStoreDurabilityAsync {
+		return "managed-async/v1/" + hashJSON([]any{r.guardVersion, r}), nil
 	}
 	return "managed-before-ack/v1/" + hashJSON(r), nil
 }
@@ -129,6 +152,9 @@ func sealBeforeAckSource(ctx context.Context, bucket objstore.Bucket, request be
 	operationID, err := request.operationID()
 	if err != nil {
 		return err
+	}
+	if err := recovery.VerifyManagedForkSource(ctx, bucket, request.forkOptions(operationID)); err != nil {
+		return fmt.Errorf("recheck immutable source before sealing: %w", err)
 	}
 	archive, err := beforeAckArchive(bucket, request.SourcePrefix, request.SourceBootstrap.EvidenceFormat)
 	if err != nil {
@@ -250,7 +276,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if req.Guards == nil {
 		return zero, ErrV1Alpha2RestoreUnsupported
 	}
-	r, err := bindBeforeAckTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target)
+	r, err := req.bindTarget(a)
 	if err != nil {
 		return zero, err
 	}
@@ -273,6 +299,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	}
 	if err := req.Guards.VerifyBeforeAckGuards(ctx, scope); err != nil {
 		return zero, fmt.Errorf("verify managed guards: %w", err)
+	}
+	if err := recovery.VerifyManagedForkSource(ctx, bucket, r.forkOptions(owner)); err != nil {
+		return zero, fmt.Errorf("preflight immutable managed source: %w", err)
 	}
 	archive, err := beforeAckArchive(bucket, r.SourcePrefix, protocol)
 	if err != nil {
@@ -323,6 +352,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			return zero, err
 		}
 		if !reserved {
+			if err := recovery.VerifyManagedForkSource(ctx, bucket, r.forkOptions(owner)); err != nil {
+				return zero, fmt.Errorf("source changed during rehearsal: %w", err)
+			}
 			if err := req.authorize(ctx, store, a, probe); err != nil {
 				return zero, err
 			}
@@ -409,6 +441,10 @@ func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerif
 	fields := map[string]any{"operationID": owner, "expectedGeneration": r.Source.Generation, "targetClusterUID": r.Target.UID, "targetAssignment": r.TargetAssignment.AssignmentID}
 	if intent, ok := guards.(*guardIntent); ok {
 		fields["serviceUID"], fields["manual"] = intent.originalUID, intent.manual
+		if intent.version == AsyncGuardVersion {
+			fields["guardVersion"], fields["durability"] = intent.version, r.SourceBootstrap.Durability
+			fields["acceptedUnpublishedTailLoss"] = true
+		}
 	}
 	return json.Marshal(fields)
 }
@@ -429,7 +465,7 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 	if repairing || scaling || !hasV1Alpha2Transition(a.Transition()) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
 		return fmt.Errorf("missing or conflicting recovery reservation")
 	}
-	r, err := bindBeforeAckTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target)
+	r, err := req.bindTarget(a)
 	if err != nil {
 		return err
 	}

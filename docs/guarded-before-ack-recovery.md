@@ -1,4 +1,4 @@
-# Guarded BeforeAck recovery
+# Guarded BeforeAck and Async recovery
 
 Use this only for a **new** managed v1alpha2 reference-host deployment in a
 dedicated namespace. A permanent archive HEAD compare-and-swap seal and
@@ -38,6 +38,35 @@ The storage backend must support conditional HEAD updates.
   }
 }
 ```
+
+### Async: explicit acceptance of lost acknowledgments
+
+For a **new** Async deployment only, make all three changes together in
+the immutable profile above:
+
+- `Storage.objstore_durability`: `"async"`
+- `GuardOnly.Version`: `"async-guard-v1"`
+- `GuardOnly.Policy.allowDataLoss`: `true`
+
+Both manual and automatic Async recovery can discard acknowledged writes,
+even when the original voters are healthy and still have quorum. An Async
+ACK or confirmed receipt is **not** proof of remote publication. The cut is
+exactly the certified prefix published at the winning HEAD seal, not the
+rehearsal snapshot, the longest peer WAL or the last ACK. There is no
+guaranteed bound on the discarded suffix. Account for missing receipts and
+external effects before retrying work. Without this consent use BeforeAck
+from genesis; do not change modes in place.
+
+Source and replacement must use the same guard version and durability.
+The operator sets `RHIZA_GENERATION_GUARD` from the profile on both. For
+Async, the source's `status.authority.transition` records
+`guardVersion: async-guard-v1`, `durability: async`, and
+`acceptedUnpublishedTailLoss: true`. These fields record authorization,
+not a measured loss count. An absent, empty or unverifiable source archive
+cannot be promoted. Immutable voter membership and durability must match
+before reservation and sealing.
+
+### Source and routing
 
 Create the source with the exact `WriterImage` below. For Graph, change
 **all three** protocol/evidence fields to
@@ -103,7 +132,7 @@ PVC workloads and custom writer commands or environment are unsupported.
   the source, then forks the latest sealed view into an isolated prefix under
   a new CR UID at generation zero. It verifies the fork and installs an
   immutable anchor pin before releasing the matching bootstrap plan.
-- Every target voter must report ready, quorum, BeforeAck and certified and
+- Every target voter must report ready, quorum, the selected durability and certified and
   applied tips at least at the restored cut. The controller rechecks the
   consumed anchor, binding and live reservation before updating the original
   Service selector with its resource version. Verify the new selector,

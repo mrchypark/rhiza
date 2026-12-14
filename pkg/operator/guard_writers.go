@@ -199,14 +199,20 @@ func checkGuardPod(live, expected object) error {
 }
 
 func guardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64) error {
-	probe := defaultV1Alpha2RecoveryProbe(guardHTTPClient())
+	return checkGuardTargetReady(ctx, pods, t, token, tip, defaultV1Alpha2RecoveryProbe(guardHTTPClient()))
+}
+
+func checkGuardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64, probe V1Alpha2ProbeFunc) error {
+	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(t.Bootstrap.Members) || tip == 0 {
+		return ErrV1Alpha2BootstrapPending
+	}
 	for _, pod := range pods {
 		id, err := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
 		if err != nil {
 			return err
 		}
 		status, ok := probe(ctx, pod, t.Bootstrap.ClusterID, id, token)
-		if !ok || !status.Ready || !status.Quorum || status.Durability != string(types.ObjectStoreDurabilityBeforeAck) || status.AppliedTip < tip || status.CertifiedTip < tip {
+		if !ok || !status.Ready || !status.Quorum || status.Durability != string(t.Bootstrap.Durability) || status.AppliedTip < tip || status.CertifiedTip < tip {
 			return ErrV1Alpha2BootstrapPending
 		}
 	}

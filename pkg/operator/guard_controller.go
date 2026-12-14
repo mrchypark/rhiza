@@ -73,6 +73,7 @@ type guardChecks interface {
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
 	guardChecks
+	version                    string
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
@@ -91,12 +92,22 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 	g.originalUID, g.manual = g.uid, intent == ref.UID
 	if hasV1Alpha2Transition(transition) {
 		var saved struct {
-			ServiceUID       string
-			Manual           *bool
-			TargetClusterUID string
+			GuardVersion                string
+			Durability                  string
+			AcceptedUnpublishedTailLoss bool
+			ServiceUID                  string
+			Manual                      *bool
+			TargetClusterUID            string
 		}
 		if json.Unmarshal(transition, &saved) != nil || saved.ServiceUID == "" || saved.Manual == nil || saved.TargetClusterUID == "" {
 			return fmt.Errorf("missing guarded Service reservation")
+		}
+		if g.version == AsyncGuardVersion {
+			if saved.GuardVersion != g.version || saved.Durability != "async" || !saved.AcceptedUnpublishedTailLoss {
+				return fmt.Errorf("missing Async loss acceptance or guard binding")
+			}
+		} else if saved.GuardVersion != "" || saved.Durability != "" || saved.AcceptedUnpublishedTailLoss {
+			return fmt.Errorf("reserved guard version mismatch")
 		}
 		if (saved.ServiceUID != g.uid || *saved.Manual) && !g.manual {
 			return fmt.Errorf("explicit source intent required to resume recovery")
@@ -108,7 +119,7 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 }
 
 func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
-	return hashJSON([]string{GuardOnlyVersion, g.originalUID, ref.UID})
+	return hashJSON([]string{g.version, g.originalUID, ref.UID})
 }
 
 // These are point-in-time checks. Service, status and archive CAS operations
@@ -188,7 +199,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	intent := &guardIntent{guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent := &guardIntent{version: g.Version, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err
 	}
@@ -337,7 +348,7 @@ func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfil
 	if err != nil && (!errors.As(err, &api) || api.StatusCode != http.StatusConflict) {
 		return err
 	}
-	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, GuardOnlyVersion)
+	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, p.GuardOnly.Version)
 	if err != nil || !guarded || pin != hash {
 		return fmt.Errorf("immutable recovery pin mismatch")
 	}

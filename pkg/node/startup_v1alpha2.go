@@ -540,7 +540,7 @@ type ManagedStartupConfig struct {
 	BootstrapMember  bool
 	verifiedAdoption *preparedAdoption
 	// ExperimentalGenerationGuard is opt-in for managed append-only voters.
-	// Guarded Async is restricted to original source voters, never a restore.
+	// Guarded Async requires original voters; restores must pin the fork.
 	ExperimentalGenerationGuard bool
 	// RecoveryAnchorHash is the independently pinned result of a managed fork.
 	RecoveryAnchorHash [32]byte

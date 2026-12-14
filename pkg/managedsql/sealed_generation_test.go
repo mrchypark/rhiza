@@ -269,11 +269,15 @@ func TestManagedBeforeAckGraphForkLiveQuorums(t *testing.T) {
 }
 
 func TestManagedBeforeAckForkLiveQuorums(t *testing.T) {
-	runManagedBeforeAckForkLiveQuorums(t, false)
+	runManagedForkLiveQuorums(t, types.ObjectStoreDurabilityBeforeAck, false)
+}
+
+func TestManagedAsyncForkLiveQuorums(t *testing.T) {
+	runManagedForkLiveQuorums(t, types.ObjectStoreDurabilityAsync, false)
 }
 
 func TestManagedBeforeAckOperatorLiveQuorums(t *testing.T) {
-	runManagedBeforeAckForkLiveQuorums(t, true)
+	runManagedForkLiveQuorums(t, types.ObjectStoreDurabilityBeforeAck, true)
 }
 
 type fixtureGuardCheck func(operator.V1Alpha2GuardScope) error
@@ -282,13 +286,20 @@ func (check fixtureGuardCheck) VerifyBeforeAckGuards(_ context.Context, scope op
 	return check(scope)
 }
 
-func runManagedBeforeAckForkLiveQuorums(t *testing.T, viaOperator bool) {
+func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurability, viaOperator bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	configs, source := sqlCluster(t)
+	configs, source := sqlClusterWithDurability(t, durability)
+	async := durability == types.ObjectStoreDurabilityAsync
+	if async {
+		// Publish a deterministic cut on one voter shutdown, not a timer.
+		for i := range configs {
+			configs[i].Runtime.ObjStoreSyncInterval = time.Hour
+		}
+	}
 	cfg := configs[0].Runtime
 	protocol := configs[0].Plan.ApplicationProtocol
-	targetConfigs, target := sqlClusterWithIdentity(t, protocol, 3, types.ObjectStoreDurabilityBeforeAck, cfg.EnableReconfiguration,
+	targetConfigs, target := sqlClusterWithIdentity(t, protocol, 3, durability, cfg.EnableReconfiguration,
 		func(f *sqlStatusFixture, id types.NodeID, _ int) string { return f.reservePeer(t, id) }, "restored-", cfg.ObjStoreEndpoint)
 	var verifyTarget func() error
 	for i := range targetConfigs {
@@ -330,6 +341,27 @@ func runManagedBeforeAckForkLiveQuorums(t *testing.T, viaOperator bool) {
 	ack, err := old[1].KVMutate(ctx, "put", put)
 	if err != nil || ack.Status != types.MutationCommitted {
 		t.Fatalf("seed KV: %+v %v", ack, err)
+	}
+	var unpublished uint64
+	suffixID := network.RequestStatusRequest{Kind: "sql", RequestID: "unpublished"}
+	if async {
+		if err := source.closeHost(old[1]); err != nil {
+			t.Fatal(err)
+		}
+		old[1] = open(source, configs[1:2], [32]byte{})[0]
+		suffix, err := old[0].Execute(ctx, ExecuteRequest{RequestID: suffixID.RequestID, SQL: "INSERT INTO restored VALUES(2)"})
+		if err != nil || suffix.Status != types.MutationCommitted || suffix.Slot <= ack.Slot {
+			t.Fatalf("unpublished suffix: %+v %v", suffix, err)
+		}
+		unpublished = uint64(suffix.Slot)
+		status, err := old[0].RequestStatus(ctx, suffixID)
+		if err != nil || status.State != string(suffix.Status) || status.Receipt == nil || *status.Receipt != suffix.MutationReceipt {
+			t.Fatalf("source suffix status: %+v %v", status, err)
+		}
+		got, err := old[0].RecoverRequest(ctx, suffixID)
+		if err != nil || got.SQL == nil || got.SQL.MutationReceipt != suffix.MutationReceipt {
+			t.Fatalf("source suffix receipt: %+v %v", got, err)
+		}
 	}
 	bucket, err := objectstore.NewBucketWithoutProvisioning(ctx, objectstore.Config{
 		Provider: objectstore.ProviderS3, Endpoint: cfg.ObjStoreEndpoint, Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion,
@@ -418,6 +450,9 @@ func runManagedBeforeAckForkLiveQuorums(t *testing.T, viaOperator bool) {
 		anchor.SourceManifest != result.ManifestHash || result.Tip < ack.Slot || result.Tip < ddl.Slot {
 		t.Fatal("incorrect sealed cut", err)
 	}
+	if async && result.Tip >= unpublished {
+		t.Fatal("expected an acknowledged but unpublished suffix")
+	}
 	bad := targetConfigs[0]
 	bad.ExperimentalGenerationGuard, bad.RecoveryAnchorHash = true, pin
 	bad.RecoveryAnchorHash[0] ^= 1
@@ -426,7 +461,24 @@ func runManagedBeforeAckForkLiveQuorums(t *testing.T, viaOperator bool) {
 		t.Fatal("wrong anchor accepted")
 	}
 	fresh := open(target, targetConfigs, pin)
+	checkSuffixAbsent := func(h *Host) {
+		t.Helper()
+		status, err := h.RequestStatus(ctx, suffixID)
+		if err != nil || status.State != "unknown_or_expired" || status.Receipt != nil || status.Tip < result.Tip {
+			t.Fatalf("target suffix status: %+v %v", status, err)
+		}
+		if _, found, err := h.node.RetainedRequest(ctx, suffixID.Kind, suffixID.RequestID); err != nil || found {
+			t.Fatalf("target suffix original: found=%t err=%v", found, err)
+		}
+		got, err := h.RecoverRequest(ctx, suffixID)
+		if !errors.Is(err, network.ErrCommitUnknown) || got.SQL != nil || got.KV != nil || got.Graph != nil {
+			t.Fatalf("target suffix recovery: %+v %v", got, err)
+		}
+	}
 	for _, h := range fresh {
+		if async {
+			checkSuffixAbsent(h)
+		}
 		v, err := h.KVGet(ctx, network.KVGetRequest{Key: put.Key, Consistency: "linearizable"})
 		if err != nil || !v.Found || string(v.Value) != "stored" {
 			t.Fatalf("restored KV: %+v %v", v, err)
@@ -457,6 +509,23 @@ func runManagedBeforeAckForkLiveQuorums(t *testing.T, viaOperator bool) {
 		rows, err := h.Query(ctx, QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"})
 		if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || rows.Rows[0][0] != int64(1) {
 			t.Fatalf("post-cut SQL: %+v %v", rows, err)
+		}
+	}
+	if async {
+		if err := target.closeHost(fresh[0]); err != nil {
+			t.Fatal(err)
+		}
+		for _, invalid := range []Config{bad, targetConfigs[0]} {
+			if h, err := target.open(ctx, invalid); err == nil {
+				_ = target.closeHost(h)
+				t.Fatal("restarted anchored target accepted changed or missing pin")
+			}
+		}
+		reopened := open(target, targetConfigs[:1], pin)[0]
+		checkSuffixAbsent(reopened)
+		got, err := reopened.RecoverRequest(ctx, network.RequestStatusRequest{Kind: "sql", RequestID: write.RequestID})
+		if err != nil || got.SQL == nil || got.SQL.MutationReceipt != post.MutationReceipt {
+			t.Fatalf("restarted target receipt: %+v %v", got, err)
 		}
 	}
 	if err := sealer.VerifyRecoverySeal(ctx, operation); err != nil {

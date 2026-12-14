@@ -78,7 +78,7 @@ func ReadGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix st
 
 func ValidateGenerationAnchor(anchor GenerationAnchor) error {
 	if anchor.Version == 2 {
-		if !managedGenerationProtocol(anchor.ApplicationProtocol) || anchor.TargetMembership.Durability != string(types.ObjectStoreDurabilityBeforeAck) {
+		if !managedGenerationProtocol(anchor.ApplicationProtocol) || !managedGenerationDurability(anchor.TargetMembership.Durability) {
 			return fmt.Errorf("invalid managed generation profile")
 		}
 	} else if anchor.Version != 1 || anchor.ApplicationProtocol != "" || anchor.Reconfiguration {

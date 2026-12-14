@@ -1,0 +1,130 @@
+package recovery
+
+import (
+	"bytes"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/materializer"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/thanos-io/objstore"
+)
+
+func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
+	ctx := t.Context()
+	const policy = sqlpolicy.ManagedGraphRequestMaterializationPolicy
+	for _, mode := range []string{"async", "before-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGraphPreparedFixtureForMembership(t, false)
+			target := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "fresh", PublicKey: testPublicKey("fresh")}}}
+			o := ForkOptions{SourcePrefix: "mixed", TargetPrefix: "fresh", SourceBootstrap: f.bootstrap,
+				TargetMembers: target.Members, TargetMembership: NewMembershipRecord("fresh", target.Members, mode),
+				OperationID: "published-cut", ApplicationProtocol: preparedGraphApplicationProtocol}
+			if err := VerifyManagedForkSource(ctx, f.bucket, o); err == nil {
+				t.Fatal("accepted absent source registration")
+			}
+			registration := NewMembershipRecord("mixed", f.bootstrap.Members, mode)
+			if err := f.bucket.Upload(ctx, "mixed/voters/membership.json", bytes.NewReader(mustJSON(registration)), objstore.WithIfNotExists()); err != nil {
+				t.Fatal(err)
+			}
+			published := f.archive.Tip()
+			if published != f.core.Tip() {
+				t.Fatal("published fixture tip mismatch")
+			}
+			original, found, err := f.state.RetainedRequestOriginal(ctx, types.MutationGraph, "suffix")
+			if err != nil || !found || original.Receipt.Slot != uint64(published) || original.Receipt.Status != types.MutationCommitted {
+				t.Fatalf("published original: %v", err)
+			}
+			if mode == "async" {
+				value, err := types.EncodeManagedGraphExecution(types.GraphCommand{RequestID: "local-only", Cypher: "CREATE (:Item {id: 'local-only'})"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.propose(t, value)
+				if err := f.core.EnsureDurable(published + 1); err != nil {
+					t.Fatal(err)
+				}
+				local, found, err := f.state.RetainedRequestOriginal(ctx, types.MutationGraph, "local-only")
+				if err != nil || !found || local.Receipt.Slot != uint64(published+1) || local.Receipt.Status != types.MutationCommitted || f.archive.Tip() != published {
+					t.Fatalf("expected locally durable unpublished N+1: %v", err)
+				}
+				if rows, err := f.state.GraphQuery(ctx, "MATCH (n:Item) RETURN n.id", nil); err != nil || len(rows.Rows) != 3 {
+					t.Fatalf("local graph missing N+1: %v", err)
+				}
+			}
+			wrong := o
+			if mode == "async" {
+				wrong.TargetMembership.Durability = "before-ack"
+			} else {
+				wrong.TargetMembership.Durability = "async"
+			}
+			if err := VerifyManagedForkSource(ctx, f.bucket, wrong); err == nil {
+				t.Fatal("mixed durability passed preflight")
+			}
+			if err := VerifyManagedForkSource(ctx, f.bucket, o); err != nil {
+				t.Fatalf("matching source failed preflight: %v", err)
+			}
+			if err := f.archive.CheckUnsealed(ctx); err != nil {
+				t.Fatalf("preflight changed source seal: %v", err)
+			}
+			if err := f.archive.SealForRecovery(ctx, o.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Fork(ctx, f.bucket, wrong); err == nil {
+				t.Fatal("mixed durability fork accepted")
+			}
+			cut, err := Fork(ctx, f.bucket, o)
+			if err != nil || cut.Tip != uint64(published) {
+				t.Fatalf("fork cut %d want %d: %v", cut.Tip, published, err)
+			}
+			if err := VerifyManagedForkTarget(ctx, f.bucket, o, cut); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Fork(ctx, f.bucket, wrong); err == nil {
+				t.Fatal("mixed durability resumed an existing target")
+			}
+			if retry, err := Fork(ctx, f.bucket, o); err != nil || retry != cut {
+				t.Fatalf("resume: %+v want %+v: %v", retry, cut, err)
+			}
+			_, pin, err := ReadGenerationAnchor(ctx, f.bucket, o.TargetPrefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, wrong.TargetMembership, pin, policy); err == nil {
+				t.Fatal("anchor accepted under different durability")
+			}
+			if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, o.TargetMembership, pin, policy); err != nil {
+				t.Fatal(err)
+			}
+			view, err := OpenReadOnlyViewForApplicationProtocol(ctx, f.bucket, o.TargetPrefix, 1, target, policy, f.window, o.ApplicationProtocol, false)
+			if err != nil || view.Tip() != published || view.Base() != published {
+				t.Fatalf("invalid restored view: %v", err)
+			}
+			restored, err := PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(t.TempDir(), "restored"), policy, f.window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals(restored.SQLitePath, 1, f.window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			if got, found, err := m.RetainedRequestOriginal(ctx, types.MutationGraph, "suffix"); err != nil || !found || !reflect.DeepEqual(got, original) {
+				t.Fatalf("published original or receipt changed: %v", err)
+			}
+			if _, found, err := m.RetainedRequestOriginal(ctx, types.MutationGraph, "local-only"); err != nil || found {
+				t.Fatalf("unpublished original survived: %v", err)
+			}
+			if _, found, err := m.GraphMutationReceipt(ctx, "local-only"); err != nil || found {
+				t.Fatalf("unpublished receipt survived: %v", err)
+			}
+			rows, err := m.GraphQuery(ctx, "MATCH (n:Item) RETURN n.id ORDER BY n.id", nil)
+			if err != nil || len(rows.Rows) != 2 || rows.Rows[0][0] != "base" || rows.Rows[1][0] != "suffix" {
+				t.Fatalf("restored wrong graph: %+v %v", rows, err)
+			}
+		})
+	}
+}

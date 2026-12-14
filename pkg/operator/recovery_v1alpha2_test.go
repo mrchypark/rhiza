@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -80,6 +81,13 @@ func testV1Alpha2ClusterWithArchive(t *testing.T, durability types.ObjectStoreDu
 	}
 	// Seed a certified single-node archive under prefix for ReadOnlyView verification.
 	sourceCluster := quepaxa.Cluster{ConfigID: 1, Members: members}
+	record, err := json.Marshal(recovery.NewMembershipRecord(path.Base(prefix), sourceCluster.Members, string(durability)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bucket.Upload(ctx, path.Join(prefix, "voters", "membership.json"), strings.NewReader(string(record)), thanosobjstore.WithIfNotExists()); err != nil {
+		t.Fatal(err)
+	}
 	archiveMgr := recovery.NewManager(bucket, prefix, 1)
 	t.Cleanup(archiveMgr.Close)
 	wal, err := qlog.Open(t.TempDir())
