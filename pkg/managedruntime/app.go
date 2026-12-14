@@ -80,11 +80,10 @@ func directConfig(path string) (rhiza.Config, error) {
 	return cfg, nil
 }
 
-// OpenAppFromEnvironment uses the operator's managed identity by default.
-// RHIZA_APP_MODE=direct selects rhiza.ConfigFromEnv or, if RHIZA_PVC_CONFIG
-// is set, a complete fixed-voter JSON configuration instead. No fallback is
-// attempted. Use a process-lifetime context and call Close after draining work.
-func OpenAppFromEnvironment(ctx context.Context) (App, error) {
+// AppConfigFromEnvironment selects the app startup path without opening it.
+// A nil config and nil error select the managed identity. Direct mode returns
+// either the complete fixed-voter PVC file or the ordinary environment config.
+func AppConfigFromEnvironment() (*rhiza.Config, error) {
 	path, configured := os.LookupEnv("RHIZA_PVC_CONFIG")
 	switch os.Getenv("RHIZA_APP_MODE") {
 	case "", "managed":
@@ -96,11 +95,7 @@ func OpenAppFromEnvironment(ctx context.Context) (App, error) {
 				return nil, errors.New("direct configuration conflicts with managed mode")
 			}
 		}
-		rt, err := OpenFromEnvironment(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return managedApp{rt.Host(), rt}, nil
+		return nil, nil
 	case "direct":
 		// Even a partial or empty managed identity must never start a direct writer.
 		for _, key := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"} {
@@ -118,7 +113,26 @@ func OpenAppFromEnvironment(ctx context.Context) (App, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := rhiza.Open(ctx, cfg)
+	return &cfg, nil
+}
+
+// OpenAppFromEnvironment uses the operator's managed identity by default.
+// RHIZA_APP_MODE=direct selects rhiza.ConfigFromEnv or, if RHIZA_PVC_CONFIG
+// is set, a complete fixed-voter JSON configuration instead. No fallback is
+// attempted. Use a process-lifetime context and call Close after draining work.
+func OpenAppFromEnvironment(ctx context.Context) (App, error) {
+	cfg, err := AppConfigFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		rt, err := OpenFromEnvironment(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return managedApp{rt.Host(), rt}, nil
+	}
+	db, err := rhiza.Open(ctx, *cfg)
 	if err != nil {
 		return nil, err
 	}

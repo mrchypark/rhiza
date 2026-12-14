@@ -33,6 +33,10 @@ type managedOpenRequest struct {
 }
 
 func goOpenManaged(input []byte) []byte {
+	return openManaged(input, false)
+}
+
+func openManaged(input []byte, app bool) []byte {
 	var request managedOpenRequest
 	if validInput(input) != nil || bytes.Equal(bytes.TrimSpace(input), []byte("null")) || decodeStrict(input, &request) != nil {
 		return marshalError("invalid_request", "invalid managed open request")
@@ -92,7 +96,7 @@ func goOpenManaged(input []byte) []byte {
 		defer close(repairDone)
 		managedruntime.RunReplacementLoop(ctx, host, cfg)
 	}()
-	return registerEntry(&ffiEntry{managed: host, cleanup: cleanup, repairDone: repairDone, ctx: ctx, cancel: cancel, drained: make(chan struct{})})
+	return registerOpenedEntry(&ffiEntry{managed: host, cleanup: cleanup, repairDone: repairDone, ctx: ctx, cancel: cancel, drained: make(chan struct{})}, app)
 }
 
 // Only fixed labels are logged: underlying errors can contain credentials,
@@ -192,6 +196,10 @@ func managedStartupContext(parent context.Context, budget time.Duration) (contex
 }
 
 func registerEntry(entry *ffiEntry) []byte {
+	return registerOpenedEntry(entry, false)
+}
+
+func registerOpenedEntry(entry *ffiEntry, app bool) []byte {
 	ffiRegistry.Lock()
 	handle := ffiRegistry.next
 	if handle == 0 || handle == math.MaxUint64 {
@@ -203,6 +211,13 @@ func registerEntry(entry *ffiEntry) []byte {
 	ffiRegistry.next++
 	ffiRegistry.m[handle] = entry
 	ffiRegistry.Unlock()
+	if app {
+		mode := "direct"
+		if entry.managed != nil {
+			mode = "managed"
+		}
+		return dataJSON(map[string]any{"handle": handle, "mode": mode})
+	}
 	return dataJSON(map[string]uint64{"handle": handle})
 }
 

@@ -1,10 +1,39 @@
 package managedruntime
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/mrchypark/rhiza"
 )
+
+func TestAppConfigUsesOnlyPVCFile(t *testing.T) {
+	for _, key := range []string{"POD_NAME", "POD_NAMESPACE", "POD_UID", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("RHIZA_APP_MODE", "direct")
+	t.Setenv("RHIZA_LOCAL", "true")
+	t.Setenv("RHIZA_CLUSTER_MEMBERS", "invalid environment must not be merged")
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("RHIZA_PVC_CONFIG", path)
+	cfg := rhiza.Config{DataDir: t.TempDir(), ClusterID: "cluster", NodeID: "a", Members: []rhiza.Member{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := AppConfigFromEnvironment()
+	if err != nil || got == nil || got.Local || got.DataDir != cfg.DataDir || got.NodeID != cfg.NodeID || len(got.Members) != 3 {
+		t.Fatalf("PVC config not selected: %v", err)
+	}
+}
 
 func TestOpenAppRejectsPartialManagedIdentityBeforeDirectOpen(t *testing.T) {
 	keys := []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}

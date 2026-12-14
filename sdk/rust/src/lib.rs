@@ -7,6 +7,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+mod app;
+pub use app::App;
 mod managed_graph;
 pub use managed_graph::{
     ManagedGraphCommand, ManagedGraphEvent, ManagedGraphOffset, ManagedGraphOffsetRead,
@@ -419,13 +421,23 @@ impl Db {
         request: Value,
         timeout_ms: u64,
     ) -> Result<T> {
+        self.call_detailed(operation, request, timeout_ms)
+            .map_err(ManagedMutationError::into_error)
+    }
+    fn call_detailed<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        timeout_ms: u64,
+    ) -> std::result::Result<T, ManagedMutationError> {
         if self.closed {
             return Err(Error {
                 code: "closed".into(),
                 message: "Rhiza DB is closed".into(),
-            });
+            }
+            .into());
         }
-        native_call(
+        native_call_detailed(
             self.handle,
             json!({"operation": operation, "request": request}),
             timeout_ms,
@@ -608,6 +620,59 @@ impl Db {
     /// Reports node-local notification deliveries dropped by saturated queues.
     pub fn notification_drops(&self) -> Result<u64> {
         self.call("notification_drops", json!({}))
+    }
+}
+
+#[derive(Deserialize)]
+struct KVReadWire {
+    found: bool,
+    value: Option<String>,
+    applied_slot: u64,
+    consensus_tip: u64,
+}
+impl ManagedKVRead {
+    fn from_wire(wire: KVReadWire) -> Result<Self> {
+        let value = match wire.value {
+            Some(v) => Some(managed_base64(&v)?),
+            None => None,
+        };
+        Ok(ManagedKVRead {
+            found: wire.found,
+            value: if wire.found {
+                Some(value.unwrap_or_default())
+            } else {
+                None
+            },
+            applied_slot: wire.applied_slot,
+            consensus_tip: wire.consensus_tip,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestStatusWire {
+    state: String,
+    tip: u64,
+    receipt: Option<Value>,
+}
+impl ManagedRequestStatus {
+    fn from_wire(kind: MutationKind, wire: RequestStatusWire) -> Result<Self> {
+        let receipt = wire
+            .receipt
+            .map(|value| match kind {
+                MutationKind::Sql => serde_json::from_value(value).map(ManagedRequestReceipt::Sql),
+                MutationKind::Kv => serde_json::from_value(value).map(ManagedRequestReceipt::Kv),
+                MutationKind::Graph => {
+                    serde_json::from_value(value).map(ManagedRequestReceipt::Graph)
+                }
+            })
+            .transpose()
+            .map_err(internal)?;
+        Ok(ManagedRequestStatus {
+            state: wire.state,
+            tip: wire.tip,
+            receipt,
+        })
     }
 }
 
@@ -813,31 +878,11 @@ impl ManagedDb {
         self.call_detailed(&format!("kv_{operation}"), request.wire(operation))
     }
     pub fn kv_get(&self, key: &[u8], consistency: &str) -> Result<ManagedKVRead> {
-        #[derive(Deserialize)]
-        struct Wire {
-            found: bool,
-            value: Option<String>,
-            applied_slot: u64,
-            consensus_tip: u64,
-        }
-        let wire: Wire = self.call(
+        let wire = self.call(
             "kv_get",
             json!({"key_b64":STANDARD.encode(key),"consistency":consistency}),
         )?;
-        let value = match wire.value {
-            Some(v) => Some(managed_base64(&v)?),
-            None => None,
-        };
-        Ok(ManagedKVRead {
-            found: wire.found,
-            value: if wire.found {
-                Some(value.unwrap_or_default())
-            } else {
-                None
-            },
-            applied_slot: wire.applied_slot,
-            consensus_tip: wire.consensus_tip,
-        })
+        ManagedKVRead::from_wire(wire)
     }
     /// Observational status is not a durability acknowledgement or retry permit.
     pub fn request_status(
@@ -845,29 +890,8 @@ impl ManagedDb {
         kind: MutationKind,
         request_id: &[u8],
     ) -> Result<ManagedRequestStatus> {
-        #[derive(Deserialize)]
-        struct Wire {
-            state: String,
-            tip: u64,
-            receipt: Option<Value>,
-        }
-        let wire: Wire = self.call("request_status", managed_request_selector(kind, request_id))?;
-        let receipt = wire
-            .receipt
-            .map(|value| match kind {
-                MutationKind::Sql => serde_json::from_value(value).map(ManagedRequestReceipt::Sql),
-                MutationKind::Kv => serde_json::from_value(value).map(ManagedRequestReceipt::Kv),
-                MutationKind::Graph => {
-                    serde_json::from_value(value).map(ManagedRequestReceipt::Graph)
-                }
-            })
-            .transpose()
-            .map_err(internal)?;
-        Ok(ManagedRequestStatus {
-            state: wire.state,
-            tip: wire.tip,
-            receipt,
-        })
+        let wire = self.call("request_status", managed_request_selector(kind, request_id))?;
+        ManagedRequestStatus::from_wire(kind, wire)
     }
     /// Resolves the authoritative retained original, never a replacement write.
     pub fn recover_pending_detailed(
@@ -1771,7 +1795,7 @@ mod tests {
         thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    fn path() -> PathBuf {
+    pub(super) fn path() -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::env::temp_dir().join(format!(
             "rhiza-rust-{}-{}-{}",

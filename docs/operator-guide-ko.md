@@ -6,6 +6,21 @@
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
+### Rust 앱 연결
+
+v0.36.0에서는 관리형 앱에 `rhizadb::ManagedDb::open_from_env()?`를 사용합니다.
+그 이후 소스의 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
+이때는 [Rust SDK](../sdk/rust/README.md)와 네이티브 라이브러리를 같은 소스에서 빌드하세요.
+v0.36.0의 사전 빌드 파일은 새 호출을 지원하지 않습니다.
+
+1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
+2. 관리형 배포에서는 프로필의 `EmbeddedRuntime`을 켜고 앱 이미지를 지정합니다. 모드를 덮어쓰지 마세요.
+   고정 PVC에서는 운영자가 직접 실행 모드와 설정 파일을 전달합니다. 개발 PC에서만 Local로 실행하려면
+   `RHIZA_APP_MODE=direct`, `RHIZA_LOCAL=true`, `RHIZA_DATA_DIR`을 프로세스 시작 전에 지정하세요.
+3. `app.ready()?`가 참이 된 뒤 요청을 받습니다. 준비 상태가 쿼럼을 보장하지는 않습니다.
+   쓰기 결과가 불명확하면 원래 요청 ID와 내용을 보관하고 상태를 확인하세요. 다른 ID로 다시 쓰지 마세요.
+4. 종료 시 새 요청을 차단하고 진행 중인 요청을 마친 뒤 `app.close()?`의 결과를 확인합니다.
+
 ## 1. 배포 방식 선택
 
 | 원하는 구성 | RhizaCluster 설정 | 생성되는 워크로드와 데이터 보관 |

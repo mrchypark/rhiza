@@ -43,6 +43,64 @@ published crate; inspect the registry before attempting another publication.
 `--no-verify`, `DOCS_RS`, or direct `cargo publish` bypass this release process
 and must not be used for releases.
 
+## One application, different deployments (unreleased)
+
+`App::open_from_env()` requires this checkout and its matching native build.
+**It is not in 0.36.0.** Use the path dependency above, not the 0.36.0 crate
+or a prebuilt archive for that tag. The [example](examples/app.rs) is a
+repository example. Run it from `sdk/rust` in an isolated development shell
+with no inherited Pod identity or other Rhiza settings:
+
+```sh
+export RHIZA_APP_MODE=direct RHIZA_LOCAL=true
+export RHIZA_DATA_DIR="$PWD/app-data"
+cargo run --example app
+cargo test --test app
+```
+
+Set the environment **before process startup**, not via process-global
+mutations while threads are running. The same executable selects the runtime:
+
+- Unset, empty or `managed` mode requires an operator-provisioned Pod.
+  The verified identity, runtime profile and handoff select
+  `App::Managed(ManagedDb)`. Missing inputs are errors, not permission to
+  open a local database. Do not supply direct-mode selectors.
+- `RHIZA_APP_MODE=direct` opens `App::Direct(Db)`. With no
+  `RHIZA_PVC_CONFIG`, it uses the server environment. Set `RHIZA_LOCAL=true`
+  for a single writer without peers. A direct voter is not Local, and one
+  voter is not HA. Do not mix direct mode with even a partial managed identity
+  (`POD_NAME`, `POD_UID`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`).
+- For fixed PVC voters, the operator selects direct mode and supplies
+  `RHIZA_PVC_CONFIG` as the path to a complete per-voter Go configuration.
+  It is not a set of overrides. Never supply an empty path, copy another
+  voter's identity, or fall back to environment defaults after an error.
+
+Use the same SQL request types (`ManagedExecuteRequest`, `ManagedQueryRequest`)
+and KV request type (`ManagedKVRequest`) in both modes. Direct mode requires
+UTF-8 keys and request IDs; KV values can contain arbitrary bytes. The shared
+`graph_execute(id, cypher)` accepts plain Cypher. For parameterized Graph
+writes, stream mutations or managed recovery, match `App::Direct(db)` or
+`App::Managed(db)` and use the corresponding handle. The configured protocol
+still determines which operations are available. Keep the original request
+and ID before submitting: direct errors may lack managed mutation context.
+
+For a **new** Local filesystem backup, set these variables before the first
+run, using a trusted local filesystem and a dedicated sibling archive root:
+
+```sh
+export RHIZA_OBJSTORE_PROVIDER=filesystem RHIZA_OBJSTORE_DIR="$PWD/app-archive"
+export RHIZA_OBJSTORE_DURABILITY=before-ack RHIZA_DATA_DIR="$PWD/app-backed-data"
+cargo run --example app
+```
+
+Do not run concurrent owners. After successful close, reopening with a
+different missing data directory and the same archive identity exercises
+restore; preserve the first directory. The integration test does this in
+isolated child processes and checks SQL, KV and their original receipts.
+This tests Local filesystem recovery, not remote cloud parity or a managed
+cluster. Readiness is not proof of quorum. Stop accepting work before
+`close()` and check its result; `Drop` cannot report shutdown failures.
+
 ## Known issues
 
 `rhizadb` 0.15.2 and earlier fail to open a database when the data directory is

@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
@@ -94,7 +96,8 @@ type callEnvelope struct {
 
 func main() {}
 
-// RhizaOpen opens an embedded DB from a JSON-encoded rhiza.Config.
+// RhizaOpen accepts a JSON rhiza.Config or {"app_from_env":true}.
+// Only the app request returns a mode alongside the handle.
 //
 //export RhizaOpen
 func RhizaOpen(data unsafe.Pointer, length C.size_t) C.RhizaBuffer {
@@ -172,8 +175,25 @@ func goOpenContext(parent context.Context, input []byte) []byte {
 	}
 	var config rhiza.Config
 	if err := decodeStrict(input, &config); err != nil {
-		return errorJSON(&ffiError{Code: "invalid_request", Message: "invalid open request: " + err.Error()})
+		var app struct {
+			FromEnv bool `json:"app_from_env"`
+		}
+		if jsonv2.Unmarshal(input, &app, jsonv2.RejectUnknownMembers(true)) != nil || !app.FromEnv {
+			return errorJSON(&ffiError{Code: "invalid_request", Message: "invalid open request: " + err.Error()})
+		}
+		cfg, err := managedruntime.AppConfigFromEnvironment()
+		if err != nil {
+			return marshalError("invalid_request", "invalid application environment")
+		}
+		if cfg == nil {
+			return openManaged([]byte("{}"), true)
+		}
+		return openDirect(parent, *cfg, true)
 	}
+	return openDirect(parent, config, false)
+}
+
+func openDirect(parent context.Context, config rhiza.Config, app bool) []byte {
 	db, err := rhiza.Open(parent, config)
 	if err != nil {
 		if db != nil {
@@ -184,7 +204,7 @@ func goOpenContext(parent context.Context, input []byte) []byte {
 	ctx, cancel := context.WithCancel(parent)
 	entry := &ffiEntry{db: db, ctx: ctx, cancel: cancel, drained: make(chan struct{}), nextSub: 1, subscriptions: make(map[uint64]*ffiSubscription)}
 	entry.local = config.Local
-	return registerEntry(entry)
+	return registerOpenedEntry(entry, app)
 }
 
 func goOpenFromEnv() []byte {
