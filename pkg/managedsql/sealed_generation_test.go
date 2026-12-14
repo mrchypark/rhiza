@@ -3,6 +3,8 @@ package managedsql
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,10 +293,19 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 	defer cancel()
 	configs, source := sqlClusterWithDurability(t, durability)
 	async := durability == types.ObjectStoreDurabilityAsync
+	var holdBlocks atomic.Bool
+	var releaseBlocks func()
 	if async {
-		// Publish a deterministic cut on one voter shutdown, not a timer.
+		// A checkpoint may call SyncThrough independently of the archive
+		// ticker. Hold immutable source blocks, not HEAD (needed to seal).
+		wire := source.source
+		wire.putEnabled = &holdBlocks
+		wire.putPrefix = "/bucket/" + wire.finalPrefix + "/archive/blocks/"
+		wire.putReady, wire.putRelease = make(chan string), make(chan struct{})
+		releaseBlocks = sync.OnceFunc(func() { close(wire.putRelease) })
+		defer releaseBlocks()
 		for i := range configs {
-			configs[i].Runtime.ObjStoreSyncInterval = time.Hour
+			configs[i].Runtime.ObjStoreSyncInterval = 100 * time.Millisecond
 		}
 	}
 	cfg := configs[0].Runtime
@@ -349,6 +360,7 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 			t.Fatal(err)
 		}
 		old[1] = open(source, configs[1:2], [32]byte{})[0]
+		holdBlocks.Store(true)
 		suffix, err := old[0].Execute(ctx, ExecuteRequest{RequestID: suffixID.RequestID, SQL: "INSERT INTO restored VALUES(2)"})
 		if err != nil || suffix.Status != types.MutationCommitted || suffix.Slot <= ack.Slot {
 			t.Fatalf("unpublished suffix: %+v %v", suffix, err)
@@ -361,6 +373,11 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		got, err := old[0].RecoverRequest(ctx, suffixID)
 		if err != nil || got.SQL == nil || got.SQL.MutationReceipt != suffix.MutationReceipt {
 			t.Fatalf("source suffix receipt: %+v %v", got, err)
+		}
+		select {
+		case <-source.source.putReady:
+		case <-ctx.Done():
+			t.Fatal("no source publication reached the block gate", ctx.Err())
 		}
 	}
 	bucket, err := objectstore.NewBucketWithoutProvisioning(ctx, objectstore.Config{
@@ -429,6 +446,9 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 	} else {
 		if err := sealer.SealForRecovery(ctx, operation); err != nil {
 			t.Fatal(err)
+		}
+		if async {
+			releaseBlocks()
 		}
 		dst := targetConfigs[0].Runtime
 		options := recovery.ForkOptions{
