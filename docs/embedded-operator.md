@@ -39,13 +39,11 @@ profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 �
 
 ### Go 애플리케이션에 직접 내장하기
 
-다음은 **현재 개발 중인 기능**이다. 아직 릴리스나 실제 Kubernetes에서의
-종단 간 복구 검증을 마쳤다는 뜻이 아니다. 애플리케이션과 Rhiza는 같은
+v0.37.0의 `managedruntime.OpenAppFromEnvironment`를 사용하면 같은 앱에서
+직접 실행과 관리형 실행을 선택할 수 있다. 애플리케이션과 Rhiza는 같은
 프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
-애플리케이션 이미지를 빌드할 때 현재 코드의 `pkg/managedruntime`을 포함해야 한다.
-operator 이미지와 profile의 `InitImage`도 같은 후보 revision에서 빌드해야 한다.
-`v0.30.4`의 profile 디코더는 `EmbeddedRuntime`을 지원하지 않으므로 기존 이미지
-태그를 그대로 사용하지 않는다. 독립 Go 모듈로 구성한
+운영자 이미지와 프로필의 `InitImage`도 같은 버전으로 맞춘다.
+자체 앱의 Kubernetes 복구 절차는 별도로 검증해야 한다. 독립 Go 모듈로 구성한
 [예제 앱과 빌드 안내](../examples/managed-embedded-app/README.md)를 참고한다.
 
 배포자는 각 `RhizaCluster`의 같은 namespace에 있는 private runtime profile에

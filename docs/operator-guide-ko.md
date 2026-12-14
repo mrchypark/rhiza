@@ -1,17 +1,16 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.36.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+대상은 운영자 이미지 v0.37.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-**어느 소스에서 시작하나요?** v0.36.0 릴리스 소스만 있다면 아래의 Kustomize 설치와 참조 호스트 예시를 사용하세요. Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 새 `managedruntime.OpenAppFromEnvironment` API는 v0.36.0 **이후**에 추가됐습니다. 둘을 사용하려면 해당 파일이 포함된 체크아웃이 필요합니다. 차트가 기본으로 사용하는 운영자 이미지의 버전과 차트가 처음 포함된 소스 버전은 다릅니다.
+v0.37.0 소스에는 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)이 사용하는 `managedruntime.OpenAppFromEnvironment` API가 포함됩니다. 차트와 운영자 이미지는 같은 버전으로 맞추세요.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
 ### Rust 앱 연결
 
-v0.36.0에서는 관리형 앱에 `rhizadb::ManagedDb::open_from_env()?`를 사용합니다.
-그 이후 소스의 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
-이때는 [Rust SDK](../sdk/rust/README.md)와 네이티브 라이브러리를 같은 소스에서 빌드하세요.
-v0.36.0의 사전 빌드 파일은 새 호출을 지원하지 않습니다.
+[Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
+[Rust SDK](../sdk/rust/README.md) 0.37.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
 2. 관리형 배포에서는 프로필의 `EmbeddedRuntime`을 켜고 앱 이미지를 지정합니다. 모드를 덮어쓰지 마세요.

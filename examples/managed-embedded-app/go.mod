@@ -2,7 +2,7 @@ module example.com/managed-embedded-app
 
 go 1.27.5
 
-require github.com/mrchypark/rhiza v0.36.0
+require github.com/mrchypark/rhiza v0.37.0
 
 require (
 	cel.dev/expr v0.25.2 // indirect
@@ -108,5 +108,5 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-// OpenAppFromEnvironment requires this checkout, not the v0.36.0 release.
+// Build the example against the matching repository checkout during development.
 replace github.com/mrchypark/rhiza => ../..

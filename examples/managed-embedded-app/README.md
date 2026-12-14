@@ -24,9 +24,9 @@ func serve(ctx context.Context) (err error) {
 ## 1. 단일 프로세스로 시작하기
 
 이 디렉터리에서 실행합니다. 기존 데이터가 없는 전용 경로를 사용하세요.
-`go.mod`는 `v0.36.0`을 지정하고 개발용 `replace`로 이 체크아웃을 참조합니다.
-**`v0.36.0`에는 `OpenAppFromEnvironment`가 없습니다.** 지금은 이 체크아웃이 필요합니다.
-새 API를 포함한 후속 태그가 나온 뒤에만 의존성을 해당 버전으로 올리고 `replace`를 제거하세요.
+이 예제의 `go.mod`는 `OpenAppFromEnvironment`를 포함한 Rhiza `v0.37.0`을 지정합니다.
+저장소 안에서는 개발용 `replace`로 이 체크아웃을 참조합니다.
+독립 모듈에서는 `v0.37.0` 태그를 가져올 수 있는지 확인한 뒤 `replace`를 제거하세요.
 
 ```sh
 go test -mod=readonly ./...
