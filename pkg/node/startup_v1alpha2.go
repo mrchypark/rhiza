@@ -1204,6 +1204,9 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 	}
 	var ownedCut *managedInitialAdmissionCut
 	if ownedBarrier != 0 {
+		if localtesthooks.Enabled {
+			localtesthooks.Hit("node:managed-admission:before-owned-cut")
+		}
 		// Capture actual resolved progress before the final observation. This is
 		// evidence for one immutable cut, not a fabricated quiescent snapshot.
 		progress := n.core.RuntimeProgressSnapshot()
@@ -1216,8 +1219,15 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !certified || len(decision.Certificate) == 0 || certificateErr != nil || !prefixOK || cut.state.CertifiedTip < uint64(target) || cut.state.AppliedTip != cut.state.CertifiedTip || cut.state.RecorderTip > cut.state.CertifiedTip || progress != n.core.RuntimeProgressSnapshot() || !n.initialAdmissionCutCurrent(cut, cut.state) {
+		if !certified || len(decision.Certificate) == 0 || certificateErr != nil || !prefixOK || cut.state.CertifiedTip < uint64(target) || cut.state.AppliedTip != cut.state.CertifiedTip || progress != n.core.RuntimeProgressSnapshot() || !n.initialAdmissionCutCurrent(cut, cut.state) {
 			return refuseHistory("owned_cut", cut.state)
+		}
+		// A peer may record the next slot before we capture our cut. This
+		// is not a resolved cut: require a full new admission, just as for
+		// pending history without an owned barrier.
+		if cut.state.RecorderTip > cut.state.CertifiedTip {
+			log.Printf("MANAGED_INITIAL_ADMISSION_HISTORY_REFUSED phase=owned_cut owned=%d read_index=%d target=%d recorded=%d certified=%d applied=%d", ownedBarrier, readIndexTarget, target, cut.state.RecorderTip, cut.state.CertifiedTip, cut.state.AppliedTip)
+			return ErrManagedAdmissionHistoryPending
 		}
 		ownedCut = &cut
 	}
