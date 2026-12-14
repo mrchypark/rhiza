@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,12 +85,9 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 			stop(i)
 		}
 	}()
-	start := func(i int) {
-		t.Helper()
+	start := func(i int) error {
 		voters[i] = New(&input.Configs[i])
-		if err := voters[i].Open(ctx); err != nil {
-			t.Fatalf("open voter %d: %v", i, err)
-		}
+		return voters[i].Open(ctx)
 	}
 	wait := func(n *Node, done func() bool) {
 		t.Helper()
@@ -101,8 +99,18 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 			}
 		}
 	}
+	// A crash can leave a recorded but uncertified slot. Open starts the
+	// peer listener, then may need a quorum before it can return.
+	var opening sync.WaitGroup
+	var openErr [len(voters)]error
 	for i := range voters {
-		start(i)
+		opening.Go(func() { openErr[i] = start(i) })
+	}
+	opening.Wait()
+	for i, err := range openErr {
+		if err != nil {
+			t.Fatalf("open voter %d: %v", i, err)
+		}
 	}
 	for _, n := range voters {
 		wait(n, n.Ready)
@@ -164,7 +172,9 @@ func TestPersistentVoterDiskCheckpointCrash(t *testing.T) {
 		t.Logf("voter 2 offline, voter %d WAL segment bytes %d -> %d, floor=%d", i, peak[i], physical(i), n.core.CompactionFloor())
 	}
 	put(count)
-	start(2)
+	if err := start(2); err != nil {
+		t.Fatalf("reopen laggard: %v", err)
+	}
 	laggard := voters[2]
 	wait(laggard, func() bool { return laggard.Ready() && uint64(laggard.core.CompactionFloor()) >= slots[count-1] })
 	verify(2, count)
