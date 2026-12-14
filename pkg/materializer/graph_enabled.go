@@ -1307,7 +1307,8 @@ func managedGraphStarts(ctx context.Context, tx *latticedb.Tx, label, property s
 		return nil, fmt.Errorf("managed graph start requires a scalar value")
 	}
 	query := "MATCH (n:" + label + " {" + property + ": $start}) RETURN id(n) LIMIT 2"
-	options.MaxRows = 2
+	// LIMIT bounds matching candidates. MaxRows also covers intermediate
+	// label scans, including nodes that do not match the property.
 	rows, err := tx.QueryContext(ctx, query, map[string]any{"start": value}, options)
 	if err != nil {
 		if errors.Is(err, latticedb.ErrResourceLimit) {

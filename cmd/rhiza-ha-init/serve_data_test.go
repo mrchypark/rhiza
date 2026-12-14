@@ -3,16 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
 
@@ -135,6 +140,114 @@ func TestManagedHTTPGraph(t *testing.T) {
 	if trim.Status != types.MutationCommitted || len(dataPost[network.GraphStreamReadResponse](t, s, "/graph/streams/read", stream).Records) != 0 {
 		t.Fatal("trim failed")
 	}
+}
+
+func TestManagedHTTPReachableTwoHops(t *testing.T) {
+	const protocol = sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol
+	commands := []types.GraphCommand{
+		{RequestID: "g-1", Cypher: "CREATE (:Item {n:9})"},
+		{RequestID: "g-root", Cypher: "CREATE (:Item {n:8})"},
+		{RequestID: "g-edge1", Cypher: "MATCH (a:Item {n:8}), (b:Item {n:9}) CREATE (a)-[:REL]->(b)"},
+		{RequestID: "g-2", Cypher: "CREATE (:Item {n:10})"},
+		{RequestID: "g-edge2", Cypher: "MATCH (a:Item {n:9}), (b:Item {n:10}) CREATE (a)-[:REL]->(b)"},
+	}
+	check := func(t *testing.T, s *httptest.Server, slot uint64, hops int) {
+		t.Helper()
+		for _, direction := range []string{"", "incoming"} {
+			req := types.GraphReachableRequest{StartLabel: "Item", StartProperty: "n", StartValue: 8, EdgeType: "REL", NodeLabel: "Item", ResultProperty: "n", MaxDepth: 2, MaxResults: 10, MaxScannedEdges: 10, MaxBytes: 1024, Consistency: "linearizable", Direction: direction}
+			got := dataPost[types.GraphReachableResult](t, s, "/graph/reachable", req)
+			want := hops
+			if direction == "incoming" {
+				want = 0
+			}
+			if !got.StartFound || got.AppliedSlot < slot || len(got.Nodes) != want || int(got.ScannedEdges) != want {
+				t.Fatalf("traversal %+v", got)
+			}
+			for i, n := range got.Nodes {
+				if n.Value != float64(9+i) || int(n.Distance) != i+1 {
+					t.Fatalf("unexpected hop %+v", n)
+				}
+			}
+		}
+	}
+	t.Run("live", func(t *testing.T) {
+		_, _, s, _, _ := managedHTTPQuorumProtocol(t, protocol)
+		dataPost[types.MutationReceipt](t, s, "/kv/put", network.KVMutationRequest{RequestID: "kv-1", Key: "k", Value: []byte{1, 2}})
+		for i, cmd := range commands {
+			if i == 3 {
+				ack := dataPost[types.MutationReceipt](t, s, "/kv/cas", network.KVMutationRequest{RequestID: "kv-2", Key: "k", ExpectedExists: true, Expected: []byte{1, 2}, Value: []byte{3}})
+				if !ack.Applied {
+					t.Fatal("CAS failed")
+				}
+			}
+			ack := dataPost[types.MutationReceipt](t, s, "/graph/execute", cmd)
+			if !ack.Applied || ack.Status != types.MutationCommitted {
+				t.Fatalf("%s: %+v", cmd.RequestID, ack)
+			}
+			if i >= 2 {
+				check(t, s, ack.Slot, i/2)
+			}
+		}
+	})
+	// Isolate the native SQLite/graph pair installation from consensus. The
+	// cut binding here is a fixture, not generation authority or an ACK.
+	t.Run("installed-pair", func(t *testing.T) {
+		ctx := t.Context()
+		source, err := materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals(filepath.Join(t.TempDir(), "sqlite.db"), 1, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.Close()
+		apply := func(m *materializer.Materializer, i int) {
+			data, err := types.EncodeManagedGraphExecution(commands[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(ctx, uint64(i+1), data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range 3 {
+			apply(source, i)
+		}
+		files, tip, cleanup, err := source.CheckpointFilesAt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		for i, f := range files {
+			data, err := os.ReadFile(f.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[i].ExpectedLength = uint64(len(data))
+			files[i].ExpectedSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+		}
+		history, err := source.ManagedGraphHistory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.Sum256([]byte(t.Name()))
+		cut := materializer.ManagedGraphInstallCut{BindingHash: h, WALBindingHash: h, ConfigID: 1, CheckpointSlot: tip, CheckpointRoot: h, CheckpointStateHash: h, CheckpointPrefixHash: h, CertifiedTip: tip, CertifiedPrefixHash: h, ExpectedGraphHistory: history, IdempotencyWindow: 1024}
+		m, err := materializer.OpenManagedGraphFromVerifiedPair(ctx, filepath.Join(t.TempDir(), "sqlite.db"), 1, materializer.ManagedGraphInstall{ApplicationProtocol: protocol, Cut: cut, Files: files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		s := httptest.NewServer(managedData("graph", func(ctx context.Context, r types.GraphReachableRequest) (types.GraphReachableResult, error) {
+			result, err := m.GraphReachable(ctx, r)
+			if err != nil {
+				t.Errorf("restored traversal: %v", err)
+			}
+			return result, err
+		}))
+		defer s.Close()
+		check(t, s, 3, 1)
+		apply(m, 3)
+		check(t, s, 4, 1) // Three Item nodes, but still a single edge.
+		apply(m, 4)
+		check(t, s, 5, 2)
+	})
 }
 
 func TestManagedHTTPGraphNumbers(t *testing.T) {

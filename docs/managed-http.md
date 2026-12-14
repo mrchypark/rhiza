@@ -43,7 +43,8 @@ snapshot as the traversal. For example, given an existing `REL` edge:
 ```
 
 Managed Graph does not provision local indexes. The start lookup uses a
-parameterized query with its own limits: at most two candidate IDs,
+parameterized query with its own limits: at most two matching candidate IDs
+(`LIMIT 2`), 10,000 rows including intermediate label scans (`MaxRows`),
 10,000,000 engine work units and 16 MiB of query output. This is separate
 from the traversal's `max_scanned_edges`, `max_results`, `max_depth` and
 `max_bytes`; it is not a wall-clock timeout. Use ASCII identifiers
