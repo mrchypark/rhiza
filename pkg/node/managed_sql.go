@@ -755,6 +755,60 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 
 // A retained receipt or an already-synced slot says nothing about whether a
 // different process has sealed this generation since our last publication.
+func validateManagedGenerationGuard(c *types.ExecutionConfig, cfg ManagedStartupConfig) error {
+	if !cfg.ExperimentalGenerationGuard {
+		return nil
+	}
+	if !isManagedAppendOnlyProtocol(cfg.Identity.ApplicationProtocol) {
+		return fmt.Errorf("experimental generation guard requires managed append-only storage")
+	}
+	switch c.ObjStoreDurability {
+	case types.ObjectStoreDurabilityBeforeAck:
+		return nil
+	case types.ObjectStoreDurabilityAsync:
+		if cfg.BootstrapMember && c.Learner == nil && cfg.Prepared == nil && len(cfg.RepairOrigin) == 0 && cfg.RecoveryAnchorHash == ([32]byte{}) {
+			return nil
+		}
+	}
+	return fmt.Errorf("guarded Async requires an original append-only source voter")
+}
+
+func (n *Node) installManagedGenerationGuard(server *network.Server) {
+	if n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard {
+		return
+	}
+	server.SetGenerationCheck(n.checkManagedGeneration)
+	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
+		server.SetDurabilityBarrier(n.ensureGuardedAsyncDurability)
+	}
+}
+
+// A certified decision already carries quorum recorder evidence. Persist
+// the local prefix too, but do not wait for publication of the Async suffix.
+func (n *Node) ensureGuardedAsyncWAL(ctx context.Context, through quepaxa.Slot) error {
+	if n.core == nil || n.archive == nil || through == 0 || through > n.core.Tip() {
+		return network.ErrDurabilityUnavailable
+	}
+	return n.core.EnsureDurableThrough(ctx, through)
+}
+
+func (n *Node) ensureGuardedAsyncDurability(ctx context.Context, through quepaxa.Slot) error {
+	if err := n.ensureGuardedAsyncWAL(ctx, through); err != nil {
+		return err
+	}
+	// Only an admitted, virgin writer may establish the first HEAD. The
+	// final generation check still requires a successful live HEAD read.
+	if n.archive.Tip() == 0 {
+		err := n.archive.CheckUnsealed(ctx)
+		if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.managedStartup.Identity.Fresh &&
+			!n.managedStartup.existingRegisteredWAL && n.managedApplicationStartDone.Load() {
+			return n.archive.SyncThrough(ctx, n.core, through)
+		}
+		return err
+	}
+	return nil
+}
+
 func (n *Node) checkManagedGeneration(ctx context.Context, through quepaxa.Slot) error {
 	if n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard {
 		return nil
@@ -762,9 +816,16 @@ func (n *Node) checkManagedGeneration(ctx context.Context, through quepaxa.Slot)
 	if n.archive == nil {
 		return network.ErrDurabilityUnavailable
 	}
-	// Status can observe a locally applied receipt before its publisher has
-	// finished. Refresh a lagging view, but never publish from a status read.
-	if through > n.archive.Tip() {
+	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
+		// Status and retained-original lookups do not run the ACK barrier.
+		// They must not bootstrap a missing HEAD or expose an undurable slot.
+		if through != 0 {
+			if err := n.ensureGuardedAsyncWAL(ctx, through); err != nil {
+				return fmt.Errorf("%w: guarded Async WAL: %w", network.ErrDurabilityUnavailable, err)
+			}
+		}
+	} else if through > n.archive.Tip() {
+		// BeforeAck requires coverage, but status must never publish.
 		if err := n.archive.Load(ctx); err != nil {
 			return fmt.Errorf("%w: refresh managed archive: %w", network.ErrDurabilityUnavailable, err)
 		}

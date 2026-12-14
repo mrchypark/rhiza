@@ -5,6 +5,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 type ResolveGraphResult struct {
@@ -34,7 +35,7 @@ func (s *Server) ResolveGraph(ctx context.Context, original types.GraphCommand) 
 		return ResolveGraphResult{}, err
 	}
 	if !found {
-		return ResolveGraphResult{State: ResolveKVUnknownOrExpired, Durability: ResolveKVDurabilityUnknown}, nil
+		return ResolveGraphResult{State: ResolveKVUnknownOrExpired, Durability: ResolveKVDurabilityUnknown}, s.checkGeneration(ctx, 0)
 	}
 	if !matches {
 		return ResolveGraphResult{}, ErrRequestConflict
@@ -42,7 +43,7 @@ func (s *Server) ResolveGraph(ctx context.Context, original types.GraphCommand) 
 	result := ResolveGraphResult{State: ResolveKVRetained, Receipt: &receipt, Durability: ResolveKVDurabilityUnknown}
 	if s.durability == nil {
 		result.Durability = ResolveKVDurabilityNotConfigured
-		return result, nil
+		return result, s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot))
 	}
 	if err := s.waitReceiptDurable(ctx, receipt, original.RequestID); err != nil {
 		return result, err

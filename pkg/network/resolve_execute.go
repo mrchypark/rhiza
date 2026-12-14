@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 type ResolveExecuteState string
@@ -61,12 +62,12 @@ func (s *Server) ResolveExecute(ctx context.Context, req ExecuteRequest) (Resolv
 		return ResolveExecuteResult{}, ErrRequestConflict
 	}
 	if !found {
-		return ResolveExecuteResult{State: ResolveExecuteUnknownOrExpired, Durability: ResolveExecuteDurabilityUnknown}, nil
+		return ResolveExecuteResult{State: ResolveExecuteUnknownOrExpired, Durability: ResolveExecuteDurabilityUnknown}, s.checkGeneration(ctx, 0)
 	}
 	result := ResolveExecuteResult{State: ResolveExecuteRetained, Receipt: &receipt, Statements: sqlResult.Statements, Durability: ResolveExecuteDurabilityUnknown}
 	if s.durability == nil {
 		result.Durability = ResolveExecuteDurabilityNotConfigured
-		return result, nil
+		return result, s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot))
 	}
 	if err := s.waitReceiptDurable(ctx, receipt, command.RequestID); err != nil {
 		return result, err
