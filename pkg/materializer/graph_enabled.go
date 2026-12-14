@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1401,6 +1402,13 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 	}
 	var starts []uint64
 	if graphProtocol(m.managedProtocol) {
+		// graphArg also accepts floats. Do not silently round an overflowing
+		// integer literal into a different start selector.
+		if n, ok := request.StartValue.(json.Number); ok && !strings.ContainsAny(string(n), ".eE") {
+			if _, exact := startValue.(int64); !exact {
+				return types.GraphReachableResult{}, fmt.Errorf("graph start integer exceeds int64")
+			}
+		}
 		starts, err = managedGraphStarts(relay.ctx, tx, request.StartLabel, request.StartProperty, startValue, graphQueryOptions())
 	} else {
 		starts, err = tx.FindNodesByLabelProperty(request.StartLabel, request.StartProperty, startValue, 2)

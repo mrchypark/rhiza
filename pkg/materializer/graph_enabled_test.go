@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -2280,6 +2281,11 @@ func TestManagedGraphReachableStart(t *testing.T) {
 	result, err := m.GraphReachable(ctx, request)
 	if err != nil || !result.StartFound || result.AppliedSlot != 1 {
 		t.Fatalf("exact integer: %+v %v", result, err)
+	}
+	overflow := request
+	overflow.StartValue = json.Number("9223372036854775808")
+	if _, err := m.GraphReachable(ctx, overflow); err == nil {
+		t.Fatal("rounded overflowing integer selector")
 	}
 	for _, v := range []any{"9007199254740993", "x'}) RETURN id(n) //", true} {
 		missing := request
