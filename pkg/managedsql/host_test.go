@@ -61,6 +61,9 @@ type sqlWireControl struct {
 	// Install before requests; one observer re-reads CURRENT after coalesced commits.
 	currentStored chan struct{}
 	ownedClose    atomic.Int64
+	// Opt-in: this fixture owns putRelease until the wire server drains.
+	drainGateOnClose bool
+	drainingGate     atomic.Bool
 	// Evaluated before body reads/object-map lock. The owner must fail its
 	// test on predicate observation errors rather than silently passing them.
 	putGate func(context.Context, string) bool
@@ -107,9 +110,22 @@ func (l *sqlWireCloseLifecycle) observePUTFailuresUnder(t *testing.T, fixture *s
 	}
 }
 
-func expectedOwnedClosePUTReadFailure(control *sqlWireControl, r *http.Request, err error) bool {
+// Host cleanups run first. A gated handler can still be waiting to read a
+// canceled request body after Host.Close returns. Keep the terminal scope
+// active until httptest.Server.Close has joined those handlers.
+func (control *sqlWireControl) closeWire(closeServer func()) {
+	if control.drainGateOnClose {
+		control.drainingGate.Store(true)
+		defer control.drainingGate.Store(false)
+		close(control.putRelease)
+	}
+	closeServer()
+}
+
+func expectedOwnedClosePUTReadFailure(control *sqlWireControl, r *http.Request, err error, gated bool) bool {
 	prefix := "/bucket/" + control.finalPrefix + "/"
-	return control.ownedClose.Load() > 0 && r.Method == http.MethodPut && errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, io.ErrUnexpectedEOF) && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
+	closing := control.ownedClose.Load() > 0 || (gated && control.drainingGate.Load())
+	return closing && r.Method == http.MethodPut && errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, io.ErrUnexpectedEOF) && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
 }
 
 func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
@@ -125,7 +141,7 @@ func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 	}
 	path := "/bucket/owned/checkpoint/CURRENT"
 	control.ownedClose.Store(1)
-	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF) {
+	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF, false) {
 		t.Fatal("owned close cancellation was not recognized")
 	}
 	for _, test := range []struct {
@@ -139,14 +155,46 @@ func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 		{"wrong method", request(http.MethodGet, path, true), io.ErrUnexpectedEOF},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if expectedOwnedClosePUTReadFailure(control, test.request, test.err) {
+			if expectedOwnedClosePUTReadFailure(control, test.request, test.err, false) {
 				t.Fatal("unexpected PUT read failure was masked")
 			}
 		})
 	}
 	control.ownedClose.Store(0)
-	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF) {
+	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF, false) {
 		t.Fatal("canceled truncation without an owned close was masked")
+	}
+}
+
+func TestGraphRootPUTCancellationOnlyDuringGatedDrain(t *testing.T) {
+	control := &sqlWireControl{finalPrefix: "owned", drainGateOnClose: true, putRelease: make(chan struct{})}
+	const path = "/bucket/owned/checkpoint/roots/7.json"
+	r := httptest.NewRequest(http.MethodPut, path, nil)
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	canceled := r.WithContext(ctx)
+	if expectedOwnedClosePUTReadFailure(control, canceled, io.ErrUnexpectedEOF, true) {
+		t.Fatal("cancellation accepted before drain")
+	}
+	control.closeWire(func() {
+		select {
+		case <-control.putRelease:
+		default:
+			t.Fatal("server close would wait on the root gate")
+		}
+		if !expectedOwnedClosePUTReadFailure(control, canceled, io.ErrUnexpectedEOF, true) {
+			t.Fatal("gated canceled root PUT rejected during drain")
+		}
+		foreign := httptest.NewRequest(http.MethodPut, "/bucket/other/checkpoint/roots/7.json", nil).WithContext(ctx)
+		if expectedOwnedClosePUTReadFailure(control, canceled, io.ErrUnexpectedEOF, false) ||
+			expectedOwnedClosePUTReadFailure(control, canceled, io.EOF, true) ||
+			expectedOwnedClosePUTReadFailure(control, foreign, io.ErrUnexpectedEOF, true) ||
+			expectedOwnedClosePUTReadFailure(control, r, io.ErrUnexpectedEOF, true) {
+			t.Fatal("drain masked a non-gated, ordinary, foreign or uncanceled body error")
+		}
+	})
+	if expectedOwnedClosePUTReadFailure(control, canceled, io.ErrUnexpectedEOF, true) {
+		t.Fatal("cancellation accepted after server drain")
 	}
 }
 
@@ -166,7 +214,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 			control.deleteRequests.Add(1)
 		}
 		var gatedBodyPrefix []byte
-		gatePut := r.Method == http.MethodPut && control.putReady != nil && (control.putEnabled == nil || control.putEnabled.Load()) && strings.Contains(r.URL.Path, control.putPrefix) && strings.HasSuffix(r.URL.Path, control.putSuffix) && (control.putGate == nil || control.putGate(r.Context(), r.URL.Path))
+		gatePut := r.Method == http.MethodPut && control.putReady != nil && !control.drainingGate.Load() && (control.putEnabled == nil || control.putEnabled.Load()) && strings.Contains(r.URL.Path, control.putPrefix) && strings.HasSuffix(r.URL.Path, control.putSuffix) && (control.putGate == nil || control.putGate(r.Context(), r.URL.Path))
 		if gatePut && control.putReadGateBytes > 0 {
 			gatedBodyPrefix = make([]byte, control.putReadGateBytes)
 			n, err := io.ReadFull(r.Body, gatedBodyPrefix)
@@ -302,7 +350,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				if expectedOwnedClosePUTReadFailure(control, r, err) {
+				if expectedOwnedClosePUTReadFailure(control, r, err, gatePut) {
 					// The body was never copied into objects; only a complete
 					// ReadAll may commit it.
 					w.WriteHeader(http.StatusRequestTimeout)
@@ -396,7 +444,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 			}()
 		}
 	}))
-	t.Cleanup(s.Close)
+	t.Cleanup(func() { control.closeWire(s.Close) })
 	return s, control
 }
 
