@@ -191,6 +191,122 @@ func sdkBatchQuorum(t *testing.T) (*httptest.Server, managedsql.Config, string) 
 	return s, configs[0], ns.FinalPrefix
 }
 
+// Each check binds eight numbers and two distinct byte-bearing values. The
+// two shared guards repeat across statements but count only once per batch.
+func sdkBoundaryQueries() []rhiza.QueryRequest {
+	const checks, chunk, guard = 1250, 90, "scope"
+	shared := []byte{0, 255}
+	budget := (2 << 20) - len(guard) - len(shared)
+	var batch []rhiza.QueryRequest
+	for start := 0; start < checks; start += chunk {
+		n := min(chunk, checks-start)
+		values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?,?,?,?),", n), ",")
+		q := rhiza.QueryRequest{SQL: "WITH inputs(id,c1,c2,c3,c4,c5,c6,c7,label,data) AS (VALUES " + values +
+			") SELECT inputs.*,a,b FROM inputs CROSS JOIN sdk_batch WHERE ?='scope' AND ?=x'00ff' ORDER BY id"}
+		for i := start; i < start+n; i++ {
+			for j := range 8 {
+				q.Args = append(q.Args, int64(i+j))
+			}
+			size := budget / checks
+			if i < budget%checks {
+				size++
+			}
+			label := fmt.Sprintf("item-%04d", i)
+			data := make([]byte, size-len(label))
+			data[0], data[1] = byte(i>>8), byte(i)
+			q.Args = append(q.Args, label, data)
+		}
+		q.Args = append(q.Args, guard, shared)
+		batch = append(batch, q)
+	}
+	return batch
+}
+
+func testSDKPackedSnapshot(t *testing.T, ctx context.Context, c *client.Client) {
+	const checks, chunk = 1250, 90
+	const chunks = (checks + chunk - 1) / chunk
+	const at = int64(1700000000)
+	const sql = "SELECT ?1,j.value,a,b FROM json_each(?2) AS j CROSS JOIN sdk_batch ORDER BY j.key"
+	guard := rhiza.QueryRequest{SQL: "SELECT a,b FROM sdk_batch WHERE ?='scope' AND ?=x'00ff'", Args: []any{"scope", []byte{0, 255}}}
+	// Count each SQL and argument occurrence, including both copies of the guard.
+	cost := func(q rhiza.QueryRequest) int {
+		n := len(q.SQL)
+		for _, arg := range q.Args {
+			switch v := arg.(type) {
+			case string:
+				n += len(v)
+			case []byte:
+				n += len(v)
+			default:
+				n += 16
+			}
+		}
+		return n
+	}
+	// ASCII JSON strings: two quotes per item, n-1 commas and two brackets per array.
+	free := (2 << 20) - 2*cost(guard) - chunks*(len(sql)+16+1) - 3*checks
+	items := make([]string, checks)
+	for i := range items {
+		size := free / checks
+		if i < free%checks {
+			size++
+		}
+		items[i] = fmt.Sprintf("%04d", i) + strings.Repeat("x", size-4)
+	}
+	plan := []rhiza.QueryRequest{guard}
+	for start := 0; start < checks; start += chunk {
+		data, err := json.Marshal(items[start:min(start+chunk, checks)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, rhiza.QueryRequest{SQL: sql, Args: []any{at, string(data)}})
+	}
+	plan = append(plan, guard)
+	total := 0
+	for _, q := range plan {
+		total += cost(q)
+	}
+	if total != 2<<20 || len(plan) != 16 {
+		t.Fatalf("packed plan: %d bytes, %d queries", total, len(plan))
+	}
+	results, err := c.QueryBatch(ctx, plan)
+	if err != nil || len(results) != len(plan) {
+		t.Fatalf("packed snapshot: %d results, %v", len(results), err)
+	}
+	first := results[0]
+	if len(first.Rows) != 1 || len(first.Rows[0]) != 2 {
+		t.Fatal("missing initial guard")
+	}
+	version, ok := first.Rows[0][0].(int64)
+	if !ok || version < 0 || version > 15 {
+		t.Fatal("invalid guard version")
+	}
+	seen := 0
+	for i, result := range results {
+		if result.AppliedSlot != first.AppliedSlot || result.ConsensusTip != first.ConsensusTip {
+			t.Fatalf("packed query %d: inconsistent snapshot", i)
+		}
+		if i == 0 || i == len(results)-1 {
+			if !reflect.DeepEqual(result.Rows, [][]any{{version, version}}) {
+				t.Fatalf("guard %d: inconsistent values", i)
+			}
+			continue
+		}
+		if len(result.Rows) != min(chunk, checks-seen) {
+			t.Fatalf("packed query %d: %d rows", i, len(result.Rows))
+		}
+		for _, row := range result.Rows {
+			if !reflect.DeepEqual(row, []any{at, items[seen], version, version}) {
+				t.Fatalf("packed check %d: wrong values", seen)
+			}
+			seen++
+		}
+	}
+	if seen != checks {
+		t.Fatalf("packed checks: %d", seen)
+	}
+}
+
 func TestRealGuardedSDKQueryBatchSnapshotAndSeal(t *testing.T) {
 	server, cfg, prefix := sdkBatchQuorum(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -232,7 +348,45 @@ func TestRealGuardedSDKQueryBatchSnapshotAndSeal(t *testing.T) {
 		}
 		done <- nil
 	}()
+	large := sdkBoundaryQueries()
 	close(start)
+	t.Run("packed-1250", func(t *testing.T) { testSDKPackedSnapshot(t, ctx, c) })
+	t.Run("1250-checks-one-snapshot", func(t *testing.T) {
+		results, err := c.QueryBatch(ctx, large)
+		if err != nil || len(results) != len(large) {
+			t.Fatalf("2 MiB batch: %d results, %v", len(results), err)
+		}
+		var version int64
+		checked := 0
+		for i, result := range results {
+			args := large[i].Args
+			if len(result.Rows) != (len(args)-2)/10 || result.AppliedSlot != results[0].AppliedSlot || result.ConsensusTip != results[0].ConsensusTip {
+				t.Fatalf("query %d: rows=%d slot=%d tip=%d", i, len(result.Rows), result.AppliedSlot, result.ConsensusTip)
+			}
+			for j, row := range result.Rows {
+				if len(row) != 12 || !reflect.DeepEqual(row[:10], args[j*10:j*10+10]) {
+					t.Fatalf("query %d row %d: wrong typed check", i, j)
+				}
+				a, okA := row[10].(int64)
+				b, okB := row[11].(int64)
+				if checked == 0 {
+					version = a
+				}
+				if !okA || !okB || a != version || b != version || version < 0 || version > 15 {
+					t.Fatalf("query %d row %d: snapshot changed", i, j)
+				}
+				checked++
+			}
+		}
+		if checked != 1250 {
+			t.Fatalf("checked %d rows, want 1250", checked)
+		}
+		last := large[len(large)-1].Args
+		last[len(last)-4] = last[len(last)-4].(string) + "!"
+		if got, err := c.QueryBatch(ctx, large); err == nil || got != nil {
+			t.Fatalf("2 MiB + 1 byte: %d results, %v", len(got), err)
+		}
+	})
 	for i := 0; i < 15; i++ {
 		results, err := c.QueryBatch(ctx, batch)
 		if err != nil || len(results) != 3 {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -39,45 +38,16 @@ func (m *Materializer) ExperimentalQueryBatchAt(ctx context.Context, queries []E
 	if len(queries) == 0 || len(queries) > ExperimentalQueryBatchLimit {
 		return nil, 0, fmt.Errorf("invalid batch query count")
 	}
-	totalSQL := 0
-	totalArgs, totalArgBytes := 0, 0
+	var input ExperimentalBatchBudget
 	for _, q := range queries {
 		if err := bounded.Err(); err != nil {
 			return nil, 0, err
 		}
-		if len(q.SQL) > MaxSQLBytes-totalSQL {
-			return nil, 0, fmt.Errorf("invalid batch SQL size")
-		}
-		totalSQL += len(q.SQL)
-		if len(q.Args) > MaxSQLArgs-totalArgs {
-			return nil, 0, fmt.Errorf("batch has more than %d arguments", MaxSQLArgs)
-		}
-		totalArgs += len(q.Args)
-		if strings.TrimSpace(q.SQL) == "" {
-			return nil, 0, fmt.Errorf("invalid batch SQL size")
+		if err := input.add(bounded, q.SQL, q.Args); err != nil {
+			return nil, 0, err
 		}
 		if err := validatePublicSQL(q.SQL); err != nil {
 			return nil, 0, err
-		}
-		for _, value := range q.Args {
-			if err := bounded.Err(); err != nil {
-				return nil, 0, err
-			}
-			size := sqlValueSize(value)
-			switch v := value.(type) {
-			case json.Number:
-				size = len(v)
-			case map[string]any:
-				encoded, ok := v["$rhiza_blob"].(string)
-				if !ok || len(v) != 1 {
-					return nil, 0, fmt.Errorf("invalid SQL blob argument")
-				}
-				size = len(encoded)
-			}
-			if size > MaxCellBytes || size > MaxResultBytes-totalArgBytes {
-				return nil, 0, fmt.Errorf("batch arguments exceed size limit")
-			}
-			totalArgBytes += size
 		}
 	}
 	normalized := make([][]any, len(queries))

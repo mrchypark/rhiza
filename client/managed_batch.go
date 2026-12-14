@@ -3,9 +3,9 @@ package client
 import (
 	"context"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -26,54 +26,55 @@ func (c *Client) QueryBatch(ctx context.Context, queries []network.QueryRequest)
 	if len(queries) == 0 || len(queries) > materializer.ExperimentalQueryBatchLimit {
 		return nil, errors.New("invalid query batch count")
 	}
-	totalSQL, totalArgs, inputBytes := 0, 0, 0
-	for _, q := range queries {
+	type batchQuery struct {
+		SQL  string `json:"sql"`
+		Args []int  `json:"args"`
+	}
+	wire := struct {
+		Values  []json.RawMessage `json:"values"`
+		Queries []batchQuery      `json:"queries"`
+	}{Values: []json.RawMessage{}, Queries: make([]batchQuery, len(queries))}
+	var budget materializer.ExperimentalBatchBudget
+	// Use the existing typed codec as the canonical dictionary key. For
+	// example int(1) and int64(1) share a cell, but float64(1) does not.
+	indexes := make(map[string]int)
+	for i, q := range queries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if q.Consistency != "" && q.Consistency != "linearizable" {
 			return nil, errors.New("query batch requires linearizable consistency")
 		}
-		if len(q.SQL) == 0 || len(q.SQL) > materializer.MaxSQLBytes-totalSQL {
-			return nil, errors.New("invalid batch SQL size")
+		if !utf8.ValidString(q.SQL) {
+			return nil, errors.New("invalid UTF-8 SQL")
 		}
-		totalSQL += len(q.SQL)
-		if len(q.Args) > materializer.MaxSQLArgs-totalArgs {
-			return nil, errors.New("too many batch arguments")
+		if err := budget.Add(q.SQL, q.Args); err != nil {
+			return nil, err
 		}
-		totalArgs += len(q.Args)
-		for _, arg := range q.Args {
+		refs := make([]int, len(q.Args))
+		for j, arg := range q.Args {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			size := 16
-			switch v := arg.(type) {
-			case string:
-				size = len(v)
-			case []byte:
-				size = len(v)
+			cell, err := (v1Cell{value: arg}).MarshalJSON()
+			if err != nil {
+				return nil, err
 			}
-			if size > materializer.MaxCellBytes || size > network.MaxRequestBodyBytes-inputBytes {
-				return nil, errors.New("batch input exceeds size limit")
+			index, ok := indexes[string(cell)]
+			if !ok {
+				index = len(wire.Values)
+				indexes[string(cell)] = index
+				wire.Values = append(wire.Values, cell)
 			}
-			inputBytes += size
+			refs[j] = index
 		}
-	}
-	type batchQuery struct {
-		SQL  string   `json:"sql"`
-		Args []v1Cell `json:"args,omitempty"`
-	}
-	wire := struct {
-		Queries []batchQuery `json:"queries"`
-	}{Queries: make([]batchQuery, len(queries))}
-	for i, q := range queries {
-		wire.Queries[i] = batchQuery{SQL: q.SQL, Args: v1Args(q.Args)}
+		wire.Queries[i] = batchQuery{SQL: q.SQL, Args: refs}
 	}
 	body, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > network.MaxRequestBodyBytes {
+	if len(body) > materializer.ExperimentalBatchWireBytes {
 		return nil, errors.New("batch request exceeds limit")
 	}
 	if err := ctx.Err(); err != nil {
@@ -93,40 +94,9 @@ func (c *Client) QueryBatch(ctx context.Context, queries []network.QueryRequest)
 		}
 		return nil, fmt.Errorf("%w: HTTP %d", ErrReadRejected, response.StatusCode)
 	}
-	var decoded *struct {
-		Results *[]struct {
-			Columns *[]string       `json:"columns"`
-			Rows    json.RawMessage `json:"rows"`
-		} `json:"results"`
-		AppliedSlot  *uint64 `json:"applied_slot"`
-		ConsensusTip *uint64 `json:"consensus_tip"`
-	}
-	// RawMessage permits a present JSON null rows value for an empty result while
-	// still requiring the field to exist; validate it explicitly below.
-	if err := jsonv2.Unmarshal(response.Body, &decoded, jsonv2.RejectUnknownMembers(true)); err != nil || decoded == nil || decoded.Results == nil || decoded.AppliedSlot == nil || decoded.ConsensusTip == nil || len(*decoded.Results) != len(queries) {
+	out, err := decodeBatchResponse(ctx, response.Body, len(queries))
+	if err != nil {
 		c.http.CloseIdleConnections()
-		return nil, errors.New("invalid query batch response")
-	}
-	out := make([]network.QueryResponse, len(queries))
-	for i, item := range *decoded.Results {
-		if item.Columns == nil || item.Rows == nil {
-			c.http.CloseIdleConnections()
-			return nil, errors.New("invalid query batch result")
-		}
-		var rows [][]v1Cell
-		if err := jsonv2.Unmarshal(item.Rows, &rows); err != nil {
-			c.http.CloseIdleConnections()
-			return nil, fmt.Errorf("invalid batch rows: %w", err)
-		}
-		for _, row := range rows {
-			if len(row) != len(*item.Columns) {
-				c.http.CloseIdleConnections()
-				return nil, errors.New("invalid query batch row width")
-			}
-		}
-		out[i] = network.QueryResponse{Columns: *item.Columns, Rows: v1Rows(rows), AppliedSlot: *decoded.AppliedSlot, ConsensusTip: *decoded.ConsensusTip}
-	}
-	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil

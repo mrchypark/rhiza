@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
 
@@ -93,8 +96,8 @@ func TestExperimentalQueryBatchNoRetryAndMalformedResponses(t *testing.T) {
 func TestExperimentalQueryBatchMultipleNinetyCheckChunks(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if strings.Count(string(body), `"type":"int64"`) != 180 {
-			t.Errorf("expected 180 encoded values")
+		if strings.Count(string(body), `"type":"int64"`) != 90 {
+			t.Errorf("expected 90 distinct encoded values")
 		}
 		_, _ = io.WriteString(w, `{"results":[{"columns":["allowed"],"rows":[[{"type":"int64","value":"1"}]]},{"columns":["allowed"],"rows":[[{"type":"int64","value":"1"}]]}],"applied_slot":2,"consensus_tip":2}`)
 	}))
@@ -149,5 +152,74 @@ func TestExperimentalQueryBatchCancellationAndLimit(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancellation did not complete")
+	}
+}
+
+func TestExperimentalQueryBatchTypedDictionary(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wire struct {
+			Values  []v1Cell
+			Queries []struct{ Args []int }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			t.Error(err)
+			return
+		}
+		want := []int{0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 7}
+		if len(wire.Values) != 8 || len(wire.Queries) != 2 || !reflect.DeepEqual(wire.Queries[0].Args, want) || !reflect.DeepEqual(wire.Queries[1].Args, []int{4, 3, 0}) {
+			t.Errorf("dictionary=%+v", wire)
+		}
+		_, _ = io.WriteString(w, "{\"results\":[{\"columns\":[],\"rows\":null},{\"columns\":[],\"rows\":null}],\"applied_slot\":1,\"consensus_tip\":1}")
+	}))
+	defer s.Close()
+	c, err := New([]string{s.URL}, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	args := []any{0, int64(0), uint8(0), float64(0), math.Copysign(0, -1), "0", []byte("0"), []byte("0"), false, nil, ""}
+	if _, err := c.QueryBatch(t.Context(), []network.QueryRequest{
+		{SQL: "SELECT ?,?,?,?,?,?,?,?,?,?,?", Args: args}, {SQL: "SELECT ?,?,?", Args: []any{[]byte("0"), "0", 0}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExperimentalQueryBatchArgumentBudget(t *testing.T) {
+	var calls atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer s.Close()
+	c, err := New([]string{s.URL}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var batch []network.QueryRequest
+	for left := materializer.ExperimentalBatchArgLimit; left > 0; {
+		count := min(left, materializer.MaxSQLArgs)
+		batch = append(batch, network.QueryRequest{SQL: "SELECT 1 WHERE 1 IN (" + strings.Repeat("?,", count-1) + "?)", Args: make([]any, count)})
+		left -= count
+	}
+	if _, err := c.QueryBatch(t.Context(), batch); !errors.Is(err, ErrReadRejected) {
+		t.Fatalf("at limit: %v", err)
+	}
+	batch = append(batch, network.QueryRequest{SQL: "SELECT ?", Args: []any{nil}})
+	large := strings.Repeat("v", materializer.MaxCellBytes)
+	for _, bad := range [][]network.QueryRequest{
+		batch,
+		{{SQL: "SELECT ?", Args: make([]any, materializer.MaxSQLArgs+1)}},
+		{{SQL: "SELECT ?,?,?", Args: []any{large, []byte(large), "x"}}},
+		{{SQL: strings.Repeat("x", materializer.MaxSQLBytes)}, {SQL: "x"}},
+	} {
+		if _, err := c.QueryBatch(t.Context(), bad); err == nil {
+			t.Fatal("accepted over-budget batch")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("sent %d requests", calls.Load())
 	}
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"math"
 	"net/http"
-	"strings"
 
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/materializer"
@@ -20,10 +23,11 @@ type experimentalBatchHost interface {
 }
 
 type sqlV1BatchQuery struct {
-	SQL  string      `json:"sql"`
-	Args []sqlV1Cell `json:"args,omitempty"`
+	SQL  string   `json:"sql"`
+	Args []uint16 `json:"args"`
 }
 type sqlV1BatchRequest struct {
+	Values  []sqlV1Cell       `json:"values"`
 	Queries []sqlV1BatchQuery `json:"queries"`
 }
 type sqlV1BatchResult struct {
@@ -40,31 +44,108 @@ func registerManagedSQLBatchV1(mux *http.ServeMux, host *managedsql.Host) {
 	mux.HandleFunc("/v1/sql/query-batch", managedSQLBatchV1Handler(host))
 }
 
+// Limit each array while decoding: a wire-sized run of zeroes or nulls
+// must not first grow an unbounded slice. Each budget belongs to one request.
+func batchArray[T any](perArray, remaining int) *jsonv2.Unmarshalers {
+	return jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *[]T) error {
+		if tok, err := d.ReadToken(); err != nil || tok.Kind() != '[' {
+			return errBatchRequest
+		}
+		*dst = []T{}
+		for d.PeekKind() != ']' {
+			if len(*dst) >= perArray || remaining == 0 || d.PeekKind() == 'n' {
+				return errBatchRequest
+			}
+			var item T
+			if err := jsonv2.UnmarshalDecode(d, &item); err != nil {
+				return err
+			}
+			*dst = append(*dst, item)
+			remaining--
+		}
+		_, err := d.ReadToken()
+		return err
+	})
+}
+
+var errBatchRequest = errors.New("invalid batch request")
+
+func decodeSQLBatch(w http.ResponseWriter, r *http.Request) ([]managedsql.ExperimentalBatchQuery, error) {
+	const limit = materializer.ExperimentalBatchArgLimit
+	arrays := jsonv2.JoinUnmarshalers(
+		batchArray[sqlV1BatchQuery](materializer.ExperimentalQueryBatchLimit, materializer.ExperimentalQueryBatchLimit),
+		batchArray[sqlV1Cell](limit, limit),
+		batchArray[uint16](materializer.MaxSQLArgs, limit),
+	)
+	var req sqlV1BatchRequest
+	body := http.MaxBytesReader(w, r.Body, materializer.ExperimentalBatchWireBytes)
+	if err := jsonv2.UnmarshalRead(body, &req, jsonv2.WithUnmarshalers(arrays), jsonv2.RejectUnknownMembers(true)); err != nil || len(req.Queries) == 0 || req.Values == nil {
+		return nil, errBatchRequest
+	}
+	values, err := sqlV1Args(req.Values)
+	if err != nil {
+		return nil, err
+	}
+	queries := make([]managedsql.ExperimentalBatchQuery, len(req.Queries))
+	used := make([]bool, len(values))
+	var budget materializer.ExperimentalBatchBudget
+	for i, q := range req.Queries {
+		if q.Args == nil {
+			return nil, errBatchRequest
+		}
+		args := make([]any, len(q.Args))
+		for j, ref := range q.Args {
+			if int(ref) >= len(values) {
+				return nil, errBatchRequest
+			}
+			used[ref] = true
+			args[j] = values[ref]
+		}
+		if err := budget.Add(q.SQL, args); err != nil {
+			return nil, err
+		}
+		queries[i] = managedsql.ExperimentalBatchQuery{SQL: q.SQL, Args: args}
+	}
+	// The decoded dynamic types distinguish SQL types. Use comparable
+	// keys for blobs and preserve the sign of floating-point zero.
+	seen := make(map[any]bool, len(values))
+	type blob string
+	for i, v := range values {
+		if !used[i] {
+			return nil, errBatchRequest
+		}
+		switch x := v.(type) {
+		case []byte:
+			v = blob(x)
+		case float64:
+			v = math.Float64bits(x)
+		}
+		if seen[v] {
+			return nil, errBatchRequest
+		}
+		seen[v] = true
+	}
+	// Until the complete expanded size passes, args only reference values.
+	for _, q := range queries {
+		for j, v := range q.Args {
+			if b, ok := v.([]byte); ok {
+				q.Args[j] = bytes.Clone(b)
+			}
+		}
+	}
+	return queries, nil
+}
+
 func managedSQLBatchV1Handler(host experimentalBatchHost) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req *sqlV1BatchRequest
-		if !sqlV1Decode(w, r, &req) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if req == nil || len(req.Queries) == 0 || len(req.Queries) > materializer.ExperimentalQueryBatchLimit {
+		queries, err := decodeSQLBatch(w, r)
+		if err != nil {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
-		}
-		queries := make([]managedsql.ExperimentalBatchQuery, len(req.Queries))
-		totalSQL, totalArgs := 0, 0
-		for i, q := range req.Queries {
-			if strings.TrimSpace(q.SQL) == "" || len(q.SQL) > materializer.MaxSQLBytes-totalSQL || len(q.Args) > materializer.MaxSQLArgs-totalArgs {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return
-			}
-			totalSQL += len(q.SQL)
-			totalArgs += len(q.Args)
-			args, err := sqlV1Args(q.Args)
-			if err != nil {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return
-			}
-			queries[i] = managedsql.ExperimentalBatchQuery{SQL: q.SQL, Args: args}
 		}
 		result, err := host.ExperimentalQueryBatch(r.Context(), queries)
 		if err != nil {
@@ -97,7 +178,7 @@ func managedSQLBatchV1Handler(host experimentalBatchHost) http.HandlerFunc {
 		// Marshal before writing headers so malformed or oversized results never
 		// expose a partial successful response. Match the SDK response limit.
 		body, err := json.Marshal(response)
-		if err != nil || len(body) > 17<<20 {
+		if err != nil || len(body) > materializer.ExperimentalBatchWireBytes {
 			managedOperationUnavailable(w, "query", errBatchEncoding)
 			return
 		}
