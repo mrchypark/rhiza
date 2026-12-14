@@ -112,23 +112,18 @@ func runManagedMigrateInitialProgress(t *testing.T, progressSample int32) {
 			defer delivered.Done()
 			_ = client.SendDecision(ctx, quepaxa.Decision{ConfigID: 1, Slot: 1, Step: 6, Proposal: proposal, Summaries: summaries})
 		}()
-		tick := time.NewTicker(time.Millisecond)
-		defer tick.Stop()
-		for {
+		// Only the migration sample should straddle certification. ManagedState
+		// is a single observation and rejects a tip change during its own read.
+		select {
+		case <-accepted:
 			state, err := hosts[0].node.ManagedState()
 			if err != nil {
 				hookErr = err
-				return
+			} else if state.CertifiedTip != 1 {
+				hookErr = fmt.Errorf("expected certified control slot 1, got %d", state.CertifiedTip)
 			}
-			if state.CertifiedTip == 1 {
-				return
-			}
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				hookErr = ctx.Err()
-				return
-			}
+		case <-ctx.Done():
+			hookErr = ctx.Err()
 		}
 	})
 	defer restoreState()
