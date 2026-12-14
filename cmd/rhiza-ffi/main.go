@@ -42,6 +42,7 @@ type ffiEntry struct {
 	local         bool
 	db            *rhiza.DB
 	managed       *managedsql.Host
+	guarded       *managedruntime.Runtime
 	cleanup       func() error
 	repairDone    <-chan struct{}
 	ctx           context.Context
@@ -300,7 +301,7 @@ func goCall(handle uint64, input []byte, timeoutMS uint64) []byte {
 	result, err := dispatch(ctx, entry, call)
 	if err != nil {
 		if entry.managed != nil {
-			return marshalFFIError(managedCallError(call.Operation, err))
+			return marshalFFIError(entry.operationError(call.Operation, err))
 		}
 		var syntax *json.SyntaxError
 		var typeError *json.UnmarshalTypeError

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -33,14 +34,20 @@ type managedOpenRequest struct {
 }
 
 func goOpenManaged(input []byte) []byte {
+	var req struct {
+		Guarded bool `json:"guarded_from_env"`
+	}
+	if validInput(input) == nil && decodeStrict(input, &req) == nil && req.Guarded {
+		return openGuarded()
+	}
 	return openManaged(input, false)
 }
 
-// FFI does not own the guarded Go HTTP probe or its lifecycle. Do not let
+// Only explicit guarded open owns the probe and runtime together. Do not let
 // a writer select a different profile or a direct handle inside a guard Pod.
 func rejectGuardedOpen() []byte {
 	if _, present := os.LookupEnv(operator.GenerationGuardEnv); present {
-		return marshalError("invalid_request", "guarded runtime unsupported by FFI")
+		return marshalError("invalid_request", "guarded runtime requires guarded_from_env")
 	}
 	return nil
 }
@@ -80,7 +87,7 @@ func openManaged(input []byte, app bool) []byte {
 		return marshalError("invalid_request", "invalid managed profile")
 	}
 	if profile.GuardOnly != nil {
-		return marshalError("invalid_request", "guarded runtime unsupported by FFI")
+		return marshalError("invalid_request", "guarded runtime requires guarded_from_env")
 	}
 	kube, err := operator.NewInCluster(ref.Namespace)
 	if err != nil {
@@ -237,6 +244,9 @@ func registerOpenedEntry(entry *ffiEntry, app bool) []byte {
 }
 
 func (entry *ffiEntry) closeOwned() error {
+	if entry.guarded != nil {
+		return entry.guarded.Close()
+	}
 	var err error
 	if entry.repairDone != nil {
 		<-entry.repairDone
@@ -261,6 +271,11 @@ func dispatchManaged(ctx context.Context, entry *ffiEntry, call callEnvelope) (a
 		return nil
 	}
 	switch call.Operation {
+	case "guard_probe":
+		if entry.guarded == nil {
+			return nil, &ffiError{Code: "invalid_request", Message: "guarded runtime required"}
+		}
+		return forwardProbe(ctx, entry.guarded.GuardHandler(http.NotFoundHandler()), call.Request)
 	case "execute":
 		var r managedsql.ExecuteRequest
 		if err := decode(&r); err != nil {

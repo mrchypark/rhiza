@@ -194,7 +194,7 @@ spec:
 
 별도의 [GuardOnly 복구 절차](guarded-before-ack-recovery.md)는 PVC 없이 전용 네임스페이스에 새로 배포할 때만 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guard-only-rbac.yaml)가 필요합니다.
 
-v0.37.0은 참조 호스트 전용입니다. 이 변경이 포함된 운영자·초기화 이미지·Go 런타임을 함께 빌드한 경우에만 신뢰한 Go 내장 SQL 앱을 선택할 수 있습니다. SQL 정책 9, BeforeAck, `EmbeddedRuntime: true`, `GuardOnly.TrustedEmbeddedSQL: true`가 모두 필요합니다. `WriterImage`와 CR 앱 이미지는 같은 다이제스트로 고정하고 명령·인자·환경변수·볼륨을 추가하지 마세요. 앱의 `/readyz`와 [Go 가드 핸들러](embedded-operator.md#quorum-상실과-dr)를 연결하고 전용 ClusterIP Service를 TCP 8080으로 설정합니다. Rust/C FFI, Graph 프로필, Async는 내장 가드 대상이 아닙니다.
+v0.37.0은 참조 호스트 전용입니다. 이 변경이 포함된 운영자·초기화 이미지·런타임을 함께 빌드한 경우에만 신뢰한 Go 또는 Rust 내장 SQL 앱을 선택할 수 있습니다. SQL 정책 9, BeforeAck, `EmbeddedRuntime: true`, `GuardOnly.TrustedEmbeddedSQL: true`가 모두 필요합니다. `WriterImage`와 CR 앱 이미지는 같은 다이제스트로 고정하고 명령·인자·환경변수·볼륨을 추가하지 마세요. 앱의 `/readyz`와 [언어별 가드 핸들러](embedded-operator.md#quorum-상실과-dr)를 연결하고 전용 ClusterIP Service를 TCP 8080으로 설정합니다. Rust는 같은 소스의 SDK·네이티브 라이브러리와 `App::open_guarded_from_env()` 및 `guard_probe`를 사용합니다. 일반 FFI 열기, 직접 모드, Graph 프로필, Async는 내장 가드 대상이 아닙니다.
 
 가드 경로에서는 일반 이미지 변경·자동 확장·멤버 교체 루프를 사용하지 않습니다. 수동 요청은 RhizaRecovery가 아닌 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. 참조 호스트의 Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
 

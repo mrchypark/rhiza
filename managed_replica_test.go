@@ -16,7 +16,14 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/quic-go/quic-go"
+	thanos "github.com/thanos-io/objstore"
 )
+
+type managedReaderTimeout struct{ thanos.Bucket }
+
+func (managedReaderTimeout) Attributes(context.Context, string) (thanos.ObjectAttributes, error) {
+	return thanos.ObjectAttributes{}, context.DeadlineExceeded
+}
 
 func TestManagedReplicaBoundObserver(t *testing.T) {
 	ctx := t.Context()
@@ -143,6 +150,20 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if reader.Status().AppliedSlot != 2 || reader.Status().Source != "object-store" {
 		t.Fatal(reader.Status())
 	}
+	t.Run("empty-page-never-hidden", func(t *testing.T) {
+		reader.config.Members = append(reader.config.Members, ReplicaMember{ID: "second"})
+		calls := 0
+		reader.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+			calls++
+			if calls == 1 {
+				return network.DecisionsResponse{Tip: 3}, nil
+			}
+			return network.DecisionsResponse{Tip: 2}, nil
+		}
+		if err := reader.Sync(ctx); err == nil || calls != 1 || reader.Ready() {
+			t.Fatalf("missing slot hidden: calls=%d error=%v", calls, err)
+		}
+	})
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -220,6 +241,65 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if status := cold.Status(); status.CheckpointBaseSlot != cut || status.AppliedSlot != uint64(slot) || status.RecoveryPinsCreated != 0 || status.Source != "object-store" {
 		t.Fatal(status)
 	}
+	cold.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+		return network.DecisionsResponse{}, quepaxa.ErrCompacted
+	}
+	t.Run("unchanged-head-after-timeout", func(t *testing.T) {
+		source := cold.managed.source
+		cold.managed.source = managedReaderTimeout{source}
+		err := cold.Sync(ctx)
+		cold.managed.source = source
+		if !errors.Is(err, context.DeadlineExceeded) || !cold.Ready() {
+			t.Fatalf("transient timeout latched: %v", err)
+		}
+		before := cold.ObjectStoreStats()
+		if err := cold.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		after := cold.ObjectStoreStats()
+		if after.Heads != before.Heads+1 || after.Gets != before.Gets || after.BytesDownloaded != before.BytesDownloaded || cold.Status().LastError != "" {
+			t.Fatal("unchanged checkpoint downloaded again", before, after)
+		}
+	})
+	t.Run("conflicting-certified-archive", func(t *testing.T) {
+		otherWAL, err := qlog.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer otherWAL.Close()
+		other, err := quepaxa.New(quepaxa.Config{NodeID: member.ID, WAL: otherWAL, Cluster: quepaxa.Cluster{ConfigID: 1, Members: members}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range slot {
+			if _, _, err := other.Propose(ctx, types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{42})); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conflict, err := objstore.NewBucket(objstore.Config{Provider: objstore.ProviderFilesystem, FilesystemDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conflict.Close()
+		fork, err := recovery.NewAppendOnlyManager(conflict, "source/"+cluster, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fork.Close()
+		if err := fork.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := fork.SyncThrough(ctx, other, slot); err != nil {
+			t.Fatal(err)
+		}
+		cold.managed.source = conflict
+		if err := cold.Sync(ctx); err == nil || cold.Ready() {
+			t.Fatalf("conflict did not stop reads: %v", err)
+		}
+		if _, err := cold.Query(ctx, QueryRequest{SQL: "SELECT 1"}); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("read after archive conflict: %v", err)
+		}
+	})
 	failure := errors.New("peer profile mismatch")
 	reopened.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
 		return network.DecisionsResponse{}, failure

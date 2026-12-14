@@ -40,7 +40,7 @@ The storage backend must support conditional HEAD updates.
 }
 ```
 
-### Trusted embedded Go SQL host (BeforeAck only)
+### Trusted embedded Go or Rust SQL host (BeforeAck only)
 
 Start from the SQL profile above. Add top-level `"EmbeddedRuntime": true`
 and `"TrustedEmbeddedSQL": true` **inside** `GuardOnly`. Pin the reviewed
@@ -75,6 +75,15 @@ server := &http.Server{Addr: ":8080", Handler: rt.GuardHandler(app)}
 
 Alternatively, with `db, err := managedruntime.OpenAppFromEnvironment(ctx)`,
 pass the original, unwrapped handle to `managedruntime.WithGuardHandler(db, app)`.
+For Rust, build the SDK and native library from the same guarded revision.
+Open once with `App::open_guarded_from_env()?` (or the corresponding
+`ManagedDb` method). Use [this routing example](../sdk/rust/src/guard.rs)
+on a blocking worker. Forward the original method, raw target including the
+query, and **all** Authorization values without injecting credentials.
+Reject invalid header encodings. Return the exact status and body, no-store,
+JSON on success, 503 on SDK error. Never substitute a cached proof. Ordinary
+FFI opens and direct mode are rejected in guarded Pods.
+
 The [test app](../examples/managed-embedded-app/main.go) is unauthenticated
 and for isolated fixtures only. Protect app routes independently. The wrapper
 reserves `GET /recovery/probe` for the operator's bearer-authenticated,

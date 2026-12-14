@@ -91,7 +91,25 @@ fn receipt_fields(receipt: &ManagedKVReceipt) -> serde_json::Value {
 #[ignore = "only invoked by Sandbox with an isolated environment"]
 fn app_child() {
     let case = std::env::var("RHIZA_APP_TEST_CASE").unwrap();
-    if case == "reject" {
+    if case == "guard" {
+        // Distinguish the guarded native entry from an older bridge rejecting
+        // an unknown field (also invalid_request).
+        let guarded = App::open_guarded_from_env().err().unwrap();
+        let expected = if std::env::var("RHIZA_GENERATION_GUARD").unwrap().is_empty() {
+            "guarded environment required"
+        } else {
+            "managed configuration required"
+        };
+        assert_eq!(guarded.message, expected);
+        for result in [
+            Some(guarded),
+            App::open_from_env().err(),
+            rhizadb::ManagedDb::open_from_env().err(),
+            rhizadb::Db::open_from_env().err(),
+        ] {
+            assert_eq!(result.unwrap().code, "invalid_request");
+        }
+    } else if case == "reject" {
         assert!(
             App::open_from_env().is_err(),
             "invalid config opened a writer"
@@ -216,6 +234,23 @@ fn direct_local_restores_from_filesystem_backup() {
     sandbox.run("seed", "original", &vars);
     assert!(!sandbox.0.join("restored").exists());
     sandbox.run("read", "restored", &vars);
+}
+
+#[test]
+fn guarded_open_never_falls_back_or_accepts_direct() {
+    let sandbox = Sandbox::new();
+    for guard in ["", "before-ack-guard-v1"] {
+        sandbox.run(
+            "guard",
+            "unexpected",
+            &[
+                ("RHIZA_GENERATION_GUARD", guard),
+                ("RHIZA_APP_MODE", "direct"),
+                ("RHIZA_LOCAL", "true"),
+            ],
+        );
+    }
+    assert!(!sandbox.0.join("unexpected").exists());
 }
 
 #[test]

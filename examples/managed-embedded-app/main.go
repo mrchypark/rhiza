@@ -17,6 +17,7 @@ import (
 
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
+	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
 // Initialize schema before opening the application listener. Concurrent Pod
@@ -102,6 +103,12 @@ func writeResult(w http.ResponseWriter, value any, err error) {
 	if err != nil {
 		// A failed write may have committed. Callers must keep the original
 		// request ID and payload; a 503 is not proof of rollback.
+		// Distinguish a live generation check from an outage without exposing
+		// the underlying error, archive location or request payload.
+		if errors.Is(err, rhiza.ErrDurabilityUnavailable) && errors.Is(err, recovery.ErrArchiveSealed) {
+			http.Error(w, "archive sealed", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "operation failed or outcome unknown", http.StatusServiceUnavailable)
 		return
 	}

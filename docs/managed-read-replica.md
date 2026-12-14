@@ -65,3 +65,44 @@ in a fresh directory from trusted history if local state is lost.
 Graph, recovered generation forks, automatic endpoint discovery and following
 voters beyond the pinned endpoint set are not supported. Reconfiguration mode
 selects certificate verification rules; it does not enroll the reader.
+
+## Rust reader
+
+Build the Rust SDK and native archive from the same checkout. The reader
+requires the RhizaReader ABI entry point; older prebuilt archives lack it.
+Serialize the Go ManagedReplicaConfig above with encoding/json into a private
+file (0600). Use the complete object, not a voter config or a runtime Secret.
+The embedded ReplicaConfig fields are top-level. SyncInterval is nanoseconds;
+Members[].PublicKey is a 32-byte JSON array, while BootstrapMembers uses
+the Go member format with a base64 public_key. Never log the configuration.
+
+    use rhizadb::{ManagedReadReplica, ManagedReplicaConfig};
+    use serde_json::json;
+
+    fn report(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = ManagedReplicaConfig::from_json(&std::fs::read(path)?)?;
+        let mut reader = ManagedReadReplica::open(cfg)?;
+        reader.sync()?;
+        let status = reader.status()?;
+        if reader.ready()? && status.last_error.is_empty() {
+            let result = reader.query("SELECT count(*) FROM accounts", json!([]))?;
+            println!("local slot {:?}", result.applied_slot);
+        }
+        reader.close()?;
+        Ok(())
+    }
+
+Open, sync and query are blocking. Use a blocking worker in async hosts.
+Explicit close reports errors; Drop is best effort. Reader operations do
+not share writable handles or expose an operator listener. Readiness and a
+successful sync do not guarantee currency. Treat last_error as a redacted
+signal, not an explanation of the underlying network or storage failure.
+
+To exercise the archive bridge from the repository root with locally cached
+Cargo dependencies and a Go/C toolchain, run:
+
+    RHIZA_TEST_RUST_READER=1 go test ./cmd/rhiza-ffi -run '^TestManagedReadReplicaBridge$' -count=1 -timeout=4m -v
+
+This creates a disposable Go-certified filesystem archive and a silent peer
+on loopback, then runs the Rust integration test. It exercises fallback,
+not a live managed Kubernetes deployment.

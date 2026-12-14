@@ -38,6 +38,7 @@ type ManagedReplicaConfig struct {
 }
 
 type managedReplica struct {
+	archiveTip      quepaxa.Slot
 	source          thanos.Bucket
 	prefix          string
 	profile         network.ManagedPeerProfile
@@ -82,12 +83,17 @@ func (r *ReadReplica) validateReplicaValue(value []byte) error {
 // Unknown errors (including TLS/profile, authentication and source identity
 // failures) must not be masked by a different peer or a valid older archive.
 func managedSourceUnavailable(err error) bool {
+	return errors.Is(err, quepaxa.ErrCompacted) || managedTransportInterrupted(err)
+}
+
+func managedTransportInterrupted(err error) bool {
 	var closed *quic.ApplicationError
 	if errors.As(err, &closed) {
 		return closed.ErrorCode == 0
 	}
 	var networkErr net.Error
-	return errors.Is(err, quepaxa.ErrCompacted) || errors.Is(err, syscall.ECONNREFUSED) ||
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) && networkErr.Timeout()
 }
 
@@ -107,13 +113,43 @@ func (r *ReadReplica) syncManaged(ctx context.Context) error {
 			return err
 		}
 	}
+	err := r.syncManagedArchive(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) && !managedTransportInterrupted(err) && !errors.Is(err, errManagedArchiveBehind) {
+		r.latchLearnerCheckpointFailure(err)
+	}
+	return err
+}
+
+// Async publication can legitimately trail an already verified peer cut.
+var errManagedArchiveBehind = errors.New("managed archive behind local certified history")
+
+func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 	m := r.managed
+	key := path.Join(m.prefix, "archive/head.bin")
+	before, err := m.source.Attributes(ctx, key)
+	if err != nil {
+		return fmt.Errorf("inspect managed archive head: %w", err)
+	}
+	// Only reuse a fully applied, previously verified cut. Never infer an
+	// unchanged archive from a missing version, or after peer advancement.
+	if r.syncedHead != nil && before.Version != nil && *before.Version == *r.syncedHead &&
+		r.core.Tip() == m.archiveTip && r.material.Tip() == uint64(m.archiveTip) {
+		r.setSource("object-store", uint64(m.archiveTip))
+		return nil
+	}
+	r.syncedHead = nil
 	view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, m.source, m.prefix, 1, m.cluster, m.policy, m.window, m.profile.ApplicationProtocol, m.reconfiguration)
 	if err != nil {
 		return fmt.Errorf("verify managed replica archive: %w", err)
 	}
-	if view.Tip() == 0 || view.Tip() < r.core.Tip() {
-		return fmt.Errorf("managed archive missing or behind local certified history")
+	if view.Tip() == 0 || view.Tip() < m.archiveTip {
+		return fmt.Errorf("managed archive missing or regressed")
+	}
+	if view.Tip() < r.core.Tip() {
+		if hash, ok := r.core.PrefixHash(view.Tip()); !ok || hash != view.PrefixHash() {
+			return fmt.Errorf("managed archive conflicts with replica prefix")
+		}
+		return errManagedArchiveBehind
 	}
 	if view.Base() > quepaxa.Slot(r.material.Tip()) {
 		if err := r.restoreManagedBase(ctx, view); err != nil {
@@ -159,7 +195,57 @@ func (r *ReadReplica) syncManaged(ctx context.Context) error {
 	if err := r.applyCertified(ctx); err != nil {
 		return err
 	}
+	m.archiveTip = view.Tip()
+	if before.Version != nil {
+		after, err := m.source.Attributes(ctx, key)
+		if err != nil {
+			return fmt.Errorf("recheck managed archive head: %w", err)
+		}
+		if after.Version != nil && *before.Version == *after.Version {
+			version := *after.Version
+			r.syncedHead = &version
+		}
+	}
 	r.setSource("object-store", uint64(view.Tip()))
+	return nil
+}
+
+// A valid newer checkpoint is not by itself proof that it extends the local
+// history. Hash the immutable intervening decisions before replacing the WAL.
+func (r *ReadReplica) verifyManagedCheckpointJoin(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	tip := r.core.Tip()
+	if tip == 0 || tip >= seal.Index {
+		return nil // Fresh, or ValidateCheckpointBase checks the shared slot.
+	}
+	hash, ok := r.core.PrefixHash(tip)
+	if !ok {
+		return fmt.Errorf("managed reader has no certified prefix at %d", tip)
+	}
+	m := r.managed
+	archive, err := recovery.NewAppendOnlyManagerWithValueValidator(m.source, m.prefix, 1, types.ValidateManagedKVExecutionPolicy)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	if err := archive.Load(ctx); err != nil {
+		return err
+	}
+	for tip < seal.Index {
+		values, _, err := archive.DecisionsFrom(ctx, tip+1, int(min(256, seal.Index-tip)))
+		if err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("managed archive omitted checkpoint bridge at %d", tip+1)
+		}
+		for _, decision := range values {
+			hash = quepaxa.AdvancePrefixHash(hash, decision.Slot, decision.Hash)
+			tip = decision.Slot
+		}
+	}
+	if hash != seal.PrefixHash {
+		return fmt.Errorf("managed checkpoint conflicts with replica prefix")
+	}
 	return nil
 }
 
@@ -167,6 +253,9 @@ func (r *ReadReplica) restoreManagedBase(ctx context.Context, view *recovery.Rea
 	seal, decision, ok := view.RecoveryBase()
 	if !ok || seal.Index != view.Base() || seal.GenerationAnchorHash != ([32]byte{}) {
 		return fmt.Errorf("managed reader requires an unanchored certified checkpoint")
+	}
+	if err := r.verifyManagedCheckpointJoin(ctx, seal); err != nil {
+		return err
 	}
 	dir, err := os.MkdirTemp(r.config.DataDir, ".managed-restore-*")
 	if err != nil {

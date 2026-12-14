@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
 func TestAppConfigUsesOnlyPVCFile(t *testing.T) {
@@ -49,7 +50,7 @@ func TestAppConfigUsesOnlyPVCFile(t *testing.T) {
 }
 
 func TestOpenAppRejectsPartialManagedIdentityBeforeDirectOpen(t *testing.T) {
-	keys := []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}
+	keys := []string{operator.GenerationGuardEnv, "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}
 	for _, key := range append(keys, "RHIZA_PVC_CONFIG") {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {

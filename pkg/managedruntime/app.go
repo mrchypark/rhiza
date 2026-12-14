@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 )
 
@@ -99,7 +100,7 @@ func AppConfigFromEnvironment() (*rhiza.Config, error) {
 		return nil, nil
 	case "direct":
 		// Even a partial or empty managed identity must never start a direct writer.
-		for _, key := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"} {
+		for _, key := range []string{operator.GenerationGuardEnv, "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"} {
 			if _, set := os.LookupEnv(key); set {
 				return nil, errors.New("managed identity conflicts with direct mode")
 			}

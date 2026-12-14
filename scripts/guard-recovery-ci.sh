@@ -50,7 +50,7 @@ case "$embedded" in
   true)
     # Only the managed-embedded-app test image; never point at a live app.
     [ "$writer" != "$image" ] && [ "$protocol" = rhiza-managed-request-append-only/v1 ] || exit 2
-    unavailable='operation failed or outcome unknown'
+    unavailable='archive sealed'
     ;;
   *) exit 2 ;;
 esac
@@ -189,6 +189,28 @@ query='{"sql":"SELECT id FROM guard_ci ORDER BY id","consistency":"linearizable"
 rows() {
   http "$1" query "$query" 200 && jq -e --argjson want "$2" '.rows==$want' "$private/body" >/dev/null
 }
+old_local() {
+  http "$1" query '{"sql":"SELECT id FROM guard_ci ORDER BY id","consistency":"local"}' 200 &&
+    jq -es 'length==1 and .[0].rows==[[1]]' "$private/body" >/dev/null
+}
+# The reference host redacts errors in HTTP. Require one fresh typed
+# durability diagnostic for this operation, not a prior probe's 503.
+denial_count() {
+  k logs "$1" -c sql > "$private/writer-log" || return 1
+  awk -v op="$2" 'index($0,"managed SQL unavailable operation=" op " code=durability_unavailable stage="){n++} END{print n+0}' "$private/writer-log"
+}
+require_denial() {
+  if [ "$embedded" = false ]; then
+    pod_name=$(jq -er --arg ip "$1" '.[] | select(.ip==$ip) | .name' "$logs/old.json") || return 1
+    prior=$(denial_count "$pod_name" "$2") || return 1
+  fi
+  http "$1" "$2" "$3" 503 || return 1
+  # http.Error appends a newline; curl's status separator contributes another.
+  printf '%s\n\n' "$unavailable" | cmp -s - "$private/body" || return 1
+  if [ "$embedded" = false ]; then
+    [ "$(denial_count "$pod_name" "$2")" -eq "$((prior+1))" ]
+  fi
+}
 write_row() {
   http "$1" execute "{\"request_id\":\"guard-$2\",\"sql\":\"INSERT INTO guard_ci VALUES ($2)\"}" 200
   managed_initial_ack_oracle "$private/body" insert_ack
@@ -319,14 +341,15 @@ for ip in $new_ips; do rows "$ip" '[[1]]'; done
 write_row "$(jq -r '.[0].ip' "$logs/new.json")" 2
 rows rhiza-sql '[[1],[2]]'
 write_row rhiza-sql 3
+same_old
 n=0
 for ip in $old_ips; do
   n=$((n+1))
-  http "$ip" query "$query" 503
-  [ "$(cat "$private/body")" = "$unavailable" ]
-  http "$ip" execute "{\"request_id\":\"stale-$n\",\"sql\":\"INSERT INTO guard_ci VALUES (10$n)\"}" 503
-  [ "$(cat "$private/body")" = "$unavailable" ]
-  printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
+  old_local "$ip"
+  require_denial "$ip" query "$query"
+  require_denial "$ip" execute "{\"request_id\":\"stale-$n\",\"sql\":\"INSERT INTO guard_ci VALUES (10$n)\"}"
+  old_local "$ip"
+  printf 'old=%s local_before=200 query=503 execute=503 local_after=200 rows=1 embedded=%s denial="%s"\n' "$ip" "$embedded" "$unavailable" >> "$logs/direct.txt"
 done
 for ip in $new_ips; do
   rows "$ip" '[[1],[2],[3]]'

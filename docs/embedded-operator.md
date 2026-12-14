@@ -183,19 +183,23 @@ quorum을 잃으면 쓰기와 linearizable 읽기는 실패한다. 준비된 노
 UNKNOWN을 해결하려고 새 ID나 변경한 payload로 mutation을 다시 제출하지 않는다.
 
 [가드를 사용하는 세대 복구](guarded-before-ack-recovery.md)는 전용 네임스페이스에
-PVC 없이 새로 배포하는 참조 호스트 또는 명시적으로 승인한 Go 내장 SQL 앱에만 적용한다.
-v0.37.0의 참조 호스트 전용 구성에는 이 Go 확장이 없다. 기존 배포에 소급 적용하지 않는다.
+PVC 없이 새로 배포하는 참조 호스트 또는 명시적으로 승인한 Go 또는 Rust 내장 SQL 앱에만 적용한다.
+v0.37.0의 참조 호스트 전용 구성에는 이 내장 확장이 없다. 기존 배포에 소급 적용하지 않는다.
 변경할 수 없는 프로필과
 추가 RBAC, 전용 Service가 필요하다. 오퍼레이터는 원본 아카이브를 영구 봉인하고
 교체 클러스터를 검증한 뒤 Service가 가리키는 대상을 바꾼다.
 
-Go 앱은 SQL 정책 9와 BeforeAck를 사용하고 `EmbeddedRuntime: true`와
+내장 앱은 SQL 정책 9와 BeforeAck를 사용하고 `EmbeddedRuntime: true`와
 `GuardOnly.TrustedEmbeddedSQL: true`를 함께 설정한다. `managedruntime.OpenFromEnvironment`로
 열면 `rt.GuardHandler(app)`을, `OpenAppFromEnvironment`로 열면 원래 핸들로
 `managedruntime.WithGuardHandler(db, app)`을 최상위 HTTP 핸들러로 사용한다.
 앱은 8080 포트에서 자체 의존성과 DB를 확인하는 `/readyz`를 제공한다. 가드의
 `/recovery/probe`가 실제 쿼럼을 따로 검증한다. 이 구성에서는 일반 멤버 교체 루프를
-실행하지 않는다. Rust/C FFI, Graph 프로필, PVC, Async는 이 Go 경로에 해당하지 않는다.
+실행하지 않는다. Rust 앱은 같은 소스에서 빌드한 SDK와 네이티브 라이브러리를 사용한다.
+`App::open_guarded_from_env()`로 한 번 열고 같은 핸들의 `guard_probe`에 요청 메서드,
+쿼리를 포함한 원래 요청 대상과 모든 Authorization 헤더를 전달한다.
+[라우팅 예제](../sdk/rust/src/guard.rs)처럼 실패 시 503을 반환하고 응답을 캐시하지 않는다.
+일반 FFI 열기, 직접 모드, Graph 프로필, PVC, Async는 지원하지 않는다.
 가드는 이전 프로세스 종료나 외부 결제·메시지 발송 중단을 보증하지 않는다.
 
 자동 복구의 기본값은 `OFF`다. `A`나 `B`를 선택하면 기존 노드가 쿼럼을 유지해도

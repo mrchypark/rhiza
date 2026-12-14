@@ -653,6 +653,9 @@ func (r *ReadReplica) syncPeer(ctx context.Context) error {
 				return r.applyCertified(ctx)
 			}
 			if len(response.Decisions) == 0 {
+				if r.managed != nil {
+					return fmt.Errorf("managed peer %s omitted certified slot %d", member.ID, r.core.Tip()+1)
+				}
 				if firstErr == nil {
 					firstErr = fmt.Errorf("peer %s omitted slot %d", member.ID, r.core.Tip()+1)
 				}
@@ -666,7 +669,10 @@ func (r *ReadReplica) syncPeer(ctx context.Context) error {
 				}
 			}
 			before := r.core.Tip()
-			for _, decision := range values {
+			for i, decision := range values {
+				if r.managed != nil && decision.Slot != before+1+quepaxa.Slot(i) {
+					return fmt.Errorf("managed peer %s returned a discontinuous decision page", member.ID)
+				}
 				if err := r.validateReplicaValue(decision.Value); err != nil {
 					return err
 				}

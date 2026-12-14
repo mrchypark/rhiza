@@ -329,6 +329,17 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
 		return err
 	}
+	if p.EmbeddedRuntime {
+		// Admission and archive verification can outlive Pod readiness.
+		// Recheck the exact bootstrap UIDs, ownership and termination state.
+		current, err := writers.verifyWriters(ctx, stage)
+		if err != nil {
+			return err
+		}
+		if !guardAppsReady(current) {
+			return ErrV1Alpha2BootstrapPending
+		}
+	}
 	// Retain the original Service resourceVersion: a concurrent edit must win.
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: t.Ref.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardManual)

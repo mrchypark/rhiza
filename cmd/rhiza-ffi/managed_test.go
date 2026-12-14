@@ -22,7 +22,7 @@ func TestGuardedFFIOpenRejectedBeforeStartup(t *testing.T) {
 	}
 	rejected := func(response []byte) {
 		t.Helper()
-		if responseErrorCode(t, response) != "invalid_request" || !strings.Contains(string(response), "guarded runtime unsupported by FFI") {
+		if responseErrorCode(t, response) != "invalid_request" || !strings.Contains(string(response), "guarded runtime requires guarded_from_env") {
 			t.Fatal("missing explicit guard rejection")
 		}
 	}

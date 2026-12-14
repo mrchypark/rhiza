@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
+	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
 type fakeDB struct {
@@ -137,6 +139,11 @@ func checkDirectSchemaAndReopen(t *testing.T) {
 				write("graph", "g1", "/graph/execute", "{\"request_id\":\"g1\",\"cypher\":\"CREATE (:Item {name: $name})\",\"args\":{\"name\":\"tea\"},\"events\":[{\"stream\":\"items\",\"kind\":\"added\",\"payload\":\"tea\"}]}")
 				write("graph", "g2", "/graph/execute", "{\"request_id\":\"g2\",\"stream_offset\":{\"stream\":\"items\",\"consumer\":\"worker\",\"sequence\":1}}")
 			}
+			var local struct{ Rows [][]int64 }
+			body := request("/query", "{\"sql\":\"SELECT id FROM application_items WHERE id=1\",\"consistency\":\"local\"}")
+			if err := json.Unmarshal([]byte(body), &local); err != nil || len(local.Rows) != 1 || len(local.Rows[0]) != 1 || local.Rows[0][0] != 1 {
+				t.Fatalf("local SQL read: %+v, err=%v", local, err)
+			}
 			// 2^53+1 cannot survive an intermediate float64 conversion. Check
 			// persisted values, not just whether a similarly rounded filter matches.
 			for path, body := range map[string]string{
@@ -255,6 +262,45 @@ func TestReachablePreservesIntegerSelector(t *testing.T) {
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusOK || probe.start != json.Number(n) {
 			t.Fatalf("selector %s: %d got %T(%v)", n, w.Code, probe.start, probe.start)
+		}
+	}
+}
+
+type deniedSQL struct {
+	fakeDB
+	err error
+}
+
+func (db *deniedSQL) Execute(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+	return rhiza.ExecuteResponse{}, db.err
+}
+
+func (db *deniedSQL) Query(context.Context, rhiza.QueryRequest) (rhiza.QueryResponse, error) {
+	return rhiza.QueryResponse{}, db.err
+}
+
+func TestGuardSQLDenialRequiresTypedSeal(t *testing.T) {
+	const unavailable = "operation failed or outcome unknown\n"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("%w: private details: %w", rhiza.ErrDurabilityUnavailable, recovery.ErrArchiveSealed), "archive sealed\n"},
+		{fmt.Errorf("%w: %v", rhiza.ErrDurabilityUnavailable, recovery.ErrArchiveSealed), unavailable},
+		{recovery.ErrArchiveSealed, unavailable},
+		{rhiza.ErrQuorumUnavailable, unavailable},
+		{context.DeadlineExceeded, unavailable},
+	} {
+		h := handler(&deniedSQL{err: tc.err})
+		for route, body := range map[string]string{
+			"/query":   "{\"sql\":\"SELECT 1\",\"consistency\":\"linearizable\"}",
+			"/execute": "{\"request_id\":\"stale\",\"sql\":\"INSERT INTO t VALUES (2)\"}",
+		} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, route, strings.NewReader(body)))
+			if w.Code != http.StatusServiceUnavailable || w.Body.String() != tc.want {
+				t.Fatalf("%s: %v: got %d %q, want 503 %q", route, tc.err, w.Code, w.Body.String(), tc.want)
+			}
 		}
 	}
 }
