@@ -22,8 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          # Replace with the trusted candidate built using Dockerfile.operator.
-          image: registry.example.org/rhiza-operator:candidate
+          image: ghcr.io/mrchypark/rhiza-operator:v0.33.0
           args: ["mode-controller"]
           envFrom:
             - secretRef:

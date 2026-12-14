@@ -250,7 +250,7 @@ k create secret generic transition-signer --from-file=RHIZA_TRANSITION_SIGNING_K
 ```
 
 For HA repeat `--resource-name` for each expected Pod. Save the following
-as `transition-job.yaml`, replacing the example image with your pinned image.
+as `transition-job.yaml`.
 The Job runs **after** all source Pods have completed. It uses the mounted
 in-cluster service account, not a workstation kubeconfig.
 
@@ -267,7 +267,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: operator
-          image: registry.example.org/rhiza-operator:example
+          image: ghcr.io/mrchypark/rhiza-operator:v0.33.0
           command: ["rhiza-operator", "transition"]
           envFrom:
             - secretRef: {name: transition-finalizer}
@@ -378,10 +378,9 @@ traffic, or make arbitrary applications safe to terminate.
    `rhiza-operator mode-controller <name>` for a single existing request, **not**
    alongside the polling controller.
 
-For the watcher, replace the placeholder image in the
+For the watcher, apply the
 [example Deployment](../deploy/operator/mode-controller.example.yaml)
-with your pinned build from `Dockerfile.operator`. Apply it in the same
-namespace after provisioning `transition-finalizer` (transfer settings and
+in the same namespace after provisioning `transition-finalizer` (transfer settings and
 `RHIZA_TRANSITION_VERIFY_KEY`) and `transition-signer`
 (`RHIZA_TRANSITION_SIGNING_KEY`). Size node-local scratch space for the full
 checkpoint. Keep a single replica and never roll out or replace the watcher
