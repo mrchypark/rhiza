@@ -175,19 +175,17 @@ func testManagedGraphPublicPending(t *testing.T, mode string) {
 		}
 	}
 	target := configs[1].Runtime.NodeID
-	push := make(chan uint64, 64)
 	background, native, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var backgroundOnce, nativeOnce, releaseOnce sync.Once
 	var held, cancelAtNative atomic.Bool
 	observation, cancelObservation := context.WithCancel(ctx)
 	defer cancelObservation()
 	restore := localtesthooks.Set(func(event string) {
-		if slot, matched := managedGraphLearnedSlot(event, string(target)); held.Load() && matched {
-			select {
-			case push <- slot:
-			case <-ctx.Done():
-				return
-			}
+		// An ACK requires a quorum, not delivery to this particular voter.
+		if mode == "write" && held.Load() && strings.HasPrefix(event, "network:learned:phase=received:node="+string(target)+":sender=") {
+			<-release
+		}
+		if _, matched := managedGraphLearnedSlot(event, string(target)); held.Load() && matched {
 			<-release
 		}
 		if held.Load() && event == "node:catchup-peer:phase=before-local-replay:node="+string(target) {
@@ -214,22 +212,20 @@ func testManagedGraphPublicPending(t *testing.T, mode string) {
 	if rows, err := hosts[2].GraphQuery(ctx, query); err != nil || len(rows.Rows) != 1 {
 		t.Fatal("other actual voter has not applied the original", err)
 	}
+	source := managedGraphCertifiedSnapshot(t, ctx, configs[0])
+	if uint64(len(source)) < ack.Slot {
+		t.Fatal("source certified prefix omitted the original Graph ACK")
+	}
+	if err := hosts[1].node.StageGraphPendingForTest(ctx, source[:ack.Slot]); err != nil {
+		t.Fatal("learn original Graph certificate and preceding slots", err)
+	}
 	before, err := hosts[1].node.ManagedState()
-	originalDelivered := false
-	for {
-		if err != nil || before.AppliedTip >= ack.Slot {
-			t.Fatal("actual target certified/apply gap escaped its barrier", before, err)
-		}
-		if originalDelivered && before.CertifiedTip >= ack.Slot {
-			break
-		}
-		select {
-		case slot := <-push:
-			originalDelivered = originalDelivered || slot == ack.Slot
-			before, err = hosts[1].node.ManagedState()
-		case <-ctx.Done():
-			t.Fatal("exact original Graph certificate/prefix was not observed", ctx.Err())
-		}
+	if err != nil || before.AppliedTip != ack.Slot-1 || before.CertifiedTip < ack.Slot {
+		t.Fatal("actual target certified/apply gap escaped its barrier", before, err)
+	}
+	targetValues := managedGraphCertifiedSnapshot(t, ctx, configs[1])
+	if uint64(len(targetValues)) < ack.Slot || targetValues[ack.Slot-1].Hash != source[ack.Slot-1].Hash {
+		t.Fatal("target did not learn the exact original Graph decision")
 	}
 	// Both other replicas have applied this command. No new application command
 	// is submitted after this point, so the armed native boundary is target1.
