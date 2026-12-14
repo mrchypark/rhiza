@@ -331,6 +331,18 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	}
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
+	if profile.GuardOnly != nil {
+		if err := validateGuardProfile(profile); err != nil {
+			return nil, err
+		}
+		if c.Image != profile.GuardOnly.WriterImage {
+			return nil, fmt.Errorf("guard-only writer image mismatch")
+		}
+		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": GuardOnlyVersion})
+		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
+			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")
+		}
+	}
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
 	pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "secret": map[string]any{"secretName": profile.ProfileSecretName, "defaultMode": 0440, "items": []any{map[string]any{"key": key, "path": V1Alpha2ManagedRuntimeProfileKey}}}})
 	return pod, nil
@@ -495,6 +507,9 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			return nil, err
 		}
 		expectedMain = pod["containers"].([]map[string]any)[0]
+		if profiles[0].GuardOnly != nil {
+			expected, _ = json.Marshal(pod["initContainers"])
+		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
 	}

@@ -33,6 +33,9 @@ func discoverManagedAppendOnlyLocator(ctx context.Context, snapshot *RecoverySna
 		return checkpoint.ManagedAppendOnlyLocator{}, false, err
 	}
 	if found && quepaxa.Slot(locator.SealDecisionSlot) <= tip {
+		if locator.Index < uint64(snapshot.head.Base) {
+			return checkpoint.ManagedAppendOnlyLocator{}, false, fmt.Errorf("managed locator precedes archive base")
+		}
 		return locator, true, nil
 	}
 	roots, err := cp.ManagedAppendOnlyRootsThrough(ctx, policy, uint64(tip))
@@ -40,7 +43,7 @@ func discoverManagedAppendOnlyLocator(ctx context.Context, snapshot *RecoverySna
 		return checkpoint.ManagedAppendOnlyLocator{}, false, err
 	}
 	for _, root := range roots {
-		if root.Index >= uint64(tip) {
+		if root.Index < uint64(snapshot.head.Base) || root.Index >= uint64(tip) {
 			continue
 		}
 		from := quepaxa.Slot(root.Index + 1)

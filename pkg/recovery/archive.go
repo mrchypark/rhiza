@@ -89,6 +89,7 @@ type archiveHead struct {
 	TailHash      [32]byte                `json:"tail_hash"`
 	TailObject    uint64                  `json:"tail_object"`
 	Sealed        bool                    `json:"-"`
+	SealOwner     [32]byte                `json:"-"`
 }
 
 // archiveAnchorRef identifies an externally fenced generation base. It is not
@@ -291,7 +292,7 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 		return fmt.Errorf("invalid shared archive recovery base")
 	}
 	extents := make([]Extent, 0)
-	if oldHead.Sealed && !head.Sealed || head.Generation < oldHead.Generation || head.Base < oldHead.Base || head.Tip < oldHead.Tip || oldHead.ConfigID != 0 && head.Base == oldHead.Base && !archiveBaseEqual(head, oldHead) {
+	if oldHead.Sealed && !archiveHeadsEqual(oldHead, head) || head.Generation < oldHead.Generation || head.Base < oldHead.Base || head.Tip < oldHead.Tip || oldHead.ConfigID != 0 && head.Base == oldHead.Base && !archiveBaseEqual(head, oldHead) {
 		return fmt.Errorf("shared archive head regressed or changed recovery base")
 	}
 	known := make(map[extentObject]int, len(oldExtents))
@@ -2528,7 +2529,7 @@ func archiveHeadsEqual(a, b archiveHead) bool {
 	return a.ConfigID == b.ConfigID && a.Generation == b.Generation && a.Base == b.Base && a.BasePrefix == b.BasePrefix &&
 		checkpointSealsEqual(a.BaseSeal, b.BaseSeal) && archiveDecisionsEqual(a.BaseDecision, b.BaseDecision) &&
 		archiveAnchorsEqual(a.BaseAnchor, b.BaseAnchor) && archiveAnchorsEqual(a.LineageAnchor, b.LineageAnchor) &&
-		a.Tip == b.Tip && a.TailHash == b.TailHash && a.TailObject == b.TailObject && a.Sealed == b.Sealed
+		a.Tip == b.Tip && a.TailHash == b.TailHash && a.TailObject == b.TailObject && a.Sealed == b.Sealed && a.SealOwner == b.SealOwner
 }
 
 func checkpointSealsEqual(a, b *quepaxa.CheckpointSeal) bool {

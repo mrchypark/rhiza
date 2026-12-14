@@ -1,0 +1,68 @@
+# Optional namespace-local supplement to rbac.yaml. Set resourceNames to
+# the exact stable Service named in the new GuardOnly profile.
+# Install only in the dedicated guard-only namespace (replace all "rhiza"
+# namespace values and bind the actual operator ServiceAccount namespace).
+# Service update is restricted by name. Kubernetes RBAC cannot scope create
+# by resourceNames: ConfigMap and RhizaCluster creation are namespace-wide.
+# Host ConfigMap get covers all names in this namespace, not list or write.
+# The target prepare-identity process reviews get on its exact anchor name.
+# Both accounts must already be allowed to create SelfSubjectAccessReviews.
+# This supplement grants no access-review, impersonation or cluster privileges.
+# Missing/indeterminate access blocks recovery before the irreversible seal.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-guard-controller
+  namespace: rhiza
+rules:
+  - apiGroups: ["rhiza.mrchypark.dev"]
+    resources: [rhizaclusters]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [rhiza-sql]
+    verbs: [update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-guard-controller
+  namespace: rhiza
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-guard-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-guard-pin-reader
+  namespace: rhiza
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-guard-pin-reader
+  namespace: rhiza
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: rhiza
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-guard-pin-reader

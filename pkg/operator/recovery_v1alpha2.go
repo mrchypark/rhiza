@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -40,7 +41,8 @@ type V1Alpha2QuorumHealth struct {
 }
 
 // V1Alpha2ProbeFunc checks one voter pod's ReadIndex-backed /recovery/probe
-// endpoint using an authenticated nonce challenge.
+// endpoint using an authenticated nonce challenge. Calls for different
+// voters may run concurrently; implementations must synchronize shared state.
 type V1Alpha2ProbeFunc func(ctx context.Context, pod object, clusterID types.ClusterID, nodeID quepaxa.NodeID, adminToken string) (network.VoterRecoveryStatus, bool)
 
 // AssessV1Alpha2Quorum evaluates quorum health for the active v1alpha2
@@ -112,19 +114,40 @@ func AssessV1Alpha2Quorum(
 		targets = append(targets, probeTarget{pod: pod, nodeID: nodeID})
 		seenTargetPod[podUID] = true
 	}
+	// Overlap the three voter deadlines without unbounded fan-out on a
+	// larger Pod list. Each worker owns disjoint result slots. Join every
+	// probe before deciding, even when a majority has already responded.
+	type probeResult struct {
+		status network.VoterRecoveryStatus
+		ok     bool
+	}
+	results := make([]probeResult, len(targets))
+	workers := min(3, len(targets))
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(targets); i += workers {
+				target := targets[i]
+				results[i].status, results[i].ok = probe(ctx, target.pod, sourceClusterID, target.nodeID, adminToken)
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return V1Alpha2QuorumHealth{}, err
+	}
 	reachable := 0
 	quorumReported := false
 	readOnlyNode := false
-	for _, target := range targets {
-		status, ok := probe(ctx, target.pod, sourceClusterID, target.nodeID, adminToken)
-		if !ok {
+	for _, result := range results {
+		if !result.ok {
 			continue
 		}
 		reachable++
-		if status.Ready {
+		if result.status.Ready {
 			readOnlyNode = true
 		}
-		if status.Quorum {
+		if result.status.Quorum {
 			quorumReported = true
 		}
 	}

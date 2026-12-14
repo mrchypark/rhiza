@@ -221,6 +221,9 @@ func (s *Server) graphExecuteManaged(ctx context.Context, command types.GraphCom
 	if !matches {
 		return GraphExecuteResponse{}, managedGraphExecuteFailure("network_receipt_lookup", ErrRequestConflict)
 	}
+	if err := s.checkGeneration(ctx, slot); err != nil {
+		return GraphExecuteResponse{}, commitUnknown(slot, owned.RequestID, err)
+	}
 	return GraphExecuteResponse{MutationReceipt: receipt}, nil
 }
 
@@ -306,7 +309,7 @@ func (s *Server) graphQuery(ctx context.Context, request GraphQueryRequest) (typ
 			return types.GraphCommandResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 	}
-	return result, nil
+	return finishRead(ctx, s, request.Consistency, result.AppliedSlot, result, nil)
 }
 
 func (s *Server) handleGraphReachable(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +368,7 @@ func (s *Server) graphReachable(ctx context.Context, request GraphReachableReque
 			return GraphReachableResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 	}
-	return result, nil
+	return finishRead(ctx, s, request.Consistency, result.AppliedSlot, result, nil)
 }
 
 func (s *Server) GraphChanges(ctx context.Context, request GraphStreamReadRequest) (GraphStreamReadResponse, error) {
@@ -403,7 +406,7 @@ func (s *Server) graphStreamRead(ctx context.Context, request GraphStreamReadReq
 		}
 		return GraphStreamReadResponse{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	return GraphStreamReadResponse{Records: records, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil
+	return finishRead(ctx, s, request.Consistency, appliedSlot, GraphStreamReadResponse{Records: records, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil)
 }
 
 func (s *Server) GraphStreamOffset(ctx context.Context, request GraphStreamOffsetRequest) (GraphStreamOffsetResponse, error) {
@@ -426,7 +429,7 @@ func (s *Server) graphStreamOffset(ctx context.Context, request GraphStreamOffse
 		}
 		return GraphStreamOffsetResponse{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	return GraphStreamOffsetResponse{Sequence: sequence, Found: found, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil
+	return finishRead(ctx, s, request.Consistency, appliedSlot, GraphStreamOffsetResponse{Sequence: sequence, Found: found, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil)
 }
 
 func (s *Server) SetGraphStreamOffset(ctx context.Context, request GraphStreamOffsetRequest) error {

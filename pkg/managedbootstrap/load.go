@@ -27,6 +27,9 @@ func LoadConfig(ctx context.Context, r ConfigRequest) (managedsql.Config, func()
 	}
 	cfg, err := ManagedConfig(ctx, r.Kube, r.Ref, r.PodName, r.PodUID, r.IdentityPath, r.BootstrapPath, r.Profile)
 	if errors.Is(err, ErrLearnerAdmissionPending) {
+		if r.Profile.GuardOnly != nil {
+			return managedsql.Config{}, func() error { return nil }, errors.New("guard-only writers require original membership")
+		}
 		return ManagedRepairConfig(ctx, r.Kube, r.Ref, r.PodName, r.PodUID, r.IdentityPath, r.BootstrapPath, r.RepairPath, r.Profile)
 	}
 	return cfg, func() error { return nil }, err

@@ -25,7 +25,8 @@ import (
 // may contain credentials: keep its JSON in a private file/Secret, never status
 // or logs. The selected main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
-	ApplicationProtocol string `json:",omitempty"`
+	GuardOnly           *V1Alpha2GuardOnlyProfile `json:",omitempty"`
+	ApplicationProtocol string                    `json:",omitempty"`
 	InitImage           string
 	PeerPort            int
 	EvidenceFormat      string
@@ -122,6 +123,13 @@ var ErrV1Alpha2BootstrapPending = errors.New("v1alpha2 bootstrap identities pend
 // ReconcileV1Alpha2ManagedInitialization freezes actual gated Pod identities in
 // genesis. A successful return describes the committed plan, never our draft.
 func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, error) {
+	return initializeManagedCandidate(ctx, kube, ref, profile, nil)
+}
+
+func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, stage *guardStage) (V1Alpha2StatusSnapshot, error) {
+	if profile.GuardOnly != nil && strings.HasPrefix(ref.Name, guardTargetPrefix) && stage == nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("guarded replacement requires a verified recovery cut")
+	}
 	if err := ValidateV1Alpha2ApplicationProfile(profile.ApplicationProtocol, profile.EvidenceFormat); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
@@ -141,6 +149,11 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	}
 	if c.Spec.FixedPVC() {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
+	}
+	if profile.GuardOnly != nil {
+		if err := validateGuardWorkload(c.Spec, profile); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
 	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("installed application protocol differs from cluster")
@@ -212,13 +225,17 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	var secret struct {
-		Metadata v1alpha2BootstrapMetadata
-		Data     map[string][]byte
+		Immutable bool
+		Metadata  v1alpha2BootstrapMetadata
+		Data      map[string][]byte
 	}
 	if err := kube.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/secrets/"+profile.ProfileSecretName, &secret); err != nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret unavailable")
 	}
 	secretProfile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[runtimeProfileKey(c.Spec.RuntimeProfileRef)]))
+	if profile.GuardOnly != nil && !secret.Immutable {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("guard-only requires an immutable profile Secret")
+	}
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret differs from installed profile")
 	}
@@ -305,6 +322,10 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 	}
 	if last.UID != d.UID || last.ResourceVersion != d.ResourceVersion {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: deployment changed", ErrV1Alpha2BootstrapPending)
+	}
+	if stage != nil {
+		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix}, Deployment: name, DeploymentRV: d.ResourceVersion, Spec: c.Spec}
+		return V1Alpha2StatusSnapshot{}, nil
 	}
 	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, d.ResourceVersion, assignment, bootstrap)
 	if err != nil {
@@ -478,6 +499,12 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	}
 	hash := sha256.Sum256([]byte("rhiza-assignment-v1\x00" + ref.UID + "\x00" + deploymentUID))
 	id := fmt.Sprintf("init-%x", hash)
+	if profile.GuardOnly != nil {
+		if err := validateGuardProfile(profile); err != nil {
+			return assignment, plan, err
+		}
+		id = guardAssignmentID(ref, deploymentUID, profile)
+	}
 	configPrefix, _, err := objectstore.ManagedNamespacePrefixes(profile.Storage.ObjStorePrefix, ref.UID, 0, id, string(cluster))
 	if err != nil {
 		return assignment, plan, err
@@ -727,6 +754,9 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 }
 
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
+	if profile.GuardOnly != nil && strings.HasPrefix(ref.Name, guardTargetPrefix) {
+		return nil
+	}
 	snapshot, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
 	if err != nil {
 		return err
@@ -737,6 +767,9 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	var spec V1Alpha2ClusterSpec
 	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
 		return err
+	}
+	if profile.GuardOnly != nil {
+		return reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec)
 	}
 	// Persistent workloads have an immutable template and no Deployment.
 	if !spec.ManagedPVC() {

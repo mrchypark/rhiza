@@ -45,6 +45,76 @@ func managedAppendOnlyMembershipCores(t *testing.T) graphReviewTransport {
 	return peers
 }
 
+func TestManagedGraphAnchoredHistoryBeforeFirstTargetCheckpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	peers := managedAppendOnlyMembershipCores(t)
+	core := peers["n1"]
+	bootstrap := core.CurrentCluster()
+	b := quepaxa.FencedGenerationBase{ConfigID: 1, Index: 4, RootHash: [32]byte{1}, PrefixHash: [32]byte{2}, AnchorHash: [32]byte{3}}
+	for _, peer := range peers {
+		if err := peer.InstallFencedGenerationBase(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bucket := objstore.NewInMemBucket()
+	t.Cleanup(func() { _ = bucket.Close() })
+	archive, err := recovery.NewAppendOnlyManagerWithValueValidator(bucket, "anchored", 1, types.ValidateManagedGraphExecutionPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(archive.Close)
+	if err := archive.InitializeFencedGeneration(ctx, b.Index, b.PrefixHash, b.AnchorHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.BeginReconfiguration(ctx, quepaxa.Cluster{ConfigID: 2, Members: bootstrap.Members[:2]}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinishReconfiguration(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := core.Propose(ctx, types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{1})); err != nil {
+		t.Fatal(err)
+	}
+	tip := core.Tip()
+	prefix, ok := core.PrefixHash(tip)
+	if !ok || core.ConfigID() != 2 || core.ConfigIDForSlot(b.Index+1) != 1 {
+		t.Fatal("missing certified transition")
+	}
+	if err := archive.SyncThrough(ctx, core, tip); err != nil {
+		t.Fatal(err)
+	}
+	n := New(&types.ExecutionConfig{NodeID: "n1", DataDir: t.TempDir(), Members: bootstrap.Members, EnableReconfiguration: true})
+	n.archive, n.core = archive, core
+	n.managedStartup = &ManagedStartupConfig{ExperimentalGenerationGuard: true, RecoveryAnchorHash: b.AnchorHash, recoveryBase: b,
+		expectedPolicy: sqlpolicy.ManagedGraphRequestMaterializationPolicy, Identity: ManagedStartupIdentity{ApplicationProtocol: sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol}}
+	if err := n.checkGraphGenerationCut(core, tip, prefix); err != nil {
+		t.Fatal(err)
+	}
+	history, err := core.CheckpointMembership(tip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, following, err := core.CheckpointLeaderOrders(tip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := quepaxa.CheckpointSeal{ConfigID: 2, Index: tip, RootHash: [32]byte{4}, StateHash: [32]byte{5}, PrefixHash: prefix,
+		GenerationAnchorHash: b.AnchorHash, Membership: &history, NextLeaderOrder: next, FollowingLeaderOrder: following}
+	if err := n.verifyManagedAppendOnlyArchiveHistory(ctx, seal, tip+1); err != nil {
+		t.Fatal(err)
+	}
+	n.managedStartup.recoveryBase.ConfigID = 2
+	if err := n.checkGraphGenerationCut(core, tip, prefix); err == nil {
+		t.Fatal("accepted current config as bootstrap")
+	}
+	n.managedStartup.recoveryBase = b
+	seal.GenerationAnchorHash[0] ^= 1
+	if err := n.verifyManagedAppendOnlyArchiveHistory(ctx, seal, tip+1); err == nil {
+		t.Fatal("accepted unrelated generation")
+	}
+}
+
 func testManagedAppendOnlyArchiveMembership(t *testing.T, count int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

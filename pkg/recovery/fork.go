@@ -29,10 +29,12 @@ type ForkOptions struct {
 	Members      []quepaxa.Member
 	// SourceBootstrap is the independently supplied original source trust
 	// anchor. TargetMembers select anchored generation materialization.
-	SourceBootstrap  quepaxa.Cluster
-	TargetMembers    []quepaxa.Member
-	TargetMembership MembershipRecord
-	OperationID      string
+	SourceBootstrap     quepaxa.Cluster
+	TargetMembers       []quepaxa.Member
+	TargetMembership    MembershipRecord
+	OperationID         string
+	ApplicationProtocol string
+	Reconfiguration     bool
 }
 
 type ForkResult struct {
@@ -50,6 +52,8 @@ type forkIntent struct {
 	ManifestHash         string   `json:"manifest_hash"`
 	SourceBootstrapHash  string   `json:"source_bootstrap_hash,omitempty"`
 	TargetMembershipHash string   `json:"target_membership_hash,omitempty"`
+	ApplicationProtocol  string   `json:"application_protocol,omitempty"`
+	Reconfiguration      bool     `json:"reconfiguration,omitempty"`
 }
 
 const forkLease = 10 * time.Minute
@@ -58,6 +62,9 @@ const forkLease = 10 * time.Minute
 // checkpoint into an isolated target prefix. The caller must fence every old
 // writer before calling it and must not start the target until it returns.
 func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (ForkResult, error) {
+	if options.ApplicationProtocol != "" || options.Reconfiguration {
+		return forkManagedGeneration(ctx, bucket, options)
+	}
 	if len(options.SourceBootstrap.Members) != 0 || len(options.TargetMembers) != 0 {
 		return forkAnchoredGeneration(ctx, bucket, options)
 	}
@@ -106,7 +113,7 @@ func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (For
 		return ForkResult{}, fmt.Errorf("pin source archive: %w", err)
 	}
 	defer closeSnapshot(snapshot)
-	if !snapshot.head.Sealed {
+	if !snapshot.head.Sealed || snapshot.head.SealOwner != ([32]byte{}) {
 		return ForkResult{}, fmt.Errorf("source archive must be sealed before generation fork")
 	}
 	seal, decision, ok := snapshot.RecoveryBase()
@@ -255,7 +262,7 @@ func forkAnchoredGeneration(ctx context.Context, bucket objstore.Bucket, options
 		return ForkResult{}, err
 	}
 	defer closeSnapshot(snapshot)
-	if !snapshot.head.Sealed || snapshot.Tip() == 0 {
+	if !snapshot.head.Sealed || snapshot.head.SealOwner != ([32]byte{}) || snapshot.Tip() == 0 {
 		return ForkResult{}, fmt.Errorf("anchored fork requires a sealed certified source")
 	}
 	headData, err := encodeHead(snapshot.head)
@@ -583,7 +590,7 @@ func readForkIntent(ctx context.Context, bucket objstore.Bucket, prefix string) 
 		return forkIntent{}, false, fmt.Errorf("read fork intent")
 	}
 	var intent forkIntent
-	if err := json.Unmarshal(data, &intent); err != nil || (intent.Version != 1 && intent.Version != 2) || intent.OperationID == "" || !validForkHash(intent.ManifestHash) {
+	if err := json.Unmarshal(data, &intent); err != nil || intent.Version < 1 || intent.Version > 3 || intent.OperationID == "" || !validForkHash(intent.ManifestHash) {
 		return forkIntent{}, false, fmt.Errorf("invalid fork intent")
 	}
 	canonical, _ := json.Marshal(intent)
@@ -597,7 +604,10 @@ func readForkIntent(ctx context.Context, bucket objstore.Bucket, prefix string) 
 	if intent.Version == 1 && (intent.SourceBootstrapHash != "" || intent.TargetMembershipHash != "") {
 		return forkIntent{}, false, fmt.Errorf("invalid fork intent")
 	}
-	if intent.Version == 2 && (!validForkHash(intent.SourceBootstrapHash) || !validForkHash(intent.TargetMembershipHash)) {
+	if intent.Version >= 2 && (!validForkHash(intent.SourceBootstrapHash) || !validForkHash(intent.TargetMembershipHash)) {
+		return forkIntent{}, false, fmt.Errorf("invalid fork intent")
+	}
+	if (intent.Version == 3) != (intent.ApplicationProtocol != "") || intent.Version < 3 && intent.Reconfiguration {
 		return forkIntent{}, false, fmt.Errorf("invalid fork intent")
 	}
 	return intent, true, nil

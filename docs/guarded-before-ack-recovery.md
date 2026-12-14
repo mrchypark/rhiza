@@ -1,0 +1,115 @@
+# Guarded BeforeAck recovery
+
+Use this only for a **new** managed v1alpha2 reference-host deployment in a
+dedicated namespace. A permanent archive HEAD compare-and-swap seal and
+writer admission checks replace physical shutdown **only on this path**.
+A live, healthy source quorum can lose authority. Do not retrofit a legacy
+cluster or use this to skip physical fencing elsewhere.
+
+## Configuration
+
+Install the [managed operator](../deploy/operator-managed) and its normal RBAC.
+Pin the operator, init and writer images by digest. Use a trusted build with
+the guard-aware `rhiza-ha-init` binary. Store the following as `runtime.json`
+in an **immutable** Secret named `runtime`. Replace all placeholders privately.
+The HTTP VersityGW example is for isolated tests only; create the bucket first.
+The storage backend must support conditional HEAD updates.
+
+```json
+{
+  "InitImage": "<repository>@sha256:<digest>",
+  "ProfileSecretName": "runtime",
+  "PeerPort": 9090,
+  "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+  "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+  "GuardOnly": {
+    "Version": "before-ack-guard-v1",
+    "WriterImage": "<repository>@sha256:<digest>",
+    "Service": "rhiza-sql",
+    "Policy": {"failureGraceSeconds": 60, "cooldownSeconds": 600, "maxRecoveriesPerDay": 1}
+  },
+  "Storage": {
+    "enable_reconfiguration": true, "admin_token": "<random-token>",
+    "objstore_provider": "s3", "objstore_endpoint": "versity:9000",
+    "objstore_bucket": "<bucket>", "objstore_prefix": "<dedicated-root>",
+    "objstore_region": "us-east-1", "objstore_insecure": true,
+    "objstore_access_key": "<access>", "objstore_secret_key": "<secret>",
+    "objstore_durability": "before-ack"
+  }
+}
+```
+
+Create the source with the exact `WriterImage` below. For Graph, change
+**all three** protocol/evidence fields to
+`rhiza-managed-request-graph-append-only/v1` and use a Graph-capable build.
+
+```yaml
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: source
+spec:
+  logicalID: source
+  genesisIntent: Create
+  replicas: 3
+  automaticRecovery: "A"
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef: {name: runtime, key: runtime.json}
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - {name: sql, image: "<repository>@sha256:<digest>"}
+```
+
+Once the source is ready, create an independent ClusterIP Service named
+`rhiza-sql`, port 8080, with exactly these selectors. Substitute the source
+CR's actual `metadata.uid`, not its logical ID. Keep this Service and its UID.
+
+```yaml
+selector:
+  rhiza.mrchypark.dev/cluster-uid: "<source-uid>"
+  rhiza.mrchypark.dev/generation: "0"
+```
+
+## Permissions and trust
+
+Apply [guard-only-rbac.yaml](../deploy/operator/guard-only-rbac.yaml) in
+addition to the base roles. Adjust namespaces, ServiceAccount subjects and
+the exact Service name. The operator gains namespace-wide RhizaCluster and
+ConfigMap creation, ReplicaSet listing and named Service update. The host
+gains ConfigMap get. Both accounts must already be able to create
+`SelfSubjectAccessReview` requests. Before sealing, the operator checks pin
+creation/read, Service update, target status update and PodDisruptionBudget
+creation/read; the staged host checks read access to its exact anchor pin.
+
+Restrict Service edits like recovery commands. Protect CR status, workloads,
+images, Secrets, anchor ConfigMaps and storage credentials. The controller
+checks the original Deployment revision, one owned ReplicaSet, bootstrap
+identities and guarded Pod templates. This cannot exclude out-of-band writers
+with stolen credentials. Mixed writers, ambiguous history, embedded runtimes,
+PVC workloads and custom writer commands or environment are unsupported.
+
+## Activation and failure handling
+
+- Automatic modes `A` and `B` require sustained failure to verify quorum.
+  Operator network isolation can trigger this even if voters still agree.
+  Use `"OFF"` for manual-only operation. To request manual recovery, set the
+  **Service** annotation `rhiza.mrchypark.dev/recover-source-uid` to the
+  current source UID. This bypasses the incident timer, not safety checks.
+- Both paths stage a gated replacement and rehearse a nonempty read-only
+  restore. The controller reserves the exact transition, permanently seals
+  the source, then forks the latest sealed view into an isolated prefix under
+  a new CR UID at generation zero. It verifies the fork and installs an
+  immutable anchor pin before releasing the matching bootstrap plan.
+- Every target voter must report ready, quorum, BeforeAck and certified and
+  applied tips at least at the restored cut. The controller rechecks the
+  consumed anchor, binding and live reservation before updating the original
+  Service selector with its resource version. Verify the new selector,
+  application readback and rejection of direct stale writes; a selector
+  change alone is not proof of recovery.
+- A seal cannot be rolled back. Preserve the source, Service, reservation,
+  target and pin on failure. Restore missing permissions or connectivity and
+  let the same operation reconcile. Never clear the reservation or redirect
+  traffic back to the sealed source. The generated `rhiza-dr-` target has
+  automatic recovery disabled; this is not a chained failover mechanism.

@@ -875,7 +875,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return n.checkpoints.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
 		})
 	}
-	if managedSQLKVPolicy(n.materializationPolicy()) {
+	managedRestore := n.managedStartup != nil && n.managedStartup.RecoveryAnchorHash != ([32]byte{})
+	if managedSQLKVPolicy(n.materializationPolicy()) && !managedRestore {
 		if core.GenerationAnchorHash() != ([32]byte{}) {
 			return fmt.Errorf("mixed generation anchors are not supported")
 		}
@@ -886,6 +887,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		}
 	}
 	openStage = "runtime_archive_recover"
+	if managedRestore && core.GenerationAnchorHash() == ([32]byte{}) && !managedMaterializerWasAbsent {
+		return fmt.Errorf("refuse to adopt an existing managed materializer without its recovery WAL")
+	}
 	generationCheckpoint, err := n.installGenerationAnchor(startupRecovery)
 	if err != nil {
 		return fmt.Errorf("restore generation anchor: %w", startupRecovery.Check(err))
@@ -980,7 +984,10 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 				}
 			}
 		}
-		if hasSeal {
+		if !hasSeal && managedRestore && generationCheckpoint != nil {
+			managedGraphSelectedCheckpoint = generationCheckpoint
+		}
+		if hasSeal || managedGraphSelectedCheckpoint != nil {
 			material, managedGraphReplayThrough, err = n.installManagedGraphStartup(ctx, core, managedGraphTarget, managedGraphSelectedSeal)
 		} else {
 			// The append-only selector already authenticated any observed CURRENT.
@@ -1122,6 +1129,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		})
 	}
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck {
+		if n.managedStartup != nil && n.managedStartup.ExperimentalGenerationGuard {
+			server.SetGenerationCheck(n.checkManagedGeneration)
+		}
 		server.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
 			if err := core.EnsureDurable(slot); err != nil {
 				return err
@@ -1330,7 +1340,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if restoreCheckpoint != nil {
 		if restoreCheckpoint.Index > material.Tip() {
 			openStage = "runtime_post_restore"
-			if n.managedStartup != nil && (n.managedStartup.Prepared != nil || n.managedStartup.verifiedAdoption != nil) {
+			if managedRestore || n.managedStartup != nil && (n.managedStartup.Prepared != nil || n.managedStartup.verifiedAdoption != nil) {
 				_, freshEmpty, inspectErr := n.inspectApplicationState(startupRecovery.Context(), material)
 				if inspectErr != nil {
 					return fmt.Errorf("inspect existing managed SQLite before prepared restore: %w", inspectErr)
@@ -1353,7 +1363,13 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 					}
 					stagedCheckpointDir, stagedCheckpointFiles = "", nil
 				}
-				dir, fileErr := os.MkdirTemp(n.config.DataDir, ".rhiza-checkpoint-restore-*")
+				pattern := ".rhiza-checkpoint-restore-*"
+				if managedRestore {
+					// Keep immutable download staging separate from the materializer's
+					// reserved restore journal namespace, as for managed base replay.
+					pattern = ".rhiza-managed-base-*"
+				}
+				dir, fileErr := os.MkdirTemp(n.config.DataDir, pattern)
 				if fileErr != nil {
 					return fileErr
 				}
@@ -1438,7 +1454,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		openStage = "runtime_post_selected_seal"
 		if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			if deferredManagedGraph {
-				if managedGraphSelectedSeal == nil {
+				if managedGraphSelectedSeal == nil && (!managedRestore || certifiedCheckpoint != generationCheckpoint) {
 					return fmt.Errorf("managed Graph startup lost its fixed selected checkpoint")
 				}
 				// Root selection and archive verification were completed before

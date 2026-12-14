@@ -56,22 +56,14 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 	if err != nil || local.identity == nil || !local.identity.Registered {
 		return nil, errors.Join(fmt.Errorf("managed Graph reconstruction requires registered WAL identity"), err)
 	}
-	if core.WALIdentity() != local.identity.Nonce || core.GenerationAnchorHash() != ([32]byte{}) {
+	if core.WALIdentity() != local.identity.Nonce || core.GenerationAnchorHash() != n.managedStartup.RecoveryAnchorHash {
 		return nil, fmt.Errorf("managed Graph reconstruction WAL binding or generation differs")
 	}
 	startupIdentity := n.managedStartup.Identity
 	startupPolicy := n.materializationPolicy()
 	startupWindow := n.receiptWindow()
-	if selected == nil {
-		return nil, fmt.Errorf("managed Graph reconstruction requires the already-selected checkpoint root")
-	}
-	seal := *selected
 	if expected != nil {
 		if err := n.authenticateManagedGraphInstallCut(ctx, core, *expected); err != nil {
-			return nil, err
-		}
-		seal, err = n.managedGraphSealForCut(ctx, core, *expected)
-		if err != nil {
 			return nil, err
 		}
 	}
@@ -86,14 +78,38 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 		return nil, err
 	}
 	stage = "capture_certified_cut"
-	coreCut, err := core.CaptureManagedReconstructionCut(seal, requestedTip, expectedPrefix)
-	if err != nil {
-		return nil, err
-	}
-	tip, prefix := coreCut.CertifiedTip(), coreCut.PrefixHash()
-	if expected != nil {
-		stage = "validate_seal_for_cut"
-		if err := n.validateManagedGraphSealForCut(ctx, core, seal); err != nil {
+	var coreCut *quepaxa.ManagedReconstructionCut
+	var index, tip quepaxa.Slot
+	var rootHash, stateHash, basePrefix, prefix [32]byte
+	configID := core.ConfigID()
+	if selected != nil {
+		coreCut, err = core.CaptureManagedReconstructionCut(*selected, requestedTip, expectedPrefix)
+		if err != nil {
+			return nil, err
+		}
+		tip, prefix, configID = coreCut.CertifiedTip(), coreCut.PrefixHash(), coreCut.ConfigID()
+		index, rootHash, stateHash, basePrefix = selected.Index, selected.RootHash, selected.StateHash, selected.PrefixHash
+		if expected != nil {
+			stage = "validate_seal_for_cut"
+			if err := n.validateManagedGraphSealForCut(ctx, core, *selected); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		// A fork starts at a fenced base, not a locally decided QCKP.
+		// Only the independently verified anchor can supply these fields.
+		b := n.managedStartup.recoveryBase
+		index, rootHash, stateHash, basePrefix = b.Index, b.RootHash, n.managedStartup.graphBaseState, b.PrefixHash
+		tip = core.Tip()
+		if expected != nil {
+			tip = requestedTip
+		}
+		var ok bool
+		prefix, ok = core.PrefixHash(tip)
+		if !ok || (expected != nil && prefix != expectedPrefix) {
+			return nil, fmt.Errorf("forked Graph prefix unavailable")
+		}
+		if err := n.checkGraphGenerationCut(core, tip, prefix); err != nil {
 			return nil, err
 		}
 	}
@@ -131,20 +147,22 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 	}
 	base := quepaxa.Slot(0)
 	stage = "validate_checkpoint_bounds"
-	if n.checkpoints == nil || seal.Index > tip || seal.Index < coreCut.CompactionFloor() {
+	if n.checkpoints == nil || index > tip || index < core.CompactionFloor() {
 		return nil, fmt.Errorf("managed Graph checkpoint lies outside certified source")
 	}
 	core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 		return n.checkpoints.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
 	})
 	stage = "load_checkpoint_certificate"
-	decision, found := core.CertifiedValue(seal.DecisionSlot)
-	if !found {
-		return nil, fmt.Errorf("managed Graph checkpoint certificate is unavailable")
-	}
-	stage = "validate_checkpoint"
-	if err := n.validateManagedGraphCheckpoint(ctx, core, seal, decision); err != nil {
-		return nil, err
+	if selected != nil {
+		decision, found := core.CertifiedValue(selected.DecisionSlot)
+		if !found {
+			return nil, fmt.Errorf("managed Graph checkpoint certificate is unavailable")
+		}
+		stage = "validate_checkpoint"
+		if err := n.validateManagedGraphCheckpoint(ctx, core, *selected, decision); err != nil {
+			return nil, err
+		}
 	}
 	dir := filepath.Join(stageDir, "checkpoint")
 	stage = "create_checkpoint_directory"
@@ -155,7 +173,7 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("node:managed-graph-startup:before-checkpoint-download")
 	}
-	rootFiles, err := n.checkpoints.DownloadRootFiles(ctx, uint64(seal.Index), seal.RootHash, dir)
+	rootFiles, err := n.checkpoints.DownloadRootFiles(ctx, uint64(index), rootHash, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +187,7 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 	if err := mat.RestoreCheckpoint(ctx, checkpointMaterializerFiles(rootFiles)); err != nil {
 		return nil, err
 	}
-	base = seal.Index
+	base = index
 	stage = "load_certified_suffix"
 	values, err := certifiedSuffixThrough(core, base+1, tip)
 	if err != nil {
@@ -205,7 +223,7 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 		return nil, fmt.Errorf("managed Graph reconstruction did not preserve its captured certified cut")
 	}
 	stage = "recheck_certified_cut"
-	if _, err := core.RecheckManagedReconstructionCut(ctx, coreCut); err != nil {
+	if _, err := n.recheckGraphCut(ctx, core, coreCut, tip, prefix); err != nil {
 		return nil, err
 	}
 	stage = "verify_projection_files"
@@ -235,11 +253,45 @@ func (n *Node) reconstructManagedGraphStartupAt(ctx context.Context, core *quepa
 		return nil, err
 	}
 	mat = nil
-	cut := materializer.ManagedGraphInstallCut{BindingHash: binding, WALBindingHash: walBinding, ConfigID: coreCut.ConfigID(), Generation: uint64(startupIdentity.Member.Generation), CheckpointSlot: uint64(seal.Index), CheckpointRoot: seal.RootHash, CheckpointStateHash: seal.StateHash, CheckpointPrefixHash: seal.PrefixHash, CertifiedTip: uint64(tip), CertifiedPrefixHash: prefix, ExpectedGraphHistory: history, IdempotencyWindow: startupWindow}
+	cut := materializer.ManagedGraphInstallCut{BindingHash: binding, WALBindingHash: walBinding, ConfigID: configID, Generation: uint64(startupIdentity.Member.Generation), CheckpointSlot: uint64(index), CheckpointRoot: rootHash, CheckpointStateHash: stateHash, CheckpointPrefixHash: basePrefix, CertifiedTip: uint64(tip), CertifiedPrefixHash: prefix, ExpectedGraphHistory: history, IdempotencyWindow: startupWindow}
 	if expected != nil && cut != *expected {
 		return nil, fmt.Errorf("retained managed Graph cut differs from actual certified reconstruction")
 	}
 	return &managedGraphStartupProjection{files: files, tip: tip, prefix: prefix, walIdentity: local.identity.Nonce, coreCut: coreCut, startup: startupIdentity, policy: startupPolicy, window: startupWindow, cut: cut, cleanup: cleanup}, nil
+}
+
+func (n *Node) graphBaseCut(cut materializer.ManagedGraphInstallCut) bool {
+	b := n.managedStartup.recoveryBase
+	return b.AnchorHash != ([32]byte{}) && b.AnchorHash == n.managedStartup.RecoveryAnchorHash &&
+		cut.CheckpointSlot == uint64(b.Index) && cut.CheckpointRoot == b.RootHash &&
+		cut.CheckpointStateHash == n.managedStartup.graphBaseState && cut.CheckpointPrefixHash == b.PrefixHash
+}
+
+// Before peer listeners start, only Open owns the locked WAL.
+func (n *Node) checkGraphGenerationCut(core *quepaxa.Core, tip quepaxa.Slot, prefix [32]byte) error {
+	b := n.managedStartup.recoveryBase
+	index, root, found := core.RecoveryRoot()
+	base, known := core.PrefixHash(index)
+	actual, ok := core.PrefixHash(tip)
+	// The first slot after the external base uses the target bootstrap.
+	// A certified suffix can change the active configuration before QCKP.
+	if !n.managedStartup.ExperimentalGenerationGuard || b.AnchorHash == ([32]byte{}) ||
+		b.AnchorHash != n.managedStartup.RecoveryAnchorHash || core.GenerationAnchorHash() != b.AnchorHash ||
+		!found || !known || index != b.Index || root != b.RootHash || base != b.PrefixHash ||
+		core.CompactionFloor() != index || core.ConfigIDForSlot(index+1) != b.ConfigID || tip < index || tip > core.Tip() || !ok || actual != prefix {
+		return fmt.Errorf("managed Graph generation cut differs from pinned WAL")
+	}
+	return nil
+}
+
+func (n *Node) recheckGraphCut(ctx context.Context, core *quepaxa.Core, cut *quepaxa.ManagedReconstructionCut, tip quepaxa.Slot, prefix [32]byte) (quepaxa.Slot, error) {
+	if cut != nil {
+		return core.RecheckManagedReconstructionCut(ctx, cut)
+	}
+	if err := n.checkGraphGenerationCut(core, tip, prefix); err != nil {
+		return 0, err
+	}
+	return core.Tip(), n.checkManagedGeneration(ctx, n.managedStartup.recoveryBase.Index)
 }
 
 func (n *Node) managedGraphInstallBinding(core *quepaxa.Core) ([32]byte, [32]byte, error) {
@@ -321,7 +373,7 @@ func (n *Node) installManagedGraphStartup(ctx context.Context, core *quepaxa.Cor
 		localtesthooks.Hit("node:managed-graph-startup:pair_opened-before-final-recheck")
 	}
 	stage = "recheck_installed_cut"
-	replayThrough, err = core.RecheckManagedReconstructionCut(ctx, projection.coreCut)
+	replayThrough, err = n.recheckGraphCut(ctx, core, projection.coreCut, projection.tip, projection.prefix)
 	if err != nil {
 		return opened, 0, err
 	}
@@ -334,7 +386,7 @@ func (n *Node) validateManagedGraphProjectionCut(ctx context.Context, core *quep
 		return err
 	}
 	identity, err := loadVoterIdentity(n.config)
-	if _, cutErr := core.RecheckManagedReconstructionCut(ctx, projection.coreCut); cutErr != nil {
+	if _, cutErr := n.recheckGraphCut(ctx, core, projection.coreCut, projection.tip, projection.prefix); cutErr != nil {
 		err = errors.Join(err, cutErr)
 	}
 	if err != nil || identity.identity == nil || !identity.identity.Registered || identity.identity.Nonce != projection.walIdentity || n.core != core || n.lock == nil || core.WALIdentity() != projection.walIdentity || bound != projection.cut.BindingHash || walBound != projection.cut.WALBindingHash || projection.startup != n.managedStartup.Identity || projection.policy != n.materializationPolicy() || projection.window != n.receiptWindow() {
@@ -345,7 +397,7 @@ func (n *Node) validateManagedGraphProjectionCut(ctx context.Context, core *quep
 
 // Journal metadata selects a historical cut; it never authenticates that cut.
 func (n *Node) authenticateManagedGraphInstallCut(ctx context.Context, core *quepaxa.Core, cut materializer.ManagedGraphInstallCut) error {
-	if n.lock == nil || n.wal == nil || n.core != core || n.managedStartup == nil || n.materializationPolicy() != sqlpolicy.ManagedGraphRequestMaterializationPolicy || cut.Generation != uint64(n.managedStartup.Identity.Member.Generation) || cut.Generation != 0 || cut.IdempotencyWindow != n.receiptWindow() || cut.CheckpointSlot == 0 || cut.CheckpointSlot >= cut.CertifiedTip || cut.CertifiedTip > uint64(core.Tip()) || cut.ConfigID != core.ConfigID() {
+	if n.lock == nil || n.wal == nil || n.core != core || n.managedStartup == nil || n.materializationPolicy() != sqlpolicy.ManagedGraphRequestMaterializationPolicy || cut.Generation != uint64(n.managedStartup.Identity.Member.Generation) || cut.Generation != 0 || cut.IdempotencyWindow != n.receiptWindow() || cut.CheckpointSlot == 0 || cut.CheckpointSlot > cut.CertifiedTip || (cut.CheckpointSlot == cut.CertifiedTip && !n.graphBaseCut(cut)) || cut.CertifiedTip > uint64(core.Tip()) || cut.ConfigID != core.ConfigID() {
 		return fmt.Errorf("retained managed Graph cut is outside the locked runtime")
 	}
 	identity, err := loadVoterIdentity(n.config)
@@ -355,7 +407,7 @@ func (n *Node) authenticateManagedGraphInstallCut(ctx context.Context, core *que
 	bound, walBound, err := n.managedGraphInstallBinding(core)
 	prefix, valid := core.PrefixHash(quepaxa.Slot(cut.CertifiedTip))
 	basePrefix, baseValid := core.PrefixHash(quepaxa.Slot(cut.CheckpointSlot))
-	if err != nil || !valid || !baseValid || prefix != cut.CertifiedPrefixHash || basePrefix != cut.CheckpointPrefixHash || bound != cut.BindingHash || walBound != cut.WALBindingHash || core.GenerationAnchorHash() != ([32]byte{}) {
+	if err != nil || !valid || !baseValid || prefix != cut.CertifiedPrefixHash || basePrefix != cut.CheckpointPrefixHash || bound != cut.BindingHash || walBound != cut.WALBindingHash || core.GenerationAnchorHash() != n.managedStartup.RecoveryAnchorHash {
 		return errors.Join(fmt.Errorf("retained managed Graph cut binding or certified prefix differs"), err)
 	}
 	return nil
@@ -415,11 +467,15 @@ func (n *Node) resumeManagedGraphStartupInstall(ctx context.Context, core *quepa
 	if err := n.managedStartup.Checker.ValidateManagedStartup(ctx, n.managedStartup.Identity); err != nil {
 		return nil, 0, err
 	}
-	seal, err := n.managedGraphSealForCut(ctx, core, attempt.Cut)
-	if err != nil {
-		return nil, 0, err
+	var selected *quepaxa.SealedCheckpoint
+	if !n.graphBaseCut(attempt.Cut) {
+		seal, err := n.managedGraphSealForCut(ctx, core, attempt.Cut)
+		if err != nil {
+			return nil, 0, err
+		}
+		selected = &seal
 	}
-	projection, err := n.reconstructManagedGraphStartupAt(ctx, core, &attempt.Cut, &seal)
+	projection, err := n.reconstructManagedGraphStartupAt(ctx, core, &attempt.Cut, selected)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -450,7 +506,7 @@ func (n *Node) resumeManagedGraphStartupInstall(ctx context.Context, core *quepa
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("node:managed-graph-startup:pair_opened-before-final-recheck")
 	}
-	replayThrough, err = core.RecheckManagedReconstructionCut(ctx, projection.coreCut)
+	replayThrough, err = n.recheckGraphCut(ctx, core, projection.coreCut, projection.tip, projection.prefix)
 	if err != nil {
 		return opened, 0, err
 	}

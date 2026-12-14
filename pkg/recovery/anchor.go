@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/qlog"
@@ -28,16 +29,18 @@ type GenerationCheckpoint struct {
 // GenerationAnchor is the immutable, externally fenced trust transition from
 // verified source history to a new target bootstrap. It carries no credentials.
 type GenerationAnchor struct {
-	Version          int                  `json:"version"`
-	OperationID      string               `json:"operation_id"`
-	SourcePrefix     string               `json:"source_prefix"`
-	TargetPrefix     string               `json:"target_prefix"`
-	SourceManifest   string               `json:"source_manifest"`
-	SourceTip        uint64               `json:"source_tip"`
-	SourcePrefixHash string               `json:"source_prefix_hash"`
-	SourceBootstrap  string               `json:"source_bootstrap_hash"`
-	TargetMembership MembershipRecord     `json:"target_membership"`
-	Checkpoint       GenerationCheckpoint `json:"checkpoint"`
+	Version             int                  `json:"version"`
+	OperationID         string               `json:"operation_id"`
+	SourcePrefix        string               `json:"source_prefix"`
+	TargetPrefix        string               `json:"target_prefix"`
+	SourceManifest      string               `json:"source_manifest"`
+	SourceTip           uint64               `json:"source_tip"`
+	SourcePrefixHash    string               `json:"source_prefix_hash"`
+	SourceBootstrap     string               `json:"source_bootstrap_hash"`
+	TargetMembership    MembershipRecord     `json:"target_membership"`
+	Checkpoint          GenerationCheckpoint `json:"checkpoint"`
+	ApplicationProtocol string               `json:"application_protocol,omitempty"`
+	Reconfiguration     bool                 `json:"reconfiguration,omitempty"`
 }
 
 func GenerationAnchorKey(prefix string) string { return forkKey(prefix, "recovery/anchor.json") }
@@ -74,7 +77,14 @@ func ReadGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix st
 }
 
 func ValidateGenerationAnchor(anchor GenerationAnchor) error {
-	if anchor.Version != 1 || anchor.OperationID == "" || anchor.SourcePrefix == "" || anchor.TargetPrefix == "" || anchor.SourceTip == 0 || !validForkHash(anchor.SourceManifest) || !validForkHash(anchor.SourcePrefixHash) || !validForkHash(anchor.SourceBootstrap) || anchor.TargetMembership.Version != MembershipRecordVersion || anchor.Checkpoint.Index != anchor.SourceTip || !validForkHash(anchor.Checkpoint.RootHash) || !validForkHash(anchor.Checkpoint.StateHash) {
+	if anchor.Version == 2 {
+		if !managedGenerationProtocol(anchor.ApplicationProtocol) || anchor.TargetMembership.Durability != string(types.ObjectStoreDurabilityBeforeAck) {
+			return fmt.Errorf("invalid managed generation profile")
+		}
+	} else if anchor.Version != 1 || anchor.ApplicationProtocol != "" || anchor.Reconfiguration {
+		return fmt.Errorf("invalid generation anchor version")
+	}
+	if anchor.OperationID == "" || anchor.SourcePrefix == "" || anchor.TargetPrefix == "" || anchor.SourceTip == 0 || !validForkHash(anchor.SourceManifest) || !validForkHash(anchor.SourcePrefixHash) || !validForkHash(anchor.SourceBootstrap) || anchor.TargetMembership.Version != MembershipRecordVersion || anchor.Checkpoint.Index != anchor.SourceTip || !validForkHash(anchor.Checkpoint.RootHash) || !validForkHash(anchor.Checkpoint.StateHash) {
 		return fmt.Errorf("invalid generation anchor")
 	}
 	return nil
@@ -167,9 +177,6 @@ func verifyGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix 
 }
 
 func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead, expected sqlpolicy.MaterializationPolicy) (GenerationAnchor, error) {
-	if expected == sqlpolicy.ManagedRequestMaterializationPolicy || expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
-		return GenerationAnchor{}, fmt.Errorf("managed request generation anchors are not supported")
-	}
 	if err := expected.Validate(); err != nil {
 		return GenerationAnchor{}, err
 	}
@@ -180,8 +187,18 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 	if err != nil || hash != expectedAnchorHash || anchor.TargetMembership != expectedMembership {
 		return GenerationAnchor{}, fmt.Errorf("generation anchor does not match target registration")
 	}
+	managed := expected == sqlpolicy.ManagedRequestMaterializationPolicy || expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy
+	if managed != (anchor.Version == 2) {
+		return GenerationAnchor{}, fmt.Errorf("generation anchor policy mismatch")
+	}
+	if managed {
+		policy, _, err := types.ManagedApplicationPolicy(anchor.ApplicationProtocol)
+		if err != nil || policy != expected {
+			return GenerationAnchor{}, fmt.Errorf("managed generation anchor protocol mismatch")
+		}
+	}
 	intent, ok, err := readForkIntent(ctx, bucket, prefix)
-	if err != nil || !ok || intent.Version != 2 || intent.OperationID != anchor.OperationID || intent.SourcePrefix != anchor.SourcePrefix || intent.TargetPrefix != anchor.TargetPrefix || intent.ManifestHash != anchor.SourceManifest || intent.SourceBootstrapHash != anchor.SourceBootstrap {
+	if err != nil || !ok || intent.Version != anchor.Version+1 || intent.ApplicationProtocol != anchor.ApplicationProtocol || intent.Reconfiguration != anchor.Reconfiguration || intent.OperationID != anchor.OperationID || intent.SourcePrefix != anchor.SourcePrefix || intent.TargetPrefix != anchor.TargetPrefix || intent.ManifestHash != anchor.SourceManifest || intent.SourceBootstrapHash != anchor.SourceBootstrap {
 		return GenerationAnchor{}, fmt.Errorf("generation anchor does not match fork intent")
 	}
 	membershipHash, err := membershipHash(expectedMembership)
@@ -198,6 +215,9 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 	} else {
 		archive := NewManager(bucket, prefix, 1)
 		defer archive.Close()
+		if expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+			archive.validateValue = types.ValidateManagedGraphExecutionPolicy
+		}
 		if err := archive.Load(ctx); err != nil {
 			return GenerationAnchor{}, err
 		}
@@ -213,6 +233,9 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 		return GenerationAnchor{}, fmt.Errorf("target archive does not retain generation lineage")
 	}
 	base, basePrefix, baseAnchor, baseSeal := head.Base, head.BasePrefix, head.BaseAnchor, head.BaseSeal
+	if managed && (baseAnchor == nil || base != quepaxa.Slot(anchor.SourceTip)) {
+		return GenerationAnchor{}, fmt.Errorf("managed generation requires its immutable archive base")
+	}
 	if base < quepaxa.Slot(anchor.SourceTip) {
 		return GenerationAnchor{}, fmt.Errorf("target archive base precedes generation anchor")
 	}
@@ -228,6 +251,12 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 			return GenerationAnchor{}, fmt.Errorf("target archive checkpoint base does not match generation lineage")
 		}
 		if baseAnchor != nil {
+			if managed {
+				if err := verifyManagedGenerationRoot(ctx, bucket, anchor); err != nil {
+					return GenerationAnchor{}, err
+				}
+				return anchor, nil
+			}
 			rootHash, err := parseGenerationHash(anchor.Checkpoint.RootHash)
 			if err != nil {
 				return GenerationAnchor{}, err
@@ -271,6 +300,9 @@ func MaterializeGeneration(ctx context.Context, bucket objstore.Bucket, result F
 		return GenerationAnchor{}, err
 	}
 	defer closeSnapshot(snapshot)
+	if snapshot.head.SealOwner != ([32]byte{}) {
+		return GenerationAnchor{}, fmt.Errorf("managed recovery requires an explicit managed fork")
+	}
 	if snapshot.Tip() != quepaxa.Slot(result.Tip) {
 		return GenerationAnchor{}, fmt.Errorf("materialization source tip does not match result")
 	}

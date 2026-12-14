@@ -192,7 +192,7 @@ func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context,
 	} else {
 		return fmt.Errorf("unsupported managed append-only candidate policy")
 	}
-	if candidate.DecisionSlot <= candidate.Seal.Index || candidate.Seal.GenerationAnchorHash != ([32]byte{}) {
+	if candidate.DecisionSlot <= candidate.Seal.Index || candidate.Seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {
 		return fmt.Errorf("managed append-only candidate slot or anchor is invalid")
 	}
 	if err := n.checkpoints.Verify(ctx, uint64(candidate.Seal.Index), candidate.Seal.RootHash, candidate.Seal.StateHash); err != nil {
@@ -284,7 +284,26 @@ func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal q
 		return n.checkpoints.Verify(ctx, uint64(base.Index), base.RootHash, base.StateHash)
 	})
 	var base quepaxa.Slot
-	if baseSeal, baseDecision, ok := n.archive.RecoveryBase(); ok {
+	anchor, anchored := n.archive.GenerationAnchor()
+	baseSeal, baseDecision, hasBase := n.archive.RecoveryBase()
+	if anchored {
+		// Only the independently verified startup base can seed this passive
+		// Core. Neither a candidate nor the archive reference supplies trust.
+		if hasBase || n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard ||
+			anchor == ([32]byte{}) || anchor != n.managedStartup.RecoveryAnchorHash || anchor != seal.GenerationAnchorHash {
+			return fmt.Errorf("managed history requires the original pinned generation base")
+		}
+		b := n.managedStartup.recoveryBase
+		if b.AnchorHash != anchor || b.Index > n.archive.Tip() {
+			return fmt.Errorf("managed archive history differs from verified generation base")
+		}
+		if err := observer.InstallFencedGenerationBase(ctx, b); err != nil {
+			return fmt.Errorf("install verified managed archive generation: %w", err)
+		}
+		base = b.Index
+	} else if seal.GenerationAnchorHash != ([32]byte{}) || n.managedStartup != nil && n.managedStartup.RecoveryAnchorHash != ([32]byte{}) {
+		return fmt.Errorf("managed archive history lost its generation anchor")
+	} else if hasBase {
 		if err := observer.RestoreCheckpointBase(ctx, baseSeal, baseDecision); err != nil {
 			return fmt.Errorf("verify certified archive history base: %w", err)
 		}

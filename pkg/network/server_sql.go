@@ -329,6 +329,9 @@ func (s *Server) executeSQLCommand(ctx context.Context, command types.SQLCommand
 		if !matches {
 			return ExecuteResponse{}, ErrRequestConflict
 		}
+		if err := s.checkGeneration(ctx, submitSlot); err != nil {
+			return ExecuteResponse{}, commitUnknown(submitSlot, command.RequestID, err)
+		}
 		return ExecuteResponse{MutationReceipt: receipt, Statements: sqlResult.Statements}, nil
 	}
 	if err != nil {
@@ -409,7 +412,7 @@ func (s *Server) query(ctx context.Context, req QueryRequest) (QueryResponse, er
 		logManagedQueryFailure(ctx, "server_materialize", err)
 		return QueryResponse{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	return QueryResponse{Columns: result.Columns, Rows: result.Rows, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil
+	return finishRead(ctx, s, req.Consistency, appliedSlot, QueryResponse{Columns: result.Columns, Rows: result.Rows, AppliedSlot: appliedSlot, ConsensusTip: uint64(s.core.Tip())}, nil)
 }
 
 type managedQueryDiagnosticKey struct{}
@@ -548,6 +551,9 @@ func (s *Server) RequestStatus(ctx context.Context, req RequestStatusRequest) (R
 		receipt, found, err = s.material.MutationReceipt(ctx, kind, req.RequestID)
 	}
 	if err != nil {
+		return RequestStatusResponse{}, err
+	}
+	if err := s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot)); err != nil {
 		return RequestStatusResponse{}, err
 	}
 	if !found {

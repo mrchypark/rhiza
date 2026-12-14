@@ -181,7 +181,13 @@ func (n *Node) RetainedRequest(ctx context.Context, kind, rawID string) (materia
 	if err := n.CheckManagedLocalRead(ctx); err != nil {
 		return materializer.RequestOriginal{}, false, err
 	}
-	return n.material.RetainedRequestOriginal(ctx, k, rawID)
+	original, found, err := n.material.RetainedRequestOriginal(ctx, k, rawID)
+	if err == nil {
+		if err := n.checkManagedGeneration(ctx, quepaxa.Slot(original.Slot)); err != nil {
+			return materializer.RequestOriginal{}, false, err
+		}
+	}
+	return original, found, err
 }
 
 // ResolveRequest learns/replays an existing position and confirms its configured
@@ -290,6 +296,11 @@ func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedR
 	}
 	if bound.lifetime == nil || bound.lifetime.Err() != nil || bound != n.internalApplication.Load() || !n.core.IsVoter() || !n.managedRequestResolutionCutCovered(cut, state) {
 		return fail(fmt.Errorf("request runtime changed after original recheck"))
+	}
+	if err := n.checkManagedGeneration(ctx, quepaxa.Slot(original.Slot)); err != nil {
+		result.Receipt = types.MutationReceipt{}
+		result.Statements = nil
+		return fail(err)
 	}
 	return result, nil
 }
