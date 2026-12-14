@@ -3,7 +3,7 @@
 # EmbeddedRuntime. No released image is implied by this example.
 # The Secret key runtime.json uses the profile.example.json fields plus
 # "EmbeddedRuntime": true. Set ProfileSecretName to orders-runtime and use
-# the matching operator image as InitImage (v0.35.0 in the example profile).
+# the matching operator image as InitImage (v0.36.0 in the example profile).
 # private storage credentials and an admin token; do not commit secrets.
 apiVersion: rhiza.mrchypark.dev/v1alpha2
 kind: RhizaCluster
