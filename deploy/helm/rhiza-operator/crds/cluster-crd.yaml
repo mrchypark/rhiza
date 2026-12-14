@@ -1,0 +1,654 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: rhizaclusters.rhiza.mrchypark.dev
+spec:
+  group: rhiza.mrchypark.dev
+  scope: Namespaced
+  names:
+    plural: rhizaclusters
+    singular: rhizacluster
+    kind: RhizaCluster
+  versions:
+    - name: v1alpha2
+      served: true
+      storage: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.replicas
+          labelSelectorPath: .status.selector
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          x-kubernetes-validations:
+            - rule: '!has(self.spec.applicationProtocol) || !has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.pendingWrite) || !oldSelf.status.authority.pendingWrite || !has(self.status) || !has(self.status.authority) || !has(self.status.authority.pendingWrite) || !self.status.authority.pendingWrite || (self.status.authority.generation == oldSelf.status.authority.generation && self.status.authority.binding == oldSelf.status.authority.binding && self.status.authority.owner == oldSelf.status.authority.owner)'
+              message: mixed pending authority context is immutable
+            - rule: '!has(self.spec.applicationProtocol) || !has(self.status) || !has(self.status.authority) || !has(self.status.authority.pendingWrite) || !self.status.authority.pendingWrite || (has(self.status.authority.pendingRequest) && has(self.status.authority.pendingRequest.reservation) && self.status.authority.pendingRequest.reservation.generation == self.status.authority.generation && self.status.authority.pendingRequest.reservation.deploymentUID == self.status.authority.binding.deploymentUID && self.status.authority.pendingRequest.reservation.storageID == self.status.authority.binding.storageID && self.status.authority.pendingRequest.reservation.__namespace__ == self.status.authority.owner.__namespace__ && self.status.authority.pendingRequest.reservation.name == self.status.authority.owner.name && self.status.authority.pendingRequest.reservation.uid == self.status.authority.owner.uid && self.status.authority.pendingRequest.reservation.logicalID == self.status.authority.owner.logicalID)'
+              message: mixed pending must retain its exact authority reservation
+            - rule: '!has(self.spec.applicationProtocol) || !has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.pendingWrite) || !oldSelf.status.authority.pendingWrite || !has(self.status) || !has(self.status.authority) || !has(self.status.authority.pendingWrite) || !self.status.authority.pendingWrite || (has(self.status.authority.pendingRequest) && has(oldSelf.status.authority.pendingRequest) && self.status.authority.pendingRequest == oldSelf.status.authority.pendingRequest)'
+              message: a mixed pending request cannot be replaced in place
+            - rule: '!has(self.spec.applicationProtocol) || !(self.spec.applicationProtocol in ["rhiza-managed-request-append-only/v1", "rhiza-managed-request-graph-append-only/v1"]) || !has(self.status) || !has(self.status.authority) || !has(self.status.authority.pendingWrite) || !self.status.authority.pendingWrite || (has(oldSelf.status) && has(oldSelf.status.authority) && has(oldSelf.status.authority.pendingWrite) && oldSelf.status.authority.pendingWrite)'
+              message: append-only profiles cannot create CR application pending writes
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.pendingWrite) || !oldSelf.status.authority.pendingWrite'
+              message: historical unresolved CR pending is read-only; updates are unsupported
+            - rule: '!has(self.spec.applicationProtocol) || !has(self.status) || !has(self.status.authority) || has(self.status.applicationInit)'
+              message: mixed authority requires initialization marker
+            - rule: '!has(self.status) || !has(self.status.applicationInit) || (has(self.spec.applicationProtocol) == has(self.status.applicationInit.plan.applicationProtocol) && (!has(self.spec.applicationProtocol) || self.spec.applicationProtocol == self.status.applicationInit.plan.applicationProtocol))'
+              message: application protocol markers must agree
+            - rule: '!has(self.spec.applicationProtocol) || !has(self.status) || !has(self.status.authority) || !has(self.status.authority.pendingWrite) || !self.status.authority.pendingWrite || (has(self.status.authority.pendingRequest) && ((self.status.authority.pendingRequest.kind == "sql" && has(self.status.authority.pendingRequest.originalSQL) && !has(self.status.authority.pendingRequest.originalKV)) || (self.status.authority.pendingRequest.kind == "kv" && has(self.status.authority.pendingRequest.originalKV) && !has(self.status.authority.pendingRequest.originalSQL))))'
+              message: mixed pending requires exactly one typed original
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.genesis) || (has(self.status) && has(self.status.genesis) && self.status.genesis == oldSelf.status.genesis && has(self.status.authority))'
+              message: genesis receipt cannot be removed or changed and requires authority
+            - rule: '!has(self.status) || !has(self.status.genesis) || has(self.status.authority)'
+              message: genesis receipt requires authority
+            - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.applicationInit) && self.status.applicationInit.state == "Unused" && has(self.status.bootstrapPlan) && has(self.status.authority) && has(self.status.authority.everApplicationReserved) && !self.status.authority.everApplicationReserved)'
+              message: new genesis requires an unused initialization assignment
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.everApplicationReserved) || !oldSelf.status.authority.everApplicationReserved || (has(self.status) && has(self.status.authority) && has(self.status.authority.everApplicationReserved) && self.status.authority.everApplicationReserved)'
+              message: application reservation history cannot be removed or reset
+            - rule: '!has(self.status) || !has(self.status.replicaStep) || (has(self.status.genesis) && (!has(self.spec.persistentVolume) || has(self.spec.applicationProtocol)))'
+              message: only managed clusters with genesis may record replica steps
+            - rule: 'self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))'
+              message: replicas cannot change before genesis
+            - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.bootstrapPlan) && size(self.status.bootstrapPlan.members) == self.spec.replicas)'
+              message: initial bootstrap roster must match replicas
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.persistentRoster) || (has(self.status) && has(self.status.persistentRoster) && self.status.persistentRoster == oldSelf.status.persistentRoster && has(self.status.persistentClaims) && self.status.persistentClaims == oldSelf.status.persistentClaims)'
+              message: persistent voter roster cannot be changed or removed
+            - rule: '!has(self.status) || (has(self.status.persistentClaims) == has(self.status.persistentRoster) && (!has(self.status.persistentClaims) || size(self.status.persistentClaims) == self.spec.replicas))'
+              message: persistent roster must bind every voter claim
+            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.spec.applicationProtocol) && !has(self.status.genesis) && !has(self.status.authority))'
+              message: persistent roster requires dedicated storage without managed authority
+          properties:
+            spec:
+              type: object
+              required: [logicalID, replicas, workload]
+              x-kubernetes-validations:
+                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || (!has(self.applicationProtocol) ? self == oldSelf : (self.persistentVolume == oldSelf.persistentVolume && self.workload == oldSelf.workload && has(self.automaticRecovery) == has(oldSelf.automaticRecovery) && (!has(self.automaticRecovery) || self.automaticRecovery == oldSelf.automaticRecovery) && has(self.deletionPolicy) == has(oldSelf.deletionPolicy) && (!has(self.deletionPolicy) || self.deletionPolicy == oldSelf.deletionPolicy) && has(self.provisionalRetentionSeconds) == has(oldSelf.provisionalRetentionSeconds) && (!has(self.provisionalRetentionSeconds) || self.provisionalRetentionSeconds == oldSelf.provisionalRetentionSeconds))))'
+                  message: persistent voter configuration is immutable except for managed replicas
+                - rule: '!has(self.persistentVolume) || (has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
+                  message: persistent voters require one app, recovery OFF and genesis with a runtime profile
+                - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
+                  message: mixed application protocol requires new genesis intent
+                - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'
+                  message: applicationProtocol is creation-only and immutable
+                - rule: 'has(self.genesisIntent) == has(oldSelf.genesisIntent) && (!has(self.genesisIntent) || self.genesisIntent == oldSelf.genesisIntent)'
+                  message: genesisIntent is creation-only and immutable
+                - rule: 'has(self.runtimeProfileRef) == has(oldSelf.runtimeProfileRef) && (!has(self.runtimeProfileRef) || self.runtimeProfileRef == oldSelf.runtimeProfileRef)'
+                  message: runtimeProfileRef is creation-only and immutable
+                - rule: '!has(self.statefulSet) && !has(self.container) && !has(self.adoptClusterID) && !has(self.automatic) && !has(self.policy) && !has(self.bootstrap) && !has(self.clusterDomain) && !has(self.anchorID) && !has(self.httpPort) && !has(self.peerPort) && !has(self.voterPods)'
+                  message: legacy cluster fields are unsupported
+              properties:
+                applicationProtocol: {type: string, maxLength: 64, enum: [rhiza-managed-request-append-only/v1, rhiza-managed-request-graph-append-only/v1]}
+                genesisIntent: {type: string, maxLength: 6, enum: [Create]}
+                persistentVolume:
+                  type: object
+                  required: [size]
+                  properties:
+                    size: {type: string, maxLength: 8, pattern: '^[1-9][0-9]{0,5}(Mi|Gi|Ti)$'}
+                    storageClassName: {type: string, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'}
+                runtimeProfileRef:
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+                    key:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      default: runtime.json
+                      pattern: '^[-._a-zA-Z0-9]+$'
+                statefulSet: {type: string}
+                container: {type: string}
+                adoptClusterID: {type: string}
+                automatic: {type: boolean}
+                policy: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                bootstrap: {type: boolean}
+                clusterDomain: {type: string}
+                anchorID: {type: string}
+                httpPort: {type: integer}
+                peerPort: {type: integer}
+                voterPods: {type: array, items: {type: string}}
+                logicalID:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  pattern: '[^\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]'
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: logicalID is immutable
+                replicas: {type: integer, format: int32, minimum: 3, maximum: 64}
+                workload:
+                  type: object
+                  required: [podTemplate]
+                  properties:
+                    podTemplate:
+                      type: object
+                      required: [spec]
+                      properties:
+                        metadata:
+                          type: object
+                          properties:
+                            labels:
+                              type: object
+                              maxProperties: 64
+                              additionalProperties: {type: string}
+                              x-kubernetes-validations:
+                                - rule: 'self.all(k, !k.startsWith("rhiza.mrchypark.dev/"))'
+                                  message: rhiza.mrchypark.dev/ pod labels are reserved
+                            annotations:
+                              type: object
+                              maxProperties: 64
+                              additionalProperties: {type: string}
+                              x-kubernetes-validations:
+                                - rule: 'self.all(k, !k.startsWith("rhiza.mrchypark.dev/"))'
+                                  message: rhiza.mrchypark.dev/ pod annotations are reserved
+                        spec:
+                          type: object
+                          required: [containers]
+                          x-kubernetes-validations:
+                            - rule: '!has(self.initContainers) && !has(self.ephemeralContainers) && (!has(self.volumes) || self.volumes.all(v, has(v.name) && !(v.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !v.name.startsWith("kube-api-access-")))'
+                              message: initContainers, ephemeralContainers, and reserved volume names are unsupported
+                          properties:
+                            volumes:
+                              type: array
+                              maxItems: 64
+                              items:
+                                type: object
+                                required: [name]
+                                properties:
+                                  name: {type: string, minLength: 1}
+                                x-kubernetes-preserve-unknown-fields: true
+                            nodeSelector: {type: object, additionalProperties: {type: string}}
+                            tolerations: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                            affinity: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                            priorityClassName: {type: string}
+                            terminationGracePeriodSeconds: {type: integer, format: int64, minimum: 30}
+                            initContainers: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                            ephemeralContainers: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                            containers:
+                              type: array
+                              minItems: 1
+                              maxItems: 64
+                              x-kubernetes-validations:
+                                - rule: 'self.all(c, self.filter(d, d.name == c.name).size() == 1)'
+                                  message: container names must be unique
+                                - rule: 'self.map(c, c.name) == oldSelf.map(c, c.name)'
+                                  message: container identities are immutable
+                                - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
+                                  message: peer-quic port is immutable after creation
+                              items:
+                                type: object
+                                required: [name, image]
+                                x-kubernetes-validations:
+                                  - rule: '!has(self.envFrom) && !has(self.volumeDevices)'
+                                    message: container envFrom and volumeDevices are unsupported
+                                properties:
+                                  name:
+                                    type: string
+                                    minLength: 1
+                                    maxLength: 63
+                                    pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                                    x-kubernetes-validations:
+                                      - rule: '!self.startsWith("rhiza-")'
+                                        message: rhiza- container names are reserved
+                                  image: {type: string, minLength: 1, maxLength: 2048, pattern: '[^\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]'}
+                                  command: {type: array, items: {type: string, minLength: 1, maxLength: 2048}}
+                                  args: {type: array, items: {type: string, maxLength: 8192}}
+                                  resources:
+                                    type: object
+                                    properties:
+                                      requests: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
+                                      limits: {type: object, additionalProperties: {x-kubernetes-int-or-string: true}}
+                                  ports:
+                                    type: array
+                                    maxItems: 4
+                                    items:
+                                      type: object
+                                      required: [containerPort]
+                                      properties:
+                                        name: {type: string, enum: [http, peer-quic]}
+                                        containerPort: {type: integer, format: int32, minimum: 1, maximum: 65535}
+                                        protocol: {type: string, enum: [TCP, UDP]}
+                                  readinessProbe:
+                                    type: object
+                                    properties:
+                                      httpGet:
+                                        type: object
+                                        required: [port]
+                                        properties:
+                                          path: {type: string}
+                                          port: {type: integer, format: int32, minimum: 1, maximum: 65535}
+                                      initialDelaySeconds: {type: integer, format: int32, minimum: 0}
+                                      periodSeconds: {type: integer, format: int32, minimum: 1}
+                                      timeoutSeconds: {type: integer, format: int32, minimum: 1}
+                                      successThreshold: {type: integer, format: int32, minimum: 1}
+                                      failureThreshold: {type: integer, format: int32, minimum: 1}
+                                  env: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                                  envFrom: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                                  volumeMounts:
+                                    type: array
+                                    maxItems: 32
+                                    items:
+                                      type: object
+                                      required: [name, mountPath]
+                                      x-kubernetes-validations:
+                                        - rule: '!(self.name in ["rhiza-data", "rhiza-runtime-profile", "tmp"]) && !self.name.startsWith("kube-api-access-")'
+                                          message: reserved volumeMount name
+                                        - rule: 'self.mountPath.startsWith("/") && !self.mountPath.contains("..") && !self.mountPath.contains("//") && !(self.mountPath in ["/", "/var", "/var/lib", "/etc", "/etc/rhiza", "/var/run", "/var/run/secrets", "/var/run/secrets/kubernetes.io"]) && self.mountPath != "/var/lib/rhiza" && !self.mountPath.startsWith("/var/lib/rhiza/") && self.mountPath != "/etc/rhiza/managed" && !self.mountPath.startsWith("/etc/rhiza/managed/") && self.mountPath != "/tmp" && !self.mountPath.startsWith("/tmp/") && self.mountPath != "/var/run/secrets/kubernetes.io/serviceaccount" && !self.mountPath.startsWith("/var/run/secrets/kubernetes.io/serviceaccount/")'
+                                          message: reserved volumeMount mountPath
+                                      properties:
+                                        name: {type: string, minLength: 1, maxLength: 63}
+                                        mountPath: {type: string, minLength: 1, maxLength: 512}
+                                        subPath: {type: string}
+                                        readOnly: {type: boolean}
+                                        mountPropagation: {type: string, enum: ["", "None"]}
+                                  volumeDevices: {type: array, items: {type: object, x-kubernetes-preserve-unknown-fields: true}}
+                automaticRecovery:
+                  type: string
+                  enum: ["OFF", A, B]
+                  default: "OFF"
+                provisionalRetentionSeconds:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  maximum: 9223372036
+                  default: 172800
+                deletionPolicy:
+                  type: string
+                  enum: [Orphan, Delete]
+                  default: Orphan
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              x-kubernetes-validations:
+                - rule: '!has(self.replicaStep) || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.generation) && self.replicaStep.generation == self.authority.generation && self.replicaStep.deploymentUID == self.authority.binding.deploymentUID)'
+                  message: replica step must bind the current authority
+                - rule: '!has(self.replicaStep) || ((!has(self.authority.transition) || self.authority.transition == null) && (!has(self.authority.pendingWrite) || !self.authority.pendingWrite))'
+                  message: replica step cannot overlap a transition or pending write
+                - rule: '!has(self.replicaStep) || !has(self.repair) || self.repair.state != "Closed" || (has(self.repair.plan) && self.repair.plan.expectedConfigID == self.replicaStep.configID && self.repair.plan.finalVoterIDs.size() == self.replicaStep.to && ((self.replicaStep.to < self.replicaStep.from && self.repair.plan.sequence == "leave") || (self.replicaStep.to > self.replicaStep.from && self.repair.plan.sequence == "add")))'
+                  message: closed repair must exactly implement the replica step
+                - rule: '!has(oldSelf.replicaStep) || !has(self.replicaStep) || (self.replicaStep.from == oldSelf.replicaStep.from && self.replicaStep.to == oldSelf.replicaStep.to && self.replicaStep.generation == oldSelf.replicaStep.generation && self.replicaStep.deploymentUID == oldSelf.replicaStep.deploymentUID && self.replicaStep.configID == oldSelf.replicaStep.configID)'
+                  message: replica step pair and binding are immutable
+                - rule: '!has(self.replicaCheck) || (has(self.replicaStep) && self.replicaStep.to < self.replicaStep.from)'
+                  message: replica check requires an active down step
+                - rule: '!has(self.replicaStep) || !has(self.replicaStep.checkID) || (has(self.replicaCheck) && self.replicaStep.checkID == self.replicaCheck.id && self.replicaStep.deploymentResourceVersion == self.replicaCheck.deploymentResourceVersion)'
+                  message: replica step proof requires the current one-use check
+                - rule: '!has(oldSelf.replicaStep) || has(self.replicaStep) || (has(self.appliedVoterCount) && self.appliedVoterCount == oldSelf.replicaStep.to && !has(self.replicaCheck) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && has(self.repair.completion) && self.repair.completion.kind == "Terminal" && self.repair.plan.expectedConfigID == oldSelf.replicaStep.configID && self.repair.completion.configID == oldSelf.replicaStep.configID + 1 && self.repair.plan.finalVoterIDs.size() == oldSelf.replicaStep.to && ((oldSelf.replicaStep.to < oldSelf.replicaStep.from && self.repair.plan.sequence == "leave") || (oldSelf.replicaStep.to > oldSelf.replicaStep.from && self.repair.plan.sequence == "add"))) || (has(self.appliedVoterCount) && self.appliedVoterCount == oldSelf.replicaStep.from && !has(self.replicaCheck) && (!has(self.repair) || self.repair.state == "Aborted"))'
+                  message: clearing a replica step requires its exact certified terminal or an unchanged safe cancel
+                - rule: '!has(self.appliedVoterCount) || has(oldSelf.appliedVoterCount) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from))'
+                  message: appliedVoterCount can only be initialized by clearing a replica step
+                - rule: '!has(oldSelf.appliedVoterCount) || has(self.appliedVoterCount)'
+                  message: appliedVoterCount cannot be removed
+                - rule: '!has(oldSelf.appliedVoterCount) || !has(self.appliedVoterCount) || self.appliedVoterCount == oldSelf.appliedVoterCount || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from))'
+                  message: appliedVoterCount changes only on replica step clear
+                - rule: '!has(oldSelf.repair) || has(self.repair)'
+                  message: repair record cannot be removed
+                - rule: '!has(self.repair) || (has(self.authority) && has(self.applicationInit) && self.applicationInit.state == "Consumed" && self.repair.plan.bootstrapPlanDigest == self.applicationInit.plan.bootstrapPlanDigest)'
+                  message: repair requires consumed managed bootstrap history
+                - rule: '!has(self.repair) || !has(self.repair.preparedHandoff) || (has(oldSelf.repair) && self.repair.plan.operationID == oldSelf.repair.plan.operationID && (has(oldSelf.repair.preparedHandoff) || (oldSelf.repair.state == "Closed" && self.repair.state == "Closed")))'
+                  message: handoff capture requires an existing closed repair operation
+                - rule: '!has(self.repair) || !has(self.repair.preparedHandoff) || (has(self.applicationInit) && self.repair.preparedHandoff.physicalBinding == self.applicationInit.plan.physicalBinding)'
+                  message: handoff physical binding must match immutable initialization
+                - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && !has(self.authority.transition) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
+                  message: closed repair must match authority and cannot overlap a transition
+                - rule: '!has(oldSelf.repair) || !has(self.repair) || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair.plan == oldSelf.repair.plan'
+                  message: repair intent is immutable per operation
+                - rule: '!has(oldSelf.repair) || !has(self.repair) || oldSelf.repair.state == "Closed" || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair == oldSelf.repair'
+                  message: terminal repair is immutable per operation
+                - rule: '!has(oldSelf.repair) || !has(oldSelf.repair.addCompletion) || (has(self.repair) && (self.repair.plan.operationID != oldSelf.repair.plan.operationID || (has(self.repair.addCompletion) && self.repair.addCompletion == oldSelf.repair.addCompletion)))'
+                  message: ADD terminal proof is immutable once recorded
+                - rule: '!has(self.repair) || (has(oldSelf.repair) && self.repair.plan.operationID == oldSelf.repair.plan.operationID) || self.repair.state == "Closed"'
+                  message: a new repair must start closed
+                - rule: '!has(self.repair) || (has(oldSelf.repair) && self.repair.plan.operationID == oldSelf.repair.plan.operationID) || (has(self.repair.plan.sequence) && (self.repair.plan.sequence == "addThenRemove" || self.repair.plan.sequence == "add" || self.repair.plan.sequence == "leave"))'
+                  message: a new repair operation requires ADD-first replacement, add-only enrollment, or explicit leave
+                - rule: '!has(oldSelf.repair) || !has(self.repair) || self.repair.plan.operationID == oldSelf.repair.plan.operationID || (oldSelf.repair.state != "Closed" && self.repair.state == "Closed" && (self.repair.plan.generation > oldSelf.repair.plan.generation || (self.repair.plan.generation == oldSelf.repair.plan.generation && self.repair.plan.expectedConfigID >= oldSelf.repair.completion.configID && (self.repair.plan.expectedConfigID > oldSelf.repair.plan.expectedConfigID || (self.repair.plan.expectedConfigID == oldSelf.repair.plan.expectedConfigID && self.repair.plan.expectedAbortSlot > oldSelf.repair.plan.expectedAbortSlot)) && (oldSelf.repair.state != "Aborted" || self.repair.plan.expectedConfigID != oldSelf.repair.completion.configID || self.repair.plan.expectedAbortSlot >= oldSelf.repair.completion.slot))))'
+                  message: replacement repair requires a terminal predecessor and advanced position
+                - rule: '!has(self.repair) || (has(oldSelf.repair) && self.repair == oldSelf.repair) || (has(oldSelf.authority) && self.authority == oldSelf.authority)'
+                  message: repair CAS cannot overwrite application authority
+                - rule: '!has(oldSelf.repair) || oldSelf.repair.state != "Closed" || !has(self.authority.pendingWrite) || !self.authority.pendingWrite || (has(oldSelf.authority.pendingWrite) && oldSelf.authority.pendingWrite && has(oldSelf.authority.pendingRequest) && has(self.authority.pendingRequest) && self.authority.pendingRequest == oldSelf.authority.pendingRequest)'
+                  message: closed repair forbids new application reservations
+                - rule: 'has(oldSelf.genesis) || !has(self.genesis) || (has(self.applicationInit) && self.applicationInit.state == "Unused" && has(self.bootstrapPlan) && has(self.authority) && !self.authority.everApplicationReserved)'
+                  message: new genesis requires an unused initialization assignment
+                - rule: '!has(oldSelf.genesis) || has(oldSelf.bootstrapPlan) || !has(self.bootstrapPlan)'
+                  message: existing genesis cannot acquire a bootstrap plan
+                - rule: '!has(oldSelf.bootstrapPlan) || (has(self.bootstrapPlan) && self.bootstrapPlan == oldSelf.bootstrapPlan)'
+                  message: bootstrap plan is immutable and cannot be removed
+                - rule: '!has(self.bootstrapPlan) || (has(self.genesis) && has(self.authority) && has(self.applicationInit))'
+                  message: bootstrap plan requires genesis, authority and assignment
+                - rule: '!has(oldSelf.genesis) || has(oldSelf.applicationInit) || !has(self.applicationInit)'
+                  message: existing genesis cannot acquire an initialization assignment
+                - rule: '!has(oldSelf.applicationInit) || has(self.applicationInit)'
+                  message: initialization assignment cannot be removed
+                - rule: '!has(oldSelf.applicationInit) || !has(self.applicationInit) || self.applicationInit.plan == oldSelf.applicationInit.plan'
+                  message: initialization plan is immutable
+                - rule: '!has(oldSelf.applicationInit) || !has(self.applicationInit) || oldSelf.applicationInit.state != "Consumed" || self.applicationInit == oldSelf.applicationInit'
+                  message: consumed initialization cannot be changed or rearmed
+                - rule: '!has(self.applicationInit) || (has(self.genesis) && has(self.authority))'
+                  message: initialization assignment requires genesis and authority
+                - rule: '!has(self.applicationInit) || (self.applicationInit.plan.clusterUID == self.genesis.ownerUID && self.applicationInit.plan.intentHash == self.genesis.intentHash && self.applicationInit.plan.deploymentUID == self.genesis.deploymentUID && self.applicationInit.plan.storageID == self.genesis.storageID)'
+                  message: initialization assignment must match genesis
+              properties:
+                persistentRoster: {type: string, minLength: 1, maxLength: 8192}
+                persistentClaims:
+                  type: array
+                  minItems: 3
+                  maxItems: 64
+                  items: {type: string, minLength: 1, maxLength: 128}
+                replicas: {type: integer, format: int32, minimum: 0, maximum: 64}
+                selector:
+                  type: string
+                  maxLength: 307
+                  pattern: '^rhiza\.mrchypark\.dev/cluster-uid=[^,]{1,256},rhiza\.mrchypark\.dev/generation=([0-9]{1,19})$'
+                appliedVoterCount: {type: integer, format: int32, minimum: 3, maximum: 64}
+                replicaStep:
+                  type: object
+                  required: [generation, deploymentUID, deploymentResourceVersion, configID, from, to, expiresAt]
+                  properties:
+                    generation: {type: integer, format: int64, minimum: 0}
+                    deploymentUID: {type: string, minLength: 1, maxLength: 256}
+                    deploymentResourceVersion: {type: string, minLength: 1, maxLength: 256}
+                    configID:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                      x-kubernetes-validations:
+                        - rule: 'self <= 9223372036854775805'
+                          message: configID must remain within the exact int64 bound
+                    from: {type: integer, format: int32, minimum: 3, maximum: 64}
+                    to: {type: integer, format: int32, minimum: 3, maximum: 64}
+                    checkID: {type: string, maxLength: 256}
+                    expiresAt: {type: string, format: date-time}
+                replicaCheck:
+                  type: object
+                  required: [id, deploymentResourceVersion, expiresAt]
+                  properties:
+                    id: {type: string, minLength: 1, maxLength: 256}
+                    deploymentResourceVersion: {type: string, minLength: 1, maxLength: 256}
+                    expiresAt: {type: string, format: date-time}
+                authority:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  required: [everApplicationReserved]
+                  properties:
+                    everApplicationReserved: {type: boolean}
+                    generation: {type: integer, format: int64, minimum: 0}
+                    owner:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        namespace: {type: string, maxLength: 63}
+                        name: {type: string, maxLength: 253}
+                        logicalID: {type: string, maxLength: 256}
+                        uid: {type: string, maxLength: 256}
+                    binding:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        deploymentUID: {type: string, maxLength: 256}
+                        storageID: {type: string, maxLength: 256}
+                    transition: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                    pendingWrite: {type: boolean}
+                    pendingRequest:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        kind: {type: string, maxLength: 128}
+                        id: {type: string, maxLength: 256}
+                        fingerprint: {type: string, maxLength: 256}
+                        reservation:
+                          type: object
+                          required: [namespace, name, uid, logicalID, generation, deploymentUID, storageID]
+                          properties:
+                            namespace: {type: string, maxLength: 63}
+                            name: {type: string, maxLength: 253}
+                            uid: {type: string, maxLength: 256}
+                            logicalID: {type: string, maxLength: 256}
+                            generation: {type: integer, format: int64, minimum: 0}
+                            deploymentUID: {type: string, maxLength: 256}
+                            storageID: {type: string, maxLength: 256}
+                        originalSQL: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                        originalKV:
+                          type: object
+                          required: [request_id_b64, operation, key_b64, value, expected, expected_exists, ttl_ms]
+                          properties:
+                            request_id_b64: {type: string, minLength: 4, maxLength: 88}
+                            operation: {type: string, enum: [put, delete, cas]}
+                            key_b64: {type: string, minLength: 4, maxLength: 1368}
+                            value: {type: string, nullable: true, maxLength: 279620}
+                            expected: {type: string, nullable: true, maxLength: 279620}
+                            expected_exists: {type: boolean}
+                            ttl_ms: {type: integer, format: int64, minimum: 0}
+                  x-kubernetes-validations:
+                    - rule: '!oldSelf.everApplicationReserved || self.everApplicationReserved'
+                      message: application reservation history cannot be reset
+                repair:
+                  type: object
+                  required: [plan, state]
+                  x-kubernetes-validations:
+                    - rule: 'self.plan.operationID != oldSelf.plan.operationID || !has(oldSelf.preparedHandoff) || (has(self.preparedHandoff) && self.preparedHandoff == oldSelf.preparedHandoff)'
+                      message: captured handoff is immutable within an operation
+                    - rule: '!has(self.preparedHandoff) || (has(self.plan.sequence) && (self.plan.sequence == "addThenRemove" || self.plan.sequence == "add")) || (has(self.preparedHandoff.survivors) && self.preparedHandoff.survivors.config_id == self.plan.expectedConfigID + 1 && self.preparedHandoff.removeTerminalSlot > self.plan.expectedAbortSlot)'
+                      message: handoff must bind the post-REMOVE configuration and terminal position
+                    - rule: '!has(self.preparedHandoff) || (has(self.plan.sequence) && (self.plan.sequence == "addThenRemove" || self.plan.sequence == "add")) || (has(self.preparedHandoff.survivors) && ((has(self.plan.sequence) && self.plan.sequence == "leave" && self.preparedHandoff.survivors.members.size() == self.plan.finalVoterIDs.size()) || (self.preparedHandoff.survivors.members.size() + 1 == self.plan.finalVoterIDs.size())) && self.preparedHandoff.survivors.members.all(m, m.node_id != self.plan.oldNodeID && m.node_id != self.plan.replacement.nodeID && m.node_id in self.plan.finalVoterIDs && self.preparedHandoff.survivors.members.filter(other, other.node_id == m.node_id).size() == 1))'
+                      message: handoff survivor set must exactly precede the intended ADD
+                    - rule: '!has(self.preparedHandoff) || !has(self.plan.sequence) || (self.plan.sequence != "addThenRemove" && self.plan.sequence != "add") || (has(self.preparedHandoff.preparedConfig) && self.preparedHandoff.preparedConfig.config_id == self.plan.expectedConfigID && has(self.preparedHandoff.preparedSlot) && self.preparedHandoff.preparedSlot > self.plan.expectedAbortSlot && has(self.preparedHandoff.preparedHash) && !has(self.preparedHandoff.removeTerminalSlot) && !has(self.preparedHandoff.removeTerminalHash) && !has(self.preparedHandoff.survivors) && self.preparedHandoff.preparedConfig.members.exists(m, m.node_id == self.plan.oldNodeID && (!has(m.wal_identity) || m.wal_identity == self.plan.oldWALIdentity)) && !self.preparedHandoff.preparedConfig.members.exists(m, m.node_id == self.plan.replacement.nodeID) && ((self.plan.sequence == "addThenRemove" && self.preparedHandoff.preparedConfig.members.filter(m, m.node_id != self.plan.oldNodeID).size() + 1 == self.plan.finalVoterIDs.size() && self.preparedHandoff.preparedConfig.members.all(m, m.node_id == self.plan.oldNodeID || m.node_id in self.plan.finalVoterIDs) && self.plan.finalVoterIDs.all(id, id == self.plan.replacement.nodeID || self.preparedHandoff.preparedConfig.members.exists(m, m.node_id == id && id != self.plan.oldNodeID))) || (self.plan.sequence == "add" && self.preparedHandoff.preparedConfig.members.size() + 1 == self.plan.finalVoterIDs.size() && self.preparedHandoff.preparedConfig.members.all(m, m.node_id in self.plan.finalVoterIDs) && self.plan.finalVoterIDs.all(id, id == self.plan.replacement.nodeID || self.preparedHandoff.preparedConfig.members.exists(m, m.node_id == id)))))'
+                      message: ADD-first prepared source must bind the current roster and exact old WAL
+                    - rule: '!has(self.preparedHandoff) || (has(self.plan.sequence) && (self.plan.sequence == "addThenRemove" || self.plan.sequence == "add")) || (!has(self.preparedHandoff.preparedConfig) && !has(self.preparedHandoff.preparedSlot) && !has(self.preparedHandoff.preparedHash))'
+                      message: prepared source fields require ADD-first sequence
+                    - rule: '!has(self.addCompletion) || (has(self.plan.sequence) && self.plan.sequence == "addThenRemove" && ((self.state == "Closed" && !has(self.completion)) || (self.state == "Completed" && has(self.completion))) && has(self.preparedHandoff) && self.addCompletion.operationID == self.plan.operationID && self.addCompletion.expectedConfigID == self.plan.expectedConfigID && self.addCompletion.expectedAbortSlot == self.plan.expectedAbortSlot && self.addCompletion.kind == "Terminal" && self.addCompletion.configID == self.plan.expectedConfigID + 1 && self.addCompletion.slot > self.preparedHandoff.preparedSlot && has(self.addCompletion.finalVoterIDs) && self.addCompletion.finalVoterIDs.size() == self.preparedHandoff.preparedConfig.members.size() + 1 && self.preparedHandoff.preparedConfig.members.all(m, m.node_id in self.addCompletion.finalVoterIDs) && self.addCompletion.finalVoterIDs.all(id, id == self.plan.replacement.nodeID || self.preparedHandoff.preparedConfig.members.exists(m, m.node_id == id)))'
+                      message: ADD terminal proof must bind the exact intermediate configuration
+                    - rule: '(self.state == "Closed" && !has(self.completion)) || (self.state != "Closed" && has(self.completion))'
+                      message: repair state and completion must agree
+                    - rule: '!has(self.completion) || (self.completion.operationID == self.plan.operationID && self.completion.expectedConfigID == self.plan.expectedConfigID && self.completion.expectedAbortSlot == self.plan.expectedAbortSlot && self.completion.slot > self.plan.expectedAbortSlot)'
+                      message: repair completion must bind the exact operation and position
+                    - rule: '!has(self.completion) || self.completion.kind != "Terminal" || !has(self.plan.sequence) || self.plan.sequence != "leave" || (has(self.preparedHandoff) && has(self.preparedHandoff.removeTerminalSlot) && has(self.preparedHandoff.removeTerminalHash) && has(self.preparedHandoff.survivors) && self.completion.planDigest == self.preparedHandoff.planDigest && self.completion.configID == self.preparedHandoff.survivors.config_id && self.completion.slot == self.preparedHandoff.removeTerminalSlot && self.completion.hash == self.preparedHandoff.removeTerminalHash)'
+                      message: completed leave must bind the exact REMOVE terminal
+                    - rule: '!has(self.completion) || (self.state == "Completed" && self.completion.kind == "Terminal" && has(self.completion.finalVoterIDs) && self.completion.finalVoterIDs == self.plan.finalVoterIDs && ((has(self.plan.sequence) && (self.plan.sequence == "add" || self.plan.sequence == "leave") && has(self.preparedHandoff) && self.completion.configID == self.plan.expectedConfigID + 1 && !has(self.addCompletion)) || self.completion.configID == self.plan.expectedConfigID + 2 && (!has(self.plan.sequence) || self.plan.sequence != "addThenRemove" || has(self.addCompletion)))) || (self.state == "Aborted" && self.completion.kind == "Abort" && self.completion.configID >= self.plan.expectedConfigID && !has(self.completion.finalVoterIDs) && (!has(self.plan.sequence) || self.plan.sequence != "addThenRemove" || !has(self.addCompletion)))'
+                      message: REMOVE alone is not final repair completion
+                    - rule: '!has(self.completion) || !has(self.plan.sequence) || self.plan.sequence != "addThenRemove" || self.completion.kind != "Terminal" || (has(self.addCompletion) && self.completion.slot > self.addCompletion.slot)'
+                      message: final REMOVE terminal must follow ADD terminal
+                  properties:
+                    state: {type: string, enum: [Closed, Completed, Aborted]}
+                    addCompletion:
+                      type: object
+                      required: [operationID, planDigest, expectedConfigID, expectedAbortSlot, kind, configID, slot, hash, finalVoterIDs]
+                      properties:
+                        operationID: {type: string, minLength: 1, maxLength: 256}
+                        planDigest: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        expectedConfigID: {type: integer, format: int64, minimum: 1}
+                        expectedAbortSlot: {type: integer, format: int64, minimum: 0}
+                        kind: {type: string, enum: [Terminal]}
+                        configID: {type: integer, format: int64, minimum: 1}
+                        slot: {type: integer, format: int64, minimum: 1}
+                        hash: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        finalVoterIDs:
+                          type: array
+                          minItems: 2
+                          maxItems: 64
+                          x-kubernetes-list-type: set
+                          items: {type: string, minLength: 1, maxLength: 256}
+                    preparedHandoff:
+                      type: object
+                      required: [planDigest, sourceRoot, sourcePrefix, physicalBinding, head, headHash]
+                      x-kubernetes-validations:
+                        - rule: 'self.head.size() < 87384 || self.head.endsWith("==")'
+                          message: captured HEAD exceeds the decoded 64 KiB limit
+                      properties:
+                        planDigest: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        sourceRoot: {type: string, maxLength: 4096}
+                        sourcePrefix: {type: string, minLength: 1, maxLength: 8192}
+                        physicalBinding: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        head:
+                          type: string
+                          minLength: 4
+                          maxLength: 87384
+                          pattern: '^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
+                        headHash: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        removeTerminalSlot: {type: integer, format: int64, minimum: 1}
+                        removeTerminalHash: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        survivors:
+                          type: object
+                          required: [config_id, members]
+                          properties:
+                            config_id: {type: integer, format: int64, minimum: 1}
+                            members:
+                              type: array
+                              minItems: 1
+                              maxItems: 63
+                              items:
+                                type: object
+                                required: [node_id, url, log_url, public_key]
+                                properties:
+                                  node_id: {type: string, minLength: 1, maxLength: 256}
+                                  url: {type: string, maxLength: 2048}
+                                  peer_url: {type: string, maxLength: 2048}
+                                  log_url: {type: string, maxLength: 2048}
+                                  public_key: {type: string, minLength: 44, maxLength: 44}
+                                  wal_identity: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        preparedConfig:
+                          type: object
+                          required: [config_id, members]
+                          properties:
+                            config_id: {type: integer, format: int64, minimum: 1}
+                            members:
+                              type: array
+                              minItems: 2
+                              maxItems: 63
+                              x-kubernetes-list-type: map
+                              x-kubernetes-list-map-keys: [node_id]
+                              items:
+                                type: object
+                                required: [node_id, url, log_url, public_key]
+                                properties:
+                                  node_id: {type: string, minLength: 1, maxLength: 256}
+                                  url: {type: string, maxLength: 2048}
+                                  peer_url: {type: string, maxLength: 2048}
+                                  log_url: {type: string, maxLength: 2048}
+                                  public_key: {type: string, minLength: 44, maxLength: 44}
+                                  wal_identity: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        preparedSlot: {type: integer, format: int64, minimum: 1}
+                        preparedHash: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                    plan:
+                      type: object
+                      required: [operationID, clusterUID, generation, deploymentUID, storageID, expectedConfigID, expectedAbortSlot, oldNodeID, oldWALIdentity, replacement, bootstrapPlanDigest, finalVoterIDs]
+                      x-kubernetes-validations:
+                        - rule: '(has(self.sequence) && self.sequence == "leave") ? (self.replacement.nodeID == self.oldNodeID && !(self.oldNodeID in self.finalVoterIDs)) : (self.replacement.nodeID in self.finalVoterIDs && (self.oldNodeID in self.finalVoterIDs) == (has(self.sequence) && self.sequence == "add"))'
+                          message: final target must bind leave to the retired voter or include replacement except for add-only enrollment
+                        - rule: '!has(self.sequence) || self.sequence != "leave" || self.finalVoterIDs.size() >= 3'
+                          message: leave final roster must retain at least three voters
+                      properties:
+                        operationID: {type: string, minLength: 1, maxLength: 256}
+                        sequence: {type: string, enum: [removeThenAdd, addThenRemove, add, leave]}
+                        clusterUID: {type: string, minLength: 1, maxLength: 256}
+                        generation: {type: integer, format: int64, minimum: 0}
+                        deploymentUID: {type: string, minLength: 1, maxLength: 256}
+                        storageID: {type: string, minLength: 1, maxLength: 256}
+                        expectedConfigID:
+                          type: integer
+                          format: int64
+                          minimum: 1
+                          x-kubernetes-validations:
+                            - rule: 'self <= 9223372036854775805'
+                              message: repair expectedConfigID exceeds supported signed integer range
+                        expectedAbortSlot: {type: integer, format: int64, minimum: 0}
+                        oldNodeID: {type: string, minLength: 1, maxLength: 256}
+                        oldWALIdentity: {type: string, minLength: 1, maxLength: 256}
+                        bootstrapPlanDigest: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        finalVoterIDs:
+                          type: array
+                          minItems: 2
+                          maxItems: 64
+                          x-kubernetes-list-type: set
+                          items: {type: string, minLength: 1, maxLength: 256}
+                        replacement:
+                          type: object
+                          required: [podName, podUID, nodeID, publicKey, peerURL]
+                          properties:
+                            podName: {type: string, minLength: 1, maxLength: 253}
+                            podUID: {type: string, minLength: 1, maxLength: 256}
+                            nodeID: {type: string, minLength: 1, maxLength: 256}
+                            publicKey: {type: string, minLength: 44, maxLength: 44}
+                            peerURL: {type: string, minLength: 1, maxLength: 2048}
+                    completion:
+                      type: object
+                      required: [operationID, planDigest, expectedConfigID, expectedAbortSlot, kind, configID, slot, hash]
+                      properties:
+                        operationID: {type: string, minLength: 1, maxLength: 256}
+                        planDigest: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        expectedConfigID: {type: integer, format: int64, minimum: 1}
+                        expectedAbortSlot: {type: integer, format: int64, minimum: 0}
+                        kind: {type: string, enum: [Terminal, Abort]}
+                        configID: {type: integer, format: int64, minimum: 1}
+                        slot: {type: integer, format: int64, minimum: 1}
+                        hash: {type: string, pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64}
+                        finalVoterIDs:
+                          type: array
+                          minItems: 2
+                          maxItems: 64
+                          x-kubernetes-list-type: set
+                          items: {type: string, minLength: 1, maxLength: 256}
+                bootstrapPlan:
+                  type: object
+                  required: [clusterID, members, physicalBinding, evidenceFormat, durability, reconfiguration]
+                  properties:
+                    clusterID: {type: string, minLength: 1, maxLength: 256}
+                    physicalBinding: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                    evidenceFormat: {type: string, minLength: 1, maxLength: 256}
+                    durability: {type: string, enum: [before-ack, async]}
+                    reconfiguration: {type: boolean}
+                    members:
+                      type: array
+                      minItems: 3
+                      maxItems: 64
+                      items:
+                        type: object
+                        required: [podUID, member]
+                        properties:
+                          podUID: {type: string, minLength: 1, maxLength: 256}
+                          member:
+                            type: object
+                            required: [node_id, url, log_url, public_key]
+                            properties:
+                              node_id: {type: string, minLength: 1, maxLength: 256}
+                              url: {type: string, maxLength: 2048}
+                              peer_url: {type: string, minLength: 1, maxLength: 2048}
+                              log_url: {type: string, maxLength: 2048}
+                              public_key: {type: string, minLength: 44, maxLength: 44}
+                genesis:
+                  type: object
+                  required: [ownerUID, logicalID, deploymentUID, storageID, intentHash]
+                  properties:
+                    ownerUID: {type: string, minLength: 1, maxLength: 256}
+                    logicalID: {type: string, minLength: 1, maxLength: 256}
+                    deploymentUID: {type: string, minLength: 1, maxLength: 256}
+                    storageID: {type: string, minLength: 1, maxLength: 256}
+                    intentHash: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                applicationInit:
+                  type: object
+                  required: [plan, state]
+                  x-kubernetes-validations:
+                    - rule: '(self.state == "Unused" && !has(self.initialEvidenceDigest)) || (self.state == "Consumed" && has(self.initialEvidenceDigest))'
+                      message: assignment state and initial evidence digest must agree
+                  properties:
+                    state: {type: string, enum: [Unused, Consumed]}
+                    initialEvidenceDigest: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                    plan:
+                      type: object
+                      required: [assignmentID, clusterUID, intentHash, generation, deploymentUID, storageID, physicalBinding, bootstrapPlanDigest, evidenceFormat]
+                      properties:
+                        applicationProtocol: {type: string, maxLength: 64, enum: [rhiza-managed-request-append-only/v1, rhiza-managed-request-graph-append-only/v1]}
+                        assignmentID: {type: string, minLength: 1, maxLength: 256}
+                        clusterUID: {type: string, minLength: 1, maxLength: 256}
+                        intentHash: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                        generation: {type: integer, format: int64, minimum: 0, maximum: 0}
+                        deploymentUID: {type: string, minLength: 1, maxLength: 256}
+                        storageID: {type: string, minLength: 1, maxLength: 256}
+                        physicalBinding: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                        bootstrapPlanDigest: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
+                        evidenceFormat: {type: string, minLength: 1, maxLength: 256}

@@ -108,6 +108,5 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 )
 
-// The managed runtime is not released yet. Resolve it from this checkout.
-// Consumers using a release containing managedruntime can remove this replace.
+// OpenAppFromEnvironment requires this checkout, not the v0.36.0 release.
 replace github.com/mrchypark/rhiza => ../..

@@ -1,19 +1,141 @@
-# 직접 임베딩 테스트 앱
+# 앱 하나로 Local부터 관리형 HA까지
 
-기본 모드(`RHIZA_APP_MODE=managed` 또는 미지정)는 프로세스 안에서 `managedruntime.OpenFromEnvironment`를 호출하고
-`Host.Ready`, `Host.Execute`, `Host.Query`를 사용한다. 앱 Pod에는 별도 데이터베이스
-사이드카를 추가하지 않는다. 이 예제는 개발 중인 API를 사용하며 해당 기능을 포함한
-Rhiza 빌드가 필요하다.
+이 예제는 앱 프로세스 안에 Rhiza를 엽니다. [main.go](main.go)는 Kubernetes 클라이언트,
+멤버 교체 루프, 별도 DB 서버를 구현하지 않습니다. **같은 바이너리**를 쓰고 실행 환경만 바꿉니다.
+단독 실행은 `127.0.0.1:8080`에만 바인딩합니다. 관리형과 고정 PVC 예제는 Pod readiness probe를 위해
+`:8080`을 사용합니다. 앱은 인증 없이 임의의 SQL과 Cypher를 받으므로 공개 Service나 Ingress에 연결하지 마세요.
+외부에서 접근할 수 없는 격리된 개발 환경에서만 실행하세요. 실제 앱에는 업무 API와 인증·권한 검사를 두세요.
 
-같은 바이너리에서 `RHIZA_APP_MODE=direct`를 지정하면 `rhiza.Open`을 사용한다.
-고정 PVC 이외에는 `RHIZA_PVC_CONFIG` 키를 아예 생략한다. `managed`는 키가 존재하면,
-`direct`는 키가 있는데 경로가 빈 문자열이면 시작을 거부한다.
-예를 들어 단일 로컬 프로세스는 다음 설정을 `rhiza.ConfigFromEnv`로 읽는다.
+```go
+func serve(ctx context.Context) (err error) {
+    db, err := managedruntime.OpenAppFromEnvironment(ctx)
+    if err != nil {
+        return err
+    }
+    defer func() { err = errors.Join(err, db.Close()) }()
+    return serveApplication(ctx, db) // 앱에서 마이그레이션하고 요청 처리 후 종료
+}
+```
+
+`github.com/mrchypark/rhiza/pkg/managedruntime`의 [App](../../pkg/managedruntime/app.go)은
+모든 모드에서 같은 메서드와 `rhiza` 요청·응답 타입을 제공합니다.
+`serveApplication`은 설명용 이름입니다. 실제 HTTP 시작·종료 코드는 `run`을 참고하세요.
+
+## 1. 단일 프로세스로 시작하기
+
+이 디렉터리에서 실행합니다. 기존 데이터가 없는 전용 경로를 사용하세요.
+`go.mod`는 `v0.36.0`을 지정하고 개발용 `replace`로 이 체크아웃을 참조합니다.
+**`v0.36.0`에는 `OpenAppFromEnvironment`가 없습니다.** 지금은 이 체크아웃이 필요합니다.
+새 API를 포함한 후속 태그가 나온 뒤에만 의존성을 해당 버전으로 올리고 `replace`를 제거하세요.
 
 ```sh
+go test -mod=readonly ./...
+go build -o ./managed-embedded-app .
 unset RHIZA_PVC_CONFIG
-export RHIZA_APP_MODE=direct RHIZA_LOCAL=true RHIZA_DATA_DIR=/data
+export RHIZA_APP_MODE=direct RHIZA_LOCAL=true RHIZA_DATA_DIR=./demo-data
+./managed-embedded-app
 ```
+
+`RHIZA_LOCAL=true`는 피어 없는 단일 writer 모드입니다. 같은 디렉터리를 둘 이상의 프로세스에 열지 마세요.
+단일 voter의 합의 경로를 시험하려면 **별도의 빈 디렉터리**에서 `RHIZA_LOCAL=false`와
+`RHIZA_PEER_ADDR=127.0.0.1:0`을 사용하세요. 한 voter는 HA가 아닙니다.
+
+## 2. SQL·KV·Graph 쓰기와 확인
+
+두 번째 터미널에서 다음 명령을 순서대로 실행하세요. 아래 경로는 이 앱이 정한 경로입니다.
+`/readyz`가 200이 되기 전에는 요청하지 마세요.
+
+```sh
+base=http://127.0.0.1:8080
+curl -fsS "$base/readyz"
+post() {
+    curl -fsS -H 'Content-Type: application/json' -d "$2" "$base/$1"
+}
+
+# Execute / Query
+post execute '{"request_id":"w1","sql":"INSERT INTO application_items (id,value,note) VALUES (?,?,?)","args":[1,"tea","note-v2"]}'
+post query '{"sql":"SELECT id,value,note FROM application_items","consistency":"linearizable"}'
+
+# KVPut / KVCAS / KVGet / KVDelete. JSON의 바이트 값은 Base64(red → blue).
+post kv/put '{"request_id":"k1","key":"color","value":"cmVk"}'
+post kv/cas '{"request_id":"k2","key":"color","expected_exists":true,"expected":"cmVk","value":"Ymx1ZQ=="}'
+post kv/get '{"key":"color","consistency":"linearizable"}'
+post kv/delete '{"request_id":"k3","key":"color"}'
+post kv/get '{"key":"color","consistency":"linearizable"}'
+
+# GraphExecute / GraphQuery. 노드와 사용자 이벤트를 한 명령으로 기록합니다.
+post graph/execute '{"request_id":"g1","cypher":"CREATE (:Item {name: $name})","args":{"name":"tea"},"events":[{"stream":"items","kind":"added","payload":"tea"}]}'
+post graph/query '{"cypher":"MATCH (n:Item) RETURN n.name","consistency":"linearizable"}'
+post graph/changes '{"limit":10}'
+post graph/stream/read '{"stream":"items","limit":10}'
+
+# RequestStatus: 원본 쓰기와 같은 kind와 ID
+post request/status '{"kind":"sql","request_id":"w1"}'
+post request/status '{"kind":"kv","request_id":"k2"}'
+post request/status '{"kind":"graph","request_id":"g1"}'
+```
+
+`GraphChanges`는 내장 변경 기록을, `GraphStreamRead`는 사용자가 지정한 스트림을 읽습니다.
+처리가 끝난 이벤트의 실제 `sequence`를 소비자별로 기록할 때는 다음처럼 합니다.
+`stream_trim`은 다른 소비자에게도 영향을 주므로 모든 소비자가 처리한 범위에만 사용하세요.
+
+```sh
+# 첫 이벤트의 sequence가 1인 경우
+post graph/execute '{"request_id":"g2","stream_offset":{"stream":"items","consumer":"worker","sequence":1}}'
+post graph/stream/offset '{"stream":"items","consumer":"worker"}'
+# 이 예제 전용 스트림에서만 실행: 처리한 이벤트 삭제 후 빈 결과와 영수증 확인
+post graph/execute '{"request_id":"g3","stream_trim":{"stream":"items","through_sequence":1}}'
+post graph/stream/read '{"stream":"items","limit":10}'
+post request/status '{"kind":"graph","request_id":"g3"}'
+```
+
+### 인덱스를 설정한 고정 voter에서만 따라 하는 탐색 예제
+
+`GraphReachable`에는 시작 속성의 노드별 인덱스가 필요합니다. 위 단독 실행의
+`ConfigFromEnv`는 이 인덱스를 만들지 않습니다. 직접 준비한 고정 voter별 `rhiza.Config`에
+`"LocalGraphNodePropertyIndexes":[{"label":"Item","property":"name"}]`을 포함하고
+각 앱을 `RHIZA_APP_MODE=direct`, `RHIZA_PVC_CONFIG=<해당 voter의 전체 JSON 파일 경로>`로 엽니다.
+오퍼레이터가 만든 설정 파일을 직접 고치지 마세요.
+
+[고정 voter 테스트](persistent_voter_test.go)는 격리된 프로세스 세 개에서 실제 HTTP로 쓰고 한 개를 재시작한 뒤
+모두에서 `cup`이 거리 1로 조회되는지 확인합니다. 이 디렉터리에서 다음 명령으로 재현하세요.
+
+```sh
+go test -mod=readonly -run '^TestPersistentVoters$' -count=1 .
+```
+
+해당 인덱스가 있는 **빈 테스트 클러스터**에서 직접 호출하려면 위 `base`를 격리된 앱 주소로 설정하고
+아래 요청을 실행합니다. 앞에서 이미 `tea`를 만들었다면 첫 쓰기는 건너뛰세요.
+
+```sh
+curl -fsS "$base/readyz"
+post graph/execute '{"request_id":"g0","cypher":"CREATE (:Item {name: $name})","args":{"name":"tea"}}'
+post graph/execute '{"request_id":"g4","cypher":"CREATE (:Item {name: $name})","args":{"name":"cup"}}'
+post graph/execute '{"request_id":"g5","cypher":"MATCH (a:Item {name: $from}), (b:Item {name: $to}) CREATE (a)-[:LINK]->(b)","args":{"from":"tea","to":"cup"}}'
+post graph/reachable '{"start_label":"Item","start_property":"name","start_value":"tea","edge_type":"LINK","node_label":"Item","result_property":"name","max_depth":2,"max_results":10,"max_scanned_edges":10,"max_bytes":1024,"consistency":"linearizable"}'
+post request/status '{"kind":"graph","request_id":"g5"}'
+```
+
+## 3. 영수증과 재시작
+
+- HTTP 200만 보지 말고 쓰기 응답의 `status`, `slot`, `retry_through_slot`과 업무 결과를 확인하세요.
+  예를 들어 CAS는 커밋돼도 조건이 다르면 `applied`가 거짓(또는 생략)입니다.
+- 논리 쓰기별로 고유한 ID를 부여하고 원래 요청과 함께 저장하세요. 503이나 연결 종료는 롤백 증명이 아닙니다.
+  `RequestStatus`의 `receipt`를 원본과 대조하세요. `unknown_or_expired`는 미실행 증명이 아닙니다.
+  보존 기한을 넘긴 요청을 새 ID로 자동 재전송하지 마세요. 관리형의 원본 복구가 필요하면
+  [Host.RecoverRequest](../../docs/managed-internal-request-api.md) 계약을 별도로 따르세요.
+- 첫 터미널에서 Ctrl+C로 종료한 뒤 같은 디렉터리와 설정으로 다시 실행하고, 쓰기는 생략한 채
+  조회와 상태 확인만 반복하세요. 위 순서대로라면 SQL 행과 Graph 노드는 남고 KV는 삭제된 상태입니다.
+  Local 데이터 디렉터리를 HA 초기화용으로 재사용하지 마세요.
+
+## 4. 시작·종료와 설정 선택
+
+기본 모드(`RHIZA_APP_MODE=managed` 또는 미지정)는 오퍼레이터가 주입한 정보를 사용합니다.
+`RHIZA_APP_MODE=direct`는 파일 또는 환경 설정으로 직접 엽니다. 관리형 식별자
+(`RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`, `POD_NAME`, `POD_UID`, `POD_NAMESPACE`)가
+하나라도 있으면 빈 문자열이어도 direct로 시작하지 않습니다. 관리형에는 direct의
+`RHIZA_LOCAL`, 노드·클러스터 ID, 멤버, 데이터 경로, 피어 주소, learner나 `RHIZA_PVC_CONFIG`를 넣지 마세요.
+초기화에 실패하면 다른 모드로 전환하지 않습니다.
 
 Local 백업은 동일 설정에 오브젝트 스토리지 설정을 추가한다. 단일 writer는 배포자가 보장한다.
 직접 실행에서 `RHIZA_PVC_CONFIG`를 지정하면 환경값을 병합하지 않고 초기화 단계에서
@@ -39,10 +161,6 @@ Local 백업은 동일 설정에 오브젝트 스토리지 설정을 추가한�
 수명 context이며, 짧은 startup timeout을 열려 있는 엔진의 수명에 연결하지 않는다.
 SIGTERM 시 HTTP 요청을 정리한 다음 해당 모드의 런타임을 닫고 종료 오류도 반환한다.
 
-이 디렉터리는 루트와 분리된 독립 Go 모듈이다. `go.mod`는 `v0.36.0`을 지정하지만
-저장소 안에서는 개발용 `replace`로 실제 체크아웃 루트를 사용한다. 예제만 복사해
-사용할 때는 `v0.36.0` 태그가 게시된 뒤 `replace`를 삭제한다.
-
 저장소 루트에서 이미지를 빌드한다.
 
 ```sh
@@ -50,15 +168,17 @@ docker build -f examples/managed-embedded-app/Dockerfile -t managed-embedded-app
 ```
 
 Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 루트여야 한다.
-로컬 테스트는 이 디렉터리에서 `go test -mod=mod ./...`로 실행한다.
+로컬 테스트는 이 디렉터리에서 `go test -mod=readonly ./...`로 실행한다.
 
-## 오퍼레이터로 HA 배포하기
+## 5. 오퍼레이터로 HA 배포하기
 
 빈 디스크로 교체된 Pod가 자동으로 재합류해야 한다면 **NoPVC 관리형 임베딩**을 선택한다.
 `RHIZA_APP_MODE`는 기본값(`managed`)으로 두고 `RHIZA_PVC_CONFIG`는 설정하지 않는다.
 
-- 오퍼레이터는 CR과 프로필에 따라 워크로드, Service, 초기 구성을 준비한다.
-- 앱은 프로세스 안에서 `managedruntime.OpenFromEnvironment`를 호출하고 준비된 Host로 요청을 처리한다.
+- 오퍼레이터는 CR과 프로필에 따라 워크로드와 초기 구성을 준비한다. 일반 NoPVC 배포는
+  피어용·클라이언트용 Service를 자동으로 만들지 않는다. PVC 모드에서 생성하는 Service는
+  피어 통신용이며 앱의 HTTP 요청을 보낼 대상이 아니다.
+- 앱의 `OpenAppFromEnvironment`가 내부적으로 관리형 런타임과 교체 루프를 시작한다. 앱에서 루프를 추가로 시작하지 않는다.
 - Rhiza의 [교체 루프](../../pkg/managedruntime/runtime.go)는 살아 있는 쿼럼을 통해 새 Pod를
   learner로 편입하고, 데이터를 따라잡은 뒤 voter로 승격한다.
 
@@ -85,33 +205,54 @@ Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 
   `RHIZA_OBJSTORE_*` 키로 제공한다. 오퍼레이터가 앱에 `direct` 모드와
   `RHIZA_PVC_CONFIG=/handoff/config.json`을 주입한다.
 
-격리된 환경에서 readiness 후 다음 요청으로 확인할 수 있다.
+관리형 SQL/KV는 `rhiza-managed-request-append-only/v1`, Graph까지 쓰려면
+`rhiza-managed-request-graph-append-only/v1`을 처음부터 선택하세요.
+CR과 프로필의 프로토콜·증거 형식·정책이 일치해야 합니다. 기존 WAL에 프로필 이름만 바꾸지 마세요.
+[관리형 Graph 제약](../../docs/managed-graph-ha.md)을 확인하세요.
+공통 API가 있다고 해서 해당 프로필에서 허용하지 않는 연산을 실행할 수 있는 것은 아닙니다.
+
+### Kustomize로 NoPVC 예제를 준비하는 순서
+
+아래는 승인된 격리 테스트 클러스터에서 **새** `orders` CR을 만드는 절차입니다.
+[관리형 오버레이 설치 안내](../../deploy/operator-managed/README.md)와
+[오퍼레이터 설치 순서](../../docs/embedded-operator.md#cr로-새-배포를-시작하는-순서)를 함께 확인하세요.
+기본 오버레이는 `rhiza` 네임스페이스만 감시하므로 여기서는 CR도 `rhiza`에 둡니다.
+
+1. 같은 소스 리비전에서 오퍼레이터 이미지와 위 앱 이미지를 각각 빌드해 클러스터가 읽을 수 있게 준비합니다.
+   설치 안내의 사설 Kustomize 오버레이에서 오퍼레이터 이미지를 교체합니다.
+   `kubectl kustomize /path/to/private-overlay`로 CRD·RBAC·네임스페이스·이미지를 검토한 뒤
+   `kubectl apply --validate=strict -k /path/to/private-overlay`로 설치하고
+   `kubectl -n rhiza rollout status deployment/rhiza-operator`를 확인합니다.
+2. [프로필 예시](../../deploy/operator-managed/profile.example.json)를 저장소 밖에 복사합니다.
+   최상위에 `"EmbeddedRuntime": true`를 추가하고 `ProfileSecretName`을 `orders-runtime`,
+   `InitImage`를 1번의 오퍼레이터 이미지로 설정합니다. SQL/KV 프로토콜과 증거 형식은 그대로 두고
+   `PeerPort: 9000`, 피어 간 UDP 9000 통신, `before-ack`, 재구성 허용 여부를 확인합니다.
+   모든 자리표시자를 전용 공유 저장소 설정과 비공개 인증 정보로 교체합니다. Kustomize는
+   Secret 내부 이미지를 바꾸거나 저장소를 만들지 않습니다.
+3. [앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 별도 파일로 복사하고
+   `metadata.namespace`를 `orders`에서 `rhiza`로, `spec.workload.podTemplate.spec.containers[0].image`를
+   1번의 **앱** 이미지로 바꿉니다. CR 이름은 `orders`, 프로필 참조는 `orders-runtime`과
+   `runtime.json`을 유지합니다. 별도 Deployment나 참조 호스트용 CR은 생성하지 않습니다.
 
 ```sh
-curl -f http://localhost:8080/readyz
-curl -f -X POST http://localhost:8080/execute -H 'Content-Type: application/json' \
-  -d '{"request_id":"example-write-1","sql":"INSERT INTO application_items (id, value, note) VALUES (?, ?, ?)","args":[1,"hello","schema-v2"]}'
-curl -f -X POST http://localhost:8080/query -H 'Content-Type: application/json' \
-  -d '{"sql":"SELECT id, value, note FROM application_items","consistency":"linearizable"}'
+kubectl -n rhiza create secret generic orders-runtime \
+  --from-file=runtime.json=/path/to/private/runtime.json
+kubectl -n rhiza apply --validate=strict -f /path/to/private/orders.yaml
+kubectl -n rhiza get rhizacluster orders
+uid=$(kubectl -n rhiza get rhizacluster orders -o jsonpath='{.metadata.uid}')
+test -n "$uid" || exit 1
+kubectl -n rhiza get pods -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o wide
 ```
 
-요청 ID는 논리 쓰기마다 고유해야 한다. 503은 실패 확정이 아닌 미확정 결과일 수
-있다. 같은 요청을 재시도할 때는 원래 ID와 payload를 보존하고 실제 애플리케이션은
-Rhiza의 요청 상태 및 미확정 복구 계약을 적용해야 한다.
+CR 생성만으로 기동이 끝난 것은 아닙니다. 위 설치 안내에 따라 Deployment 소유 UID와
+초기 멤버 구성을 확인하고 해당 Pod 세 개가 모두 Ready가 된 뒤, 위 목록에서 실제 Pod 하나를 선택하세요.
+선택한 이름을 `READY_POD_NAME` 변수에 설정합니다. 클라이언트 Service 없이 로컬에서만 확인할 수 있습니다.
 
-## 같은 이미지로 재시작하기
+```sh
+kubectl -n rhiza port-forward --address 127.0.0.1 "pod/${READY_POD_NAME:?set READY_POD_NAME first}" 18080:8080
+```
 
-**NoPVC 전용:** 전체 Pod를 다시 시작할 때는
-[소유 Deployment 조회와 rollout restart 절차](../../docs/embedded-operator.md#같은-버전으로-kubernetes-restart-실행하기)를 따른다.
-CR의 UID로 대상 Deployment를 확인한 뒤 `kubectl rollout restart`와
-`kubectl rollout status`를 실행한다. 앱은 새 Pod에서 같은 migration 계획을
-확인한 후 요청을 받는다. 버전 간 무중단 롤링 업그레이드는 이 예제의 검증 범위가 아니다.
-
-**PVC:** 등록된 StatefulSet과 각 순번의 PVC를 삭제하지 않는다. 고정 PVC에서는 등록 후
-StatefulSet이 사라져도 자동으로 다시 만들지 않는다. Pod를 교체할 때는 쿼럼을 유지하며
-한 번에 하나씩 진행한다. 다음 Pod로 넘어가기 전에 새 Pod가 기존 PVC UID와 voter ID를
-유지하는지, 준비 상태와 실제 읽기·쓰기가 정상인지 확인한다. 빈 디스크를 기존 voter로
-자동 등록하지 않는다.
-
-**보안:** 이 예제는 인증 없이 임의 SQL을 받는다. 격리된 테스트에만 사용하고 외부에
-공개하거나 운영용 애플리케이션으로 사용하지 않는다.
+다른 터미널에서
+`curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/readyz`의 200을 확인하고
+첫 터미널에서 Ctrl+C로 포워딩을 종료합니다. 이 CR은 SQL/KV용입니다. 위 Graph 예제를
+그대로 실행하거나 이 인증 없는 예제에 공개 Service를 추가하지 마세요.

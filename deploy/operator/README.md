@@ -2,16 +2,17 @@
 
 ## Responsibilities and deployment shape
 
-The v1alpha2 managed route uses Deployment Pods, two init containers and an
-`emptyDir`, not a PVC. It is an explicit reference-host integration, not a
-turnkey adapter for an arbitrary application image or a library-only upgrade.
-The image must provide `rhiza-ha-init`; the current managed Pod builder starts
-its `serve-managed-sql` reference host as the main process.
+This guide covers the NoPVC reference host: two init containers and
+`rhiza-ha-init serve-managed-sql` share an `emptyDir` in each Deployment Pod.
+For a Go app that opens the managed runtime in its own process, see the
+[embedded app](../../examples/managed-embedded-app/) and
+[Korean operator guide](../../docs/operator-guide-ko.md). Setting
+`EmbeddedRuntime: true` requires an integrated app, not just a library upgrade.
 
 | Component | Current responsibility |
 | --- | --- |
-| `rhiza-operator` | Validate the installed private runtime profile and matching Secret, create/read back the generation-zero Deployment, and commit genesis/bootstrap authority from actual gated Pod identities. Consensus certification does not require it after bootstrap, but external replica control does: the operator loop must remain running as the sole generated-Deployment `/scale` writer. Manual mode may run with it off. It is retained for separately authorized DR work and has no automatic DR executor. |
-| Kubernetes Deployment/kubelet | Maintain the configured Pod count and restart containers. Manual mode changes `voterCount` and the Deployment together; external mode changes the `RhizaCluster` scale target and the operator writes Deployment `/scale`. A replacement Pod has a new identity; Pod loss is not a certified leave, and restart alone does not grant voting authority. |
+| `rhiza-operator` | Validate the profile Secret, create and verify the Deployment, and commit genesis/bootstrap authority. Apply Host-approved replica changes. Only an explicitly guarded reference host supports the generation switch described below. |
+| Kubernetes Deployment/kubelet | Maintain Pod count and restart containers. A replacement Pod has a new identity; Pod loss is not a certified leave, and restart alone does not grant voting authority. |
 | Reference managed host | Run the background replacement loop, discover gated candidates, admit one learner at a time through certified ADD-first repair, and serve authenticated private leave from a surviving Host. |
 | Rhiza engine | Validate WAL identity, membership and certified history, catch up the learner, and certify/apply decisions. |
 
@@ -29,9 +30,12 @@ the managed overlay replaces those dependencies with the profile Secret.
 
 ## Installing the managed reference host
 
-CR-driven managed deployment is implemented, but installing the inert base
-alone is not the managed installation procedure. Use the public sibling
-[managed overlay](../operator-managed/) after preparing its prerequisites:
+The base Deployment requires its own ConfigMap and Secret. Without a
+profile file or watch overrides, the CLI watches the control namespace
+and resolves each CR's profile reference. Use the
+[managed overlay](../operator-managed/) or the [Helm chart](../helm/rhiza-operator/)
+for a single namespace. With Helm, follow the chart installation instructions
+instead of applying the overlay in step 4.
 
 1. Choose the namespace, a reachable shared object-store namespace, the explicit
    append-only application profile (9 or 10), peer networking and private admin
@@ -86,11 +90,9 @@ before the main runtime opens. They share the data `emptyDir` with the main
 container. Main-container restart retains that directory; Pod replacement loses
 it and must follow authenticated bootstrap/adoption and catch-up.
 
-The [cluster schema](cluster-crd.yaml) requires a voter count from 3 through 64.
-In manual mode the deployment owner changes `voterCount` and scales the Deployment
-together; in external mode it changes only the scale target and the operator
-writes Deployment `/scale`. See [Replica control](#replica-control). Consensus does
-not require a running operator after bootstrap, but external replica control does.
+The [cluster schema](cluster-crd.yaml) requires `spec.replicas` from 3 through 64.
+Consensus does not require a running operator after bootstrap, but replica
+control does. See [Replica control](#replica-control).
 Each new Pod remains behind the identity gate until the Rhiza Host admits one learner.
 Managed leave is one voter at a time and waits for the certified exact target and
 live write/readback. Pod loss does not trigger leave. Removed IDs cannot
@@ -102,17 +104,10 @@ deployment configuration.
 
 ### Replica control
 
-Choose the replica-control mode when the cluster is created. The presence of
-`spec.replicas` is immutable, so it must be selected by the initial manifest.
-
-Manual mode omits `spec.replicas`. `spec.voterCount` is the target, and the
-deployment owner changes it and the Deployment together. This mode does not
-consume the CR's scale subresource and is not autoscaling. The operator may run
-with it off after bootstrap.
-
-External mode sets `spec.replicas` equal to `voterCount` at creation. Both are
-bounded to 3-64. After genesis, change only `replicas`; `voterCount` records the
-initial composition and normally stays unchanged.
+Set `spec.replicas` to seed the voter roster. After genesis it is the desired
+size, not proof of certified membership. Choose a single writer: a manual
+change to the CR's `/scale` or one autoscaler. Do not use this procedure
+for a fixed PVC roster or a `GuardOnly` deployment.
 
 ```yaml
 apiVersion: rhiza.mrchypark.dev/v1alpha2
@@ -124,7 +119,7 @@ spec:
   logicalID: application-db
   genesisIntent: Create
   applicationProtocol: rhiza-managed-request-append-only/v1
-  voterCount: 3
+  runtimeProfileRef: {name: runtime, key: runtime.json}
   replicas: 3
   automaticRecovery: "OFF"
   provisionalRetentionSeconds: 172800
@@ -137,7 +132,7 @@ spec:
             image: ghcr.io/mrchypark/rhiza-operator:v0.36.0
 ```
 
-In external mode, HPA, KEDA, or an operator uses the `RhizaCluster` scale
+For autoscaling, HPA or KEDA uses the `RhizaCluster` scale
 subresource. Keep the operator loop running so it can write approved steps to
 Deployment `/scale`. Never target the generated Deployment.
 
@@ -176,7 +171,7 @@ are restored or a separately authorized generation recovery establishes
 certified state and a new quorum. Recreating or rescaling empty Pods is
 insufficient. This path performs no automatic DR or physical fencing.
 
-QuePaxa uses `floor(voterCount/2)+1` responses for a decision. Thus 4 and 5
+QuePaxa requires a majority of the certified voter roster. Thus 4 and 5
 voters both require 3 responses; 7 requires 4 and 10 requires 6. The leader fast
 path means one epoch leader submits first, not that one voter decides alone.
 
@@ -221,18 +216,24 @@ Preserve pending state and UNKNOWN outcomes; use the exact-original recovery
 contract in the [managed API guide](../../docs/managed-internal-request-api.md).
 
 Without quorum, writes and linearizable reads fail while local reads remain
-available on ready nodes. Restore the original quorum or stop for separately
-authorized DR. The operator does not currently implement automatic generation
-recovery. A Pod deletion or timeout is not proof of process termination,
+available on ready nodes. Restore the original quorum for ordinary managed
+deployments. Neither a Pod deletion nor a timeout proves termination,
 recreation prevention or completion of outstanding storage work.
 
-## Approved automatic-attempt policy, not implemented or qualified
+## Guarded reference-host recovery
 
-The `automaticRecovery: OFF` schema default and the existence of recovery
-request/status APIs do not mean that a whole-generation DR executor exists.
-The current operator does not execute that workflow, even when a request object
-or another schema policy value is accepted. The policy below is a design
-boundary, not an installation switch.
+Managed storage defaults to `before-ack` and also accepts `async`. Neither
+durability setting alone enables recovery. Only a new NoPVC reference host
+with an immutable `GuardOnly` profile, pinned images, additional RBAC and a
+dedicated Service supports [guarded recovery](../../docs/guarded-before-ack-recovery.md).
+The controller permanently seals the source archive and verifies the replacement
+before switching the Service. Automatic modes A/B can trigger on operator
+isolation even if the source still has quorum. OFF permits manual requests only.
+Guarded Async requires `async-guard-v1` and `allowDataLoss: true`; manual and
+automatic recovery can both lose acknowledged writes beyond the sealed prefix.
+This path excludes embedded runtimes and PVCs.
+
+## Physical fencing design (not the guarded workflow)
 
 Automatic DR attempts default to OFF. Explicit policy may allow preparation
 after sustained actual ReadIndex/quorum failures, not just Pod readiness or a
@@ -264,12 +265,14 @@ Submit resources with strict server-side field validation (for example,
 otherwise be pruned before admission. Actual API-server admission validation
 is required in CI; schema inspection alone is not that validation.
 
-The pod template supports only `spec.containers` with a name and image. The
-schema permits 1–64 entries, but the managed reference-host builder requires
-exactly one. Schema acceptance is not proof that an arbitrary image implements
+The managed reference host requires exactly one workload container.
+Schema acceptance is not proof that an arbitrary image implements
 the reference host or a safe restore integration. Automatic recovery defaults to OFF,
 provisional retention defaults to 48 hours, and deletion defaults to Orphan.
-Neither deletion policy authorizes deletion of application storage evidence.
+The policy controls the managed PodDisruptionBudget's owner reference.
+Even with `Orphan`, the generated Deployment references the CR as its
+owner. Deleting the CR can therefore remove the workload. Neither policy
+authorizes deletion of application storage evidence.
 
 Recovery targets the exact same-namespace cluster name and UID. Read the live
 authorized binding and fresh UID before creating a request: the example UID
@@ -283,8 +286,8 @@ The existing `no-pvc/` StatefulSet inputs and fence manifests are retained as
 legacy references, not normal managed installation dependencies. Do not apply
 them as a current alpha2 recovery procedure. Legacy alpha1 operational examples
 have no conversion path, and `RHIZA_AUTOMATIC_RECOVERY=true` is rejected.
-Manual DR still requires complete independent evidence and live activation
-authority; removing normal-image fencing does not weaken that boundary.
+Outside guarded recovery, manual DR still requires complete independent
+evidence and live activation authority.
 
 ## Phase-two status and queue components
 

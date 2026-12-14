@@ -120,10 +120,14 @@ the SDK README.
 
 ## Operator and managed HA
 
-Start with the [managed operator guide](deploy/operator/README.md) and
-[first-install overlay instructions](deploy/operator-managed/README.md). See the
-[recovery boundaries](docs/recovery.md); a [Korean introduction](docs/embedded-operator.md)
-is also available. Set `spec.replicas` (3–64) once at creation to seed the
+Start with the [operator contract](deploy/operator/README.md) and choose the
+[managed overlay](deploy/operator-managed/README.md) or [Helm chart](deploy/helm/rhiza-operator/).
+The reference host runs `rhiza-ha-init serve-managed-sql`. For an application
+that runs Rhiza in its own process, see the [managed Go example](examples/managed-embedded-app/)
+and [embedding notes](docs/embedded-operator.md). See also the
+[Korean operator guide](docs/operator-guide-ko.md) and [recovery boundaries](docs/recovery.md).
+
+Set `spec.replicas` (3–64) at creation to seed the
 initial membership. After bootstrap it is the desired size, not proof that
 the voters have joined. For managed clusters choose one writer: scale the
 `RhizaCluster` manually or target it with HPA or KEDA. Keep the operator
@@ -139,9 +143,9 @@ Pod loss alone never removes membership. Ordinary requests do not reserve a
 Kubernetes CR per mutation. HA object data is append-only with no online
 delete GC or reclamation. The NoPVC initializer does not enforce Recreate
 rollouts or manage peer/client Services.
-Whole-generation DR is not implemented by the operator: recovery API/schema fields
-are not an executor. Preserve pending/UNKNOWN evidence and restore the original
-quorum when quorum is lost. Local single-writer backup/restore is a separate
+If quorum is lost, preserve pending/UNKNOWN evidence and restore the original
+quorum. Only a new reference host set up for [guarded recovery](docs/guarded-before-ack-recovery.md)
+can switch generations through the operator. Local single-writer backup/restore is a separate
 [deployment contract](docs/local-init-container-recovery.md).
 
 ## Consistency and failure model
@@ -464,7 +468,9 @@ object-store durability modes are:
   background.
 - `before-ack`: wait for durable object-store publication before acknowledging.
 
-Managed HA accepts only `before-ack`; explicit `async` is rejected.
+Managed profiles default to `before-ack` and also accept `async`. With Async,
+an acknowledged write may be missing from the published archive. Selecting
+durability alone does not enable generation recovery.
 S3 endpoints use `host[:port]` without a URL scheme. TLS is used unless
 the insecure option is explicitly enabled for a local-compatible store.
 GCS uses service-account JSON. Azure supports its standard credentials and
@@ -518,13 +524,14 @@ a fresh voter identity; the operator reconciles initialization. Normal HA does
 not require a separate fencer or external lease service. Without quorum,
 writes and linearizable reads fail; local reads remain available on ready
 nodes. Restore the original quorum or use a separately verified DR procedure.
-The approved DR design defaults automatic attempts to OFF. When explicitly
-enabled, sustained actual ReadIndex/quorum failure may trigger preparation,
-not activation. Activation requires proof that all old runtimes, voters and
-sidecars ended, recreation is blocked, in-flight storage work completed, all
-successful ACKs are covered by the source, and a new ready quorum is verified.
-Unknown or partitioned state stays Blocked for manual action. This automatic
-attempt policy is not yet implemented or qualified by the current operator.
+Only a **new NoPVC reference-host deployment** configured for
+[guarded recovery](docs/guarded-before-ack-recovery.md) can use the operator's
+manual or automatic generation switch. Automatic attempts default to OFF.
+The guard seals the source archive before switching to a verified replacement.
+Operator isolation can trigger automatic recovery even with a healthy source
+quorum. Guarded Async requires explicit loss consent and can discard acknowledged
+writes. This mechanism is not available to embedded applications or PVC workloads;
+Pod deletion alone is not proof of fencing.
 
 Raw server and replica examples live under [`deploy/k8s`](deploy/k8s), including
 three-peer SQL and Graph qualification manifests. They are not the managed

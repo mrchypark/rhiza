@@ -1,7 +1,8 @@
 # 임베딩 애플리케이션과 Rhiza Operator
 
 이 문서는 현재 v1alpha2 managed HA의 역할과 운영 경계를 설명한다.
-배포 계약은 [Operator 안내](../deploy/operator/README.md)를, 장애별 대응은
+설치 순서는 [한국어 운영 가이드](operator-guide-ko.md)와 [Helm 차트](../deploy/helm/rhiza-operator/)에서
+확인할 수 있다. 배포 계약은 [Operator 안내](../deploy/operator/README.md)를, 장애별 대응은
 [복구 경계](recovery.md)를 먼저 확인한다. 라이브러리 버전만 올리면 임의의
 애플리케이션이 자동으로 managed HA에 연결되는 구조는 아니다.
 
@@ -9,7 +10,7 @@
 
 | 구성 요소 | 현재 역할 |
 | --- | --- |
-| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 실제 워크로드에 적용한다. 자동 DR 실행은 지원하지 않는다. |
+| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 적용한다. 세대 전환은 아래의 가드가 설정된 참조 호스트에서만 지원한다. |
 | Kubernetes Deployment와 kubelet | 오퍼레이터가 적용한 replica 수를 유지하고 컨테이너를 재시작한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
 | 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
@@ -167,7 +168,7 @@ quorum이 살아 있으면 참조 host가 gate를 통과한 새 ID와 새 WAL의
   record가 유지되는 동안 같은 ID로만 재시도한다. 새 Pod는 Host가 실제 WAL과 admission을
   검증한 add-only QuePaxa 전환이 기록되기 전까지 identity gate에서 대기한다.
 - 정상 managed HA는 명시적 append-only profile 9(SQL/KV) 또는 10(Graph)을 사용한다. 7/8 실행이나 자동 old-WAL migration은 지원하지 않는다.
-- managed Host는 BeforeAck와 Async durability를 지원한다. Async는 복원 시 아직 게시되지 않은 쓰기가 빠질 수 있다. HA object data는 append-only이며 online delete GC를 제공하지 않는다.
+- 관리형 프로필의 기본값은 `before-ack`이다. `async`도 지원하지만 성공 응답을 받은 쓰기가 아직 공유 아카이브에 반영되지 않았을 수 있다. HA에서는 데이터를 추가만 하며 온라인 삭제 GC를 제공하지 않는다.
 - initializer는 Recreate 전략을 강제하거나 peer/client Service를 자동 관리하지 않는다. rollout, 접근 경로와 Service 구성은 배포에서 별도로 결정한다.
 - 별도 상시 fencer Deployment나 외부 lease 서비스는 정상 quorum 교체의 필수 구성 요소가 아니다. Recreate나 Pod 삭제 응답은 partition 중 이전 프로세스의 종료 증거가 아니다.
 
@@ -183,15 +184,19 @@ quorum을 잃으면 쓰기와 linearizable 읽기는 실패한다. 준비된 노
 우선 원래 노드·디스크·네트워크를 복원하며 pending state와 UNKNOWN의 원본을 보존한다.
 UNKNOWN을 해결하려고 새 ID나 변경한 payload로 mutation을 다시 제출하지 않는다.
 
-현재 operator에는 whole-generation DR executor가 없다. recovery 요청·status API나
-`automaticRecovery: OFF`라는 schema 기본값이 있다는 사실은 실행 지원을 뜻하지 않는다.
-다른 정책값을 받아들이더라도 자동 세대 전환을 수행한다는 뜻은 아니다.
+앱이 `managedruntime.OpenFromEnvironment`를 직접 호출하는 구성과 PVC를 사용하는
+구성에서는 `GuardOnly`를 쓸 수 없다. `automaticRecovery` 값만 바꿔도 세대가 전환되지는 않는다.
 
-별도로 승인된 DR 설계에서 자동 시도는 기본 OFF다. 실제 quorum 실패를 감지해도
-활성화 권한이 생기지는 않는다. 이전 runtime·voter·sidecar 전체의 종료 또는 격리,
-재생성 방지, 진행 중인 storage 작업의 완료, 모든 성공 ACK를 포함한 검증 소스,
-live authority와 새 ready quorum이 필요하다. 증거가 불명확하면 Blocked로 남긴다.
-이 설계를 현재 구현된 자동 복구 기능으로 설명하지 않는다.
+[가드를 사용하는 세대 복구](guarded-before-ack-recovery.md)는 전용 네임스페이스에
+PVC 없이 새로 배포하는 참조 호스트에서만 지원한다. 변경할 수 없는 프로필과
+추가 RBAC, 전용 Service가 필요하다. 오퍼레이터는 원본 아카이브를 영구 봉인하고
+교체 클러스터를 검증한 뒤 Service가 가리키는 대상을 바꾼다.
+
+자동 복구의 기본값은 `OFF`다. `A`나 `B`를 선택하면 기존 노드가 쿼럼을 유지해도
+오퍼레이터가 네트워크에서 격리되어 쿼럼을 확인하지 못할 때 복구가 시작될 수 있다.
+Async로 세대를 복구하려면 `async-guard-v1`과 `allowDataLoss: true`를 함께 지정해야 한다.
+수동 복구와 자동 복구 모두 봉인 시점까지 아카이브에 반영되지 않은 쓰기는
+성공 응답을 받은 뒤에도 잃을 수 있다.
 
 ## Local과 검증 자료
 
