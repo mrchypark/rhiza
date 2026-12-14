@@ -287,6 +287,7 @@ func TestGuardSQLDenialRequiresTypedSeal(t *testing.T) {
 	}{
 		{fmt.Errorf("%w: private details: %w", rhiza.ErrDurabilityUnavailable, recovery.ErrArchiveSealed), "archive sealed\n"},
 		{fmt.Errorf("%w: %v", rhiza.ErrDurabilityUnavailable, recovery.ErrArchiveSealed), unavailable},
+		{errors.Join(rhiza.ErrCommitUnknown, rhiza.ErrDurabilityUnavailable, recovery.ErrArchiveSealed), unavailable},
 		{recovery.ErrArchiveSealed, unavailable},
 		{rhiza.ErrQuorumUnavailable, unavailable},
 		{context.DeadlineExceeded, unavailable},

@@ -1,4 +1,4 @@
-use rhizadb::{ManagedReadReplica, ManagedReplicaConfig};
+use rhizadb::{ManagedReadReplica, ManagedReplicaConfig, ManagedRequestReceipt, MutationKind};
 use serde_json::json;
 
 #[test]
@@ -12,8 +12,24 @@ fn read_certified_go_archive() {
     let status = reader.status().unwrap();
     assert_eq!(status.mode, "managed-read-only");
     assert_eq!(status.source, "object-store");
-    assert_eq!(status.applied_slot, 2);
+    assert_eq!(status.applied_slot, 3);
     assert_eq!(status.recovery_pins_created, 0);
+    let kv = reader.kv_get(&[0xfe, 2]).unwrap();
+    assert_eq!(kv.value, Some(vec![0, 255]));
+    assert!(!reader.kv_get(b"absent").unwrap().found);
+    let sql = reader.request_status(MutationKind::Sql, b"insert").unwrap();
+    assert_eq!(sql.state, "committed");
+    assert!(matches!(sql.receipt, Some(ManagedRequestReceipt::Sql(r)) if r.slot == Some(2)));
+    let status = reader.request_status(MutationKind::Kv, &[0xff, 1]).unwrap();
+    assert_eq!(status.state, "committed");
+    assert!(matches!(status.receipt, Some(ManagedRequestReceipt::Kv(r)) if r.slot == 3));
+    assert_eq!(
+        reader
+            .request_status(MutationKind::Graph, b"unsupported")
+            .unwrap_err()
+            .code,
+        "invalid_request"
+    );
     let rows = reader
         .query("SELECT id FROM items WHERE id = ?", json!([42]))
         .unwrap();

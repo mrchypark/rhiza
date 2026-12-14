@@ -51,6 +51,15 @@ func TestManagedReadReplicaBridge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	kv, err := types.EncodeManagedKVCommand(types.KVCommand{
+		RequestID: string([]byte{0xff, 1}), Operation: "put", Key: string([]byte{0xfe, 2}), Value: []byte{0, 255},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := core.Propose(ctx, kv); err != nil {
+		t.Fatal(err)
+	}
 	store := t.TempDir()
 	bucket, err := objstore.NewBucket(objstore.Config{Provider: objstore.ProviderFilesystem, FilesystemDir: store})
 	if err != nil {

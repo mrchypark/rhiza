@@ -21,6 +21,10 @@ import (
 
 type managedReaderTimeout struct{ thanos.Bucket }
 
+func readerArchiveFallback(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+	return network.DecisionsResponse{}, quepaxa.ErrCompacted
+}
+
 func (managedReaderTimeout) Attributes(context.Context, string) (thanos.ObjectAttributes, error) {
 	return thanos.ObjectAttributes{}, context.DeadlineExceeded
 }
@@ -106,6 +110,13 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if reader.ObjectStoreStats() != before {
 		t.Fatal("local SQL read touched archive")
 	}
+	laggingCfg := cfg
+	laggingCfg.DataDir = t.TempDir()
+	lagging, err := OpenManagedReadReplica(ctx, laggingCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lagging.Close()
 	propose(2)
 	bucket, err := objstore.NewBucket(objstore.Config{Provider: objstore.ProviderFilesystem, FilesystemDir: store})
 	if err != nil {
@@ -141,9 +152,7 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 			}
 		})
 	}
-	reader.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
-		return network.DecisionsResponse{}, quepaxa.ErrCompacted
-	}
+	reader.fetch = readerArchiveFallback
 	if err := reader.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -230,6 +239,20 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if err := peer.Close(); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("checkpoint-extends-local-history", func(t *testing.T) {
+		conflict := seal
+		conflict.PrefixHash[0] ^= 1
+		if err := lagging.verifyManagedCheckpointJoin(ctx, conflict); err == nil || lagging.core.Tip() != 1 {
+			t.Fatal("accepted conflicting checkpoint or changed local history")
+		}
+		lagging.fetch = readerArchiveFallback
+		if err := lagging.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if status := lagging.Status(); status.CheckpointBaseSlot != cut || status.AppliedSlot != uint64(slot) {
+			t.Fatal(status)
+		}
+	})
 	cfg.DataDir = t.TempDir()
 	deadline, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -241,9 +264,7 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if status := cold.Status(); status.CheckpointBaseSlot != cut || status.AppliedSlot != uint64(slot) || status.RecoveryPinsCreated != 0 || status.Source != "object-store" {
 		t.Fatal(status)
 	}
-	cold.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
-		return network.DecisionsResponse{}, quepaxa.ErrCompacted
-	}
+	cold.fetch = readerArchiveFallback
 	t.Run("unchanged-head-after-timeout", func(t *testing.T) {
 		source := cold.managed.source
 		cold.managed.source = managedReaderTimeout{source}

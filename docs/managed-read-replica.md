@@ -56,8 +56,14 @@ Compacted or unavailable peers allow fallback to a verified archive, including
 a certified checkpoint and suffix when available. The reader does not create
 pins, publish, or retain objects for you. Keep the full source append-only;
 an absent, regressing, incompatible or unverifiable archive cannot advance the
-reader. A peer identity, authentication or profile error does not authorize
-fallback. Close and reopen after fixing such a failure. Reuse the private
+reader. An unchanged versioned archive HEAD and an unchanged fully applied
+local cut allow a subsequent fallback to skip the checkpoint download.
+Advancing to a newer checkpoint requires an unbroken hash chain from the
+existing local history. A transient timeout or matching-but-lagging archive
+does not invalidate that history; Sync reports failure and can be retried.
+A missing advertised peer slot, identity, authentication or profile error
+does not authorize fallback. Conflicting or unverifiable history stops reads.
+Close and reopen after fixing such a failure. Reuse the private
 reader directory only for the same plan and identity. Do not copy voter state.
 Allow space for local WAL growth and temporary checkpoint downloads. Rebuild
 in a fresh directory from trusted history if local state is lost.
@@ -76,7 +82,7 @@ The embedded ReplicaConfig fields are top-level. SyncInterval is nanoseconds;
 Members[].PublicKey is a 32-byte JSON array, while BootstrapMembers uses
 the Go member format with a base64 public_key. Never log the configuration.
 
-    use rhizadb::{ManagedReadReplica, ManagedReplicaConfig};
+    use rhizadb::{ManagedReadReplica, ManagedReplicaConfig, MutationKind};
     use serde_json::json;
 
     fn report(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -87,11 +93,16 @@ the Go member format with a base64 public_key. Never log the configuration.
         if reader.ready()? && status.last_error.is_empty() {
             let result = reader.query("SELECT count(*) FROM accounts", json!([]))?;
             println!("local slot {:?}", result.applied_slot);
+            let _value = reader.kv_get(b"product:42")?;
+            let _receipt = reader.request_status(MutationKind::Kv, b"put-42")?;
         }
         reader.close()?;
         Ok(())
     }
 
+SQL queries, KV lookups and SQL/KV request status are local observations.
+Keys and request IDs are byte slices. A missing or expired receipt does not
+authorize resubmission. Graph selectors are rejected.
 Open, sync and query are blocking. Use a blocking worker in async hosts.
 Explicit close reports errors; Drop is best effort. Reader operations do
 not share writable handles or expose an operator listener. Readiness and a
@@ -103,6 +114,7 @@ Cargo dependencies and a Go/C toolchain, run:
 
     RHIZA_TEST_RUST_READER=1 go test ./cmd/rhiza-ffi -run '^TestManagedReadReplicaBridge$' -count=1 -timeout=4m -v
 
-This creates a disposable Go-certified filesystem archive and a silent peer
-on loopback, then runs the Rust integration test. It exercises fallback,
-not a live managed Kubernetes deployment.
+This creates a disposable Go-certified SQL/KV filesystem archive and a
+silent peer on loopback, then explicitly runs the fixture-only Rust integration
+test. The rust-sdk CI job runs this command after the ordinary Cargo suite
+on Linux and macOS. It exercises fallback, not a live Kubernetes deployment.

@@ -68,6 +68,7 @@ fn main() {
     } else {
         // A prebuilt archive must not hide an incomplete published source crate.
         if !native.join("go.mod").is_file()
+            || !native.join("managed_replica.go").is_file()
             || !native.join("cmd/rhiza-ffi/main.go").is_file()
             || !native.join("vendor/modules.txt").is_file()
         {
@@ -122,6 +123,7 @@ fn main() {
         "go.sum",
         "rhiza.go",
         "replica.go",
+        "managed_replica.go",
         "replica_learner_checkpoint.go",
         "replica_sync.go",
         "membership.go",

@@ -89,6 +89,32 @@ func goReader(handle uint64, input []byte) []byte {
 			return marshalError(errorCode(err), "reader sync failed")
 		}
 		return dataJSON(nil)
+	case "kv_get":
+		var wire struct {
+			Key *string `json:"key_b64"`
+		}
+		if decodeStrict(call.Request, &wire) != nil {
+			return marshalError("invalid_request", "invalid local key")
+		}
+		key, err := managedRawBytes(wire.Key, 1024)
+		if err != nil {
+			return marshalError("invalid_request", "invalid local key")
+		}
+		result, err := entry.reader.KVGet(ctx, rhiza.KVGetRequest{Key: string(key), Consistency: "local"})
+		if err != nil {
+			return marshalError(errorCode(err), "reader KV lookup failed")
+		}
+		return dataJSON(managedKVGetWire(result))
+	case "request_status":
+		selector, err := decodeManagedRequestSelector(call.Request, false)
+		if err != nil || selector == nil || (selector.Kind != "sql" && selector.Kind != "kv") {
+			return marshalError("invalid_request", "expected SQL or KV request selector")
+		}
+		result, err := entry.reader.RequestStatus(ctx, *selector)
+		if err != nil {
+			return marshalError(errorCode(err), "reader request status failed")
+		}
+		return dataJSON(managedStatusWire(selector.Kind, result))
 	case "query":
 		var req rhiza.QueryRequest
 		if decodeStrict(call.Request, &req) != nil || req.Consistency != "" && req.Consistency != "local" {

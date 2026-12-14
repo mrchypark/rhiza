@@ -1,4 +1,6 @@
 use super::{decode, encode, Error, QueryResult, Result, RhizaBuffer, RhizaReader};
+use super::{managed_request_selector, ManagedKVRead, ManagedRequestStatus, MutationKind};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -80,6 +82,30 @@ impl ManagedReadReplica {
             "query",
             json!({"sql":sql, "args":args, "consistency":"local"}),
         )
+    }
+
+    /// Reads the local materialized value without contacting a voter.
+    pub fn kv_get(&self, key: &[u8]) -> Result<ManagedKVRead> {
+        let wire = invoke(
+            self.handle,
+            "kv_get",
+            json!({"key_b64":STANDARD.encode(key)}),
+        )?;
+        ManagedKVRead::from_wire(wire)
+    }
+
+    /// Local SQL or KV receipt observation, not a retry permit or a fresh ACK.
+    pub fn request_status(
+        &self,
+        kind: MutationKind,
+        request_id: &[u8],
+    ) -> Result<ManagedRequestStatus> {
+        let wire = invoke(
+            self.handle,
+            "request_status",
+            managed_request_selector(kind, request_id),
+        )?;
+        ManagedRequestStatus::from_wire(kind, wire)
     }
 
     pub fn close(&mut self) -> Result<()> {
