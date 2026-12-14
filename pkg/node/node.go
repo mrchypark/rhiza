@@ -43,6 +43,7 @@ type Node struct {
 	bucket                       *objectstore.MeteredBucket
 	checkpoints                  *checkpoint.Manager
 	archive                      *recovery.Manager
+	responseChecks               generationChecks
 	checkpointer                 *checkpoint.AutoCheckpointer
 	localStore                   *localCheckpointIdentity
 	localBackup                  *recovery.LocalArchive

@@ -66,6 +66,27 @@ not a measured loss count. An absent, empty or unverifiable source archive
 cannot be promoted. Immutable voter membership and durability must match
 before reservation and sealing.
 
+### Guarded read cost
+
+Linearizable SQL, KV and Graph reads wait for snapshot durability and a live
+archive HEAD check after materialization. A slow HEAD can block responses
+even with quorum; a sealed or unavailable HEAD prevents success. Concurrent
+reads may share an observation only if they are ready before it starts.
+The result is not a lease or a cache for later reads.
+
+In CI, use the same runner for both revisions. On the reference revision,
+include `pkg/node/guard_cost_test.go` and the `testing.TB` parameter change
+to `managedAppendOnlyMembershipCores` in
+`pkg/node/managed_append_only_membership_test.go`:
+
+```sh
+go test ./pkg/node -run '^$' -bench '^BenchmarkGuardedRead$' -benchmem -cpu 1,8 -count 5
+```
+
+`head-attrs/op` counts archive HEAD Attributes calls per read against an
+in-memory bucket. The benchmark uses three WAL-backed voters and a published
+seed snapshot; it does not measure cloud latency or publication throughput.
+
 ### Source and routing
 
 Create the source with the exact `WriterImage` below. For Graph, change

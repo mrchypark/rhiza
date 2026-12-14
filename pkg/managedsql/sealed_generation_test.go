@@ -265,6 +265,7 @@ func TestManagedBeforeAckGraphForkLiveQuorums(t *testing.T) {
 	waitGraphHostPublicReady(t, ctx, reopened)
 	check(reopened, 2, seed, ack.MutationReceipt)
 	check(reopened, 2, next, post.MutationReceipt)
+	requireSealedSourceReopenDenied(t, ctx, source, old[0], src[0])
 	if err := sealer.VerifyRecoverySeal(ctx, op); err != nil {
 		t.Fatal(err)
 	}
@@ -513,9 +514,19 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		}
 	}
 	write := ExecuteRequest{RequestID: "new-write", SQL: "INSERT INTO restored VALUES(1)"}
+	query := QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"}
 	for _, h := range old {
 		if err := h.Ready(ctx); err != nil {
 			t.Fatal("source stopped", err)
+		}
+		if _, err := h.Query(ctx, query); !errors.Is(err, network.ErrDurabilityUnavailable) {
+			t.Fatal("sealed source linearizable SQL", err)
+		}
+		if _, err := h.KVGet(ctx, network.KVGetRequest{Key: put.Key, Consistency: "linearizable"}); !errors.Is(err, network.ErrDurabilityUnavailable) {
+			t.Fatal("sealed source linearizable KV", err)
+		}
+		if got, err := h.KVMutate(ctx, "put", put); !errors.Is(err, network.ErrDurabilityUnavailable) || got.Status == types.MutationCommitted {
+			t.Fatalf("sealed source KV retry: %+v %v", got, err)
 		}
 		if _, err := h.Execute(ctx, write); !errors.Is(err, network.ErrDurabilityUnavailable) {
 			t.Fatal("source still writable", err)
@@ -526,7 +537,7 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		t.Fatalf("post-cut ACK: %+v %v", post, err)
 	}
 	for _, h := range fresh {
-		rows, err := h.Query(ctx, QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"})
+		rows, err := h.Query(ctx, query)
 		if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || rows.Rows[0][0] != int64(1) {
 			t.Fatalf("post-cut SQL: %+v %v", rows, err)
 		}
@@ -548,8 +559,29 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 			t.Fatalf("restarted target receipt: %+v %v", got, err)
 		}
 	}
+	// Operator recovery changes authority, rejecting startup before archive load.
+	// Only the direct forks isolate the seal as the cause of rejection.
+	if !viaOperator {
+		requireSealedSourceReopenDenied(t, ctx, source, old[0], configs[0])
+	}
 	if err := sealer.VerifyRecoverySeal(ctx, operation); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func requireSealedSourceReopenDenied(t *testing.T, ctx context.Context, source *sqlStatusFixture, old *Host, cfg Config) {
+	t.Helper()
+	if err := source.closeHost(old); err != nil && !onlyArchiveSealed(err) {
+		t.Fatal("close sealed source", err)
+	}
+	cfg.ExperimentalGenerationGuard = true
+	h, err := source.open(ctx, cfg)
+	if err == nil {
+		_ = source.closeHost(h)
+		t.Fatal("sealed source reopened")
+	}
+	if !errors.Is(err, recovery.ErrArchiveSealed) {
+		t.Fatal("expected sealed source rejection", err)
 	}
 }
 
