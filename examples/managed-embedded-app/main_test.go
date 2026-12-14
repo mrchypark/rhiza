@@ -130,10 +130,25 @@ func checkDirectSchemaAndReopen(t *testing.T) {
 			}
 			if i == 0 {
 				write("sql", "w1", "/execute", "{\"request_id\":\"w1\",\"sql\":\"INSERT INTO application_items VALUES (1, 'ok', 'note-v2')\"}")
+				write("sql", "large-sql", "/execute", "{\"request_id\":\"large-sql\",\"sql\":\"INSERT INTO application_items VALUES (?, 'large', 'exact')\",\"args\":[9007199254740993]}")
+				write("graph", "large-graph", "/graph/execute", "{\"request_id\":\"large-graph\",\"cypher\":\"CREATE (:Large {key: $id})\",\"args\":{\"id\":9007199254740993}}")
 				write("kv", "k1", "/kv/put", "{\"request_id\":\"k1\",\"key\":\"color\",\"value\":\"cmVk\"}")
 				write("kv", "k2", "/kv/cas", "{\"request_id\":\"k2\",\"key\":\"color\",\"expected_exists\":true,\"expected\":\"cmVk\",\"value\":\"Ymx1ZQ==\"}")
 				write("graph", "g1", "/graph/execute", "{\"request_id\":\"g1\",\"cypher\":\"CREATE (:Item {name: $name})\",\"args\":{\"name\":\"tea\"},\"events\":[{\"stream\":\"items\",\"kind\":\"added\",\"payload\":\"tea\"}]}")
 				write("graph", "g2", "/graph/execute", "{\"request_id\":\"g2\",\"stream_offset\":{\"stream\":\"items\",\"consumer\":\"worker\",\"sequence\":1}}")
+			}
+			// 2^53+1 cannot survive an intermediate float64 conversion. Check
+			// persisted values, not just whether a similarly rounded filter matches.
+			for path, body := range map[string]string{
+				"/query":       "{\"sql\":\"SELECT id FROM application_items WHERE value='large'\",\"consistency\":\"linearizable\"}",
+				"/graph/query": "{\"cypher\":\"MATCH (n:Large) RETURN n.key\",\"consistency\":\"linearizable\"}",
+			} {
+				var result struct {
+					Rows [][]int64
+				}
+				if err := json.Unmarshal([]byte(request(path, body)), &result); err != nil || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || result.Rows[0][0] != 9007199254740993 {
+					t.Fatalf("%s lost integer precision: %+v err=%v", path, result, err)
+				}
 			}
 			if !strings.Contains(request("/kv/get", "{\"key\":\"color\",\"consistency\":\"linearizable\"}"), "Ymx1ZQ==") {
 				t.Fatal("missing CAS value")
@@ -217,6 +232,31 @@ func (db *fakeDB) Execute(_ context.Context, req rhiza.ExecuteRequest) (rhiza.Ex
 }
 func (db *fakeDB) Query(context.Context, rhiza.QueryRequest) (rhiza.QueryResponse, error) {
 	return rhiza.QueryResponse{}, nil
+}
+
+type selectorProbe struct {
+	fakeDB
+	start any
+}
+
+func (db *selectorProbe) GraphReachable(_ context.Context, req rhiza.GraphReachableRequest) (rhiza.GraphReachableResult, error) {
+	db.start = req.StartValue
+	return rhiza.GraphReachableResult{}, nil
+}
+
+func TestReachablePreservesIntegerSelector(t *testing.T) {
+	probe := &selectorProbe{}
+	h := handler(probe)
+	for _, n := range []string{"1", "9007199254740993", "9223372036854775808"} {
+		// The backend must see the literal, including overflow, to apply its
+		// own range and exact-type checks. This probe captures the input only.
+		req := httptest.NewRequest(http.MethodPost, "/graph/reachable", strings.NewReader("{\"start_value\":"+n+"}"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || probe.start != json.Number(n) {
+			t.Fatalf("selector %s: %d got %T(%v)", n, w.Code, probe.start, probe.start)
+		}
+	}
 }
 
 func TestReadinessAndWriteIdentity(t *testing.T) {

@@ -89,10 +89,20 @@ post graph/stream/read '{"stream":"items","limit":10}'
 post request/status '{"kind":"graph","request_id":"g3"}'
 ```
 
-### 인덱스를 설정한 고정 voter에서만 따라 하는 탐색 예제
+### GraphReachable: 직접 실행과 관리형 Graph의 차이
 
-`GraphReachable`에는 시작 속성의 노드별 인덱스가 필요합니다. 위 단독 실행의
-`ConfigFromEnv`는 이 인덱스를 만들지 않습니다. 직접 준비한 고정 voter별 `rhiza.Config`에
+- **직접 실행(direct)**은 시작 속성에 대한 노드별 로컬 인덱스가 필요합니다. 위 단독 실행의
+  `ConfigFromEnv`는 이 인덱스를 만들지 않습니다.
+- **관리형 Graph**(`rhiza-managed-request-graph-append-only/v1`)는 이 인덱스를 요구하지 않습니다.
+  [탐색 구현](../../pkg/materializer/graph_enabled.go)은 같은 읽기 스냅샷에서 시작 후보를 최대 두 개 조회해
+  값과 타입, 유일성을 확인한 뒤 간선을 탐색합니다. 후보가 두 개면 실패하며, 일치하지 않는 노드도
+  중간 조회 한도에 포함됩니다. SQL/KV 전용 관리형 프로필에서는 Graph를 사용할 수 없습니다.
+
+HTTP 디코더는 SQL·Graph 인자와 `start_value`의 숫자를 `json.Number`로 전달합니다.
+정수 키는 `9007199254740993`처럼 int64 범위의 정수 리터럴로 보내세요. 소수점이나 지수 표기는
+부동소수점으로 해석될 수 있으며, 클라이언트에서 이미 반올림한 값은 복구할 수 없습니다.
+
+다음은 **직접 실행** 예제입니다. 직접 준비한 고정 voter별 `rhiza.Config`에
 `"LocalGraphNodePropertyIndexes":[{"label":"Item","property":"name"}]`을 포함하고
 각 앱을 `RHIZA_APP_MODE=direct`, `RHIZA_PVC_CONFIG=<해당 voter의 전체 JSON 파일 경로>`로 엽니다.
 오퍼레이터가 만든 설정 파일을 직접 고치지 마세요.
