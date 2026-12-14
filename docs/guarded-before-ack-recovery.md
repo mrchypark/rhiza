@@ -97,6 +97,7 @@ PVC workloads and custom writer commands or environment are unsupported.
   Use `"OFF"` for manual-only operation. To request manual recovery, set the
   **Service** annotation `rhiza.mrchypark.dev/recover-source-uid` to the
   current source UID. This bypasses the incident timer, not safety checks.
+  A healthy quorum sample during rehearsal resets the automatic grace period.
 - Both paths stage a gated replacement and rehearse a nonempty read-only
   restore. The controller reserves the exact transition, permanently seals
   the source, then forks the latest sealed view into an isolated prefix under
@@ -113,3 +114,20 @@ PVC workloads and custom writer commands or environment are unsupported.
   let the same operation reconcile. Never clear the reservation or redirect
   traffic back to the sealed source. The generated `rhiza-dr-` target has
   automatic recovery disabled; this is not a chained failover mechanism.
+
+## Resuming after a Service replacement
+
+The source's `status.authority.transition` records the original `serviceUID`,
+`manual` flag and exact target. The controller rechecks the source and Service
+before reservation and again before sealing. These checks are not atomic
+across Kubernetes objects and object storage. A concurrent change may leave a
+reservation without a seal, or a sealed source awaiting cutover.
+
+If the Service was lost **after sealing**, retain the original source and
+target. Recreate the independent Service under the same name, with the exact
+source selectors above, and explicitly set its
+`rhiza.mrchypark.dev/recover-source-uid` annotation to the **source CR UID**.
+The replacement can resume only the original, verified seal and reserved
+target. It cannot initiate a seal for an existing reservation. If the source
+is still unsealed, the target was replaced, or reservation evidence is
+missing, stop and escalate. Do not synthesize status or remove the guard.

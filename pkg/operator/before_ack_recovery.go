@@ -206,6 +206,8 @@ func ExecuteV1Alpha2BeforeAckRecovery(ctx context.Context, store *V1Alpha2Status
 	return executeBeforeAckRecovery(ctx, store, bucket, req, nil)
 }
 
+var errGuardObservationReset = errors.New("automatic recovery not authorized")
+
 func (req V1Alpha2BeforeAckRequest) authorize(ctx context.Context, store *V1Alpha2StatusStore, a V1Alpha2AdmissionSnapshot, probe V1Alpha2ProbeFunc) error {
 	auto := req.Automatic
 	if auto == nil {
@@ -216,10 +218,10 @@ func (req V1Alpha2BeforeAckRequest) authorize(ctx context.Context, store *V1Alph
 	}
 	health, err := AssessV1Alpha2Quorum(ctx, store, req.Source, auto.AdminToken, auto.Policy, true, time.Now(), auto.SuspectedSince, auto.Completed, probe)
 	if err != nil {
-		return err
+		return errors.Join(errGuardObservationReset, err)
 	}
 	if health.Generation != auto.Authority.Generation || health.Decision != AutoRecover || health.QuorumVerified {
-		return fmt.Errorf("automatic recovery not authorized: %s", health.Reason)
+		return fmt.Errorf("%w: %s", errGuardObservationReset, health.Reason)
 	}
 	return nil
 }
@@ -261,7 +263,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		return zero, err
 	}
 	scope := r.guardScope(owner)
-	transition, err := r.transition(owner)
+	transition, err := r.transition(owner, req.Guards)
 	if err != nil {
 		return zero, err
 	}
@@ -307,17 +309,12 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
 			return zero, fmt.Errorf("rehearse managed restore: %w", err)
 		}
-		if !reserved {
-			if err := req.authorize(ctx, store, a, probe); err != nil {
-				return zero, err
-			}
-		}
 		if err := req.Guards.VerifyBeforeAckGuards(ctx, scope); err != nil {
 			return zero, err
 		}
 		// Access reviews are POSTs. Never issue them from the read-only
 		// VerifyV1Alpha2BeforeAckTarget path.
-		if k8s, ok := req.Guards.(*guardWriters); ok {
+		if k8s, ok := req.Guards.(guardChecks); ok {
 			if err := k8s.verifyActivationAccess(ctx); err != nil {
 				return zero, err
 			}
@@ -326,6 +323,21 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			return zero, err
 		}
 		if !reserved {
+			if err := req.authorize(ctx, store, a, probe); err != nil {
+				return zero, err
+			}
+			if intent, ok := req.Guards.(*guardIntent); ok {
+				live, err := store.Load(ctx, req.Source)
+				if err != nil {
+					return zero, err
+				}
+				if live.resourceVersion != a.status.resourceVersion || live.Authority() != a.Authority() {
+					return zero, fmt.Errorf("source changed before reservation")
+				}
+				if err := intent.check(ctx, a); err != nil {
+					return zero, err
+				}
+			}
 			pending, hadPending := a.Pending()
 			updated, obs, err := updateV1Alpha2Admission(ctx, store, a, func(auth map[string]json.RawMessage) { auth["transition"] = transition })
 			if err != nil {
@@ -343,6 +355,11 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		}
 		if err := verifyBeforeAckReservation(ctx, store, a, transition); err != nil {
 			return zero, err
+		}
+		if intent, ok := req.Guards.(*guardIntent); ok {
+			if err := intent.check(ctx, a); err != nil {
+				return zero, err
+			}
 		}
 		if err := sealBeforeAckSource(ctx, bucket, r); err != nil {
 			return zero, err
@@ -388,8 +405,12 @@ func (r beforeAckSealRequest) guardScope(owner string) V1Alpha2GuardScope {
 	return V1Alpha2GuardScope{OperationID: owner, Source: r.Source, SourcePrefix: r.SourcePrefix, SourceBinding: r.SourceBootstrap.PhysicalBinding, Target: r.Target, TargetPrefix: r.TargetPrefix, TargetAssignment: r.TargetAssignment}
 }
 
-func (r beforeAckSealRequest) transition(owner string) (json.RawMessage, error) {
-	return json.Marshal(map[string]any{"operationID": owner, "expectedGeneration": r.Source.Generation, "targetClusterUID": r.Target.UID, "targetAssignment": r.TargetAssignment.AssignmentID})
+func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerifier) (json.RawMessage, error) {
+	fields := map[string]any{"operationID": owner, "expectedGeneration": r.Source.Generation, "targetClusterUID": r.Target.UID, "targetAssignment": r.TargetAssignment.AssignmentID}
+	if intent, ok := guards.(*guardIntent); ok {
+		fields["serviceUID"], fields["manual"] = intent.originalUID, intent.manual
+	}
+	return json.Marshal(fields)
 }
 
 // VerifyV1Alpha2BeforeAckTarget checks the live reservation, guard coverage,
@@ -416,7 +437,7 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 	if err != nil {
 		return err
 	}
-	transition, err := r.transition(owner)
+	transition, err := r.transition(owner, req.Guards)
 	if err != nil || !sameJSON(transition, a.Transition()) || owner != result.OperationID || r.TargetPrefix != result.TargetPrefix {
 		return fmt.Errorf("recovery result differs from live transition")
 	}
