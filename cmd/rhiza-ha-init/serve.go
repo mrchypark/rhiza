@@ -150,7 +150,7 @@ func checkReady(ctx context.Context, client *http.Client, endpoint, token string
 
 func managedOperationUnavailable(w http.ResponseWriter, operation string, err error) {
 	switch operation {
-	case "execute", "query", "recover-pending", "leave-voter":
+	case "execute", "query", "recover-pending", "leave-voter", "kv", "graph", "request-status", "request-recover":
 	default:
 		operation = "unknown"
 	}
@@ -158,6 +158,16 @@ func managedOperationUnavailable(w http.ResponseWriter, operation string, err er
 	switch {
 	case errors.Is(err, network.ErrCommitUnknown):
 		code, recoveryRequired = "commit_unknown", true
+	case errors.Is(err, managedsql.ErrKVNotSubmitted):
+		code = "kv_not_submitted"
+		if pre, ok := errors.AsType[*managedsql.KVNotSubmittedError](err); ok {
+			recoveryRequired = pre.RecoveryRequired
+		}
+	case errors.Is(err, managedsql.ErrGraphNotSubmitted):
+		code = "graph_not_submitted"
+		if pre, ok := errors.AsType[*managedsql.GraphNotSubmittedError](err); ok {
+			recoveryRequired = pre.RecoveryRequired
+		}
 	case errors.Is(err, managedsql.ErrSQLNotSubmitted):
 		code = "sql_not_submitted"
 		var pre *managedsql.SQLNotSubmittedError
@@ -193,18 +203,19 @@ func managedOperationUnavailable(w http.ResponseWriter, operation string, err er
 	http.Error(w, "operation unavailable", http.StatusServiceUnavailable)
 }
 
-// managedHandler exposes only the private reference host's guarded SQL API.
+// managedHandler exposes the private reference host's guarded operations.
 func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 	if host == nil || token == "" {
 		return nil, errors.New("managed host and authentication token required")
 	}
 	mux := http.NewServeMux()
+	registerManagedData(mux, host)
 	decode := func(w http.ResponseWriter, r *http.Request, dst any) bool {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return false
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, network.MaxRequestBodyBytes)
 		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
 		if d.Decode(dst) != nil {

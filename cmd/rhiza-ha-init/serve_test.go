@@ -59,6 +59,11 @@ func TestCheckReadyUsesPrivateBearerAndRequiresNoContent(t *testing.T) {
 // provider parity. The API fixture can cancel finalization after durable SQL.
 func managedHTTPQuorum(t *testing.T) (*managedsql.Host, managedsql.Config, *httptest.Server, *atomic.Bool, <-chan struct{}) {
 	t.Helper()
+	return managedHTTPQuorumProtocol(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+}
+
+func managedHTTPQuorumProtocol(t *testing.T, protocol string) (*managedsql.Host, managedsql.Config, *httptest.Server, *atomic.Bool, <-chan struct{}) {
+	t.Helper()
 	ctx := context.Background()
 	cluster, _ := types.ManagedClusterID("uid", 0)
 	ns, err := node.ManagedNamespaceFor("", "uid", 0, "assignment", string(cluster))
@@ -184,24 +189,24 @@ func managedHTTPQuorum(t *testing.T) (*managedsql.Host, managedsql.Config, *http
 	store := &operator.V1Alpha2StatusStore{Kube: &operator.Kubernetes{BaseURL: kubeServer.URL, Namespace: "ns", TokenFile: tokenFile, Client: kubeServer.Client()}}
 	ref := operator.V1Alpha2ClusterRef{Name: "cluster", Namespace: "ns", UID: "uid"}
 	n := node.New(&configs[0].Runtime)
-	source, _, err := n.PreparedStartupBindingDigestsForProtocol(sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+	source, _, err := n.PreparedStartupBindingDigestsForProtocol(protocol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest, err := n.ManagedBootstrapPlanDigestForProtocol(source, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+	digest, err := n.ManagedBootstrapPlanDigestForProtocol(source, protocol, protocol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := operator.NewV1Alpha2ApplicationInitPlan(ref, "logical", "deployment", "assignment", source, digest, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+	plan, err := operator.NewV1Alpha2ApplicationInitPlan(ref, "logical", "deployment", "assignment", source, digest, protocol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan.ApplicationProtocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
+	plan.ApplicationProtocol = protocol
 	var spec map[string]json.RawMessage
 	_ = json.Unmarshal(obj["spec"], &spec)
 	spec["applicationProtocol"], _ = json.Marshal(plan.ApplicationProtocol)
 	obj["spec"], _ = json.Marshal(spec)
-	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: cluster, PhysicalBinding: source, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, Durability: types.ObjectStoreDurabilityBeforeAck}
+	bootstrap := operator.V1Alpha2BootstrapPlan{ClusterID: cluster, PhysicalBinding: source, EvidenceFormat: protocol, Durability: types.ObjectStoreDurabilityBeforeAck}
 	for i, member := range members {
 		bootstrap.Members = append(bootstrap.Members, operator.V1Alpha2BootstrapMember{PodUID: fmt.Sprintf("pod-%d", i), Member: member})
 	}
@@ -395,11 +400,16 @@ func managedHTTPWireStore(t *testing.T, readFailure func(*http.Request, error)) 
 
 func managedHTTPPost(t *testing.T, server *httptest.Server, route string, body any) (int, []byte) {
 	t.Helper()
+	return managedHTTPRequest(t, server, http.MethodPost, route, body)
+}
+
+func managedHTTPRequest(t *testing.T, server *httptest.Server, method, route string, body any) (int, []byte) {
+	t.Helper()
 	data, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := http.NewRequest(http.MethodPost, server.URL+route, bytes.NewReader(data))
+	r, err := http.NewRequest(method, server.URL+route, bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,6 +440,7 @@ func TestManagedHandlerCommittedWriteAndRecoveryDoNotReserveCR(t *testing.T) {
 	if code != http.StatusOK || json.Unmarshal(body, &ack) != nil || ack.Status != types.MutationCommitted || ack.Slot == 0 {
 		t.Fatalf("write: %d %s", code, body)
 	}
+	verifyHTTPReceipt(t, server, "sql", "write", ack.MutationReceipt)
 	code, body = managedHTTPPost(t, server, "/query", managedsql.QueryRequest{SQL: "SELECT COUNT(*) FROM pending_http", Consistency: "linearizable"})
 	var readback network.QueryResponse
 	if code != http.StatusOK || json.Unmarshal(body, &readback) != nil || readback.AppliedSlot < ack.Slot || !bytes.Contains(body, []byte(`"rows":[[1]]`)) {
