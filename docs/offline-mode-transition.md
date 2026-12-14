@@ -9,7 +9,9 @@ fence writers or change the mode of an existing data directory.
 - HA → Local requires **all** fixed voters, not a quorum or an archive.
   Use `CloseForTransition` for open, ready handles in one process, or the
   [distributed Job procedure](#distributed-transfer-with-a-kubernetes-job)
-  for separate eligible Pods. Use one Local source in the other direction.
+  for separate eligible Pods. For opted-in workloads use the
+  [mode controller](#automatic-planned-workload-transition).
+  Use one Local source in the other direction.
 - Do not use learners, reconfiguration, managed startup, or prepared recovery.
   Reserve separate trusted paths for sources, export, targets and backups.
   Prevent concurrent access and automatic restarts. The checkpoint contains
@@ -125,7 +127,9 @@ and a matching container terminated with reason `Completed`, signal 0 and
 exit code 0.
 
 Deployment, StatefulSet, Job and managed-controller **source** Pods do not
-qualify. Do not strip owner references, recreate a Pod to manufacture exit
+qualify **for this Job**. For opted-in Deployment and StatefulSet sources,
+use the [separate mode controller](#automatic-planned-workload-transition).
+Do not strip owner references, recreate a Pod to manufacture exit
 evidence, or treat a deletion response as termination. Block all external
 relaunch paths, including GitOps and manual restarts, before draining.
 Ensure all writers and outstanding storage work are accounted for. If you
@@ -230,7 +234,7 @@ Names, UIDs and node IDs must each be distinct.
 ### Run the operator once
 
 Use a trusted image containing the binary built from `./cmd/rhiza-operator`
-at `/operator`. Provision a Secret named `transition-finalizer` with **only**
+as `rhiza-operator` (the `Dockerfile.operator` entrypoint). Provision a Secret named `transition-finalizer` with **only**
 the Job's transfer environment above. Give its service account `get` on
 the planned Pods in the source namespace. For example, with a fresh set
 of names for this run, an explicit kubeconfig and `ns` set to the source
@@ -246,7 +250,7 @@ k create secret generic transition-signer --from-file=RHIZA_TRANSITION_SIGNING_K
 ```
 
 For HA repeat `--resource-name` for each expected Pod. Save the following
-as `transition-job.yaml`, replacing the example image with your pinned image.
+as `transition-job.yaml`.
 The Job runs **after** all source Pods have completed. It uses the mounted
 in-cluster service account, not a workstation kubeconfig.
 
@@ -263,8 +267,8 @@ spec:
       restartPolicy: Never
       containers:
         - name: operator
-          image: registry.example.org/rhiza-operator:example
-          command: ["/operator", "transition"]
+          image: ghcr.io/mrchypark/rhiza-operator:v0.33.0
+          command: ["rhiza-operator", "transition"]
           envFrom:
             - secretRef: {name: transition-finalizer}
             - secretRef: {name: transition-signer}
@@ -319,7 +323,7 @@ If a target fails, keep the approved export and follow the all-target
 discard rule below. Never start a partial roster.
 
 For a disposable functional example, build `./e2e/mode-transition` as
-`/fixture` alongside `/operator` and run the
+`/fixture` alongside the operator (the test image uses `/operator`) and run the
 [driver](../e2e/mode-transition/run.sh) in an isolated cluster:
 
 ```sh
@@ -329,6 +333,97 @@ KUBECONFIG=/private/test.kubeconfig RHIZA_MODE_IMAGE=example/rhiza-fixture:test 
 
 The harness uses synthetic data, disposable disks and shared test credentials.
 Do not copy its storage or credential model into a deployment.
+
+## Automatic planned workload transition
+
+This is an alternative to the ownerless Pod Job, not automatic failover.
+It scales **existing** workloads in a dedicated, trusted namespace. It
+does not provision disks, generate identities, rewrite templates, move
+traffic, or make arbitrary applications safe to terminate.
+
+1. Reserve a fresh transfer prefix and keys as in
+   [transfer store setup](#prepare-the-transfer-store-and-access). Use a
+   unique lowercase DNS label of at most 63 characters for the operation.
+   Do not reuse the example ID. Keep the CR and prefix after completion.
+   Only trusted operators may create requests or change workloads, status,
+   Pods, or finalizers. Run one exclusive controller with no other signers,
+   scalers, GitOps, rollout, manual restarts or automatic recovery. Disable
+   any PVC deletion on scale-down. Keep source disks offline after export.
+2. Prepare one Local Deployment and one zero-based Parallel StatefulSet
+   (at least three fixed disk-only voters). Both must already exist and
+   carry the workload **metadata label** `rhiza.io/mode-transition` set to
+   the operation ID. Use simple, disjoint matchLabels selectors. The source
+   must be fully rolled out and ready; the fresh target must be idle at
+   zero replicas with no previous instances or shared source storage.
+3. Stop incoming traffic and background jobs. Each source Pod must run
+   one application container, without init/ephemeral containers or restart
+   overrides, with zero restarts. On SIGTERM the application must drain,
+   call `PublishTransition` with that operation and its downward API Pod UID,
+   then exit zero only on success. Budget terminationGracePeriodSeconds for
+   the entire export. Require a cluster that preserves terminal Pod and
+   container status under a finalizer. A lost Pod is not a shutdown proof.
+4. Each target must already be configured to `FetchTransition` for the
+   same operation on fresh disks and implement the
+   [all-target start barrier](#install-behind-a-start-barrier).
+   Configure readiness probes to report ready only after installation,
+   coordinated open and application checks. Require application-side
+   protection against restarting a failed or partial installation.
+5. Install [the CRD](../deploy/operator/mode-crd.yaml) and apply the
+   [namespace RBAC](../deploy/operator/mode-rbac.yaml) in that namespace.
+   Run `rhiza-operator mode-controller` as ServiceAccount `rhiza-mode-controller`
+   with `POD_NAMESPACE` and the same transfer settings, verification and
+   signing secrets and temporary storage as the Job. The Role grants Pod
+   updates for finalizers; do not use it in a shared namespace.
+   The controller polls its namespace once per second. Alternatively run
+   `rhiza-operator mode-controller <name>` for a single existing request, **not**
+   alongside the polling controller.
+
+For the watcher, apply the
+[example Deployment](../deploy/operator/mode-controller.example.yaml)
+in the same namespace after provisioning `transition-finalizer` (transfer settings and
+`RHIZA_TRANSITION_VERIFY_KEY`) and `transition-signer`
+(`RHIZA_TRANSITION_SIGNING_KEY`). Size node-local scratch space for the full
+checkpoint. Keep a single replica and never roll out or replace the watcher
+during a transition. Recreate strategy is not leader election or fencing.
+
+Create an immutable request when ready to stop. For example:
+
+```yaml
+apiVersion: rhiza.mrchypark.dev/v1alpha1
+kind: RhizaModeTransition
+metadata:
+  name: move-74b63e329e8c4b62b7d1
+spec:
+  operation: move-74b63e329e8c4b62b7d1
+  clusterID: local-origin
+  sourceLocal: true
+  deployment: local-origin
+  statefulSet: new-ha
+  haReplicas: 3
+  sourceNodeIDs: [local]
+```
+
+For HA → Local use a fresh operation and Local target, set
+`sourceLocal: false`, and provide the HA cluster ID and **every** source
+node ID in StatefulSet ordinal order (exactly `haReplicas`, 3–128).
+Workload names must be DNS labels. Request name must equal operation.
+
+Inspect `status.phase` with `kubectl get rhizamodetransitions`. The
+controller records workload and container identities (`Captured`) before
+placing any Pod holds. It resumes partial holds only for that saved roster,
+rechecks it before scaling the source to zero (`Stopping`), checks each
+original container's clean exit and the controlled workload roster, then
+reserves `Signing` and calls the same signed finalizer as the Job.
+Only after durable `Approved` status does it release holds and scale the
+target (`Starting`). `Succeeded` requires all desired replicas updated,
+ready and available. Verify application data and receipts before traffic.
+
+On `Failed`, stalled progress or interrupted signing/scale, block traffic,
+keep disks, transfer objects, status and Pod evidence, and inspect controller
+logs. Never remove holds to manufacture success, blindly replay approval,
+or bring the old writers back online. Ambiguous actions require manual
+investigation; there is no automatic rollback. The controller cannot
+prove safety against malicious status changes or out-of-band restarts.
 
 ## Failure and retention
 

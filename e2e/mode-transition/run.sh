@@ -3,6 +3,10 @@
 set -eu
 : "${KUBECONFIG:?set isolated kubeconfig}" "${RHIZA_MODE_IMAGE:?set fixture image}"
 [ -f "$KUBECONFIG" ] || exit 2
+case "${1:-}" in
+  ""|controller|watch) ;;
+  *) echo "usage: $0 [controller|watch]" >&2; exit 2 ;;
+esac
 nonce=$(openssl rand -hex 12)
 ns=mode-$nonce
 outbound=promote-$nonce
@@ -11,18 +15,54 @@ first=origin-$nonce
 second=return-$nonce
 voters="ha-1 ha-2 ha-3"
 pod_uids='{}'
+mode=${1:-}
+if [ "$mode" = watch ]; then second=$first; fi
 k() { kubectl --kubeconfig="$KUBECONFIG" --request-timeout=200s -n "$ns" "$@"; }
 
 cleanup() {
   code=$?
   trap - EXIT INT TERM
   set +e
+  if [ "$(k get namespace "$ns" -o jsonpath='{.metadata.uid}')" != "$nsuid" ]; then
+    echo "Cannot verify namespace ownership: $ns" >&2
+    exit 1
+  fi
   if [ "$code" != 0 ]; then
     k get pods,jobs -o wide >&2
     for resource in $(k get pods -o name); do
       k logs "$resource" --tail=50 --prefix >&2
     done
     k get events --sort-by=.metadata.creationTimestamp >&2
+    if [ -n "$mode" ]; then
+      for op in "$outbound" "$inbound"; do
+        k get rhizamodetransition "$op" --ignore-not-found \
+          -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,REASON:.status.reason' >&2
+      done
+      # Stop reconciliation before removing holds. Only the failed run's
+      # two exact finalizers are eligible, never another controller's.
+      if [ "$mode" = watch ]; then
+        k delete pod watcher --ignore-not-found --timeout=40s
+      else
+        k delete job "$outbound" "$inbound" --ignore-not-found --cascade=foreground --timeout=30s
+      fi || {
+        echo "Cannot stop transition controller; retaining holds in $ns" >&2
+        exit 1
+      }
+      k get pods -o json | jq -r --arg ns "$ns" --arg a "transition.rhiza.io/$outbound" \
+        --arg b "transition.rhiza.io/$inbound" '
+        .items[].metadata | select(.namespace==$ns and (.uid|length)>0) |
+        . as $m | (.finalizers // [] | to_entries | reverse[]) |
+        select(.value==$a or .value==$b) |
+        ("/metadata/finalizers/"+(.key|tostring)) as $path |
+        [$m.name, ([{op:"test",path:"/metadata/uid",value:$m.uid},
+                    {op:"test",path:$path,value:.value},{op:"remove",path:$path}]|tojson)] | @tsv' |
+      while read -r pod_name patch; do
+        k patch pod "$pod_name" --type=json -p "$patch" >&2
+      done
+      # Keep the gateway alive while source SIGTERM publishes its checkpoint.
+      k delete deployment/origin deployment/returned statefulset/ha \
+        --ignore-not-found --cascade=foreground --timeout=45s
+    fi
   fi
   if [ "$(k get namespace "$ns" -o jsonpath='{.metadata.uid}')" != "$nsuid" ]; then
     echo "Cannot verify namespace ownership: $ns" >&2
@@ -58,7 +98,7 @@ pinned_pod() {
 
 marker() {
   # Fail on terminal errors and on missing or ambiguous receipts.
-  for attempt in $(seq 1 180); do
+  for _ in $(seq 1 180); do
     current=$(pinned_pod "$1") || return 1
     phase=$(printf '%s' "$current" | jq -er '.status.phase') || return 1
     case "$phase" in
@@ -86,7 +126,7 @@ signal() {
 }
 
 source_record() {
-  for attempt in $(seq 1 180); do
+  for _ in $(seq 1 180); do
     current=$(pinned_pod "$1") || return 1
     case "$(printf '%s' "$current" | jq -r '.status.phase')" in
       Succeeded) break ;;
@@ -115,7 +155,7 @@ operator() {
           env:[{name:"POD_NAMESPACE",valueFrom:{fieldRef:{fieldPath:"metadata.namespace"}}},
                {name:"RHIZA_TRANSITION_BUCKET",value:$bucket}],
           volumeMounts:[{name:"plan",mountPath:"/plan",readOnly:true}]}]}}}}' | k create -f -
-  for attempt in $(seq 1 180); do
+  for _ in $(seq 1 180); do
     state=$(k get job "$1" -o json | jq -r '.status | if .failed then "failed" elif .succeeded==1 then "ok" else "pending" end')
     case "$state" in
       failed) return 1 ;;
@@ -132,9 +172,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 echo "Isolated namespace $ns"
-k create serviceaccount transition
-k create role transition --verb=get --resource=pods
-k create rolebinding transition --role=transition --serviceaccount="$ns:transition"
+if [ -z "$mode" ]; then
+  k create serviceaccount transition
+  k create role transition --verb=get --resource=pods
+  k create rolebinding transition --role=transition --serviceaccount="$ns:transition"
+fi
 # Keep the private key out of argv, logs and the fixture's settings.
 signer=$(openssl genpkey -algorithm ED25519)
 signing_key=$(printf '%s\n' "$signer" | openssl pkcs8 -topk8 -nocrypt -outform DER | openssl base64 -A)
@@ -174,12 +216,27 @@ jq -n --arg image "$image" --argjson args "$args" --argjson port "$port" '
 k expose pod store --port=9000 --target-port="$port"
 k wait --for=condition=Ready pod/store --timeout=120s
 
-pod origin origin "$first"
-origin=$(source_record origin local)
-original=$(marker origin ORIGINAL)
-operator "$outbound" local-origin true "[$origin]" "$first"
+if [ -n "$mode" ]; then
+  # shellcheck source-path=SCRIPTDIR source=controller.sh
+  . "$(dirname "$0")/controller.sh"
+  setup_controller
+  voters="ha-0 ha-1 ha-2"
+  workload Deployment origin origin "$first" "$outbound" 1
+  workload StatefulSet ha ha "$first" "$outbound" 0
+  k rollout status deployment/origin --timeout=150s
+  origin_pod=$(pin_workload origin 1)
+  pin_uid "$origin_pod"
+  original=$(marker "$origin_pod" ORIGINAL)
+  start_controller "$outbound" local-origin true origin "$first" '["local"]'
+  for p in $voters; do pin_uid "$p"; done
+else
+  pod origin origin "$first"
+  origin=$(source_record origin local)
+  original=$(marker origin ORIGINAL)
+  operator "$outbound" local-origin true "[$origin]" "$first"
+  for p in $voters; do pod "$p" ha "$first"; done
+fi
 
-for p in $voters; do pod "$p" ha "$first"; done
 members='[]'
 for p in $voters; do
   id=$(marker "$p" PREPARED)
@@ -189,7 +246,8 @@ for p in $voters; do
 done
 roster=$(jq -cn --argjson voters "$members" --argjson original "$original" '{Voters:$voters,Original:$original}')
 for p in $voters; do signal "$p" roster "$roster"; done
-cluster=$(marker ha-1 CLUSTER)
+leader=${voters%% *}
+cluster=$(marker "$leader" CLUSTER)
 for p in $voters; do
   marker "$p" INSTALLED
   actual=$(marker "$p" CLUSTER)
@@ -197,10 +255,25 @@ for p in $voters; do
 done
 for p in $voters; do signal "$p" open true; done
 for p in $voters; do marker "$p" READY; done
-signal ha-1 write true
-ha=$(marker ha-1 HA_ACK)
+signal "$leader" write true
+ha=$(marker "$leader" HA_ACK)
 for p in $voters; do signal "$p" verify "$ha"; done
 for p in $voters; do marker "$p" VERIFIED; done
+acks=$(jq -cn --argjson original "$original" --argjson ha "$ha" '{original:$original,ha:$ha}')
+
+if [ -n "$mode" ]; then
+  finish_controller "$outbound" origin ha 3
+  k label statefulset ha rhiza.io/mode-transition="$inbound" --overwrite
+  workload Deployment returned returned "$second" "$inbound" 0 "$acks"
+  ids=$(printf '%s' "$members" | jq -ce 'map(.ID)')
+  start_controller "$inbound" "$cluster" false returned "$second" "$ids"
+  returned_pod=$(pin_workload returned 1)
+  pin_uid "$returned_pod"
+  marker "$returned_pod" PASS
+  finish_controller "$inbound" ha returned 1
+  echo "PASS $mode Local -> three persistent voters -> Local ($image)"
+  exit 0
+fi
 
 pids=''
 for p in $voters; do
@@ -217,7 +290,6 @@ for p in $voters; do
   sources=$(jq -cn --argjson list "$sources" --argjson record "$record" '$list + [$record]')
 done
 operator "$inbound" "$cluster" false "$sources" "$second"
-acks=$(jq -cn --argjson original "$original" --argjson ha "$ha" '{original:$original,ha:$ha}')
 pod returned returned "$second" "$acks"
 source_record returned local >/dev/null
 marker returned PASS

@@ -9,6 +9,9 @@ import (
 	"io"
 	"net"
 	"os"
+	ossignal "os/signal"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -94,7 +97,8 @@ func buckets(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{os.Getenv("RHIZA_TRANSITION_BUCKET"), os.Getenv("RETURN_BUCKET")} {
+	names := []string{os.Getenv("RHIZA_TRANSITION_BUCKET"), os.Getenv("RETURN_BUCKET")}
+	for _, name := range slices.Compact(names) {
 		if err := s.MakeBucket(ctx, name, minio.MakeBucketOptions{Region: "us-east-1"}); err != nil {
 			return err
 		}
@@ -110,6 +114,11 @@ func run(ctx context.Context) error {
 		return errors.New("expected phase")
 	}
 	phase := os.Args[1]
+	if phase == "ready" {
+		_, err := os.Stat("/work/ready")
+		return err
+	}
+	managed := os.Getenv("FIXTURE_MANAGED") == "true"
 	c := rhiza.Config{Local: true, DataDir: "/work/data", NodeID: "local", ClusterID: "local-origin"}
 	var r roster
 	switch phase {
@@ -191,6 +200,11 @@ func run(ctx context.Context) error {
 		if err := emit("ORIGINAL", first); err != nil {
 			return err
 		}
+		if managed {
+			if err := readyUntilStop(ctx); err != nil {
+				return err
+			}
+		}
 		return rhiza.PublishTransition(ctx, db, os.Getenv("OUTBOUND"), os.Getenv("POD_UID"))
 	case "ha":
 		if err := check(ctx, db, "original", r.Original); err != nil {
@@ -227,9 +241,15 @@ func run(ctx context.Context) error {
 			return err
 		}
 		fmt.Println("VERIFIED", c.NodeID)
-		var stop bool
-		if err := wait(ctx, "stop", &stop); err != nil {
-			return err
+		if managed {
+			if err := readyUntilStop(ctx); err != nil {
+				return err
+			}
+		} else {
+			var stop bool
+			if err := wait(ctx, "stop", &stop); err != nil {
+				return err
+			}
 		}
 		if err := os.Setenv("RHIZA_TRANSITION_BUCKET", os.Getenv("RETURN_BUCKET")); err != nil {
 			return err
@@ -269,12 +289,26 @@ func run(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := reopened.Close(); err != nil {
-			return err
-		}
 		fmt.Println("PASS SQL KV Graph receipts retries and Local restart")
-		return nil
+		if managed {
+			if err := readyUntilStop(ctx); err != nil {
+				return err
+			}
+		}
+		return reopened.Close()
 	}
+}
+
+// Only become eligible for planned scale-down after all assertions pass.
+// SIGTERM initiates the drained export; keep the export context live.
+func readyUntilStop(ctx context.Context) error {
+	stopping, cancel := ossignal.NotifyContext(ctx, syscall.SIGTERM)
+	defer cancel()
+	if err := os.WriteFile("/work/ready", nil, 0600); err != nil {
+		return err
+	}
+	<-stopping.Done()
+	return ctx.Err()
 }
 
 func write(ctx context.Context, db *rhiza.DB, name string) (ack, error) {
