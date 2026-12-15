@@ -47,7 +47,7 @@ jobs:
           go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedLearnerPromotionRequiresVerifiedStartup$' -count=1 -timeout=60s
       - name: Actual genesis catch-up before embedded schema startup
         run: |
-          go test -v -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualGenesisCatchup|ConcurrentGenesisStartup|CloseCancelsGenesisStartup)$' -count=1 -timeout=60s
+          go test -v -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualGenesisCatchup|PeerWinsBeforeSlotReservation|ConcurrentGenesisStartup|CloseCancelsGenesisStartup)$' -count=1 -timeout=60s
           go test -v -race -tags rhiza_local_testhooks ./pkg/node -run '^(TestInitialCatchUpLatchRejectsFailureAndSurvivesLaterNotReady|TestInitialCatchUpLatchSingletonOpen|TestManagedInitialCatchUpCompletedSignalDoesNotBypassRuntimeErrors)$' -count=1 -timeout=60s
       - name: Preserve diagnostics
         if: always()

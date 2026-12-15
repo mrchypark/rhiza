@@ -34,6 +34,7 @@ type batchResult struct {
 }
 
 type batchItem struct {
+	singleton bool
 	ctx       context.Context
 	requestID string
 	encoded   []byte
@@ -54,6 +55,7 @@ type mutationBatcher[T any] struct {
 	encodeItem     func(T) ([]byte, error)
 	assemble       func([][]byte) ([]byte, error)
 	requestID      func(T) string
+	singleton      func(T) bool
 	baseSize       int
 	valueLimit     int
 	batchLimit     int
@@ -161,6 +163,9 @@ func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encod
 		ctx: ctx, requestID: b.requestID(command), encoded: encoded,
 		reserved: len(encoded) + batchItemOverhead, enqueued: time.Now(), result: make(chan batchResult, 1),
 	}
+	// A schema proposal may reuse a peer's receipt. Never skip unrelated SQL
+	// alongside it when its original is already in the certified prefix.
+	item.singleton = b.singleton != nil && b.singleton(command)
 	if len(leases) != 0 {
 		item.lease = leases[0]
 		if item.lease != nil && !item.lease.transfer() {
@@ -260,7 +265,7 @@ func (b *mutationBatcher[T]) run() {
 		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
-		for len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
+		for !first.singleton && len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
 			var next *batchItem
 			select {
 			case next = <-b.input:
@@ -303,7 +308,7 @@ func (b *mutationBatcher[T]) run() {
 			}
 			b.releaseQueue(next.reserved)
 			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(next.encoded))
-			if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+			if next.singleton || encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
 				carry = next
 				break collect
 			}
