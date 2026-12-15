@@ -329,9 +329,20 @@ func (n *Node) checkInternalApplicationRuntimeObserved(ctx context.Context, retr
 
 func (n *Node) replayManagedAdmission(ctx context.Context, target, verifiedBarrier quepaxa.Slot) error {
 	if verifiedBarrier == 0 {
-		return n.replayLocalDecisions(ctx)
+		if !isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
+			return n.replayLocalDecisions(ctx)
+		}
+		// Capture the continuous certified prefix once. This bounds work,
+		// not admission authority: later gaps still require recovery and
+		// unowned reads still need a complete final history.
+		target = max(target, n.core.Tip())
+		if target == 0 {
+			// Empty prefix: zero would select unbounded replay internally.
+			n.replayMu.Lock()
+			defer n.replayMu.Unlock()
+			return n.diskRecoveryErr
+		}
 	}
-	// WaitTip has certified the combined ReadIndex and owned barrier cut.
 	// Keep replay's disk recovery check even when already applied.
 	return n.replayLocalDecisionsThrough(ctx, target)
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,44 @@ import (
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestManagedTransientGapBoundsPassiveReplay(t *testing.T) {
+	f := newManagedGraphAdmissionRaceFixture(t)
+	f.transport.releaseHeld()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n := f.node
+	first, err := types.EncodeManagedGraphExecution(types.GraphCommand{RequestID: "first", Cypher: "CREATE (:Passive)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordFreshAdmissionControl(t, ctx, f, 9, first, true)
+	rechecked, pages := false, 0
+	defer localtesthooks.Set(func(event string) {
+		switch event {
+		case "node:managed-control:before-certificate-recheck":
+			rechecked = true
+			if slot, _, err := n.core.Propose(ctx, first); err != nil || slot != 9 {
+				t.Fatalf("natural certificate slot=%d err=%v", slot, err)
+			}
+		case "node:replay-local-decisions:before-page":
+			// Move the tip before each fetch, including the one fixed retry.
+			// Cap the producer so an unbounded implementation fails promptly.
+			if !rechecked || pages >= 2 {
+				return
+			}
+			pages++
+			value := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{byte(pages)})
+			if slot, _, err := n.core.Propose(ctx, value); err != nil || slot != quepaxa.Slot(9+pages) {
+				t.Fatalf("suffix slot=%d err=%v", slot, err)
+			}
+		}
+	})()
+	err = n.admitInternalApplication(ctx)
+	if err == nil || !strings.Contains(err.Error(), "unresolved certified history") || pages != 2 || n.material.Tip() != 10 || n.core.Tip() != 11 {
+		t.Fatalf("pages=%d applied=%d certified=%d err=%v", pages, n.material.Tip(), n.core.Tip(), err)
+	}
+}
 
 func TestManagedTransientSQLGap(t *testing.T) {
 	for _, mode := range []string{"certify", "concurrent-owner", "cancel", "binding-close", "persistent"} {
