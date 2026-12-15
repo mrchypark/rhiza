@@ -319,14 +319,15 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 	defer cancel()
 	var configs []Config
 	var source *sqlStatusFixture
+	var recoveryWire *sqlWireControl
 	var sourceEndpoint *httptest.Server
 	var recoveryEndpoint string
 	if stopSource {
-		// Separate listeners share the same object map. Closing the source
-		// listener joins even canceled HTTP handlers before recovery starts.
-		store, wire := sqlWireStore(t)
-		sourceEndpoint = httptest.NewServer(store.Config.Handler)
-		t.Cleanup(sourceEndpoint.Close)
+		// Only the ACK cut will populate the operator and target store.
+		var store *httptest.Server
+		store, recoveryWire = sqlWireStore(t)
+		var wire *sqlWireControl
+		sourceEndpoint, wire = sqlWireStore(t)
 		configs, source = sqlClusterWithIdentity(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 3, durability, false,
 			func(f *sqlStatusFixture, id types.NodeID, _ int) string { return f.reservePeer(t, id) },
 			"", strings.TrimPrefix(sourceEndpoint.URL, "http://"))
@@ -393,6 +394,10 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 	if err != nil || ddl.Status != types.MutationCommitted {
 		t.Fatalf("seed SQL: %+v %v", ddl, err)
 	}
+	var ddlCut wireSnapshot
+	if stopSource {
+		ddlCut = source.source.snapshot()
+	}
 	put := network.KVMutationRequest{RequestID: "key", Key: "a", Value: []byte("stored")}
 	ack, err := old[1].KVMutate(ctx, "put", put)
 	if err != nil || ack.Status != types.MutationCommitted {
@@ -401,7 +406,9 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 	seed := ExecuteRequest{RequestID: "pre-loss", SQL: "INSERT INTO restored VALUES(7)"}
 	var seedAck ExecuteResponse
 	if stopSource {
+		kvCut := source.source.snapshot()
 		seedAck, err = old[2].Execute(ctx, seed)
+		sqlCut := source.source.snapshot()
 		if err != nil || seedAck.Status != types.MutationCommitted {
 			t.Fatalf("pre-loss SQL: %+v %v", seedAck, err)
 		}
@@ -425,7 +432,22 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 				t.Fatalf("close source peer %d: %v", i, err)
 			}
 		}
+		// Join outstanding source HTTP handlers before any recovery reads.
+		// Shutdown publications remain confined to the discarded source store.
 		sourceEndpoint.Close()
+		ddlDB := restoreACKCut(t, ctx, configs[0], source.source.finalPrefix, ddlCut, ddl.Slot)
+		requireCutRows(t, ctx, ddlDB, "SELECT CAST(count(*) AS TEXT) FROM restored", "0")
+		requireCutReceipt(t, ctx, ddlDB, types.MutationSQL, sql.RequestID, ddl.MutationReceipt)
+		if err := checkCutReceipt(ctx, ddlDB, types.MutationKV, put.RequestID, ack.MutationReceipt); !errors.Is(err, errMissingACK) {
+			t.Fatalf("missing KV publication control: want missing ACK, got %v", err)
+		}
+		kvDB := restoreACKCut(t, ctx, configs[0], source.source.finalPrefix, kvCut, ack.Slot)
+		requireCutReceipt(t, ctx, kvDB, types.MutationSQL, sql.RequestID, ddl.MutationReceipt)
+		requireCutReceipt(t, ctx, kvDB, types.MutationKV, put.RequestID, ack.MutationReceipt)
+		if v, found, err := kvDB.KVGet(ctx, put.Key, time.Now()); err != nil || !found || string(v) != "stored" {
+			t.Fatalf("KV ACK snapshot: %q found=%t err=%v", v, found, err)
+		}
+		recoveryWire.install(sqlCut)
 		for _, c := range targetConfigs {
 			if files, err := os.ReadDir(c.Runtime.DataDir); err != nil || len(files) != 0 {
 				t.Fatalf("target %s not empty: %v %v", c.Runtime.NodeID, files, err)
@@ -621,6 +643,10 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 		}
 		for _, h := range fresh {
 			checkRows(h, 7)
+			got, err := h.RecoverRequest(ctx, network.RequestStatusRequest{Kind: "sql", RequestID: seed.RequestID})
+			if err != nil || got.SQL == nil || got.SQL.MutationReceipt != seedAck.MutationReceipt {
+				t.Fatalf("pre-loss SQL original: %+v %v", got, err)
+			}
 			retry, err := h.Execute(ctx, seed)
 			if err != nil || retry.MutationReceipt != seedAck.MutationReceipt {
 				t.Fatalf("pre-loss SQL retry: %+v %v", retry, err)

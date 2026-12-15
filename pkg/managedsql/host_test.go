@@ -38,7 +38,16 @@ import (
 
 // This bounded wire fixture exercises the actual S3 SDK, not provider parity.
 // Provider contract qualification remains in the emulator/CI suites.
+type wireObject struct {
+	body []byte
+	etag string
+}
+
+type wireSnapshot map[string]wireObject
+
 type sqlWireControl struct {
+	snapshot                func() wireSnapshot
+	install                 func(wireSnapshot)
 	hideArchive             atomic.Bool
 	hideMembership          atomic.Bool
 	hideBirth               atomic.Bool
@@ -201,14 +210,28 @@ func TestGraphRootPUTCancellationOnlyDuringGatedDrain(t *testing.T) {
 func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 	t.Helper()
 	var mu sync.Mutex
-	type storedObject struct {
-		body []byte
-		etag string
-	}
-	objects := map[string]storedObject{}
+	objects := wireSnapshot{}
 	foreign := []byte("unexpected existing object")
-	foreignObject := storedObject{foreign, fmt.Sprintf("\"%x\"", md5.Sum(foreign))}
+	foreignObject := wireObject{foreign, fmt.Sprintf("\"%x\"", md5.Sum(foreign))}
 	control := &sqlWireControl{}
+	// Capture one atomic cut, including HEAD and its referenced objects.
+	control.snapshot = func() wireSnapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		cut := make(wireSnapshot, len(objects))
+		for key, obj := range objects {
+			cut[key] = wireObject{bytes.Clone(obj.body), obj.etag}
+		}
+		return cut
+	}
+	control.install = func(cut wireSnapshot) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(objects) != 0 {
+			t.Fatal("snapshot requires an empty store")
+		}
+		objects = cut
+	}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			control.deleteRequests.Add(1)
@@ -410,7 +433,7 @@ func sqlWireStore(t *testing.T) (*httptest.Server, *sqlWireControl) {
 				_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
 				return
 			}
-			objects[key] = storedObject{body, bodyETag}
+			objects[key] = wireObject{body, bodyETag}
 			if key == control.finalPrefix+"/checkpoint/CURRENT" && control.currentStored != nil {
 				select {
 				case control.currentStored <- struct{}{}:

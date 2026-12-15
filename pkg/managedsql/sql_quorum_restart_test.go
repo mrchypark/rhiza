@@ -2,16 +2,18 @@ package managedsql
 
 import (
 	"context"
-	"database/sql"
-	"net/url"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/objstore"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
@@ -63,39 +65,30 @@ func TestManagedSQLColdQuorumRestartAndIndependentRestore(t *testing.T) {
 	execute(0, ExecuteRequest{RequestID: "create", SQL: "CREATE TABLE cold(value TEXT NOT NULL)"})
 	first := ExecuteRequest{RequestID: "first", SQL: "INSERT INTO cold VALUES ('before')"}
 	a := execute(0, first)
+	firstCut := fixture.source.snapshot()
 	stop(0)
 	second := ExecuteRequest{RequestID: "second", SQL: "INSERT INTO cold VALUES ('degraded')"}
 	b := execute(1, second)
+	secondCut := fixture.source.snapshot()
 	stop(1)
 	stop(2)
 
-	cfg := configs[0].Runtime
-	bucket, err := objstore.NewBucketForNamespace(ctx, objstore.Config{Provider: objstore.ProviderS3, Endpoint: cfg.ObjStoreEndpoint, Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion, Insecure: cfg.ObjStoreInsecure, AccessKey: cfg.ObjStoreAccessKey, SecretKey: cfg.ObjStoreSecretKey}, fixture.source.finalPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bucket.Close()
-	view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, fixture.source.finalPrefix, 1, quepaxa.Cluster{ConfigID: 1, Members: cfg.Members}, sqlpolicy.ManagedRequestMaterializationPolicy, types.DefaultIdempotencyWindowSlots, configs[0].Plan.ApplicationProtocol, cfg.EnableReconfiguration)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uint64(view.Tip()) < b.Slot {
-		t.Fatalf("certified tip %d behind ACK %d", view.Tip(), b.Slot)
-	}
-	restored, err := recovery.PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(t.TempDir(), "fresh"), sqlpolicy.ManagedRequestMaterializationPolicy, types.DefaultIdempotencyWindowSlots)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite3", (&url.URL{Scheme: "file", Path: restored.SQLitePath, RawQuery: "mode=ro"}).String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
 	const query = "SELECT group_concat(value, ',') FROM (SELECT value FROM cold ORDER BY rowid)"
-	var got string
-	if err := db.QueryRowContext(ctx, query).Scan(&got); err != nil || got != "before,degraded" {
-		t.Fatalf("independent restore: %q %v", got, err)
+	restore := func(cut wireSnapshot, slot uint64) *materializer.Materializer {
+		return restoreACKCut(t, ctx, configs[0], fixture.source.finalPrefix, cut, slot)
 	}
+	early := restore(firstCut, a.Slot)
+	requireCutRows(t, ctx, early, query, "before")
+	requireCutReceipt(t, ctx, early, types.MutationSQL, first.RequestID, a.MutationReceipt)
+	// Negative control: the valid earlier publication lacks the second ACK,
+	// even though graceful shutdown has now flushed the live store.
+	if err := checkCutReceipt(ctx, early, types.MutationSQL, second.RequestID, b.MutationReceipt); !errors.Is(err, errMissingACK) {
+		t.Fatalf("missing publication control: want missing ACK, got %v", err)
+	}
+	late := restore(secondCut, b.Slot)
+	requireCutRows(t, ctx, late, query, "before,degraded")
+	requireCutReceipt(t, ctx, late, types.MutationSQL, first.RequestID, a.MutationReceipt)
+	requireCutReceipt(t, ctx, late, types.MutationSQL, second.RequestID, b.MutationReceipt)
 
 	start()
 	for _, retry := range []struct {
@@ -116,5 +109,69 @@ func TestManagedSQLColdQuorumRestartAndIndependentRestore(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(rows.Rows, [][]any{{"before,degraded,resumed"}}) {
 			t.Fatalf("voter %d: %+v %v", i, rows, err)
 		}
+	}
+}
+
+func restoreACKCut(t *testing.T, ctx context.Context, config Config, prefix string, cut wireSnapshot, slot uint64) *materializer.Materializer {
+	t.Helper()
+	server, wire := sqlWireStore(t)
+	wire.install(cut)
+	cfg := config.Runtime
+	bucket, err := objstore.NewBucketForNamespace(ctx, objstore.Config{Provider: objstore.ProviderS3, Endpoint: strings.TrimPrefix(server.URL, "http://"), Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion, Insecure: cfg.ObjStoreInsecure, AccessKey: cfg.ObjStoreAccessKey, SecretKey: cfg.ObjStoreSecretKey}, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close()
+	view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, prefix, 1, quepaxa.Cluster{ConfigID: 1, Members: cfg.Members}, sqlpolicy.ManagedRequestMaterializationPolicy, types.DefaultIdempotencyWindowSlots, config.Plan.ApplicationProtocol, cfg.EnableReconfiguration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uint64(view.Tip()) < slot {
+		t.Fatalf("certified tip %d behind ACK %d", view.Tip(), slot)
+	}
+	restored, err := recovery.PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(t.TempDir(), "fresh"), sqlpolicy.ManagedRequestMaterializationPolicy, types.DefaultIdempotencyWindowSlots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := materializer.OpenManagedSQLKVWithAppendOnlyOriginals(restored.SQLitePath, 1, types.DefaultIdempotencyWindowSlots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func requireCutRows(t *testing.T, ctx context.Context, db *materializer.Materializer, query, want string) {
+	t.Helper()
+	got, err := db.QueryResult(ctx, query, nil)
+	if err != nil || !reflect.DeepEqual(got.Rows, [][]any{{want}}) {
+		t.Fatalf("ACK snapshot rows: got %+v want %q: %v", got.Rows, want, err)
+	}
+}
+
+var errMissingACK = errors.New("ACK missing from snapshot")
+
+func checkCutReceipt(ctx context.Context, db *materializer.Materializer, kind types.MutationKind, id string, want types.MutationReceipt) error {
+	got, found, err := db.RetainedRequestOriginal(ctx, kind, id)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %s at slot %d", errMissingACK, id, want.Slot)
+	}
+	if got.Receipt != want {
+		return fmt.Errorf("ACK snapshot %s: receipt=%+v want %+v", id, got.Receipt, want)
+	}
+	return nil
+}
+
+func requireCutReceipt(t *testing.T, ctx context.Context, db *materializer.Materializer, kind types.MutationKind, id string, want types.MutationReceipt) {
+	t.Helper()
+	if err := checkCutReceipt(ctx, db, kind, id, want); err != nil {
+		t.Fatal(err)
 	}
 }
