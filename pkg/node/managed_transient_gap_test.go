@@ -38,6 +38,12 @@ func TestManagedTransientSQLGap(t *testing.T) {
 				}
 			})()
 			if mode == "persistent" {
+				var rechecks atomic.Int32
+				defer localtesthooks.Set(func(name string) {
+					if name == "node:managed-control:before-certificate-recheck" {
+						rechecks.Add(1)
+					}
+				})()
 				f.transport.releaseAll()
 				for _, core := range f.transport.graphReviewTransport {
 					if _, err := core.Record(ctx, quepaxa.RecordRequest{Slot: 9, Step: 5, ConfigID: 1, Proposal: quepaxa.Proposal{ProposerID: "n2", Hash: hash, Value: value}}); err != nil {
@@ -47,17 +53,13 @@ func TestManagedTransientSQLGap(t *testing.T) {
 				if err := n.admitInternalApplication(ctx); err != nil {
 					t.Fatal(err)
 				}
+				if rechecks.Load() != 1 {
+					t.Fatalf("persistent gap rechecks=%d", rechecks.Load())
+				}
 			} else {
 				proposal := make(chan error, 1)
 				go func() { _, _, err := n.core.Propose(ctx, value); proposal <- err }()
 				f.awaitPendingControl(t)
-				for n.core.RecorderCandidateValue(hash, len(value)) == nil {
-					select {
-					case <-ctx.Done():
-						t.Fatal(ctx.Err())
-					case <-time.After(time.Millisecond):
-					}
-				}
 				caller, stop := context.WithCancel(ctx)
 				defer stop()
 				var entered atomic.Bool
@@ -66,7 +68,7 @@ func TestManagedTransientSQLGap(t *testing.T) {
 					if name == "node:managed-control:waiter-entered" {
 						f.transport.releaseAll()
 					}
-					if name != "core:wait-tip:waiting" || !entered.CompareAndSwap(false, true) {
+					if name != "node:managed-control:before-certificate-recheck" || !entered.CompareAndSwap(false, true) {
 						return
 					}
 					if mode == "cancel" {
@@ -91,14 +93,9 @@ func TestManagedTransientSQLGap(t *testing.T) {
 					}
 				})()
 				binding := n.internalApplication.Load()
-				short, end := context.WithTimeout(ctx, time.Millisecond)
-				defer end()
-				if ordinaryWriteCertified(short, binding, 9, hash) || entered.Load() {
-					t.Fatal("short deadline took the speculative wait path")
-				}
 				slot, err := n.waitManagedAppendOnlyControlProof(caller, binding)
 				if !entered.Load() {
-					t.Fatal("ordinary candidate did not reach passive wait")
+					t.Fatal("ordinary candidate did not reach certificate recheck")
 				}
 				if mode == "cancel" || mode == "binding-close" {
 					wantErr := context.Canceled
@@ -143,8 +140,8 @@ func TestManagedTransientSQLGap(t *testing.T) {
 	}
 }
 
-// Finish any passive wait with real consensus, including an unintended
-// second wait. Only the first round may take that opportunity.
+// Certify the observed write between snapshot and recheck, including on
+// any unintended second recheck. Only the first round may use this path.
 func TestManagedTransientGapSecondRoundOwnsCutAcrossFreshISR(t *testing.T) {
 	f := newManagedGraphAdmissionRaceFixture(t)
 	f.transport.releaseHeld()
@@ -174,16 +171,16 @@ func TestManagedTransientGapSecondRoundOwnsCutAcrossFreshISR(t *testing.T) {
 			owner.Store(op)
 		}
 	})()
-	var waits atomic.Int32
+	var rechecks atomic.Int32
 	afterRead, recorded, final := false, false, false
 	defer localtesthooks.Set(func(event string) {
 		switch event {
-		case "core:wait-tip:waiting":
+		case "node:managed-control:before-certificate-recheck":
 			p := n.core.RuntimeProgressSnapshot()
 			if !p.SingleRecorderCandidate || p.RecorderTip > 10 || owner.Load() != nil {
 				return
 			}
-			waits.Add(1)
+			rechecks.Add(1)
 			v := first
 			if p.RecorderTip == 10 {
 				v = second
@@ -210,8 +207,8 @@ func TestManagedTransientGapSecondRoundOwnsCutAcrossFreshISR(t *testing.T) {
 	if err := n.admitInternalApplication(ctx); err != nil {
 		t.Fatalf("fresh ISR invalidated admission: %v", err)
 	}
-	if !recorded || !final || waits.Load() != 1 || barriers.Load() != 1 {
-		t.Fatalf("second=%t final=%t waits=%d barriers=%d", recorded, final, waits.Load(), barriers.Load())
+	if !recorded || !final || rechecks.Load() != 1 || barriers.Load() != 1 {
+		t.Fatalf("second=%t final=%t rechecks=%d barriers=%d", recorded, final, rechecks.Load(), barriers.Load())
 	}
 	op := owner.Load()
 	if op == nil {

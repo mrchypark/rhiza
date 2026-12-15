@@ -44,24 +44,17 @@ func (c *Core) RuntimeProgressSnapshot() RuntimeProgress {
 	return progress
 }
 
-// RecorderCandidateValue bounds speculative work before copying a durable
-// value. The bytes are a scheduling hint only, never evidence of a decision.
-func (c *Core) RecorderCandidateValue(hash ValueHash, limit int) []byte {
+// RecentCertifiedBytes returns a bounded copy only for an exact match in
+// the contiguous, in-memory certified prefix. A miss is inconclusive.
+func (c *Core) RecentCertifiedBytes(slot Slot, hash ValueHash, limit int) []byte {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	value := c.values[hash]
-	if !c.valueDurable[hash] || len(value) > limit {
+	if slot > c.tip {
 		return nil
 	}
-	return append([]byte(nil), value...)
-}
-
-// HasRecentCertificate checks the contiguous hot prefix without copying a
-// potentially unrelated winning value or reading cold storage. A miss is
-// inconclusive and must fall back to normal recovery.
-func (c *Core) HasRecentCertificate(slot Slot, hash ValueHash) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 	d, ok := c.decided[slot]
-	return ok && slot <= c.tip && d.Slot == slot && d.Hash == hash && len(d.Certificate) > 0
+	if !ok || d.Slot != slot || d.Hash != hash || len(d.Certificate) == 0 || len(d.Value) > limit {
+		return nil
+	}
+	return append([]byte(nil), d.Value...)
 }

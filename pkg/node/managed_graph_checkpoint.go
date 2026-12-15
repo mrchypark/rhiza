@@ -300,13 +300,13 @@ func (n *Node) waitManagedAppendOnlyControl(ctx context.Context, binding *intern
 }
 
 // Only the first normal admission round has another recovery opportunity
-// if a fresh recorder gap appears after passive certification.
+// if a fresh recorder gap appears after the certificate recheck.
 func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *internalApplicationBinding) (quepaxa.Slot, error) {
 	return n.managedControlProof(ctx, binding, true)
 }
 
 // A zero slot means no owned barrier was needed, not certificate evidence.
-func (n *Node) managedControlProof(ctx context.Context, binding *internalApplicationBinding, allowPassive bool) (quepaxa.Slot, error) {
+func (n *Node) managedControlProof(ctx context.Context, binding *internalApplicationBinding, allowRecheck bool) (quepaxa.Slot, error) {
 	if binding == nil || binding.core == nil || binding.core != n.core || n.server == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
 		return 0, logManagedControlWaitFailure("binding", fmt.Errorf("managed append-only admission binding unavailable"))
 	}
@@ -322,7 +322,7 @@ func (n *Node) managedControlProof(ctx context.Context, binding *internalApplica
 		target = progress.RecorderTip
 	}
 	var candidate *quepaxa.ValueHash
-	if allowPassive && progress.SingleRecorderCandidate {
+	if allowRecheck && progress.SingleRecorderCandidate {
 		candidate = &progress.RecorderHash
 	}
 	slot, err := n.selectManagedControlAt(ctx, binding, target, candidate)
@@ -366,27 +366,6 @@ func managedOrdinaryWrite(protocol string, value []byte) bool {
 	return ok && err == nil && len(batch) > 0
 }
 
-// Give the original proposer one brief chance to finish. Only a matching
-// contiguous certificate can remove the need to start recovery.
-func ordinaryWriteCertified(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot, hash quepaxa.ValueHash) bool {
-	const grace = 2 * time.Millisecond
-	// Leave short-budget callers on the immediate recovery path.
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 4*grace {
-		return false
-	}
-	value := binding.core.RecorderCandidateValue(hash, 64<<10)
-	if len(value) == 0 || sha256.Sum256(value) != hash || !managedOrdinaryWrite(binding.identity.ApplicationProtocol, value) {
-		return false
-	}
-	wait, cancel := context.WithTimeout(ctx, grace)
-	defer cancel()
-	stop := context.AfterFunc(binding.lifetime, cancel)
-	defer stop()
-	// Resolve a timeout racing tip notification against the actual decision.
-	_ = binding.core.WaitTip(wait, target)
-	return binding.core.HasRecentCertificate(target, hash)
-}
-
 func (n *Node) selectManagedControlAt(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot, candidate *quepaxa.ValueHash) (quepaxa.Slot, error) {
 	certified := false
 	for {
@@ -406,7 +385,11 @@ func (n *Node) selectManagedControlAt(ctx context.Context, binding *internalAppl
 		}
 		if candidate != nil {
 			n.managedGraphControlMu.Unlock()
-			certified = ordinaryWriteCertified(ctx, binding, target, *candidate)
+			// Do not wait for the proposer. Inspect bytes only if this exact
+			// decision already joined the contiguous prefix since the snapshot.
+			localtesthooks.Hit("node:managed-control:before-certificate-recheck")
+			value := binding.core.RecentCertifiedBytes(target, *candidate, 64<<10)
+			certified = len(value) != 0 && sha256.Sum256(value) == *candidate && managedOrdinaryWrite(binding.identity.ApplicationProtocol, value)
 			candidate = nil
 			if err := ctx.Err(); err != nil {
 				return 0, err
