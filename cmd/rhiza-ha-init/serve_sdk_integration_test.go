@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -183,6 +184,72 @@ func TestManagedRealSDKTaggedSQLAndUnknownOutcome(t *testing.T) {
 	}
 	if lost.writes.Load() != 1 {
 		t.Fatal(fmt.Sprintf("unexpected write count %d", lost.writes.Load()))
+	}
+}
+
+func TestManagedSDKMigrationNoContentSurvivesConcurrentReset(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	fail := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-fail:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	c, err := client.NewManagedBearer([]string{server.URL}, "private-admin", nil, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	failed := make(chan error, 1)
+	go func() { failed <- c.Migrate(ctx, nil) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// HTTP/1 can pool a bodyless response before RoundTrip hands it to the
+	// caller. Force the other migration's reset into that exact window.
+	idle := make(chan struct{}, 1)
+	release := make(chan struct{})
+	trace := &httptrace.ClientTrace{PutIdleConn: func(err error) {
+		if err == nil {
+			idle <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+	}}
+	done := make(chan error, 1)
+	go func() { done <- c.Migrate(httptrace.WithClientTrace(ctx, trace), nil) }()
+	var first error
+	select {
+	case <-idle:
+	case first = <-done:
+		done = nil
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(fail)
+	second := <-failed
+	close(release)
+	if done != nil {
+		first = <-done
+	}
+	var unknown *client.MigrationOutcomeUnknownError
+	if first != nil || !errors.As(second, &unknown) || unknown.StatusCode != 503 || calls.Load() != 2 {
+		t.Fatalf("204=%v 503=%v calls=%d", first, second, calls.Load())
 	}
 }
 
