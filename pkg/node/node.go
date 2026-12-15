@@ -107,6 +107,7 @@ type Node struct {
 }
 
 type managedGraphControlOperation struct {
+	timing  managedControlTiming
 	value   []byte
 	hash    quepaxa.ValueHash
 	binding *internalApplicationBinding
@@ -1133,16 +1134,23 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	n.installManagedGenerationGuard(server)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck {
 		server.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
-			if err := core.EnsureDurable(slot); err != nil {
+			started := time.Now()
+			err := core.EnsureDurable(slot)
+			if !n.config.Local && n.managedStartup != nil {
+				observeManagedControlBeforeAck(managedControlWAL, started, err)
+			}
+			if err != nil {
 				return err
 			}
 			if n.config.Local {
 				return n.syncLocalBackupThrough(ctx, slot)
 			}
-			if err := n.archive.SyncThrough(ctx, core, slot); err != nil {
-				return err
+			started = time.Now()
+			err = n.archive.SyncThrough(ctx, core, slot)
+			if n.managedStartup != nil {
+				observeManagedControlBeforeAck(managedControlArchive, started, err)
 			}
-			return nil
+			return err
 		})
 	}
 	n.server = server

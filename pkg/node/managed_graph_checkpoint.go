@@ -261,18 +261,24 @@ func (n *Node) advanceManagedGraphCheckpointCut(ctx context.Context) error {
 			return fmt.Errorf("managed Graph checkpoint control already active")
 		}
 	}
+	op.timing.start()
 	n.managedGraphControl = op
 	n.managedGraphControlMu.Unlock()
+	op.timing.enter(managedControlPropose)
 	op.slot, op.err = n.server.ProposeCheckpointBarrier(ctx, value)
 	if op.err != nil {
 		logManagedControlWaitFailure("worker_propose", op.err)
 	}
 	if op.err == nil {
+		op.timing.enter(managedControlCertificate)
 		if decision, ok := n.core.CertifiedValue(op.slot); !ok || decision.Hash != op.hash || !bytes.Equal(decision.Value, op.value) {
 			op.err = fmt.Errorf("managed Graph owned checkpoint control certificate did not match its proposal")
 			logManagedControlWaitFailure("worker_certificate", op.err)
 		} else {
-			op.err = n.replayLocalDecisions(ctx)
+			op.timing.enter(managedControlReplay)
+			// Include certificates learned during checkpoint durability, but
+			// don't extend the shared owner's work as more pages arrive.
+			op.err = n.replayLocalDecisionsThrough(ctx, max(op.slot, n.core.Tip()))
 			if op.err != nil {
 				logManagedControlWaitFailure("worker_replay", op.err)
 			}
@@ -282,6 +288,7 @@ func (n *Node) advanceManagedGraphCheckpointCut(ctx context.Context) error {
 	close(op.done)
 	n.managedGraphControl = nil
 	n.managedGraphControlMu.Unlock()
+	op.timing.finish(op.err)
 	return op.err
 }
 
@@ -350,6 +357,7 @@ func (n *Node) waitManagedControlAt(ctx context.Context, binding *internalApplic
 	}
 	value := types.EncodeReadBarrier(nonce)
 	op := &managedGraphControlOperation{value: value, hash: sha256.Sum256(value), binding: binding, done: make(chan struct{})}
+	op.timing.start()
 	n.managedGraphControl = op
 	n.wg.Add(1) // Shutdown drains the caller binding borrower before Wait.
 	n.managedGraphControlMu.Unlock()
@@ -381,6 +389,7 @@ func managedGraphControlCertificateMatches(core *quepaxa.Core, op *managedGraphC
 
 func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, op *managedGraphControlOperation) {
 	defer n.wg.Done()
+	defer func() { op.timing.finish(op.err) }()
 	// A waiter may time out or disconnect. The shared barrier belongs to the
 	// application binding lifetime, not to whichever caller started it first.
 	ctx, cancel := context.WithCancel(binding.lifetime)
@@ -390,6 +399,7 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 		op.err = ctx.Err()
 	} else {
 		started = true
+		op.timing.enter(managedControlPropose)
 		op.slot, op.err = n.server.ProposeCheckpointBarrier(ctx, op.value)
 		if op.err != nil {
 			logManagedControlWaitFailure("worker_propose", op.err)
@@ -405,12 +415,14 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 		return
 	}
 	if op.err == nil {
+		op.timing.enter(managedControlWaitTip)
 		op.err = n.core.WaitTip(ctx, op.slot)
 		if op.err != nil {
 			logManagedControlWaitFailure("worker_wait_tip", op.err)
 		}
 	}
 	if op.err == nil {
+		op.timing.enter(managedControlCertificate)
 		decision, ok := n.core.CertifiedValue(op.slot)
 		if !ok || !managedGraphControlCertificateMatches(n.core, op, decision) {
 			op.err = fmt.Errorf("managed append-only barrier certificate did not match its proposal")
@@ -418,7 +430,10 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 		}
 	}
 	if op.err == nil {
-		op.err = n.replayLocalDecisions(ctx)
+		op.timing.enter(managedControlReplay)
+		// Each waiter covers its own ReadIndex separately. Keep the shared
+		// worker responsible only for the exact certified barrier prefix.
+		op.err = n.replayLocalDecisionsThrough(ctx, op.slot)
 		if op.err != nil {
 			logManagedControlWaitFailure("worker_replay", op.err)
 		}
@@ -438,7 +453,9 @@ func (n *Node) waitManagedAppendOnlyBarrier(ctx context.Context, target quepaxa.
 
 var errManagedControlShortProof = errors.New("certified control barrier below observed recorder target")
 
-func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) (quepaxa.Slot, error) {
+func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) (slot quepaxa.Slot, err error) {
+	started := time.Now()
+	defer func() { op.timing.waited(started, err) }()
 	localtesthooks.Hit("node:managed-control:waiter-entered")
 	select {
 	case <-ctx.Done():

@@ -327,6 +327,15 @@ func (n *Node) checkInternalApplicationRuntimeObserved(ctx context.Context, retr
 	return state, nil
 }
 
+func (n *Node) replayManagedAdmission(ctx context.Context, target, verifiedBarrier quepaxa.Slot) error {
+	if verifiedBarrier == 0 {
+		return n.replayLocalDecisions(ctx)
+	}
+	// WaitTip has certified the combined ReadIndex and owned barrier cut.
+	// Keep replay's disk recovery check even when already applied.
+	return n.replayLocalDecisionsThrough(ctx, target)
+}
+
 func (n *Node) admitInternalApplication(ctx context.Context) error {
 	binding, ctx, release, err := n.borrowInternalApplication(ctx)
 	if err != nil {
@@ -401,7 +410,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		}
 		return logManagedSQLQueryFailure(ctx, "admission_wait_tip", err)
 	}
-	if err := n.replayLocalDecisions(ctx); err != nil {
+	if err := n.replayManagedAdmission(ctx, target, verifiedBarrier); err != nil {
 		if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			logManagedGraphAdmissionTargetFailure("admitted", "replay", target, err)
 		}
@@ -439,7 +448,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_wait_tip", err)
 		}
-		if err := n.replayLocalDecisions(ctx); err != nil {
+		if err := n.replayManagedAdmission(ctx, target, verifiedBarrier); err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionTargetFailureRound("admitted", "replay", 2, target, err)
 			}
