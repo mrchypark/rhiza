@@ -34,7 +34,7 @@ func encodeCertificate(configID uint, d Decision) ([]byte, error) {
 	b = binary.BigEndian.AppendUint64(b, uint64(d.Step))
 	b = binary.BigEndian.AppendUint32(b, uint32(len(d.Summaries)))
 	id := func(n NodeID) bool {
-		if len(n) == 0 || len(n) > certLimit-len(b)-4 || !utf8.ValidString(string(n)) {
+		if len(n) > certLimit-len(b)-4 || !utf8.ValidString(string(n)) {
 			return false
 		}
 		b = binary.BigEndian.AppendUint32(b, uint32(len(n)))
@@ -53,7 +53,7 @@ func encodeCertificate(configID uint, d Decision) ([]byte, error) {
 		return nil, errCertificate
 	}
 	for _, s := range d.Summaries {
-		if !id(s.RecorderID) || s.Step == 0 {
+		if s.RecorderID == "" || !id(s.RecorderID) || s.Step == 0 {
 			return nil, errCertificate
 		}
 		b = binary.BigEndian.AppendUint64(b, uint64(s.Step))
@@ -95,18 +95,20 @@ func decodeCertificate(data []byte) (uint, Decision, error) {
 	d := Decision{ConfigID: uint(config), Slot: Slot(binary.BigEndian.Uint64(data[12:])), Step: Step(binary.BigEndian.Uint64(data[20:]))}
 	count := binary.BigEndian.Uint32(data[28:])
 	data = data[32:]
-	id := func() NodeID {
+	// Recorded proposals may have an empty proposer. A malformed ID is
+	// never equivalent to a successfully decoded zero-length ID.
+	id := func() (NodeID, bool) {
 		if len(data) < 4 {
-			return ""
+			return "", false
 		}
 		n := binary.BigEndian.Uint32(data)
 		data = data[4:]
-		if n == 0 || n > uint32(len(data)) || !utf8.Valid(data[:n]) {
-			return ""
+		if n > uint32(len(data)) || !utf8.Valid(data[:n]) {
+			return "", false
 		}
 		name := NodeID(data[:n])
 		data = data[n:]
-		return name
+		return name, true
 	}
 	ref := func(p *Proposal) bool {
 		if len(data) < 32 {
@@ -114,8 +116,9 @@ func decodeCertificate(data []byte) (uint, Decision, error) {
 		}
 		copy(p.Priority[:], data)
 		data = data[32:]
-		p.ProposerID = id()
-		if p.ProposerID == "" || len(data) < 32 {
+		var ok bool
+		p.ProposerID, ok = id()
+		if !ok || len(data) < 32 {
 			return false
 		}
 		copy(p.Hash[:], data)
@@ -129,8 +132,9 @@ func decodeCertificate(data []byte) (uint, Decision, error) {
 	d.Summaries = make([]Summary, count)
 	for i := range d.Summaries {
 		s := &d.Summaries[i]
-		s.RecorderID = id()
-		if s.RecorderID == "" || len(data) < 9 {
+		var ok bool
+		s.RecorderID, ok = id()
+		if !ok || s.RecorderID == "" || len(data) < 9 {
 			return 0, Decision{}, errCertificate
 		}
 		s.Step = Step(binary.BigEndian.Uint64(data))

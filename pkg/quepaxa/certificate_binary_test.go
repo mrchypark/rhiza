@@ -7,6 +7,38 @@ import (
 	"testing"
 )
 
+func TestBinaryCertificateEmptyProposerRequiresRecorder(t *testing.T) {
+	p := Proposal{Priority: highestPriority, Hash: ValueHash{1}}
+	d := Decision{ConfigID: 1, Slot: 9, Step: 6, Proposal: p, Summaries: []Summary{
+		{RecorderID: "r", Step: 6, FirstCurrent: &p, AggregatePrior: &p},
+	}}
+	cert, err := encodeCertificate(1, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, got, err := DecodeCertificate(cert)
+	if err != nil || id != 1 || !reflect.DeepEqual(got, d) {
+		t.Fatalf("empty proposer round trip: %+v, %v", got, err)
+	}
+	bad := bytes.Clone(cert)
+	// The hash and all summaries remain intact. Ignoring a malformed
+	// length as if it were zero would otherwise decode a valid decision.
+	binary.BigEndian.PutUint32(bad[32+32:], ^uint32(0))
+	if _, _, err := DecodeCertificate(bad); err == nil {
+		t.Fatal("malformed proposer length treated as empty")
+	}
+	d.Summaries[0].RecorderID = ""
+	if _, err := encodeCertificate(1, d); err == nil {
+		t.Fatal("encoded empty recorder")
+	}
+	const recorder = 32 + 32 + 4 + 32 // header, priority, empty ID, hash
+	bad = append(bytes.Clone(cert[:recorder+4]), cert[recorder+5:]...)
+	binary.BigEndian.PutUint32(bad[recorder:], 0)
+	if _, _, err := DecodeCertificate(bad); err == nil {
+		t.Fatal("decoded empty recorder")
+	}
+}
+
 func TestStoredDecisionBindsRecordAndCertificate(t *testing.T) {
 	p := newProposal(highestPriority, "voter", []byte("value"))
 	d := Decision{Slot: 9, Step: 4, Proposal: p, Summaries: []Summary{{RecorderID: "voter", Step: 4, FirstCurrent: &p}}}
