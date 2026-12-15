@@ -33,8 +33,12 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(cleanup)
-	if len(files) != 1 || files[0].Role != materializer.CheckpointSQLite || cut < receipt.Slot || filepath.Dir(files[0].Path) != n.config.DataDir || !strings.HasPrefix(filepath.Base(files[0].Path), ".rhiza-checkpoint-sqlite-") {
-		t.Fatalf("fixture did not produce the real adjacent owned snapshot at the ACK cut: cut=%d", cut)
+	if len(files) != 1 || files[0].Role != materializer.CheckpointSQLite || cut < receipt.Slot {
+		t.Fatalf("expected one SQLite snapshot at the ACK cut: cut=%d", cut)
+	}
+	dir := filepath.Dir(files[0].Path)
+	if filepath.Dir(dir) != n.config.DataDir {
+		t.Fatal("snapshot not staged in a private directory under DataDir")
 	}
 	before, err := os.ReadFile(files[0].Path)
 	if err != nil {
@@ -66,7 +70,7 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 		t.Fatalf("snapshot validation changed the source bytes: %v", err)
 	}
 	cleanup()
-	if _, err := os.Stat(files[0].Path); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("owned snapshot cleanup failed: %v", err)
 	}
 	// Once no legitimate snapshot remains, a separate interrupted artifact must
@@ -78,7 +82,7 @@ func TestManagedCheckpointOwnedSnapshotValidation(t *testing.T) {
 	}
 	live := filepath.Join(n.config.DataDir, "sqlite.db")
 	for name, inspect := range map[string]func() error{
-		"startup-guard": func() error { return materializer.ValidateManagedRestoreState(live) },
+		"startup-guard":            func() error { return materializer.ValidateManagedRestoreState(live) },
 		"startup-policy-inspector": func() error { _, _, err := n.inspectApplicationFile(ctx, live); return err },
 	} {
 		t.Run(name, func(t *testing.T) {
