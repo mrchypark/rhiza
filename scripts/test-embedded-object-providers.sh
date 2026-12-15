@@ -180,6 +180,28 @@ for provider in $providers; do
  docker start "$ready_id" >/dev/null
  if [ "$(docker wait "$ready_id")" -ne 0 ]; then echo "$provider emulator did not start" >&2; failed=1; continue; fi
  echo "Testing $provider at http://floci:$port ($emulator_image)"
+ if [ "$provider" = s3 ] && [ "$ffi_required" -eq 1 ]; then
+  # Run first: genesis requires an unused literal "bucket". Share only the
+  # disposable emulator's network namespace, not its filesystem or host ports.
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$run_dir/guard.test" ./pkg/managedsql
+  guard_id=$(docker create --label rhiza.embedded-test="$run_name" --network "container:$id" \
+   -e "RHIZA_EMBEDDED_GUARD_S3_ENDPOINT=127.0.0.1:$port" --entrypoint /guard.test "$image" \
+   -test.run '^TestEmbeddedGuardedGenerationTransition$' -test.v -test.count=1 -test.timeout=6m)
+  containers="$guard_id $containers"
+  docker cp "$run_dir/guard.test" "$guard_id:/guard.test"
+  docker start "$guard_id" >/dev/null
+  guard_status=$(docker wait "$guard_id")
+  docker logs "$guard_id" > "$ffi_evidence/guard-transition.log" 2>&1
+  cat "$ffi_evidence/guard-transition.log"
+  [ "$guard_status" -eq 0 ] || exit 1
+  awk '
+   /^--- PASS: TestEmbeddedGuardedGenerationTransition \(/ {p++}
+   /^[[:space:]]+--- PASS: TestEmbeddedGuardedGenerationTransition\/before-ack \(/ {b++}
+   /^[[:space:]]+--- PASS: TestEmbeddedGuardedGenerationTransition\/async \(/ {a++}
+   /^[[:space:]]*--- (SKIP|FAIL):/ {bad=1}
+   END {exit !(p==1 && b==1 && a==1 && !bad)}' "$ffi_evidence/guard-transition.log" ||
+   { echo 'required guarded generation transition did not PASS both modes' >&2; exit 1; }
+ fi
  test_id=$(docker create --label rhiza.embedded-test="$run_name" --network "$network" \
   -e RHIZA_EMBEDDED_CONTAINER=1 -e "RHIZA_EMBEDDED_PROVIDER=$provider" -e "RHIZA_EMBEDDED_ENDPOINT=http://floci:$port" \
   "$image" -test.run "$pattern" -test.v -test.count=1 -test.timeout=8m)

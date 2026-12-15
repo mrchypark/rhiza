@@ -125,7 +125,7 @@ func TestGuardAsyncTargetHealth(t *testing.T) {
 	pods := []object{}
 	target := V1Alpha2BeforeAckTarget{Bootstrap: V1Alpha2BootstrapPlan{Durability: types.ObjectStoreDurabilityAsync}}
 	for _, id := range []string{"one", "two", "three"} {
-		pods = append(pods, object{"metadata": object{"uid": id}})
+		pods = append(pods, runningGuardTestPod(id))
 		target.Bootstrap.Members = append(target.Bootstrap.Members, V1Alpha2BootstrapMember{PodUID: id})
 	}
 	for _, durability := range []string{"async", "before-ack", ""} {

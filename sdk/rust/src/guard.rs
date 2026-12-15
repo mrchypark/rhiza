@@ -67,3 +67,19 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_classification_uses_decoded_code_not_message() {
+        for code in ["archive_sealed", "commit_unknown", "durability_unavailable"] {
+            let raw = json!({"error": {"code": code, "message": "archive sealed"}});
+            let failure = decode_detailed_bytes::<Value>(raw.to_string().as_bytes()).unwrap_err();
+            let error = failure.into_error();
+            assert_eq!(error.code, code);
+            assert_eq!(error.is_archive_sealed(), code == "archive_sealed");
+        }
+    }
+}

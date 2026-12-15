@@ -97,7 +97,7 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 			svc := object{"metadata": object{"name": p.GuardOnly.Service}, "spec": object{"ports": []any{port}}}
 			for _, v := range []any{"http", float64(8181), float64(8080), "peer-quic", nil} {
 				port["targetPort"] = v
-				if (validateEmbeddedGuardService(svc, p.GuardOnly.Service, app) == nil) != (v == "http" || v == float64(8181)) {
+				if (validateGuardService(svc, p.GuardOnly.Service, app) == nil) != (v == "http" || v == float64(8181)) {
 					t.Fatalf("targetPort=%v", v)
 				}
 			}
@@ -109,7 +109,7 @@ func TestEmbeddedGuardArming(t *testing.T) {
 	var pods []object
 	target := V1Alpha2BeforeAckTarget{Bootstrap: V1Alpha2BootstrapPlan{Durability: types.ObjectStoreDurabilityBeforeAck}}
 	for _, id := range []string{"one", "two", "three"} {
-		pods = append(pods, object{"metadata": object{"uid": id}, "status": object{"conditions": []any{object{"type": "Ready", "status": "True"}}}})
+		pods = append(pods, runningGuardTestPod(id))
 		target.Bootstrap.Members = append(target.Bootstrap.Members, V1Alpha2BootstrapMember{PodUID: id})
 	}
 	ann := object{guardSuspect: "old", guardSource: "uid"}
@@ -139,7 +139,11 @@ func TestGuardProbeInventory(t *testing.T) {
 		t.Fatal("bearer transport can use a proxy")
 	}
 	pod := func(uid, ip, rs string, port float64) object {
-		return object{"metadata": object{"uid": uid, "ownerReferences": []any{object{"uid": rs}}}, "status": object{"podIP": ip}, "spec": object{"containers": []any{object{"ports": []any{object{"containerPort": port, "name": "http"}}}}}}
+		p := runningGuardTestPod(uid)
+		asObject(p["metadata"])["ownerReferences"] = []any{object{"uid": rs}}
+		asObject(p["status"])["podIP"] = ip
+		asObject(list(nested(p, "spec", "containers"))[0])["ports"] = []any{object{"containerPort": port, "name": "http"}}
+		return p
 	}
 	a := pod("a", "10.0.0.1", "rs", 8080)
 	b := pod("b", "10.0.0.2", "rs", 8080)
@@ -183,5 +187,82 @@ func TestGuardUnknownInventoryNeverProbed(t *testing.T) {
 				t.Fatalf("preseal sample: %v", err)
 			}
 		})
+	}
+}
+
+func runningGuardTestPod(uid string) object {
+	return object{
+		"metadata": object{"uid": uid},
+		"spec":     object{"containers": []any{object{"name": "app"}}},
+		"status": object{
+			"phase":             "Running",
+			"conditions":        []any{object{"type": "Ready", "status": "True"}},
+			"containerStatuses": []any{object{"name": "app", "state": object{"running": object{}}}},
+		},
+	}
+}
+
+func TestGuardProbeRejectsStalePodBeforeSending(t *testing.T) {
+	verified := []object{runningGuardTestPod("one"), runningGuardTestPod("two"), runningGuardTestPod("three")}
+	target := V1Alpha2BeforeAckTarget{Bootstrap: V1Alpha2BootstrapPlan{Durability: types.ObjectStoreDurabilityBeforeAck, Members: make([]V1Alpha2BootstrapMember, 3)}}
+	probe := func(context.Context, object, types.ClusterID, quepaxa.NodeID, string) (network.VoterRecoveryStatus, bool) {
+		t.Fatal("sent bearer with stale inventory")
+		return network.VoterRecoveryStatus{}, false
+	}
+	for _, change := range []func(object, object){
+		func(s, c object) { s["phase"] = "Failed" },
+		func(s, c object) { s["phase"] = "Succeeded" },
+		func(s, c object) { delete(s, "phase") },
+		func(s, c object) { delete(s, "containerStatuses") },
+		func(s, c object) { c["name"] = "other" },
+		func(s, c object) { c["state"] = object{"waiting": object{}} },
+		func(s, c object) { c["state"] = object{"terminated": object{}} },
+		func(s, c object) { c["state"] = object{"running": object{}, "terminated": object{}} },
+	} {
+		stale := runningGuardTestPod("three")
+		status := asObject(stale["status"])
+		change(status, asObject(list(status["containerStatuses"])[0]))
+		live := []object{verified[0], verified[1], stale}
+		if matchGuardProbePods(verified, live) == nil {
+			t.Fatal("stale voter accepted for source probe")
+		}
+		if checkGuardVoters(t.Context(), live, target, "admin", 0, probe) == nil {
+			t.Fatal("stale voter accepted for arming")
+		}
+		if checkGuardTargetReady(t.Context(), live, target, "admin", 1, probe) == nil {
+			t.Fatal("stale voter accepted for cutover")
+		}
+	}
+	p := runningGuardTestPod("three")
+	status := asObject(p["status"])
+	delete(status, "conditions")
+	asObject(list(status["containerStatuses"])[0])["lastState"] = object{"terminated": object{}}
+	if err := matchGuardProbePods(verified, []object{verified[0], verified[1], p}); err != nil {
+		t.Fatalf("running, unhealthy source: %v", err)
+	}
+}
+
+func TestGuardReferenceServicePort(t *testing.T) {
+	for _, tc := range []struct {
+		port   int32
+		target any
+		ok     bool
+	}{
+		{0, nil, true}, {0, "http", false}, {0, float64(9090), false},
+		{8181, float64(8181), true}, {8181, "http", true}, {8181, nil, false}, {8181, float64(8080), false},
+	} {
+		app := V1Alpha2Container{}
+		if tc.port != 0 {
+			app.Ports = []V1Alpha2ContainerPort{{Name: "http", ContainerPort: tc.port}}
+		}
+		port := object{"port": float64(8080), "targetPort": tc.target}
+		svc := object{"metadata": object{"name": "sql"}, "spec": object{"ports": []any{port}}}
+		if (validateGuardService(svc, "sql", app) == nil) != tc.ok {
+			t.Fatalf("listener=%d target=%v", tc.port, tc.target)
+		}
+		port["protocol"] = "UDP"
+		if validateGuardService(svc, "sql", app) == nil {
+			t.Fatal("UDP accepted")
+		}
 	}
 }

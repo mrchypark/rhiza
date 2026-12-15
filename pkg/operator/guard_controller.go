@@ -57,9 +57,9 @@ func guardSelector(svc object, uid string) bool {
 
 // Only the selector is changed at cutover. Verify the existing Service
 // routes to the application's HTTP listener, not a peer or management port.
-func validateEmbeddedGuardService(svc object, name string, app V1Alpha2Container) error {
+func validateGuardService(svc object, name string, app V1Alpha2Container) error {
 	ports := list(nested(svc, "spec", "ports"))
-	if nested(svc, "metadata", "name") != name || len(ports) != 1 || app.ReadinessProbe == nil || app.ReadinessProbe.HTTPGet == nil {
+	if nested(svc, "metadata", "name") != name || len(ports) != 1 {
 		return fmt.Errorf("invalid guarded application Service")
 	}
 	port := asObject(ports[0])
@@ -70,7 +70,7 @@ func validateEmbeddedGuardService(svc object, name string, app V1Alpha2Container
 	if target == nil {
 		target = port["port"]
 	}
-	want := app.ReadinessProbe.HTTPGet.Port
+	want := managedHTTPPort(app)
 	if target == float64(want) {
 		return nil
 	}
@@ -241,10 +241,8 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	if p.EmbeddedRuntime {
-		if err := validateEmbeddedGuardService(svc, g.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
-			return err
-		}
+	if err := validateGuardService(svc, g.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+		return err
 	}
 	if !guardSelector(svc, ref.UID) {
 		if str(nested(svc, "metadata", "annotations", guardSource)) == ref.UID {

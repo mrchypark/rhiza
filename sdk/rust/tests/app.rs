@@ -112,6 +112,13 @@ fn app_child() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(matches!(&app, App::Direct(_)));
+        let target = format!("/recovery/probe?nonce={}", "ab".repeat(32));
+        let denial = app
+            .guard_probe("GET", &target, &["Bearer test-only"])
+            .err()
+            .expect("direct mode must not serve a recovery proof");
+        assert_eq!(denial.code, "invalid_request");
+        assert!(!denial.is_archive_sealed());
         if case == "seed" {
             app.execute(&ManagedExecuteRequest::sql(
                 "schema",

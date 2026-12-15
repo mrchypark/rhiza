@@ -281,11 +281,8 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	pod["serviceAccountName"] = V1Alpha2ManagedHostServiceAccount
 	pod["automountServiceAccountToken"] = true
 	c := containers[0]
-	httpPort := int32(8080)
+	httpPort := managedHTTPPort(c)
 	for _, p := range c.Ports {
-		if p.Name == "http" || p.Name == "" {
-			httpPort = p.ContainerPort
-		}
 		if p.Name == "peer-quic" && profile.PeerPort > 0 && int(p.ContainerPort) != profile.PeerPort {
 			return nil, fmt.Errorf("container peer-quic port %d differs from runtime profile peerPort %d", p.ContainerPort, profile.PeerPort)
 		}
@@ -356,6 +353,15 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
 	pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "secret": map[string]any{"secretName": profile.ProfileSecretName, "defaultMode": 0440, "items": []any{map[string]any{"key": key, "path": V1Alpha2ManagedRuntimeProfileKey}}}})
 	return pod, nil
+}
+
+func managedHTTPPort(c V1Alpha2Container) int32 {
+	for _, p := range c.Ports {
+		if p.Name == "http" || p.Name == "" {
+			return p.ContainerPort
+		}
+	}
+	return 8080
 }
 
 // V1Alpha2BootstrapInitContainers is the fixed operator-owned init contract.

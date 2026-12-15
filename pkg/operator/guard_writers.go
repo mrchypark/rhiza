@@ -42,6 +42,24 @@ func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSna
 	return live, nil
 }
 
+// A terminal Pod can retain its old IP. Check current process state only at
+// probe boundaries: staged targets are init-gated and a sealed source need
+// not be running or Ready to resume its reserved transition.
+func guardProbeRunning(pod object) bool {
+	if nested(pod, "metadata", "deletionTimestamp") != nil || nested(pod, "status", "phase") != "Running" {
+		return false
+	}
+	main := list(nested(pod, "spec", "containers"))
+	statuses := list(nested(pod, "status", "containerStatuses"))
+	if len(main) != 1 || len(statuses) != 1 {
+		return false
+	}
+	name := str(asObject(main[0])["name"])
+	status := asObject(statuses[0])
+	state := asObject(status["state"])
+	return name != "" && status["name"] == name && len(state) == 1 && asObject(state["running"]) != nil
+}
+
 func matchGuardProbePods(verified, live []object) error {
 	invalid := fmt.Errorf("guard probe inventory changed")
 	if len(live) < 3 || len(live) != len(verified) {
@@ -54,7 +72,7 @@ func matchGuardProbePods(verified, live []object) error {
 	for _, pod := range live {
 		uid := str(nested(pod, "metadata", "uid"))
 		old := expected[uid]
-		if uid == "" || old == nil || nested(old, "status", "podIP") != nested(pod, "status", "podIP") || podRecoveryProbePort(old) != podRecoveryProbePort(pod) || !reflect.DeepEqual(nested(old, "metadata", "ownerReferences"), nested(pod, "metadata", "ownerReferences")) {
+		if uid == "" || old == nil || !guardProbeRunning(pod) || nested(old, "status", "podIP") != nested(pod, "status", "podIP") || podRecoveryProbePort(old) != podRecoveryProbePort(pod) || !reflect.DeepEqual(nested(old, "metadata", "ownerReferences"), nested(pod, "metadata", "ownerReferences")) {
 			return invalid
 		}
 		delete(expected, uid)
@@ -268,6 +286,11 @@ func checkGuardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeA
 func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64, probe V1Alpha2ProbeFunc) error {
 	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(t.Bootstrap.Members) {
 		return ErrV1Alpha2BootstrapPending
+	}
+	for _, pod := range pods {
+		if !guardProbeRunning(pod) {
+			return ErrV1Alpha2BootstrapPending
+		}
 	}
 	for _, pod := range pods {
 		id, err := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
