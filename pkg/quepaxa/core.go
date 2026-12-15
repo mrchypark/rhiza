@@ -731,7 +731,7 @@ func (c *Core) storeValue(hash ValueHash, value []byte) error {
 	if durable {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -2274,7 +2274,7 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 				}
 				return summary, nil
 			}
-			if err := c.commits.Sync(ctx); err != nil {
+			if err := c.syncWrite(ctx); err != nil {
 				return Summary{}, err
 			}
 			c.mu.Lock()
@@ -2327,13 +2327,19 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 	}
 	c.recorders[request.Slot] = next
 	c.mu.Unlock()
-	if err := c.commits.Sync(ctx); err != nil {
+	if err := c.syncWrite(ctx); err != nil {
 		return Summary{}, err
 	}
 	c.mu.Lock()
 	c.valueDurable[request.Proposal.Hash] = true
 	c.mu.Unlock()
 	return summary, nil
+}
+
+// syncWrite lets clustered writes share the pending WAL barrier without
+// waiting for another request. Explicit Local keeps its batching policy.
+func (c *Core) syncWrite(ctx context.Context) error {
+	return c.commits.syncBatch(ctx, !c.localMode)
 }
 
 func (c *Core) SetCheckpointValidator(validator func(context.Context, CheckpointSeal) error) {
@@ -2988,7 +2994,7 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 			return err
 		}
 	} else {
-		if err := c.commits.syncBatch(ctx, !c.localMode); err != nil {
+		if err := c.syncWrite(ctx); err != nil {
 			return err
 		}
 	}
@@ -3080,7 +3086,7 @@ func (c *Core) ensureDurableLocked(slot Slot) error {
 		c.markDecisionLoggedLocked(index)
 	}
 	c.mu.Unlock()
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -3905,7 +3911,7 @@ func (c *Core) acceptCertifiedValues(values []DecidedValue, durable bool) error 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -3969,7 +3975,7 @@ func (c *Core) acceptReconfigurationValues(values []DecidedValue, durable bool) 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()

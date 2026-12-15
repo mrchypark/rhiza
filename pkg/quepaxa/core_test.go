@@ -148,6 +148,38 @@ func TestHydrateProposalUsesFirstAvailableSource(t *testing.T) {
 	}
 }
 
+func TestClusteredStoreValueRetriesFailedBarrierWithoutBatchDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wal, err := qlog.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wal.Close()
+		core := newCore("n1", &Cluster{Members: []Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}}, wal, nil)
+		value := []byte("single write")
+		hash := sha256.Sum256(value)
+		failure := errors.New("failed value barrier")
+		calls := 0
+		core.commits = newGroupCommit(func() error {
+			calls++
+			if calls == 1 {
+				return failure
+			}
+			return wal.Sync()
+		})
+		start := time.Now()
+		if err := core.StoreValue(hash, value); !errors.Is(err, failure) || core.valueDurable[hash] {
+			t.Fatalf("failed barrier: err=%v durable=%v", err, core.valueDurable[hash])
+		}
+		if err := core.StoreValue(hash, value); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 || !core.valueDurable[hash] || time.Since(start) != 0 {
+			t.Fatalf("retry: calls=%d durable=%v virtual wait=%s", calls, core.valueDurable[hash], time.Since(start))
+		}
+	})
+}
+
 func TestRecordQuorumWithOneVoterDownSyncsBothVotesInParallel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := &Cluster{Members: []Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}}
@@ -172,8 +204,8 @@ func TestRecordQuorumWithOneVoterDownSyncsBothVotesInParallel(t *testing.T) {
 			t.Fatalf("got %d votes, want both survivors", len(votes))
 		}
 		// Virtual time bounds only the batching wait, not real disk latency.
-		if elapsed := time.Since(start); elapsed > recorderCommitDelay {
-			t.Fatalf("votes waited %s of virtual time, want at most one batch delay", elapsed)
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("votes waited %s of virtual time, want no batch delay", elapsed)
 		}
 		for id, core := range transport.cores {
 			if votes[0].RecorderID != id && votes[1].RecorderID != id {
@@ -385,6 +417,10 @@ func TestFreshClusterDecisionSkipsRedundantLocalSync(t *testing.T) {
 }
 
 func TestAcceptCertifiedValueForAckReusesRecorderDurability(t *testing.T) {
+	synctest.Test(t, testCertifiedAckWithoutBatchDelay)
+}
+
+func testCertifiedAckWithoutBatchDelay(t *testing.T) {
 	members := []Member{{ID: "n1"}, {ID: "n2"}, {ID: "n3"}}
 	config := &Cluster{ConfigID: 1, Members: members}
 	proposal := newProposal(highestPriority, "n1", []byte("proxied value"))
@@ -414,8 +450,12 @@ func TestAcceptCertifiedValueForAckReusesRecorderDurability(t *testing.T) {
 			syncs++
 			return core.wal.Sync()
 		})
+		start := time.Now()
 		if err := core.AcceptCertifiedValueForAck(value); err != nil {
 			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("node %s ack waited %s of virtual time", id, elapsed)
 		}
 		want := 1
 		if id == "n2" {
