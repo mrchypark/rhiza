@@ -79,7 +79,8 @@ func (s *Server) kvGet(ctx context.Context, req KVGetRequest) (KVGetResponse, er
 	if req.Key == "" {
 		return KVGetResponse{}, fmt.Errorf("%w: key is required", ErrInvalidRequest)
 	}
-	if err := s.readBarrier(ctx, req.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, req.Consistency)
+	if err != nil {
 		return KVGetResponse{}, err
 	}
 	value, found, appliedSlot, err := s.material.KVGetAt(ctx, req.Key, time.Now())

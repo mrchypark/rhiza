@@ -160,8 +160,8 @@ const (
 	learnerCheckpointCompacting
 )
 
-// ReadReplica is an eventual, read-only copy. It never proposes, votes,
-// acknowledges decisions, or participates in quorum/read-index operations.
+// ReadReplica is a non-voting, read-only copy. Reads are local by default.
+// Only fixed learners can request a fresh ReadIndex fence from a voter.
 type ReadReplica struct {
 	mode                    ReplicaMode
 	config                  ReplicaConfig
@@ -174,6 +174,7 @@ type ReadReplica struct {
 	checkpoints             *checkpoint.Manager
 	archive                 *recovery.Manager
 	transport               *network.Transport
+	fences                  learnerFences
 	fetch                   func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error)
 	ctx                     context.Context
 	cancel                  context.CancelFunc
@@ -313,6 +314,7 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 		return nil, err
 	}
 	childCtx, cancel := context.WithCancel(ctx)
+	config.Members = slices.Clone(config.Members)
 	r := &ReadReplica{mode: mode, config: config, status: ReplicaStatus{Mode: mode}, ctx: childCtx, cancel: cancel}
 	defer func() {
 		if resultErr != nil {
@@ -393,6 +395,13 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 		r.nextCheckpointProbe = time.Now().Add(learnerCheckpointProbe)
 	}
 	r.api = network.NewServer(r.core, r.material, types.ClusterID(config.ClusterID), false, nil, r.ready.Load)
+	if mode == ReplicaModeLearner && !verification.enabled {
+		r.fences.request = r.transport.LearnerReadFence
+		r.fences.wake = make(chan struct{}, 1)
+		r.wg.Add(1)
+		go r.runLearnerFences()
+		r.api.SetLearnerReadFence(r.learnerReadFence)
+	}
 	if config.MaxConcurrentReads != 0 {
 		if err := r.api.SetReadAdmissionLimits(network.ReadAdmissionLimits{
 			MaxConcurrent: config.MaxConcurrentReads, MaxLongPoll: config.MaxLongPollReads,
@@ -582,6 +591,12 @@ func (r *ReadReplica) Sync(ctx context.Context) error {
 }
 
 func (r *ReadReplica) syncPeer(ctx context.Context) error {
+	return r.syncPeerThrough(ctx, 0)
+}
+
+// A nonzero required slot is an exact fence. A lagging peer cannot
+// satisfy it and a newer peer must not advance this pass beyond it.
+func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot) error {
 	if r.fetch == nil {
 		return fmt.Errorf("learner peer transport is unavailable")
 	}
@@ -594,17 +609,26 @@ func (r *ReadReplica) syncPeer(ctx context.Context) error {
 		for {
 			response, err := r.fetch(ctx, member.ID, r.core.Tip()+1, 128)
 			if err != nil {
-				if firstErr == nil {
+				if firstErr == nil || (required != 0 && errors.Is(err, quepaxa.ErrCompacted)) {
 					firstErr = err
 				}
 				break
 			}
 			if !targetSet {
 				target, targetSet = response.Tip, true
+				if required != 0 {
+					if target < required {
+						break
+					}
+					target = required
+				}
 			}
 			if r.core.Tip() >= target {
 				r.peerCursor = (index + 1) % len(r.config.Members)
 				r.setSource("peer:"+string(member.ID), uint64(target))
+				if required != 0 {
+					return nil
+				}
 				return r.applyCertified(ctx)
 			}
 			if len(response.Decisions) == 0 {
@@ -632,8 +656,11 @@ func (r *ReadReplica) syncPeer(ctx context.Context) error {
 			if r.core.Tip() <= before {
 				return fmt.Errorf("peer %s made no progress from slot %d", member.ID, before)
 			}
-			if err := r.applyCertified(ctx); err != nil {
-				return err
+			// Fence callers validate the captured prefix before applying it.
+			if required == 0 {
+				if err := r.applyCertified(ctx); err != nil {
+					return err
+				}
 			}
 			if r.core.Tip() >= target {
 				r.peerCursor = (index + 1) % len(r.config.Members)

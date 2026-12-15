@@ -115,6 +115,7 @@ type Server struct {
 	localB                   int
 	objectStats              func() (map[string]uint64, bool)
 	replicaStatus            func() ReplicaStatus
+	learnerReadFence         func(context.Context) (quepaxa.Slot, error)
 	voterRecoveryStatus      func(context.Context) VoterRecoveryStatus
 	recoveryArchiveToken     string
 	membershipToken          string
@@ -469,6 +470,9 @@ func (s *Server) Ready() bool {
 }
 
 func (s *Server) localFailure() error {
+	if s.replicaStatus != nil && !s.ready() {
+		return ErrNotReady
+	}
 	s.proposeMu.Lock()
 	defer s.proposeMu.Unlock()
 	return s.lifecycleFailure
@@ -555,8 +559,54 @@ func (s *Server) checkGeneration(ctx context.Context, through quepaxa.Slot) erro
 	return s.generationCheck(ctx, through)
 }
 
+// SetLearnerReadFence is installed before exposing a fixed, non-voting learner.
+func (s *Server) SetLearnerReadFence(fence func(context.Context) (quepaxa.Slot, error)) {
+	s.learnerReadFence = fence
+}
+
+type learnerReadSlot struct{}
+
+func (s *Server) startRead(ctx context.Context, consistency string) (context.Context, error) {
+	if consistency == "linearizable" && s.replicaStatus != nil {
+		if s.learnerReadFence == nil {
+			return ctx, quepaxa.ErrQuorumUnavailable
+		}
+		slot, err := s.learnerReadFence(ctx)
+		if err != nil {
+			return ctx, err
+		}
+		return context.WithValue(ctx, learnerReadSlot{}, uint64(slot)), nil
+	}
+	return ctx, s.readBarrier(ctx, consistency)
+}
+
 // Check after materialization, including after a Graph long poll.
 func finishRead[T any](ctx context.Context, s *Server, consistency string, applied uint64, result T, err error) (T, error) {
+	if err == nil && s.replicaStatus != nil && !s.Ready() {
+		var zero T
+		return zero, ErrNotReady
+	}
+	if err == nil && consistency == "linearizable" && s.replicaStatus != nil {
+		var zero T
+		slot, ok := ctx.Value(learnerReadSlot{}).(uint64)
+		if !ok || applied < slot {
+			return zero, ErrNotReady
+		}
+		// A concurrent sync or long poll may expose a newer snapshot.
+		// Verify its history against a new voter observation, never the old cut.
+		if applied > slot {
+			latest, err := s.learnerReadFence(ctx)
+			if err != nil {
+				return zero, err
+			}
+			if uint64(latest) < applied {
+				return zero, ErrNotReady
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+	}
 	if err == nil && consistency == "linearizable" && s.generationCheck != nil {
 		var zero T
 		// The snapshot can include more than ReadIndex, including a concurrent
