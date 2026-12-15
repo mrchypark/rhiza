@@ -388,6 +388,55 @@ func TestBeforeAckSealBindsTarget(t *testing.T) {
 	}
 }
 
+func TestBeforeAckSealRejectsRecreatedService(t *testing.T) {
+	ctx := t.Context()
+	store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)
+	source, err := LoadV1Alpha2Admission(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := stagedBeforeAckTarget(t, source.status)
+	request := func(uid string) beforeAckSealRequest {
+		t.Helper()
+		g := guardIntent{version: GuardOnlyVersion}
+		if err := g.bind(object{"metadata": object{"name": "client", "uid": uid}}, ref, nil); err != nil {
+			t.Fatal(err)
+		}
+		r, err := bindBeforeAckTarget(source, g.requestID(ref), prefix, "", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	head := func() [sha256.Size]byte {
+		t.Helper()
+		r, err := bucket.Get(ctx, prefix+"/archive/head.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		if err := errors.Join(err, r.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(data)
+	}
+	original := request("service-1")
+	if err := sealBeforeAckSource(ctx, bucket, original); err != nil {
+		t.Fatal(err)
+	}
+	sealed := head()
+	read := &readOnlyBeforeAckBucket{Bucket: bucket}
+	if err := sealBeforeAckSource(ctx, read, request("service-2")); !errors.Is(err, recovery.ErrArchiveSealed) {
+		t.Fatalf("recreated Service: %v", err)
+	}
+	if err := sealBeforeAckSource(ctx, read, original); err != nil {
+		t.Fatalf("original Service: %v", err)
+	}
+	if read.writes != 0 || head() != sealed {
+		t.Fatalf("seal recheck attempted %d writes or changed HEAD", read.writes)
+	}
+}
+
 func TestBeforeAckRecoveryPreflight(t *testing.T) {
 	ctx := t.Context()
 	store, ref, bucket, prefix, _, replicas := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)

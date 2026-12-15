@@ -162,19 +162,16 @@ func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]
 		return nil, 0, nil, err
 	}
 	defer snapshot.Close()
-	file, err := os.CreateTemp(filepath.Dir(m.dbPath), ".rhiza-checkpoint-sqlite-*")
+	// An abandoned upload copy is not an interrupted restore. Keep it on
+	// the same filesystem but outside the live directory's evidence namespace.
+	dir, err := os.MkdirTemp(filepath.Dir(m.dbPath), "rhiza-managed-snapshot-*")
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	path := file.Name()
-	cleanup := func() { _ = os.Remove(path) }
-	if err := file.Close(); err != nil {
-		cleanup()
-		return nil, 0, nil, err
-	}
-	if err := os.Remove(path); err != nil {
-		cleanup()
-		return nil, 0, nil, err
+	path := filepath.Join(dir, ".rhiza-checkpoint-sqlite-copy")
+	cleanup := func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir) // Never recursively delete unexpected evidence.
 	}
 	if err := snapshot.Backup(path); err != nil {
 		cleanup()

@@ -499,6 +499,49 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
 		}
+		// A single original can arrive while applying the fixed prefix. Let
+		// consensus adopt it in place; never resubmit it or chase a moving tip.
+		if verifiedBarrier == 0 && binding.identity.ApplicationProtocol == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol &&
+			state.AppliedTip == uint64(through) && state.CertifiedTip == uint64(through) && through < ^quepaxa.Slot(0)-1 && state.RecorderTip == uint64(through)+1 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() {
+				return network.ErrNotReady
+			}
+			gap := through + 1
+			progress := n.core.RuntimeProgressSnapshot()
+			if !progress.SingleRecorderCandidate || progress.RecorderTip != gap {
+				return network.ErrNotReady
+			}
+			value, ok := n.core.Value(progress.RecorderHash)
+			if !ok || !singleManagedKVOriginal(value) || sha256.Sum256(value) != progress.RecorderHash {
+				return network.ErrNotReady
+			}
+			localtesthooks.Hit("node:managed-admission:late-kv-before-control")
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() || n.core.RuntimeProgressSnapshot() != progress {
+				return network.ErrNotReady
+			}
+			verifiedBarrier, err = n.waitManagedControlAt(ctx, binding, gap+1)
+			if err != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
+			}
+			original, ok := n.core.CertifiedValue(gap)
+			if !ok || original.Hash != progress.RecorderHash || !bytes.Equal(original.Value, value) || verifiedBarrier != gap+1 {
+				return network.ErrNotReady
+			}
+			target = verifiedBarrier
+			state, err = n.checkInternalApplicationRuntimeOnce(ctx)
+			if err != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
+			}
+			if state.CertifiedTip != uint64(target) || state.RecorderTip != uint64(target) || state.AppliedTip != uint64(target) {
+				return network.ErrNotReady
+			}
+		}
 	}
 	historyIncomplete := state.CertifiedTip < uint64(target) || state.AppliedTip != state.CertifiedTip || state.RecorderTip > state.CertifiedTip
 	if verifiedBarrier != 0 {
@@ -521,6 +564,18 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		return logManagedSQLQueryFailure(ctx, "admission_unresolved_history", fmt.Errorf("internal application has unresolved certified history: target=%d recorded=%d certified=%d applied=%d", target, state.RecorderTip, state.CertifiedTip, state.AppliedTip))
 	}
 	return nil
+}
+
+// The network batcher also frames a single mutation as a batch.
+func singleManagedKVOriginal(value []byte) bool {
+	if len(value) == 0 || len(value) > quepaxa.MaxReplicatedValueBytes {
+		return false
+	}
+	if _, ok, err := types.DecodeManagedKVCommand(value); ok || err != nil {
+		return ok && err == nil
+	}
+	batch, ok, err := types.DecodeManagedKVBatch(value)
+	return ok && err == nil && len(batch) == 1
 }
 
 // ManagedStartupChecker is implemented by the private application host. Startup

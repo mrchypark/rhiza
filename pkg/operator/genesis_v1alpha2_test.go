@@ -48,6 +48,11 @@ func TestPhase8BootstrapPlanValidation(t *testing.T) {
 	if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, plan, 3); err != nil {
 		t.Fatal(err)
 	}
+	changed := plan
+	changed.Durability = types.ObjectStoreDurabilityAsync
+	if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, changed, 3); err == nil || err.Error() != "bootstrap digest mismatch" {
+		t.Fatalf("changed durability with original bootstrap digest: got %v, want digest mismatch", err)
+	}
 	plan.Members[0].Member.WALIdentity = "unexpected"
 	if err := validateV1Alpha2BootstrapPlan(phase2Ref, assignment, plan, 3); err == nil {
 		t.Fatal("accepted WAL identity")

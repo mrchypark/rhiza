@@ -70,6 +70,9 @@ type sqlWireControl struct {
 	// Install before requests; one observer re-reads CURRENT after coalesced commits.
 	currentStored chan struct{}
 	ownedClose    atomic.Int64
+	// A fork target has a distinct fixture but shares this server. Set only
+	// at terminal cleanup, since handlers can outlive the last Host.Close.
+	closingForkTarget atomic.Pointer[sqlWireControl]
 	// Opt-in: this fixture owns putRelease until the wire server drains.
 	drainGateOnClose bool
 	drainingGate     atomic.Bool
@@ -132,9 +135,16 @@ func (control *sqlWireControl) closeWire(closeServer func()) {
 }
 
 func expectedOwnedClosePUTReadFailure(control *sqlWireControl, r *http.Request, err error, gated bool) bool {
+	if r.Method != http.MethodPut || !errors.Is(r.Context().Err(), context.Canceled) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	if target := control.closingForkTarget.Load(); target != nil && target.finalPrefix != "" &&
+		r.URL.Path == "/bucket/"+target.finalPrefix+"/checkpoint/CURRENT" {
+		return true
+	}
 	prefix := "/bucket/" + control.finalPrefix + "/"
 	closing := control.ownedClose.Load() > 0 || (gated && control.drainingGate.Load())
-	return closing && r.Method == http.MethodPut && errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, io.ErrUnexpectedEOF) && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
+	return closing && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
 }
 
 func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
@@ -149,6 +159,27 @@ func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 		return r
 	}
 	path := "/bucket/owned/checkpoint/CURRENT"
+	target := &sqlWireControl{finalPrefix: "restored"}
+	current := "/bucket/restored/checkpoint/CURRENT"
+	control.ownedClose.Store(1)
+	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("source close covered a live fork target")
+	}
+	control.ownedClose.Store(0)
+	control.closingForkTarget.Store(target)
+	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("shared wire missed fork target CURRENT cancellation during terminal cleanup")
+	}
+	for _, other := range []string{path, "/bucket/restored/archive/head.bin", current + ".tmp"} {
+		if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, other, true), io.ErrUnexpectedEOF, false) {
+			t.Fatalf("fork target cleanup covered unrelated path %s", other)
+		}
+	}
+	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, false), io.ErrUnexpectedEOF, false) ||
+		expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.EOF, false) ||
+		expectedOwnedClosePUTReadFailure(control, request(http.MethodPost, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("fork cleanup masked a non-cancellation failure")
+	}
 	control.ownedClose.Store(1)
 	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF, false) {
 		t.Fatal("owned close cancellation was not recognized")

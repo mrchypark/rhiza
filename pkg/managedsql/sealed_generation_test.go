@@ -377,6 +377,13 @@ func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOpe
 				t.Fatal("open guarded voter", err)
 			}
 			t.Cleanup(func() {
+				if f == target {
+					wire := source.source
+					if stopSource {
+						wire = recoveryWire
+					}
+					wire.closingForkTarget.Store(target.source)
+				}
 				if err := f.closeHost(host); err != nil && (f != source || !onlyArchiveSealed(err)) {
 					t.Error(err)
 				}
