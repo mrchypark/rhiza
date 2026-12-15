@@ -294,7 +294,8 @@ func (s *Server) graphQuery(ctx context.Context, request GraphQueryRequest) (typ
 	if request.Cypher == "" {
 		return types.GraphCommandResult{}, ErrInvalidRequest
 	}
-	if err := s.readBarrier(ctx, request.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, request.Consistency)
+	if err != nil {
 		return types.GraphCommandResult{}, fmt.Errorf("Graph query certified read barrier: %w", err)
 	}
 	result, err := s.material.GraphQueryAt(ctx, request.Cypher, request.Args, request.RequireAppliedSlot)
@@ -350,7 +351,8 @@ func (s *Server) graphReachable(ctx context.Context, request GraphReachableReque
 	if err := materializer.ValidateGraphReachableRequest(request); err != nil {
 		return GraphReachableResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	if err := s.readBarrier(ctx, request.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, request.Consistency)
+	if err != nil {
 		return GraphReachableResult{}, err
 	}
 	result, err := s.material.GraphReachable(ctx, request)
@@ -396,7 +398,8 @@ func (s *Server) graphStreamRead(ctx context.Context, request GraphStreamReadReq
 	if request.Limit > materializer.MaxGraphStreamRecords || request.WaitMS > 30_000 {
 		return GraphStreamReadResponse{}, ErrInvalidRequest
 	}
-	if err := s.readBarrier(ctx, request.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, request.Consistency)
+	if err != nil {
 		return GraphStreamReadResponse{}, err
 	}
 	records, appliedSlot, err := s.material.GraphReadStream(ctx, request.Stream, request.AfterSequence, request.Limit, time.Duration(request.WaitMS)*time.Millisecond)
@@ -419,7 +422,8 @@ func (s *Server) GraphStreamOffset(ctx context.Context, request GraphStreamOffse
 }
 
 func (s *Server) graphStreamOffset(ctx context.Context, request GraphStreamOffsetRequest) (GraphStreamOffsetResponse, error) {
-	if err := s.readBarrier(ctx, request.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, request.Consistency)
+	if err != nil {
 		return GraphStreamOffsetResponse{}, err
 	}
 	sequence, found, appliedSlot, err := s.material.GraphStreamOffset(ctx, request.Stream, request.Consumer)

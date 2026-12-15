@@ -395,7 +395,7 @@ func peerCertificateKey(conn *quic.Conn) ed25519.PublicKey {
 // handle serves one authenticated request. certificateKey is the Ed25519 key
 // of the certificate the client proved possession of during the TLS
 // handshake; nil means the client presented no peer identity and may only use
-// the cluster admin token for the read-only sync path.
+// the cluster admin token for read-only learner operations.
 func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKey, request *peerfb.RequestT) (*peerfb.ResponseT, error) {
 	config, err := s.configurationFor(request)
 	mismatch := err != nil || request.ClusterId != string(s.server.cluster) || request.ConfigId != uint64(config.ConfigID)
@@ -428,9 +428,14 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 	voter := historicalOK && activeOK && certificateKey != nil &&
 		subtle.ConstantTimeCompare(certificateKey, historical.PublicKey[:]) == 1 &&
 		subtle.ConstantTimeCompare(certificateKey, active.PublicKey[:]) == 1
-	// Non-voting clients may only pull already-certified decisions. They use
-	// the cluster admin token and never enter the fixed voter membership.
+	// Non-voting clients never participate in a ReadIndex round themselves.
 	admin := s.adminToken != "" && subtle.ConstantTimeCompare([]byte(request.AdminToken), []byte(s.adminToken)) == 1
+	if request.Operation == peerfb.OperationLearnerReadFence {
+		if !admin || certificateKey != nil || activeOK || historicalOK || request.SenderId == "" {
+			return nil, fmt.Errorf("peer authentication failed")
+		}
+		return s.learnerReadFence(ctx, request, current)
+	}
 	if !voter && !(admin && request.Operation == peerfb.OperationSync) {
 		if request.Operation == peerfb.OperationReadIndex {
 			log.Printf("read-index peer refused reason=authentication node_hash=%x sender_hash=%x requested_config=%d current_config=%d", sha256.Sum256([]byte(s.server.core.NodeID())), sha256.Sum256([]byte(request.SenderId)), request.ConfigId, s.server.core.ConfigID())

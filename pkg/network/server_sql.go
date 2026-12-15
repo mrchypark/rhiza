@@ -404,7 +404,8 @@ func (s *Server) query(ctx context.Context, req QueryRequest) (QueryResponse, er
 	if req.SQL == "" {
 		return QueryResponse{}, fmt.Errorf("%w: sql is required", ErrInvalidRequest)
 	}
-	if err := s.readBarrier(ctx, req.Consistency); err != nil {
+	ctx, err := s.startRead(ctx, req.Consistency)
+	if err != nil {
 		return QueryResponse{}, err
 	}
 	result, appliedSlot, err := s.material.QueryResultAt(ctx, req.SQL, req.Args)

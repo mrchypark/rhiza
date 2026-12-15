@@ -163,6 +163,9 @@ func TestPeerLearnerUsesVoterWithoutJoiningQuorum(t *testing.T) {
 	if status.Mode != rhiza.ReplicaModeLearner || status.Source != "peer:n1" {
 		t.Fatalf("learner did not use peer source: %+v", status)
 	}
+	if live, err := learner.Query(ctx, rhiza.QueryRequest{SQL: "SELECT id FROM items", Consistency: rhiza.ConsistencyLinearizable}); err != nil || len(live.Rows) != 1 {
+		t.Fatalf("live learner linearizable rows=%v error=%v", live.Rows, err)
+	}
 	rows, err := learner.Query(ctx, rhiza.QueryRequest{SQL: "SELECT id FROM items"})
 	if err != nil || len(rows.Rows) != 1 {
 		t.Fatalf("learner rows=%#v err=%v", rows.Rows, err)
@@ -188,7 +191,7 @@ func TestPeerLearnerUsesVoterWithoutJoiningQuorum(t *testing.T) {
 		t.Fatalf("fallback rows=%#v err=%v", rows.Rows, err)
 	}
 	if _, err := learner.Query(ctx, rhiza.QueryRequest{SQL: "SELECT 1", Consistency: rhiza.ConsistencyLinearizable}); !errors.Is(err, rhiza.ErrQuorumUnavailable) {
-		t.Fatalf("learner linearizable query error=%v", err)
+		t.Fatalf("linearizable query after voter loss and archive fallback error=%v", err)
 	}
 }
 

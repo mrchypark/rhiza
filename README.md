@@ -408,11 +408,24 @@ existing paths separately.
 
 ## Non-voting read replicas
 
+For managed HA, see the [partition learner example](examples/partition-learner/README.md)
+for SQL projections, native KV partitions, incremental transfers and a
+BeforeAck GuardOnly Service cutover. This is a separate, non-voting read
+model, not a full database replica.
+
 Read replicas serve the SQL, Graph, KV, graph-stream, request-status, and HTTP
-read APIs, but never propose, vote, acknowledge decisions, or participate in
-quorum and read-index calculations. Linearizable reads return
-`ErrQuorumUnavailable`; use `Status().LagSlots` to observe bounded staleness.
-The HTTP status response also includes `lag_slots`.
+read APIs, but never propose, vote, acknowledge decisions, or count toward
+a quorum. On a direct, fixed-membership `OpenLearner`, SQL queries, KV gets,
+and Graph queries can request `linearizable` through Go or HTTP. The learner
+must establish a fresh voter quorum and apply through the resulting read
+index before serving the read. A single reachable voter in a three-voter
+cluster, an up-to-date archive, or a previously successful read is insufficient.
+There is no fallback to a local read on quorum loss.
+
+Object-store replicas and `OpenLearnerWithHistory` still reject linearizable
+reads with `ErrQuorumUnavailable` (HTTP 503). Explicit `local` reads on ready
+replicas can continue without quorum and may be stale. `Status().LagSlots`
+(HTTP `lag_slots`) reflects the last observed source tip, not a freshness proof.
 
 | Mode | Source | Tradeoff |
 | --- | --- | --- |
