@@ -11,6 +11,8 @@ mod app;
 pub use app::App;
 mod guard;
 pub use guard::GuardProbeResponse;
+mod reader;
+pub use reader::{ManagedReadReplica, ManagedReplicaConfig, ReplicaStatus};
 mod managed_graph;
 pub use managed_graph::{
     ManagedGraphCommand, ManagedGraphEvent, ManagedGraphOffset, ManagedGraphOffsetRead,
@@ -29,6 +31,7 @@ struct RhizaBuffer {
 }
 
 extern "C" {
+    fn RhizaReader(handle: u64, data: *mut c_void, len: usize, size: *mut usize) -> *mut c_void;
     fn RhizaOpen(data: *mut c_void, len: usize) -> RhizaBuffer;
     fn RhizaOpenManaged(data: *mut c_void, len: usize) -> RhizaBuffer;
     fn RhizaOpenFromEnv() -> RhizaBuffer;

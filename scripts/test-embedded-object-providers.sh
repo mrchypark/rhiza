@@ -168,6 +168,11 @@ fi
 cat "$run_dir/selected-tests.txt"
 pvc_test=TestEmbeddedObjectStoragePersistentVoters
 transition_test=TestEmbeddedObjectStorageTransition
+replica_test=TestEmbeddedObjectStorageManagedReplica
+if [ "$retention_required" -ne 1 ] && [ -z "${RHIZA_EMBEDDED_TEST_PATTERN:-}" ] && ! grep -Fxq "$replica_test" "$run_dir/selected-tests.txt"; then
+ echo "Missing required managed replica provider test: $replica_test" >&2
+ exit 1
+fi
 if [ "$retention_required" -ne 1 ] && [ -z "${RHIZA_EMBEDDED_TEST_PATTERN:-}" ] && ! grep -Fxq "$transition_test" "$run_dir/selected-tests.txt"; then
  echo "Missing required transition provider test: $transition_test" >&2
  exit 1
@@ -227,6 +232,10 @@ for provider in $providers; do
  if [ "$(docker wait "$test_id")" -ne 0 ]; then failed=1; fi
  docker logs "$test_id" >"$run_dir/$provider-tests.log" 2>&1
  cat "$run_dir/$provider-tests.log"
+ if grep -Fxq "$replica_test" "$run_dir/selected-tests.txt" && ! grep -q "^--- PASS: $replica_test (" "$run_dir/$provider-tests.log"; then
+  echo "$provider: managed replica did not PASS" >&2
+  failed=1
+ fi
  if grep -Fxq "$transition_test" "$run_dir/selected-tests.txt" && ! grep -Fq -- "--- PASS: $transition_test (" "$run_dir/$provider-tests.log"; then
   echo "$provider: Local to HA to Local transition did not PASS" >&2
   failed=1
