@@ -1,6 +1,10 @@
 package types
 
-import "encoding/base64"
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+)
 
 const (
 	sqlItemTag           = 0x11
@@ -37,6 +41,15 @@ func (w *commandWriter) sqlArgs(args []any) {
 				}
 				v = blob
 			}
+		}
+		// SQL binds integer lexemes as INTEGER. Keep a decimal point on
+		// integral REALs, including -0, without changing Graph or json.Number.
+		if real, ok := v.(float64); ok {
+			s := commandFloat(real, 64)
+			if !strings.ContainsAny(s, ".e") {
+				s += ".0"
+			}
+			v = json.Number(s)
 		}
 		w.value(v, 0)
 		if w.err != nil {
