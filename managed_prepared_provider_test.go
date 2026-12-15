@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -22,10 +23,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/internal/peertest"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -104,6 +107,43 @@ func (b *managedProviderFixedCurrent) Attributes(ctx context.Context, key string
 // This test uses source voters and target materializers from the real Rhiza
 // runtime plus each provider's SDK adapter. Its status endpoint is only a
 // bounded authority fixture; it is not Kubernetes qualification.
+// Keep each socket bound from membership construction through the last reopen.
+// Every binding is node-specific; sharing a context would shadow the others.
+func preparedProviderPeers(t *testing.T, ctx context.Context, cluster types.ClusterID, pods []string) ([]context.Context, []string) {
+	t.Helper()
+	contexts := make([]context.Context, len(pods))
+	addresses := make([]string, len(pods))
+	for i, pod := range pods {
+		id, err := types.ManagedNodeID(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contexts[i], addresses[i] = mixedProviderPeer(t, ctx, cluster, id)
+	}
+	return contexts, addresses
+}
+
+func TestManagedPreparedProviderPeerReservations(t *testing.T) {
+	pods := []string{"source-pod-1", "source-pod-2", "source-pod-3", "provider-learner-pod"}
+	contexts, addresses := preparedProviderPeers(t, t.Context(), "prepared", pods)
+	for i, addr := range addresses {
+		id, err := types.ManagedNodeID(pods[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, present, err := peertest.Transport(contexts[i], "prepared", string(id), addr); !present || err != nil {
+			t.Fatalf("peer %d binding: present=%t err=%v", i, present, err)
+		}
+		conn, err := net.ListenPacket("udp", addr)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("peer %d endpoint not reserved: %v", i, err)
+		}
+	}
+}
+
 func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	provider := os.Getenv("RHIZA_EMBEDDED_PROVIDER")
 	if provider != "s3" && provider != "gcs" && provider != "azure" {
@@ -167,6 +207,8 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 
 	const sourceCount = 3
 	memberPods := []string{"source-pod-1", "source-pod-2", "source-pod-3"}
+	const learnerPod = "provider-learner-pod"
+	peerContexts, addresses := preparedProviderPeers(t, ctx, clusterID, append(memberPods, learnerPod))
 	peerTokens := []string{"source-token-1", "source-token-2", "source-token-3"}
 	members := make([]rhiza.Member, sourceCount)
 	for i := range members {
@@ -174,21 +216,21 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		members[i] = rhiza.Member{ID: id, PeerURL: "quic://" + freeUDPAddr(t), PublicKey: rhiza.PeerPublicKey(base.ClusterID, string(id), peerTokens[i])}
+		members[i] = rhiza.Member{ID: id, PeerURL: "quic://" + addresses[i], PublicKey: rhiza.PeerPublicKey(base.ClusterID, string(id), peerTokens[i])}
 	}
 	base.Members = members
 	learner := base
-	const learnerPod = "provider-learner-pod"
 	learnerID, err := types.ManagedNodeID(learnerPod)
 	if err != nil {
 		t.Fatal(err)
 	}
-	learner.NodeID, learner.PeerToken, learner.PeerAddr = string(learnerID), "provider-learner-token", freeUDPAddr(t)
+	learner.NodeID, learner.PeerToken, learner.PeerAddr = string(learnerID), "provider-learner-token", addresses[sourceCount]
 	learner.Learner = &rhiza.Member{ID: learnerID, PublicKey: rhiza.PeerPublicKey(base.ClusterID, string(learnerID), learner.PeerToken), PeerURL: "quic://" + learner.PeerAddr}
 	learner.DataDir = filepath.Join(t.TempDir(), "managed-learner")
 	learnerObject = path.Join(path.Join(base.ObjStorePrefix, string(clusterID)), "voters", fmt.Sprintf("%x.json", sha256.Sum256([]byte(learner.NodeID))))
 	managedProviderSeedSource(t, ctx, learner, learnerPod, assignmentID, clusterUID)
-	sources := managedProviderSourceNodes(t, ctx, base, members, memberPods, peerTokens, storageRoot, assignmentID)
+	sources := managedProviderSourceNodes(t, ctx, peerContexts[:sourceCount], base, members, memberPods, peerTokens, storageRoot, assignmentID)
+	learnerCtx := peerContexts[sourceCount]
 	t.Cleanup(func() {
 		for _, db := range sources {
 			if db != nil {
@@ -356,7 +398,7 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	prepared, plan, runtime, store, ref := managedProviderPreparedIdentity(t, ctx, learner, members, memberPods, learnerPod, storageRoot, assignmentID, view)
 	origin := managedProviderRepairOrigin(t, ctx, store, ref, plan, runtime, learnerPod, storageRoot, sourceState.WALIdentity, view)
 	managedConfig := managedsql.Config{StorageRoot: storageRoot, Runtime: runtime, Store: store, Ref: ref, Plan: plan, PodUID: learnerPod, Prepared: prepared, RepairOrigin: origin}
-	first, err := managedsql.Open(ctx, managedConfig)
+	first, err := managedsql.Open(learnerCtx, managedConfig)
 	if first != nil {
 		t.Cleanup(func() {
 			if err := first.Close(); err != nil {
@@ -372,7 +414,7 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	}
 	providerAssertSQLRows(t, ctx, learner.DataDir, allowedTips, expectedEvidence.Digest)
 	managedConfig.Prepared = nil
-	second, err := managedsql.Open(ctx, managedConfig)
+	second, err := managedsql.Open(learnerCtx, managedConfig)
 	if second != nil {
 		t.Cleanup(func() {
 			if err := second.Close(); err != nil {
@@ -406,7 +448,7 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	}
 	beforeRejectedWrites, beforeAllowed := rejectedMutations.Load(), allowedRegistration.Load()
 	audit.Store(true)
-	corruptHost, corruptErr := managedsql.Open(ctx, managedConfig)
+	corruptHost, corruptErr := managedsql.Open(learnerCtx, managedConfig)
 	if corruptHost != nil {
 		if err := corruptHost.Close(); err != nil {
 			t.Errorf("close rejected corrupt managed host: %v", err)
@@ -436,7 +478,7 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	if err := mutateDB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	last, err := managedsql.Open(ctx, managedConfig)
+	last, err := managedsql.Open(learnerCtx, managedConfig)
 	if last != nil {
 		t.Cleanup(func() {
 			if err := last.Close(); err != nil {
@@ -454,7 +496,7 @@ func TestEmbeddedObjectStorageManagedPreparedCheckpointAdoption(t *testing.T) {
 	t.Logf("provider=%s SDK exercised; authority used an HTTP fixture, not Kubernetes", provider)
 }
 
-func managedProviderSourceNodes(t *testing.T, ctx context.Context, base rhiza.Config, members []rhiza.Member, pods, tokens []string, root, assignmentID string) []*node.Node {
+func managedProviderSourceNodes(t *testing.T, ctx context.Context, peerContexts []context.Context, base rhiza.Config, members []rhiza.Member, pods, tokens []string, root, assignmentID string) []*node.Node {
 	t.Helper()
 	ref := operator.V1Alpha2ClusterRef{Name: "fixture", Namespace: "ns", UID: "managed-provider-fixture"}
 	runtime := managedProviderRuntime(base)
@@ -508,7 +550,7 @@ func managedProviderSourceNodes(t *testing.T, ctx context.Context, base rhiza.Co
 		if _, err := nodes[i].PrepareManagedSQLSource(ctx, identity, true); err != nil {
 			t.Fatal(err)
 		}
-		if err := nodes[i].OpenManaged(ctx, node.ManagedStartupConfig{StorageRoot: root, PeerRecovery: true, Identity: identity, Checker: checker, BootstrapMember: true}); err != nil {
+		if err := nodes[i].OpenManaged(peerContexts[i], node.ManagedStartupConfig{StorageRoot: root, PeerRecovery: true, Identity: identity, Checker: checker, BootstrapMember: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
