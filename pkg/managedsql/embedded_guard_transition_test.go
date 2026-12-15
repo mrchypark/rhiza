@@ -63,8 +63,8 @@ func TestEmbeddedGuardedGenerationTransition(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
 			id := fmt.Sprintf("%x-", rand.Text()[:8])
-			src, from, openSource := managedsql.EmbeddedGuardFixture(t, endpoint, id, mode)
-			dst, to, openTarget := managedsql.EmbeddedGuardFixture(t, endpoint, "restored-"+id, mode)
+			src, from, openSource, rejectSourceRestart := managedsql.EmbeddedGuardFixture(t, endpoint, id, mode)
+			dst, to, openTarget, _ := managedsql.EmbeddedGuardFixture(t, endpoint, "restored-"+id, mode)
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -158,6 +158,9 @@ func TestEmbeddedGuardedGenerationTransition(t *testing.T) {
 					t.Fatal("old writer not live", err)
 				}
 				checkEmbeddedProbe(t, ctx, h, src, slot, http.StatusServiceUnavailable)
+				if _, err := h.Query(ctx, managedsql.QueryRequest{SQL: "SELECT v FROM items WHERE id=1", Consistency: "linearizable"}); !errors.Is(err, network.ErrDurabilityUnavailable) {
+					t.Fatalf("sealed reader %d: expected durability refusal, got %v", i, err)
+				}
 				ack, err := h.Execute(ctx, managedsql.ExecuteRequest{RequestID: "stale", SQL: "UPDATE items SET v='stale'"})
 				if !errors.Is(err, network.ErrDurabilityUnavailable) || ack.Status == types.MutationCommitted {
 					t.Fatalf("sealed writer %d: %s %v", i, ack.Status, err)
@@ -176,6 +179,7 @@ func TestEmbeddedGuardedGenerationTransition(t *testing.T) {
 			if write(fresh[1], "successor", "UPDATE items SET v='after'") <= cut.Tip {
 				t.Fatal("successor did not advance sealed cut")
 			}
+			rejectSourceRestart(ctx)
 			read(fresh[2], "after")
 			if err := sealer.VerifyRecoverySeal(ctx, id); err != nil {
 				t.Fatal(err)
