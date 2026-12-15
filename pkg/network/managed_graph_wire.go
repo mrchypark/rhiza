@@ -1,7 +1,6 @@
 package network
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -26,9 +25,8 @@ func (t *Transport) ValidateManagedGraphWireBudget() error {
 		}
 		metadata += n
 	}
+	// Peer frames and binary certificate references both use raw ID bytes.
 	longest := t.localID
-	certificateID := t.localID
-	encodedID, _ := json.Marshal(string(certificateID))
 	for id := range t.members {
 		if len(id) > maxPeerFrame-metadata {
 			return fmt.Errorf("Graph wire identity metadata exceeds budget")
@@ -36,11 +34,6 @@ func (t *Transport) ValidateManagedGraphWireBudget() error {
 		metadata += len(id)
 		if len(id) > len(longest) {
 			longest = id
-		}
-		encoded, _ := json.Marshal(string(id))
-		if len(encoded) > len(encodedID) {
-			encodedID = encoded
-			certificateID = id
 		}
 	}
 	if metadata > maxPeerFrame {
@@ -50,33 +43,19 @@ func (t *Transport) ValidateManagedGraphWireBudget() error {
 	if len(longest) > 0 && refs > (maxPeerFrame-types.MaxManagedGraphExecutionBytes)/len(longest) {
 		return fmt.Errorf("Graph repeated wire identities exceed budget")
 	}
-	if len(encodedID) > 0 && refs > (maxPeerFrame-types.MaxManagedGraphExecutionBytes)/len(encodedID) {
-		return fmt.Errorf("Graph repeated certificate identities exceed budget")
-	}
 	value := make([]byte, types.MaxManagedGraphExecutionBytes)
 	proposal := quepaxa.Proposal{ProposerID: longest, Value: value}
 	for i := range proposal.Priority {
 		proposal.Priority[i] = 255
 		proposal.Hash[i] = 255
 	}
-	var summaries []quepaxa.Summary
+	summaries := make([]quepaxa.Summary, 0, len(t.members))
 	maxSlot, maxStep := ^uint64(0), ^uint64(0)
 	for id := range t.members {
-		p := proposal
-		summaries = append(summaries, quepaxa.Summary{RecorderID: id, Step: quepaxa.Step(maxStep), FirstCurrent: &p, AggregatePrior: &p, ReconfigurationID: proposal.Hash})
+		summaries = append(summaries, quepaxa.Summary{RecorderID: id, Step: quepaxa.Step(maxStep), FirstCurrent: &proposal, AggregatePrior: &proposal, ReconfigurationID: proposal.Hash})
 	}
 	decision := quepaxa.Decision{Slot: quepaxa.Slot(maxSlot), Step: quepaxa.Step(maxStep), ConfigID: t.configID, Proposal: proposal, Summaries: summaries}
-	certificateDecision := decision
-	certificateDecision.Proposal.ProposerID = certificateID
-	certificateDecision.Summaries = make([]quepaxa.Summary, len(summaries))
-	for i, s := range summaries {
-		p := proposal
-		p.ProposerID = certificateID
-		s.FirstCurrent = &p
-		s.AggregatePrior = &p
-		certificateDecision.Summaries[i] = s
-	}
-	certificate, err := quepaxa.EncodeCertificateForBudget(t.configID, certificateDecision)
+	certificate, err := quepaxa.EncodeCertificateForBudget(t.configID, decision)
 	if err != nil {
 		return fmt.Errorf("Graph certificate encoding failed")
 	}
