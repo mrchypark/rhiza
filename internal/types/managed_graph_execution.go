@@ -118,7 +118,7 @@ func cloneGraphOriginalValue(value any, depth int) (any, error) {
 	}
 }
 
-// ManagedGraphIntentFingerprint is I(raw): the exact ordinary-clone JSON with
+// ManagedGraphIntentFingerprint is I(raw): the binary ordinary-clone item with
 // only the ID cleared, under the existing Graph intent domain. It is not E(raw).
 func ManagedGraphIntentFingerprint(command GraphCommand) ([32]byte, error) {
 	if _, err := EncodeManagedGraphOriginal(command); err != nil {
@@ -136,9 +136,9 @@ func ManagedGraphIntentFingerprint(command GraphCommand) ([32]byte, error) {
 	return FingerprintBatchItem("rhiza/managed-graph-intent/v1", item), nil
 }
 
-// ManagedGraphExecutionProjection is E(raw): existing JSON/UseNumber semantics.
+// ManagedGraphExecutionProjection is E(raw): the ordinary binary round trip.
 // Request identity remains the lossless original; it is not a Cypher argument.
-// The old singleton QGRB value must still fit its actual 128KiB boundary.
+// The singleton QGRB value must still fit its 128 KiB boundary.
 func ManagedGraphExecutionProjection(command GraphCommand) (GraphCommand, error) {
 	if _, err := EncodeManagedGraphOriginal(command); err != nil {
 		return GraphCommand{}, err

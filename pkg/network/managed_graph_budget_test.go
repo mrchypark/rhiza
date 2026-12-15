@@ -104,9 +104,13 @@ func TestManagedGraphSingletonPreservesLargeOrdinaryInput(t *testing.T) {
 	if proposals.Load() != 1 {
 		t.Fatal("not exactly one proposal")
 	}
-	// Ordinary eligibility is retained even if a small typed representation
-	// could encode this input: the old JSON item exceeds its existing cap.
-	bad := types.GraphCommand{RequestID: "bad", Cypher: "RETURN $x", Args: map[string]any{"x": strings.Repeat("<", 23000)}}
+	// Measure the ordinary frame itself: binary strings no longer incur
+	// JSON HTML escaping, so '<' costs one byte rather than six.
+	bad := types.GraphCommand{RequestID: "bad", Cypher: "RETURN $x", Args: map[string]any{"x": strings.Repeat("<", quepaxa.MaxReplicatedValueBytes)}}
+	ordinary, err := types.EncodeGraphCommand(bad)
+	if err != nil || len(ordinary) <= quepaxa.MaxReplicatedValueBytes {
+		t.Fatalf("ordinary frame size=%d err=%v", len(ordinary), err)
+	}
 	if _, err := b.submit(ctx, bad); err == nil {
 		t.Fatal("ineligible ordinary input admitted")
 	}

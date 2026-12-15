@@ -18,6 +18,7 @@ import (
 
 	"github.com/mrchypark/rhiza"
 	localobj "github.com/mrchypark/rhiza/internal/objstore"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/thanos-io/objstore"
@@ -498,7 +499,7 @@ func TestEmbeddedObjectStorageGCUncertainDeleteGateHeld(t *testing.T) {
 		Token   string `json:"token"`
 	}
 	gateKey := path.Join(cfg.ObjStorePrefix, string(cfg.ClusterID), "local/v1/local-gc-control")
-	if err := json.Unmarshal(before[gateKey], &gate); err != nil || gate.Version != 2 || gate.Token == "" {
+	if err := json.Unmarshal(before[gateKey], &gate); err != nil || gate.Version != types.LocalArchiveFormatVersion || gate.Token == "" {
 		t.Fatalf("uncertain deleter did not leave a held gate: %q err=%v", before[gateKey], err)
 	}
 	for i := 0; i < 2; i++ {

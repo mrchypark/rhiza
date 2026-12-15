@@ -37,6 +37,14 @@ func TestLocalReclamationRecoversAfterHardKillBeforePrepare(t *testing.T) {
 	cmd.Env = append(os.Environ(), "RHIZA_LOCAL_RECLAMATION_CRASH="+string(payload))
 	startLocalNodeCrashChild(t, cmd, readyFile)
 	waitForLocalNodeCrashBoundary(t, cmd, readyFile, progressFile)
+	progress, err := os.ReadFile(progressFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trigger int
+	if _, err := fmt.Sscanf(string(progress), "triggering-sql-%d", &trigger); err != nil || trigger < 4 || trigger >= 32 {
+		t.Fatalf("unexpected triggering write %q", progress)
+	}
 	if marker, err := os.ReadFile(readyFile); err != nil || string(marker) != "after-checkpoint-root-durable-before-prepare" {
 		t.Fatalf("crash boundary marker=%q err=%v, want complete boundary name", marker, err)
 	}
@@ -90,9 +98,13 @@ func TestLocalReclamationRecoversAfterHardKillBeforePrepare(t *testing.T) {
 		assertLocalCrashReceipt(t, n.server, "sql", "sql-"+id)
 		assertLocalCrashReceipt(t, n.server, "graph", "graph-"+id)
 	}
-	assertLocalCrashSQLRows(t, n.server, 4)
+	for i := 4; i < trigger; i++ {
+		assertLocalCrashReceipt(t, n.server, "sql", fmt.Sprintf("sql-cycle-0-item-%d", i))
+	}
+	assertLocalCrashSQLRows(t, n.server, trigger)
 	assertLocalCrashGraphEffects(t, n.server, 4)
-	status, err := n.server.RequestStatus(context.Background(), network.RequestStatusRequest{Kind: "sql", RequestID: "sql-cycle-0-item-4"})
+	id := fmt.Sprintf("cycle-0-item-%d", trigger)
+	status, err := n.server.RequestStatus(context.Background(), network.RequestStatusRequest{Kind: "sql", RequestID: "sql-" + id})
 	if err != nil || status.State != "unknown_or_expired" || status.Receipt != nil {
 		t.Fatalf("in-flight prewrite request status=%+v err=%v, want no committed receipt", status, err)
 	}
@@ -100,16 +112,16 @@ func TestLocalReclamationRecoversAfterHardKillBeforePrepare(t *testing.T) {
 	// The triggering operation was refused before its first durable WAL write.
 	// Reissuing that same request after reopen must create exactly one row.
 	receipt, err := n.server.Execute(context.Background(), network.ExecuteRequest{
-		RequestID: "sql-cycle-0-item-4",
+		RequestID: "sql-" + id,
 		SQL:       "INSERT INTO local_reclaim_rows (id, payload) VALUES (?, ?)",
-		Args:      []any{"cycle-0-item-4", strings.Repeat("x", localCrashPayloadBytes)},
+		Args:      []any{id, strings.Repeat("x", localCrashPayloadBytes)},
 	})
 	if err != nil || receipt.Status != types.MutationCommitted || receipt.Slot == 0 {
 		t.Fatalf("retry exact refused request receipt=%+v err=%v", receipt.MutationReceipt, err)
 	}
-	assertLocalCrashSQLRows(t, n.server, 5)
+	assertLocalCrashSQLRows(t, n.server, trigger+1)
 	assertLocalCrashGraphEffects(t, n.server, 4)
-	assertLocalCrashReceipt(t, n.server, "sql", "sql-cycle-0-item-4")
+	assertLocalCrashReceipt(t, n.server, "sql", "sql-"+id)
 }
 
 func TestLocalReclamationHardKillHelper(t *testing.T) {
@@ -157,7 +169,6 @@ func TestLocalReclamationHardKillHelper(t *testing.T) {
 	}
 	localNodeCheckpointCrashBoundary = func(name string) {
 		if name == "after-checkpoint-root-durable-before-prepare" {
-			writeLocalCrashProgress(t, request.ProgressFile, "checkpoint-root-published")
 			if err := publishLocalCrashMarker(request.ReadyFile, name); err != nil {
 				t.Fatalf("write crash boundary marker: %v", err)
 			}
@@ -166,13 +177,20 @@ func TestLocalReclamationHardKillHelper(t *testing.T) {
 			}
 		}
 	}
-	writeLocalCrashProgress(t, request.ProgressFile, "triggering-fifth-sql")
-	_, err := n.server.Execute(context.Background(), network.ExecuteRequest{
-		RequestID: "sql-cycle-0-item-4",
-		SQL:       "INSERT INTO local_reclaim_rows (id, payload) VALUES (?, ?)",
-		Args:      []any{"cycle-0-item-4", payload},
-	})
-	t.Fatalf("expected hard-kill hook before triggering SQL request returned; receipt=%+v err=%v", err, err)
+	// The cut depends on encoded WAL bytes, not a fixed count of writes.
+	for i := 4; i < 32; i++ {
+		writeLocalCrashProgress(t, request.ProgressFile, fmt.Sprintf("triggering-sql-%d", i))
+		id := fmt.Sprintf("cycle-0-item-%d", i)
+		receipt, err := n.server.Execute(context.Background(), network.ExecuteRequest{
+			RequestID: "sql-" + id,
+			SQL:       "INSERT INTO local_reclaim_rows (id, payload) VALUES (?, ?)",
+			Args:      []any{id, payload},
+		})
+		if err != nil || receipt.Status != types.MutationCommitted {
+			t.Fatalf("write %d before reclamation: receipt=%+v err=%v", i, receipt.MutationReceipt, err)
+		}
+	}
+	t.Fatalf("reclamation boundary not reached: WAL=%d", n.wal.Bytes())
 }
 
 func writeLocalCrashProgress(t *testing.T, path, phase string) {
