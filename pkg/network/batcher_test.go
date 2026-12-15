@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -309,4 +310,103 @@ func BenchmarkSQLBatcherParallel(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestIdleMutationDispatchWithoutLinger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		propose := func(context.Context, []byte) (quepaxa.Slot, error) { return 1, nil }
+		checkIdleDispatch(t, newSQLBatcher(propose, nil), types.SQLCommand{RequestID: "sql", SQL: "SELECT 1"})
+		kv := types.KVCommand{RequestID: "kv", Operation: "put", Key: "k"}
+		checkIdleDispatch(t, newKVBatcher(propose, nil), kv)
+		checkIdleDispatch(t, newManagedKVBatcher(propose, nil), kv)
+		graph := types.GraphCommand{RequestID: "graph", Cypher: "CREATE (:Item)"}
+		checkIdleDispatch(t, newGraphBatcher(propose, nil), graph)
+		checkIdleDispatch(t, newManagedGraphBatcher(propose, nil), graph)
+	})
+}
+
+func checkIdleDispatch[T any](t *testing.T, b *mutationBatcher[T], command T) {
+	t.Helper()
+	defer b.Close()
+	start := time.Now()
+	slot, err := b.submit(context.Background(), command)
+	if err != nil || slot != 1 || !time.Now().Equal(start) {
+		t.Fatalf("%T: slot=%d err=%v virtual delay=%v", command, slot, err, time.Since(start))
+	}
+}
+
+func TestBusyMutationLingerDoesNotRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 3)
+		release := make(chan struct{})
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			<-release
+			return 1, nil
+		}, nil)
+		defer b.Close()
+		defer func() { close(release); synctest.Wait() }()
+		submit := func(id string) {
+			_, err := b.submit(context.Background(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		go submit("busy")
+		<-values
+		time.Sleep(idleRateReset)
+		start := time.Now()
+		go submit("a")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		go submit("b")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		synctest.Wait()
+		select {
+		case value := <-values:
+			cmds, ok, err := types.DecodeSQLBatch(value)
+			if !ok || err != nil || len(cmds) != 2 || cmds[0].RequestID != "a" || cmds[1].RequestID != "b" {
+				t.Fatalf("batch=%v err=%v", cmds, err)
+			}
+		default:
+			t.Fatalf("no batch after %v virtual time", time.Since(start))
+		}
+	})
+}
+
+func TestLocalMutationRetainsRollingWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 2)
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			return 1, nil
+		}, nil)
+		b.localMode = true
+		defer b.Close()
+		done := make(chan error, 2)
+		submit := func(id string) {
+			_, err := b.submit(context.Background(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			done <- err
+		}
+		go submit("a")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		go submit("b")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		synctest.Wait()
+		if len(values) != 0 {
+			t.Error("Local did not renew the linger window")
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmds, ok, err := types.DecodeSQLBatch(<-values)
+		if !ok || err != nil || len(cmds) != 2 {
+			t.Fatalf("batch=%v err=%v", cmds, err)
+		}
+	})
 }

@@ -407,6 +407,9 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 	} else {
 		s.kvBatcher = newKVBatcher(s.proposeInternalBatch, nil)
 	}
+	s.sqlBatcher.localMode = localMode
+	s.graphBatcher.localMode = localMode
+	s.kvBatcher.localMode = localMode
 	s.routes()
 	return s, nil
 }

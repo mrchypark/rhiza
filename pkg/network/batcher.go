@@ -57,6 +57,7 @@ type mutationBatcher[T any] struct {
 	baseSize   int
 	valueLimit int
 	batchLimit int
+	localMode  bool // Set before publication; read only after receiving the first item.
 	input      chan *batchItem
 	jobs       chan batchJob
 	inflight   chan struct{}
@@ -231,6 +232,7 @@ func (b *mutationBatcher[T]) run() {
 	var carry *batchItem
 	var ewmaRate float64
 	var lastArrival time.Time
+	var timer *time.Timer
 	for {
 		first, ok := b.next(carry)
 		carry = nil
@@ -244,67 +246,53 @@ func (b *mutationBatcher[T]) run() {
 		items := []*batchItem{first}
 		encoded := [][]byte{first.encoded}
 		encodedSize := b.baseSize + len(first.encoded)
-		now := time.Now()
-		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(first.encoded))
+		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
-		for len(items) < b.commandBatchLimit() {
-			if encodedSize >= targetBatchBytes {
-				break
-			}
+		for len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
+			var next *batchItem
 			select {
-			case next := <-b.input:
-				b.releaseQueue(next.reserved)
-				now = time.Now()
-				ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(next.encoded))
-				if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
-					carry = next
-					break collect
-				}
-				items = append(items, next)
-				encoded = append(encoded, next.encoded)
-				encodedSize += 1 + len(next.encoded)
-				continue
+			case next = <-b.input:
 			default:
-			}
-
-			wait := adaptiveWait(ewmaRate, encodedSize, time.Since(first.enqueued))
-			if wait <= 0 {
-				break
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case next := <-b.input:
-				timer.Stop()
-				b.releaseQueue(next.reserved)
-				now = time.Now()
-				ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(next.encoded))
-				if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
-					carry = next
+				// HA: drain ready bursts even when idle, but only wait for future
+				// arrivals when there is proposal work to overlap.
+				if !b.localMode && len(b.inflight) == 0 {
 					break collect
 				}
-				items = append(items, next)
-				encoded = append(encoded, next.encoded)
-				encodedSize += 1 + len(next.encoded)
-			case <-timer.C:
-				break collect
-			case <-b.ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
+				age := time.Since(first.enqueued)
+				wait := adaptiveWait(ewmaRate, encodedSize, age)
+				if !b.localMode {
+					wait = min(wait, maxAdaptiveLinger-age)
 				}
-				b.fail(items, ErrNotReady)
-				if carry != nil {
-					b.fail([]*batchItem{carry}, ErrNotReady)
+				if wait <= 0 {
+					break collect
 				}
-				b.rejectQueued(ErrNotReady)
-				return
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
+				select {
+				case next = <-b.input:
+					timer.Stop()
+				case <-timer.C:
+					break collect
+				case <-b.ctx.Done():
+					timer.Stop()
+					b.fail(items, ErrNotReady)
+					b.rejectQueued(ErrNotReady)
+					return
+				}
 			}
-		}
-		if !lastArrival.IsZero() && time.Since(lastArrival) >= idleRateReset {
-			ewmaRate = 0
+			b.releaseQueue(next.reserved)
+			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(next.encoded))
+			if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+				carry = next
+				break collect
+			}
+			items = append(items, next)
+			encoded = append(encoded, next.encoded)
+			encodedSize += 1 + len(next.encoded)
 		}
 		b.dispatch(items, encoded)
 	}
