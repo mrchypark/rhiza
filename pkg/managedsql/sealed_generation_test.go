@@ -3,6 +3,8 @@ package managedsql
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -298,6 +300,10 @@ func TestManagedBeforeAckOperatorLiveQuorums(t *testing.T) {
 	runManagedForkLiveQuorums(t, types.ObjectStoreDurabilityBeforeAck, true)
 }
 
+func TestManagedBeforeAckOperatorForkAfterTotalQuorumLoss(t *testing.T) {
+	runManagedFork(t, types.ObjectStoreDurabilityBeforeAck, true, true)
+}
+
 type fixtureGuardCheck func(operator.V1Alpha2GuardScope) error
 
 func (check fixtureGuardCheck) VerifyBeforeAckGuards(_ context.Context, scope operator.V1Alpha2GuardScope) error {
@@ -305,9 +311,32 @@ func (check fixtureGuardCheck) VerifyBeforeAckGuards(_ context.Context, scope op
 }
 
 func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurability, viaOperator bool) {
+	runManagedFork(t, durability, viaOperator, false)
+}
+
+func runManagedFork(t *testing.T, durability types.ObjectStoreDurability, viaOperator, stopSource bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	configs, source := sqlClusterWithDurability(t, durability)
+	var configs []Config
+	var source *sqlStatusFixture
+	var sourceEndpoint *httptest.Server
+	var recoveryEndpoint string
+	if stopSource {
+		// Separate listeners share the same object map. Closing the source
+		// listener joins even canceled HTTP handlers before recovery starts.
+		store, wire := sqlWireStore(t)
+		sourceEndpoint = httptest.NewServer(store.Config.Handler)
+		t.Cleanup(sourceEndpoint.Close)
+		configs, source = sqlClusterWithIdentity(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, 3, durability, false,
+			func(f *sqlStatusFixture, id types.NodeID, _ int) string { return f.reservePeer(t, id) },
+			"", strings.TrimPrefix(sourceEndpoint.URL, "http://"))
+		wire.finalPrefix = source.source.finalPrefix
+		source.source = wire
+		recoveryEndpoint = strings.TrimPrefix(store.URL, "http://")
+	} else {
+		configs, source = sqlClusterWithDurability(t, durability)
+		recoveryEndpoint = configs[0].Runtime.ObjStoreEndpoint
+	}
 	async := durability == types.ObjectStoreDurabilityAsync
 	var holdBlocks atomic.Bool
 	var releaseBlocks func()
@@ -327,7 +356,7 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 	cfg := configs[0].Runtime
 	protocol := configs[0].Plan.ApplicationProtocol
 	targetConfigs, target := sqlClusterWithIdentity(t, protocol, 3, durability, cfg.EnableReconfiguration,
-		func(f *sqlStatusFixture, id types.NodeID, _ int) string { return f.reservePeer(t, id) }, "restored-", cfg.ObjStoreEndpoint)
+		func(f *sqlStatusFixture, id types.NodeID, _ int) string { return f.reservePeer(t, id) }, "restored-", recoveryEndpoint)
 	var verifyTarget func() error
 	for i := range targetConfigs {
 		targetConfigs[i].ExperimentalGenerationGuard = true
@@ -369,6 +398,40 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 	if err != nil || ack.Status != types.MutationCommitted {
 		t.Fatalf("seed KV: %+v %v", ack, err)
 	}
+	seed := ExecuteRequest{RequestID: "pre-loss", SQL: "INSERT INTO restored VALUES(7)"}
+	var seedAck ExecuteResponse
+	if stopSource {
+		seedAck, err = old[2].Execute(ctx, seed)
+		if err != nil || seedAck.Status != types.MutationCommitted {
+			t.Fatalf("pre-loss SQL: %+v %v", seedAck, err)
+		}
+		for i, h := range old {
+			if err := source.closeHost(h); err != nil {
+				t.Fatalf("drain source %d: %v", i, err)
+			}
+		}
+		// The fixture is the sole creator. Remove all reservations required
+		// by fixture.open and release the actual QUIC transports and sockets.
+		source.mu.Lock()
+		peers := source.peers
+		source.peers = nil
+		source.mu.Unlock()
+		for i, h := range old {
+			p := peers[h.cfg.Runtime.NodeID]
+			if p == nil || h.Ready(ctx) == nil {
+				t.Fatalf("source %d missing reservation or still ready", i)
+			}
+			if err := p.close(); err != nil {
+				t.Fatalf("close source peer %d: %v", i, err)
+			}
+		}
+		sourceEndpoint.Close()
+		for _, c := range targetConfigs {
+			if files, err := os.ReadDir(c.Runtime.DataDir); err != nil || len(files) != 0 {
+				t.Fatalf("target %s not empty: %v %v", c.Runtime.NodeID, files, err)
+			}
+		}
+	}
 	var unpublished uint64
 	suffixID := network.RequestStatusRequest{Kind: "sql", RequestID: "unpublished"}
 	if async {
@@ -397,7 +460,7 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		}
 	}
 	bucket, err := objectstore.NewBucketWithoutProvisioning(ctx, objectstore.Config{
-		Provider: objectstore.ProviderS3, Endpoint: cfg.ObjStoreEndpoint, Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion,
+		Provider: objectstore.ProviderS3, Endpoint: recoveryEndpoint, Bucket: cfg.ObjStoreBucket, Region: cfg.ObjStoreRegion,
 		Insecure: cfg.ObjStoreInsecure, AccessKey: cfg.ObjStoreAccessKey, SecretKey: cfg.ObjStoreSecretKey,
 	})
 	if err != nil {
@@ -451,6 +514,12 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		out, err := operator.ExecuteV1Alpha2BeforeAckRecovery(ctx, src.Store, bucket, req)
 		if err != nil {
 			t.Fatal("operator recovery", err)
+		}
+		if stopSource {
+			again, err := operator.ExecuteV1Alpha2BeforeAckRecovery(ctx, src.Store, bucket, req)
+			if err != nil || again != out || out.Cut.Tip < seedAck.Slot {
+				t.Fatalf("recovery retry or ACK coverage: first=%+v retry=%+v err=%v", out, again, err)
+			}
 		}
 		operation, result, expectedPin = out.OperationID, out.Cut, out.AnchorHash
 		verifyTarget = func() error {
@@ -537,6 +606,46 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		t.Fatalf("restored voter probe failed: %v", err)
 	}
 	query := QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"}
+	if stopSource {
+		checkRows := func(h *Host, ids ...int64) {
+			t.Helper()
+			rows, err := h.Query(ctx, QueryRequest{SQL: "SELECT id FROM restored ORDER BY id", Consistency: "linearizable"})
+			if err != nil || len(rows.Rows) != len(ids) {
+				t.Fatalf("restored rows: %+v %v", rows, err)
+			}
+			for i, id := range ids {
+				if len(rows.Rows[i]) != 1 || rows.Rows[i][0] != id {
+					t.Fatalf("restored rows: %+v, want %v", rows.Rows, ids)
+				}
+			}
+		}
+		for _, h := range fresh {
+			checkRows(h, 7)
+			retry, err := h.Execute(ctx, seed)
+			if err != nil || retry.MutationReceipt != seedAck.MutationReceipt {
+				t.Fatalf("pre-loss SQL retry: %+v %v", retry, err)
+			}
+			kv, err := h.KVMutate(ctx, "put", put)
+			if err != nil || kv.MutationReceipt != ack.MutationReceipt {
+				t.Fatalf("pre-loss KV retry: %+v %v", kv, err)
+			}
+		}
+		post, err := fresh[0].Execute(ctx, write)
+		if err != nil || post.Status != types.MutationCommitted || post.Slot <= result.Tip {
+			t.Fatalf("post-loss ACK: %+v %v", post, err)
+		}
+		for _, h := range fresh {
+			retry, err := h.Execute(ctx, write)
+			if err != nil || retry.MutationReceipt != post.MutationReceipt {
+				t.Fatalf("new SQL retry: %+v %v", retry, err)
+			}
+			checkRows(h, 1, 7)
+		}
+		if err := sealer.VerifyRecoverySeal(ctx, operation); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	for _, h := range old {
 		if err := h.Ready(ctx); err != nil {
 			t.Fatal("source stopped", err)
