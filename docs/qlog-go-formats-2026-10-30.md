@@ -1,5 +1,10 @@
 # QLog Go 저장 형식 부록
 
+> **이전 형식 기록(2026-10-30).** 아래 `RHZAWAL2`는 당시 manifest 형식이다.
+> 현재 [manifest](../pkg/qlog/manifest.go)는 `RHZAWAL3`이며, 53바이트 헤더가 같아도 결정 레코드는 호환되지 않는다.
+> `QDEC\x00` 뒤에는 [바이너리 레코드](../pkg/quepaxa/certificate_binary.go) `QDR\x01`과 그 안의 인증서 `QCT\x01`이 온다.
+> 표식만 바꾸거나 이전 세그먼트를 섞지 않는다.
+
 기준 HEAD: `008f8e576ad76425182e10a69b987f10cfb48b2a`. 이 문서는 [동작 역명세](qlog-go-reverse-spec-2026-10-30.md)의 바이트 계약을 분리한다. 아래 형식은 코드 확인 결과이며 형식 호환성 전체에 대한 정형 증명은 아니다. [독립 리뷰](qlog-go-egm-review-2026-10-30.md)를 수행했고 지적 사항을 수정했으며 재검토 대기 중이다.
 
 ## 파일 이름과 세그먼트 구조

@@ -179,13 +179,18 @@ func qualificationArchiveHead(input io.Reader) (qualificationArchiveHeadEvidence
 			return qualificationArchiveHeadEvidence{}, errors.New("truncated sealed archive base")
 		}
 		valueLen, certificateLen := int(binary.BigEndian.Uint32(payload[8:12])), int(binary.BigEndian.Uint32(payload[12:16]))
-		if valueLen == 0 || certificateLen == 0 || valueLen > quepaxa.MaxReplicatedValueBytes ||
-			valueLen > baseDecisionLen-16 || certificateLen != baseDecisionLen-16-valueLen ||
-			!json.Valid(payload[16+valueLen:baseDecisionLen]) {
+		if valueLen <= 0 || certificateLen <= 0 || valueLen > quepaxa.MaxReplicatedValueBytes ||
+			valueLen > baseDecisionLen-16 || certificateLen != baseDecisionLen-16-valueLen {
 			return qualificationArchiveHeadEvidence{}, errors.New("invalid sealed archive base")
 		}
 		decisionSlot := binary.BigEndian.Uint64(payload[:8])
-		decoded, checkpoint, err := quepaxa.DecodeCheckpointSeal(payload[16 : 16+valueLen])
+		value := payload[16 : 16+valueLen]
+		// Bind structural evidence only; this inspector does not certify a quorum.
+		certConfig, decision, err := quepaxa.DecodeCertificate(payload[16+valueLen : baseDecisionLen])
+		if err != nil || uint64(certConfig) != config || uint64(decision.Slot) != decisionSlot || decision.Proposal.Hash != sha256.Sum256(value) {
+			return qualificationArchiveHeadEvidence{}, errors.New("sealed archive certificate does not match base")
+		}
+		decoded, checkpoint, err := quepaxa.DecodeCheckpointSeal(value)
 		if err != nil || !checkpoint || decisionSlot <= base || decisionSlot > tip || uint64(decoded.ConfigID) != config ||
 			uint64(decoded.Index) != base || decoded.PrefixHash != prefix {
 			return qualificationArchiveHeadEvidence{}, errors.New("sealed archive base does not match head")

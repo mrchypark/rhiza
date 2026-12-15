@@ -1,5 +1,9 @@
 # Archive·복구 형식 부록
 
+> **이전 형식 기록(2026-10-30).** 아래 표의 `RHZAHD2!`와 `RHZAEXT!`는 당시 형식이다.
+> 현재 [HA 코덱](../pkg/recovery/archive_codec.go)은 HEAD에 `RHZAHD3!`, extent에 `RHZAEXT2`를 쓰며,
+> [Local archive 버전](../internal/types/config.go)은 3이다. 아래 표로 현재 객체를 검증하거나 기존 객체의 표식을 바꾸지 않는다.
+
 기준 HEAD: `008f8e576ad76425182e10a69b987f10cfb48b2a`. 다음은 HA와 Local의 키·바이트·해시 계약이다. Local BINDING/HEAD/snapshot/pin JSON 세부 필드는 4절을 따른다. staging/install journal과 상위 호출 규칙은 [본문](archive-recovery-go-reverse-spec-2026-10-30.md)을 따른다. 외부 제공자 wire 형식을 대신하지 않는다.
 
 **2. 저장 키와 JSON 계약**

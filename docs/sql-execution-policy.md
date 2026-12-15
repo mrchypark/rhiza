@@ -1,12 +1,37 @@
 # SQL execution policy 7 compatibility boundary
 
+## Binary commands: new clusters only
+
+The SQL policy number is still 7. It does **not** distinguish the former
+JSON batches from the current binary format. Do not reuse a cluster, WAL,
+checkpoint, archive namespace or retry ledger from a JSON-batch installation.
+Use the logical migration procedure below, not a rolling upgrade.
+
+The [batch codec](../internal/types/sql_graph_batch.go) writes the five-byte
+prefix `QBAT\x07` for SQL or `QGRB\x07` for ordinary Graph, then a zero
+format byte, a one-byte command count (1–64), and self-delimiting items
+separated by one zero byte. There is no trailing separator. The first item
+byte is `0x11` for [SQL](../internal/types/sql_command.go) or `0x12` for
+[Graph](../internal/types/graph_command.go). Old JSON arrays after the same
+prefix, malformed items and trailing bytes are rejected, not replayed.
+Managed Graph execution uses a separate `QGRX\x01` envelope.
+
+[Typed values](../internal/types/sql_graph_value.go) distinguish text, raw
+blob bytes and null. Numeric values carry a decimal lexeme, so `1` and
+`1e0` remain distinct. A tagged SQL blob is decoded before item encoding.
+The SQL request fingerprint hashes the domain-separated binary item with
+its request ID cleared, not the JSON request or the entire batch. This is
+replicated mutation framing, not the QueryBatch read protocol.
+
+## Execution semantics
+
 Graph query work accounting advances the execution policy to 7 after SQL
-policies 5 and 6. Certified SQL uses `QBAT\x07`; certified graph batches use
+policies 5 and 6. Certified SQL uses `QBAT\x07`; ordinary Graph batches use
 `QGRB\x07`. Policy-6-or-earlier graph envelopes and graph storage markers are
 incompatible even when their queries happen to satisfy the new work limit.
 Policy-7 graph materializations use a distinct storage marker, and checkpoint
-roots carry policy 7. Old history, graph files, and checkpoints are rejected
-before application or installation. There is no automatic migration or
+roots for the default profile carry policy 7. A matching marker cannot prove
+that the stored history uses the binary codec. There is no automatic migration or
 old-history replay fallback; use a fresh cluster and logical export/import.
 The graph work cap is 10,000,000 execution work units per operation; it is not
 a parser CPU, wall-clock, or replica-slot bound. Resource exhaustion aborts
@@ -18,11 +43,10 @@ each of at most 64 SQL commands per slot. The deterministic charge ceiling is
 `256 MiB + 256 * 64 * W`, where W is the stored retry window: 1.25 GiB at the
 default 65,536 slots and 16.25 GiB at the 1,048,576-slot maximum. This charge is
 not a physical SQLite or disk-space guarantee; existing 32 GiB checkpoint
-limits and Local free-space preflight remain unchanged. Peer ALPN remains
-`rhiza-peer-v7`.
-Upgrade all participants while quiesced. Do not downgrade after activation.
-This transport gate does not mechanically prevent reopening WALs with older
-binaries.
+limits and Local free-space preflight remain unchanged. The default peer
+ALPN remains `rhiza-peer-v7`; managed profiles select their own ALPN.
+[Peer requests and responses](../pkg/network/peer_codec.go) require magic
+`0x52485a42`. Matching ALPN alone does not imply compatible history.
 
 Certified reconfigurations whose freeze or terminal occupies a source-generation
 leader-schedule slot are incompatible. Preserve the installation, WAL, ISR and
@@ -78,7 +102,10 @@ a durable rejection receipt or tip advancement; it is not converted into success
 
 Policy 4 denies user PRAGMA evaluation inside replicated SQL, including table-valued sources in SELECT, INSERT, views, triggers and returned results. Ordinary tables and CTEs named `pragma_*` remain valid; this is an execution restriction, not an identifier ban. The read API retains PRAGMA access. Internal initialization and ROWID checks run outside the user statement scope. SQLite's internal ADD COLUMN constraint validation may run `quick_check` only for the exact main-schema target authorized by a single ALTER; this does not permit user PRAGMA queries.
 
-Policy versions identify SQL envelopes, SQLite provenance and live peers; they do not universally identify every non-SQL historical artifact after its surrounding provenance is removed. Never reuse old history or physical namespaces.
+The [materialization policy](../internal/sqlpolicy/policy.go) is a separate
+durable profile: 7 for the default profile and 8, 9 or 10 for managed
+profiles. It is not a command codec version. Never reuse old history or
+physical namespaces.
 
 For an existing installation:
 
@@ -107,27 +134,33 @@ No migration or deployment is performed automatically by this change.
 ## Graph engine upgrade
 
 The new-cluster requirement also covers major graph-engine upgrades (such as
-early `latticedb-go v0.7.0` to `v0.9.0+`, up through the current `v0.13.0`
-release). Export actual application nodes, relationships, and properties with
-the old compatible binary, then import them with new graph request IDs into
+early `latticedb-go v0.7.0` to `v0.9.0+`). Export actual application nodes,
+relationships, and properties with the old compatible binary, then import
+them with new graph request IDs into
 the fresh cluster. Do not copy graph files, checkpoints, receipts, or replay
 old graph decision history, and do not mix graph engine versions among peers.
 
-The underlying storage format is unchanged, but query grammar and resource
-accounting are not: a previously rejected certified query can commit under the
-new engine. Graph batches retain their existing envelope and are not universally
-fenced by an engine version when replayed without materializations. The supported
-migration is logical import, not cross-version history replay. This also applies
+Even if the graph engine's storage format does not change, query grammar and
+resource accounting can: a previously rejected certified query can commit under
+the new engine. Neither the graph batch prefix nor the binary item tag identifies
+the graph engine version. Use logical import, not cross-version history
+replay. This also applies
 to earlier development builds carrying SQL policy 2. SQL policy metadata alone
 is not proof of graph replay compatibility.
 
 ## WAL framing compatibility
 
-The local WAL now uses a 53-byte header with independent CRC32C protection for
-its length and record checksum, and the `RHZAWAL2` manifest discriminator.
-All previous 49-byte WAL artifacts, including development builds of policy 2,
-are rejected before scanning or modifying their segments. Old raw segments are
-also rejected by restore. Preserve the old binary and data for the logical
+The [WAL manifest](../pkg/qlog/manifest.go) uses `RHZAWAL3`, not `RHZAWAL2`.
+The 53-byte entry header and its independent CRC32C checks do not identify
+the inner codec. After `QDEC\x00`, a [decision record](../pkg/quepaxa/certificate_binary.go)
+contains `QDR\x01`, two big-endian uint32 lengths (value, certificate),
+the raw value and the `QCT\x01` binary certificate. There is no JSON fallback.
+The [HA archive](../pkg/recovery/archive_codec.go) uses `RHZAHD3!` for
+HEAD and `RHZAEXT2` for extents. Local archive format version 3 is a
+separate [binding field](../internal/types/config.go).
+
+Neither older 49-byte WALs nor previous 53-byte WALs with the old manifest
+are supported. Preserve the old binary and data for the logical
 migration above; never relabel a manifest or mix old and new records.
 
 Only a physically incomplete final append under a current-format manifest can

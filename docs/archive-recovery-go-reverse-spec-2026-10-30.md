@@ -1,5 +1,9 @@
 # Archive·복구 Go 구현 역명세
 
+> **이전 구현 기록(2026-10-30).** 아래 복구 절차와 바이트 표는 현재 바이너리의 복구 계약이 아니다.
+> 현재 HA HEAD·extent는 각각 `RHZAHD3!`·`RHZAEXT2`이고 인증서는 `QCT\x01` 바이너리다.
+> 기존 이력을 새 클러스터에 재사용하지 않는다. [현재 형식과 논리 이관 경계](sql-execution-policy.md)를 참고한다.
+
 기준 HEAD: `008f8e576ad76425182e10a69b987f10cfb48b2a`, 기준일 2026-10-30. 이 문서는 pkg/recovery와 직접 연결된 node의 backup·staging·startup 경로를 코드에서 역도출한다. 전체 Operator·실제 클라우드·합의의 형식적 증명은 범위 밖이다. 두 분석자의 근거를 HA와 Local로 통합했다. 형식은 [형식 부록](archive-recovery-go-formats-2026-10-30.md), 검토는 별도 기록을 따른다. 코드 확인과 테스트 실행은 각 절에서 구분한다.
 
 ## HA archive·세대 복구

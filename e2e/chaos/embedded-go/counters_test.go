@@ -2792,7 +2792,20 @@ func TestQualificationArchiveHeadEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certificate := []byte(`{"proof":"fixture"}`)
+	encodeCertificate := func(config uint, slot quepaxa.Slot, hash [32]byte) []byte {
+		t.Helper()
+		proposal := quepaxa.Proposal{ProposerID: "n1", Hash: hash}
+		cert, err := quepaxa.EncodeCertificateForBudget(config, quepaxa.Decision{
+			ConfigID: config, Slot: slot, Step: 1, Proposal: proposal,
+			Summaries: []quepaxa.Summary{{RecorderID: "n1", Step: 1, FirstCurrent: &proposal}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+	valueHash := sha256.Sum256(value)
+	certificate := encodeCertificate(1, 8, valueHash)
 	payload := make([]byte, 16+len(value)+len(certificate))
 	binary.BigEndian.PutUint64(payload[:8], 8)
 	binary.BigEndian.PutUint32(payload[8:12], uint32(len(value)))
@@ -2822,6 +2835,23 @@ func TestQualificationArchiveHeadEvidence(t *testing.T) {
 		head.BaseStateHash != fmt.Sprintf("%x", stateHash) || head.BasePrefixHash != fmt.Sprintf("%x", prefixHash) ||
 		head.Tip != 14 || head.TailObject != 1 || head.TailHash != [32]byte(bytes.Repeat([]byte{0x22}, sha256.Size)) {
 		t.Fatalf("unexpected archive head evidence: %+v", head)
+	}
+	for name, cert := range map[string][]byte{
+		"certificate-config": encodeCertificate(2, 8, valueHash),
+		"certificate-slot":   encodeCertificate(1, 9, valueHash),
+		"certificate-hash":   encodeCertificate(1, 8, stateHash),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if len(cert) != len(certificate) {
+				t.Fatal("certificate fixture changed length")
+			}
+			bad := bytes.Clone(data)
+			copy(bad[headerSize+16+len(value):], cert)
+			binary.BigEndian.PutUint32(bad[len(bad)-4:], crc32.Checksum(bad[:len(bad)-4], crc32.MakeTable(crc32.Castagnoli)))
+			if _, err := qualificationArchiveHead(bytes.NewReader(bad)); err == nil {
+				t.Fatal("accepted mismatched binary certificate")
+			}
+		})
 	}
 	t.Run("sealed-regular", func(t *testing.T) {
 		sealed := append([]byte(nil), data...)
