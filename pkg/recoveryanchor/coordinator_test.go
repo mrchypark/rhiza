@@ -320,6 +320,69 @@ func TestCASConflictResume(t *testing.T) {
 	}
 }
 
+type cancelAfterReserveBackend struct {
+	*inMemoryBackend
+	cancel context.CancelFunc
+}
+
+func (b *cancelAfterReserveBackend) CAS(ctx context.Context, id, version string, rec Record) error {
+	if err := b.inMemoryBackend.CAS(ctx, id, version, rec); err != nil {
+		return err
+	}
+	if rec.Transition != nil {
+		// The reservation is durable, but its acknowledgement never arrives.
+		b.cancel()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestActivateResumeAfterLostReservationAcknowledgement(t *testing.T) {
+	be := newInMemoryBackend()
+	req := makeRequest("a1", "op1")
+	source := Binding{ClusterID: "src", StorageID: "src/pfx"}
+	seedRecord(be, req.AnchorID, seededRecord(source, 7, []byte("ev")))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := Coordinator{Backend: &cancelAfterReserveBackend{be, cancel}, EvidenceFormat: "test/v1", Verifier: goodVerifier}
+	if receipt, err := first.Activate(ctx, req); !errors.Is(err, context.Canceled) || receipt != (Receipt{}) {
+		t.Fatalf("lost reserve response: receipt=%+v err=%v", receipt, err)
+	}
+
+	frozen, version, err := be.Read(t.Context(), req.AnchorID)
+	if err != nil || frozen.Transition == nil || frozen.Transition.Request.OperationID != req.OperationID ||
+		frozen.Binding != source || frozen.Generation != 7 || frozen.PendingWrite || frozen.LastTransition != nil ||
+		string(frozen.Transition.Evidence) != "ev" {
+		t.Fatalf("expected original reservation, got %+v err=%v", frozen, err)
+	}
+	// A fresh coordinator has no process-local knowledge of the first attempt.
+	co := Coordinator{Backend: be, EvidenceFormat: "test/v1", Verifier: goodVerifier}
+	changedProof := req
+	changedProof.FenceHash = hex64('e')
+	for _, other := range []Request{makeRequest("a1", "op2"), changedProof} {
+		if _, err := co.Activate(t.Context(), other); err == nil || !strings.Contains(err.Error(), "frozen request hash mismatch") {
+			t.Fatalf("expected frozen request conflict, got %v", err)
+		}
+		if _, current, err := be.Read(t.Context(), req.AnchorID); err != nil || current != version {
+			t.Fatalf("conflicting request changed reservation: version=%q want=%q err=%v", current, version, err)
+		}
+	}
+	receipt, err := co.Activate(t.Context(), req)
+	if err != nil || receipt.Generation != 8 {
+		t.Fatalf("resume: receipt=%+v err=%v", receipt, err)
+	}
+	if err := co.Verify(t.Context(), req, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := co.Activate(t.Context(), req); err != nil || replay != receipt {
+		t.Fatalf("replay: receipt=%+v want=%+v err=%v", replay, receipt, err)
+	}
+	final, _, err := be.Read(t.Context(), req.AnchorID)
+	if err != nil || final.Generation != 8 || final.Transition != nil || final.PendingWrite || final.LastTransition == nil || *final.LastTransition != receipt {
+		t.Fatalf("expected exactly one committed transition, got %+v err=%v", final, err)
+	}
+}
+
 func TestConcurrentConflict(t *testing.T) {
 	be := newInMemoryBackend()
 	seedRecord(be, "a1", seededRecord(Binding{ClusterID: "src", StorageID: "src/pfx"}, 0, []byte("ev")))

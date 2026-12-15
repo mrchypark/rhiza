@@ -820,6 +820,40 @@ func testCheckpointRecoveryBase(t *testing.T) (*Core, CheckpointSeal, DecidedVal
 	return source, seal, baseDecision
 }
 
+func TestValidateCheckpointBaseRejectsNonMemberAtInstalledFloor(t *testing.T) {
+	source, seal, base := testCheckpointRecoveryBase(t)
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	target := newCore("n1", source.config, wal, nil)
+	target.SetCheckpointValidator(func(context.Context, CheckpointSeal) error { return nil })
+	if err := target.RestoreCheckpointBase(t.Context(), seal, base); err != nil {
+		t.Fatal(err)
+	}
+	before := wal.Bytes()
+	config, decision, err := DecodeCertificate(base.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision.Summaries[0].RecorderID = "outside"
+	bad := base
+	bad.Certificate, err = encodeCertificate(config, decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.ValidateCheckpointBase(t.Context(), seal, bad); err == nil || !strings.Contains(err.Error(), "decision contains non-member recorder") {
+		t.Fatalf("expected non-member rejection at installed floor, got %v", err)
+	}
+	if target.Tip() != seal.Index || target.CompactionFloor() != seal.Index || wal.Bytes() != before {
+		t.Fatal("rejected certificate changed local history")
+	}
+	if err := target.ValidateCheckpointBase(t.Context(), seal, base); err != nil {
+		t.Fatalf("original certificate no longer valid: %v", err)
+	}
+}
+
 func TestRestoreCheckpointBaseReplacesLaggingPrefix(t *testing.T) {
 	source, seal, baseDecision := testCheckpointRecoveryBase(t)
 	config := source.config
