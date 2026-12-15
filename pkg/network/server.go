@@ -403,6 +403,7 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 		s.graphBatcher = newGraphBatcher(s.proposeInternalBatch, nil)
 	}
 	if managedKVExecutionPolicy(expected) {
+		s.sqlBatcher.singleton = func(command types.SQLCommand) bool { return command.Migration != nil }
 		s.kvBatcher = newManagedKVBatcher(s.proposeInternalBatch, nil)
 	} else {
 		s.kvBatcher = newKVBatcher(s.proposeInternalBatch, nil)
@@ -1289,7 +1290,12 @@ func (s *Server) finishLocalLifecycle(err error) {
 	s.proposalWG.Done()
 }
 func (s *Server) proposeOnce(ctx context.Context, value []byte) (quepaxa.Slot, error) {
-	if err := s.validateExecutionPolicy(value); err != nil {
+	var migration *types.SQLCommand
+	if managedKVExecutionPolicy(s.expectedPolicy) {
+		if err := s.validateMutationAndCaptureMigration(value, &migration); err != nil {
+			return 0, err
+		}
+	} else if err := s.validateExecutionPolicy(value); err != nil {
 		return 0, err
 	}
 	if slot, ok := s.core.DecidedSlot(value); ok {
@@ -1298,6 +1304,9 @@ func (s *Server) proposeOnce(ctx context.Context, value []byte) (quepaxa.Slot, e
 		} else if !errors.Is(err, quepaxa.ErrCompacted) {
 			return slot, err
 		}
+	}
+	if migration != nil && !s.localMode {
+		return s.proposeMigration(ctx, value, *migration)
 	}
 	slot, _, err := s.core.Propose(ctx, value)
 	return slot, err
@@ -1539,6 +1548,10 @@ func (s *Server) validateExecutionPolicy(value []byte) error {
 }
 
 func (s *Server) validateReplicatedMutation(value []byte) error {
+	return s.validateMutationAndCaptureMigration(value, nil)
+}
+
+func (s *Server) validateMutationAndCaptureMigration(value []byte, migration **types.SQLCommand) error {
 	if s.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		if err := types.ValidateManagedGraphExecutionPolicy(value); err != nil {
 			return err
@@ -1564,6 +1577,9 @@ func (s *Server) validateReplicatedMutation(value []byte) error {
 			if err := materializer.ValidateSQLCommand(command); err != nil {
 				return err
 			}
+		}
+		if migration != nil && len(commands) == 1 && commands[0].Migration != nil {
+			*migration = &commands[0]
 		}
 		return nil
 	}

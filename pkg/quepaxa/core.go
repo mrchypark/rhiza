@@ -511,10 +511,21 @@ func (c *Core) ProposeCertified(ctx context.Context, value []byte) (Slot, []Rece
 }
 
 func (c *Core) propose(ctx context.Context, value []byte, complete bool) (Slot, []Receipt, error) {
-	return c.proposeOwned(ctx, value, complete, false, false)
+	return c.proposeOwned(ctx, value, complete, false, false, nil)
 }
 
-func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executionOwned, capacityPreflightDone bool) (Slot, []Receipt, error) {
+// ProposeAfterPrefix runs check against the certified prefix preceding each
+// reserved proposal slot, including after losing a slot. An error cancels
+// that offer. The check must not submit work to this core's proposal pipeline.
+func (c *Core) ProposeAfterPrefix(ctx context.Context, value []byte, check func(context.Context, Slot) error) (Slot, error) {
+	if c.localMode || check == nil {
+		return 0, fmt.Errorf("prefix check requires a clustered proposal and callback")
+	}
+	slot, _, err := c.proposeOwned(ctx, value, true, false, false, check)
+	return slot, err
+}
+
+func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executionOwned, capacityPreflightDone bool, check func(context.Context, Slot) error) (Slot, []Receipt, error) {
 	if localtesthooks.Enabled {
 		localtesthooks.HitProposalEntry(value)
 	}
@@ -623,6 +634,17 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 				return 0, nil, err
 			}
 			proposed = encoded
+		} else if check != nil {
+			if c.Tip() < slot-1 {
+				if err := c.recoverThroughOwnedAdmitted(ctx, slot-1); err != nil {
+					c.releaseSlot(slot)
+					return 0, nil, err
+				}
+			}
+			if err := check(ctx, slot-1); err != nil {
+				c.releaseSlot(slot)
+				return 0, nil, err
+			}
 		}
 		if err := c.waitLeaderSchedule(ctx, slot); err != nil {
 			c.releaseSlot(slot)
