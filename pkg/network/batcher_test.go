@@ -434,3 +434,98 @@ func TestLocalMutationRetainsRollingWindow(t *testing.T) {
 		}
 	})
 }
+
+func TestMutationCompletionWait(t *testing.T) {
+	for _, scenario := range []string{"settle", "stalled", "shutdown"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				values := make(chan []byte, 8)
+				release := make(chan struct{})
+				b := newSQLBatcher(func(ctx context.Context, value []byte) (quepaxa.Slot, error) {
+					values <- value
+					select {
+					case <-release:
+						return 1, nil
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				}, nil)
+				defer b.Close()
+				var released atomic.Int32
+				submit := func(ctx context.Context, id string) <-chan error {
+					done := make(chan error, 1)
+					lease := &mutationLease{release: func() { released.Add(1) }}
+					go func() {
+						_, err := b.submit(ctx, types.SQLCommand{RequestID: id, SQL: "SELECT 1"}, lease)
+						done <- err
+					}()
+					synctest.Wait()
+					return done
+				}
+				ctx := context.Background()
+				submit(ctx, "blocked")
+				<-values
+				// Incidental overlap must not wait for a stalled worker.
+				start := time.Now()
+				submit(ctx, "incidental")
+				<-values
+				if time.Since(start) > maxAdaptiveLinger {
+					t.Fatal("incidental overlap waited for completion")
+				}
+
+				start = time.Now()
+				submit(ctx, "a")
+				submit(ctx, "b")
+				cancelCtx, cancel := context.WithCancel(ctx)
+				canceled := submit(cancelCtx, "canceled")
+				cancel()
+				if err := <-canceled; !errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("queued cancellation: %v", err)
+				}
+				time.Sleep(3 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(values) != 0 || released.Load() != 0 {
+					t.Fatal("premature dispatch or lease release")
+				}
+				want := 2
+				switch scenario {
+				case "shutdown":
+					b.Close()
+					if len(values) != 0 || released.Load() != 5 {
+						t.Fatal("shutdown dispatched pending work or leaked leases")
+					}
+					return
+				case "settle":
+					// Leave the second worker blocked. One completion must
+					// suffice, with time left for a newly awakened writer.
+					release <- struct{}{}
+					synctest.Wait()
+					time.Sleep(minAdaptiveLinger / 2)
+					submit(ctx, "c")
+					want++
+				}
+				cmds, ok, err := types.DecodeSQLBatch(<-values)
+				if !ok || err != nil || len(cmds) != want {
+					t.Fatalf("batch=%v err=%v", cmds, err)
+				}
+				for i, cmd := range cmds {
+					if cmd.RequestID != []string{"a", "b", "c"}[i] {
+						t.Fatalf("batch=%v", cmds)
+					}
+				}
+				elapsed := time.Since(start)
+				if scenario == "stalled" && elapsed != maxOldestQueueAge {
+					t.Fatalf("stalled wait=%v", elapsed)
+				}
+				if scenario == "settle" && elapsed > 5*maxAdaptiveLinger {
+					t.Fatalf("waited beyond one completion: %v", elapsed)
+				}
+				close(release)
+				synctest.Wait()
+				if released.Load() != int32(want+3) {
+					t.Fatal("lease leak")
+				}
+			})
+		})
+	}
+}

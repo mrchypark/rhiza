@@ -61,6 +61,7 @@ type mutationBatcher[T any] struct {
 	input          chan *batchItem
 	jobs           chan batchJob
 	inflight       chan struct{}
+	completed      chan struct{}
 	ctx            context.Context
 	cancel         context.CancelFunc
 	once           sync.Once
@@ -101,7 +102,8 @@ func newMutationBatcherWithLimits[T any](propose func(context.Context, []byte) (
 		baseSize:   envelopeBytes,
 		valueLimit: valueLimit, batchLimit: batchLimit,
 		input: make(chan *batchItem, maxQueuedRequests), jobs: make(chan batchJob), inflight: make(chan struct{}, maxInflightBatches),
-		ctx: ctx, cancel: cancel,
+		completed: make(chan struct{}, 1),
+		ctx:       ctx, cancel: cancel,
 	}
 	b.wg.Add(1 + maxInflightBatches)
 	go b.run()
@@ -250,7 +252,7 @@ func (b *mutationBatcher[T]) run() {
 		encodedSize := b.baseSize + len(first.encoded)
 		// A completed batch can wake many callers just before the queue refills.
 		// Measure idle time from completion, not dispatch (which may be slow).
-		coalesce := b.localMode || b.hasDemand(first.enqueued, previousBurst)
+		coalesce, completion := b.collectionDemand(first.enqueued, previousBurst)
 		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
@@ -264,6 +266,13 @@ func (b *mutationBatcher[T]) run() {
 				}
 				age := time.Since(first.enqueued)
 				wait := adaptiveWait(ewmaRate, encodedSize, age)
+				// Only sustained demand can wait for a worker. A lone
+				// overlapping request keeps its ordinary adaptive window.
+				var wake <-chan struct{}
+				if completion != nil && (previousBurst || len(items) > 1) {
+					wake = completion
+					wait = maxOldestQueueAge - age
+				}
 				if wait <= 0 {
 					break collect
 				}
@@ -275,6 +284,10 @@ func (b *mutationBatcher[T]) run() {
 				select {
 				case next = <-b.input:
 					timer.Stop()
+				case <-wake:
+					timer.Stop()
+					completion = nil // Settle adaptively; never wait for a second worker.
+					continue collect
 				case <-timer.C:
 					break collect
 				case <-b.ctx.Done():
@@ -299,12 +312,26 @@ func (b *mutationBatcher[T]) run() {
 	}
 }
 
-func (b *mutationBatcher[T]) hasDemand(enqueued time.Time, previousBurst bool) bool {
+func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst bool) (bool, <-chan struct{}) {
+	if b.localMode {
+		return true, nil
+	}
 	b.budgetMu.Lock()
 	defer b.budgetMu.Unlock()
-	// Latch overlap even if the worker finished between enqueue and dequeue.
-	return len(b.inflight) != 0 || enqueued.Before(b.lastCompletion) ||
-		(previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset)
+	// A completion since enqueue already counts, even if other workers remain.
+	if enqueued.Before(b.lastCompletion) {
+		return true, nil
+	}
+	if b.inflightB == 0 {
+		return previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset, nil
+	}
+	// The collector is the sole receiver. Discard stale signals under the
+	// same lock as worker completion so the next wake cannot be lost.
+	select {
+	case <-b.completed:
+	default:
+	}
+	return true, b.completed
 }
 
 func (b *mutationBatcher[T]) next(carry *batchItem) (*batchItem, bool) {
@@ -410,6 +437,10 @@ func (b *mutationBatcher[T]) releaseInflight(size int) {
 	b.budgetMu.Lock()
 	b.inflightB -= size
 	b.lastCompletion = time.Now()
+	select {
+	case b.completed <- struct{}{}:
+	default:
+	}
 	b.budgetMu.Unlock()
 	<-b.inflight
 }
