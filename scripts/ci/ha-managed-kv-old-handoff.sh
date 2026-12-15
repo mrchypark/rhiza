@@ -8,6 +8,7 @@ umask 077
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 src="$repo/scripts/ha-managed-kv-old-handoff-src"
 baseline=04a6006e9c29cf9a652397f209896e79984ce344
+exporter=c03e553dedb6b6449f1383c91fa756ee9ba75a14
 logs="$RUNNER_TEMP/ha-v1alpha2-contract/old-managed-handoff"
 mkdir -p "$logs"
 scratch=$(mktemp -d "$RUNNER_TEMP/ha-managed-old-handoff.XXXXXXXX")
@@ -32,13 +33,18 @@ wait_owned() {
   if wait "$child"; then child=''; return 0; else child_status=$?; child=''; return "$child_status"; fi
 }
 git -C "$repo" cat-file -e "$baseline^{commit}"
+git -C "$repo" cat-file -e "$exporter^{commit}"
 {
   printf 'candidate=%s\n' "$(git -C "$repo" rev-parse HEAD)"
   printf 'baseline=%s\n' "$baseline"
   printf 'baseline_tree=%s\n' "$(git -C "$repo" rev-parse "$baseline^{tree}")"
+  printf 'v037_exporter=%s\n' "$exporter"
+  printf 'v037_exporter_tree=%s\n' "$(git -C "$repo" rev-parse "$exporter^{tree}")"
   go version
 } > "$logs/source.txt"
-mkdir "$scratch/baseline" "$scratch/helper"
+mkdir "$scratch/baseline" "$scratch/helper" "$scratch/v037"
+git -C "$repo" archive "$exporter" > "$scratch/v037.tar"
+tar -xf "$scratch/v037.tar" -C "$scratch/v037"
 git -C "$repo" archive "$baseline" > "$scratch/baseline.tar"
 tar -xf "$scratch/baseline.tar" -C "$scratch/baseline"
 cp "$src/go.mod" "$src/go.sum" "$src/main.go" "$scratch/helper/"
@@ -54,14 +60,21 @@ wait_owned || { result=$?; cat "$logs/build.txt" >&2; exit "$result"; }
 go version -m "$binary" > "$logs/build-info.txt"
 grep -F "$scratch/baseline" "$logs/build-info.txt" >/dev/null
 shasum -a 256 "$binary" > "$logs/binary-sha256.txt"
-(
-  cd "$repo"
-  export RHIZA_MANAGED_KV_OLD_HANDOFF_FIXTURE="$scratch/fixture"
-  exec go test ./pkg/recovery -run '^TestManagedRecoveryOldHandoffFixtureExport$' -count=1 -timeout=60s -v
-) > "$logs/fixture.txt" 2>&1 &
-child=$!
-wait_owned || { result=$?; cat "$logs/fixture.txt" >&2; exit "$result"; }
-"$binary" "$scratch/fixture" > "$logs/result.json" 2> "$logs/loader.txt" &
-child=$!
-wait_owned || { result=$?; cat "$logs/loader.txt" >&2; exit "$result"; }
-cat "$logs/result.json"
+qualify() {
+  label=$1
+  source_dir=$2
+  fixture="$scratch/fixture-$label"
+  (
+    cd "$source_dir"
+    export RHIZA_MANAGED_KV_OLD_HANDOFF_FIXTURE="$fixture"
+    exec go test ./pkg/recovery -run '^TestManagedRecoveryOldHandoffFixtureExport$' -count=1 -timeout=60s -v
+  ) > "$logs/fixture-$label.txt" 2>&1 &
+  child=$!
+  wait_owned || { result=$?; cat "$logs/fixture-$label.txt" >&2; exit "$result"; }
+  "$binary" "$fixture" "$label" > "$logs/result-$label.json" 2> "$logs/loader-$label.txt" &
+  child=$!
+  wait_owned || { result=$?; cat "$logs/loader-$label.txt" >&2; exit "$result"; }
+  cat "$logs/result-$label.json"
+}
+qualify v037 "$scratch/v037"
+qualify candidate "$repo"
