@@ -3,6 +3,7 @@ package operator
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,9 +23,28 @@ type V1Alpha2WriteRequest struct {
 type v1alpha2PendingRequest struct {
 	V1Alpha2WriteRequest
 	PriorEvidence json.RawMessage             `json:"priorEvidence"`
-	OriginalSQL   json.RawMessage             `json:"originalSQL,omitempty"`
+	OriginalSQL   pendingSQLItem              `json:"originalSQL,omitempty"`
 	OriginalKV    json.RawMessage             `json:"originalKV,omitempty"`
 	Reservation   *v1alpha2ReservationContext `json:"reservation,omitempty"`
+}
+
+const maxPendingSQLBytes = 32 << 10
+
+// A binary SQL item crosses the CRD JSON boundary as a single base64 string.
+// Distinguish an omitted original from null, empty or noncanonical evidence.
+type pendingSQLItem []byte
+
+func (item *pendingSQLItem) UnmarshalJSON(raw []byte) error {
+	var encoded string
+	if *item != nil || json.Unmarshal(raw, &encoded) != nil || encoded == "" || len(encoded) > base64.StdEncoding.EncodedLen(maxPendingSQLBytes) {
+		return fmt.Errorf("invalid pending SQL envelope")
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(data) > maxPendingSQLBytes || base64.StdEncoding.EncodeToString(data) != encoded {
+		return fmt.Errorf("invalid pending SQL base64")
+	}
+	*item = data
+	return nil
 }
 
 // A mixed original cannot be reattached to another live authority on reload.
@@ -106,9 +126,9 @@ func sqlRequestFingerprint(req network.ExecuteRequest) ([32]byte, error) {
 	return types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements})
 }
 
-func decodePendingSQL(raw json.RawMessage, request V1Alpha2WriteRequest) (network.ExecuteRequest, error) {
+func decodePendingSQL(raw []byte, request V1Alpha2WriteRequest) (network.ExecuteRequest, error) {
 	var r network.ExecuteRequest
-	if len(raw) == 0 || len(raw) > 32<<10 {
+	if len(raw) == 0 || len(raw) > maxPendingSQLBytes {
 		return r, fmt.Errorf("invalid pending SQL size")
 	}
 	commands, ok, err := types.DecodeSQLBatch(types.AssembleSQLBatch([][]byte{raw}))
@@ -117,7 +137,7 @@ func decodePendingSQL(raw json.RawMessage, request V1Alpha2WriteRequest) (networ
 	}
 	command := commands[0]
 	canonical, err := types.EncodeSQLBatchItem(command)
-	if err != nil || !sameJSON(canonical, raw) {
+	if err != nil || !bytes.Equal(canonical, raw) {
 		return r, fmt.Errorf("noncanonical pending SQL command")
 	}
 	r = network.ExecuteRequest{RequestID: command.RequestID, SQL: command.SQL, Args: command.Args, WantRows: command.WantRows, RequireOne: command.RequireOne, Statements: command.Statements}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -270,23 +269,19 @@ func TestManagedGraphPromotionAcceptsReorderedValidCertificate(t *testing.T) {
 	if !ok {
 		t.Fatal("actual seal missing")
 	}
-	var certificate map[string]json.RawMessage
-	if err := json.Unmarshal(d.Certificate, &certificate); err != nil {
+	configID, certificate, err := quepaxa.DecodeCertificate(d.Certificate)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var summaries []json.RawMessage
-	if err := json.Unmarshal(certificate["summaries"], &summaries); err != nil || len(summaries) < 2 {
+	summaries := certificate.Summaries
+	if len(summaries) < 2 {
 		t.Fatal("actual quorum summaries absent", err)
 	}
 	for i, j := 0, len(summaries)-1; i < j; i, j = i+1, j-1 {
 		summaries[i], summaries[j] = summaries[j], summaries[i]
 	}
-	certificate["summaries"], err = json.Marshal(summaries)
-	if err != nil {
-		t.Fatal(err)
-	}
 	other := d
-	other.Certificate, err = json.Marshal(certificate)
+	other.Certificate, err = quepaxa.EncodeCertificateForBudget(configID, certificate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,8 +320,11 @@ func TestManagedGraphPromotionAcceptsReorderedValidCertificate(t *testing.T) {
 		t.Fatal("promotion rewrote archived certificate", err)
 	}
 	bad := other
-	certificate["summaries"], _ = json.Marshal(summaries[:1])
-	bad.Certificate, _ = json.Marshal(certificate)
+	certificate.Summaries = summaries[:1]
+	bad.Certificate, err = quepaxa.EncodeCertificateForBudget(configID, certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := n.validateManagedGraphArchivedSeal(ctx, sealed, d, bad, sealSlot); err == nil {
 		t.Fatal("insufficient archived quorum certificate accepted")
 	}

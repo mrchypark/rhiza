@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"strings"
@@ -19,7 +18,7 @@ func TestManagedAppendOnlyMembershipDiagnostic(t *testing.T) {
 	newRecord := func() quepaxa.MembershipRecord {
 		return quepaxa.MembershipRecord{
 			Genesis:     quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "PRIVATE-node", URL: "https://PRIVATE-endpoint?token=PRIVATE-token", WALIdentity: "PRIVATE-wal", PublicKey: quepaxa.PublicKey{1}}}},
-			Transitions: []quepaxa.ConfigTransition{{Freeze: quepaxa.DecidedValue{Slot: 3, Hash: [32]byte{1}, Value: []byte("PRIVATE-value"), Certificate: json.RawMessage(`{"private":"PRIVATE-certificate"}`)}, Terminal: quepaxa.DecidedValue{Slot: 19, Hash: [32]byte{2}}}},
+			Transitions: []quepaxa.ConfigTransition{{Freeze: quepaxa.DecidedValue{Slot: 3, Hash: [32]byte{1}, Value: []byte("PRIVATE-value"), Certificate: []byte(`{"private":"PRIVATE-certificate"}`)}, Terminal: quepaxa.DecidedValue{Slot: 19, Hash: [32]byte{2}}}},
 			Anchor:      &quepaxa.MembershipAnchor{Through: 2, Digest: [32]byte{3}, Cluster: quepaxa.Cluster{ConfigID: 2, Members: []quepaxa.Member{{ID: "PRIVATE-anchor", WALIdentity: "PRIVATE-anchor-wal"}}}},
 			Abort:       &quepaxa.ConfigTransition{Terminal: quepaxa.DecidedValue{Slot: 25}},
 		}
@@ -39,19 +38,19 @@ func TestManagedAppendOnlyMembershipDiagnostic(t *testing.T) {
 		{"freeze hash", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Freeze.Hash[0]++ }, "transition_field=freeze_hash"},
 		{"freeze value", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Freeze.Value = []byte("PRIVATE-new-value") }, "transition_field=freeze_value"},
 		{"freeze certificate", func(r *quepaxa.MembershipRecord) {
-			r.Transitions[0].Freeze.Certificate = json.RawMessage(`{"private":"PRIVATE-other"}`)
+			r.Transitions[0].Freeze.Certificate = []byte(`{"private":"PRIVATE-other"}`)
 		}, "transition_field=freeze_certificate"},
 		{"terminal slot", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Terminal.Slot++ }, "transition_field=terminal_slot"},
 		{"terminal hash", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Terminal.Hash[0]++ }, "transition_field=terminal_hash"},
 		{"terminal value", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Terminal.Value = []byte("PRIVATE-new-value") }, "transition_field=terminal_value"},
-		{"terminal certificate", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Terminal.Certificate = json.RawMessage(`{}`) }, "transition_field=terminal_certificate"},
+		{"terminal certificate", func(r *quepaxa.MembershipRecord) { r.Transitions[0].Terminal.Certificate = []byte(`{}`) }, "transition_field=terminal_certificate"},
 		{"anchor", func(r *quepaxa.MembershipRecord) { r.Anchor.Through++ }, "anchor_diff=true"},
 		{"anchor identity", func(r *quepaxa.MembershipRecord) { r.Anchor.Cluster.Members[0].WALIdentity += "-other" }, "anchor_identity_diff=true"},
 		{"anchor representation", func(r *quepaxa.MembershipRecord) { r.Anchor.RetiredIDs = []quepaxa.NodeID{} }, "anchor_retired_nil=false"},
 		{"abort", func(r *quepaxa.MembershipRecord) { r.Abort.Terminal.Slot++ }, "abort_diff=true"},
-		{"invalid certificate JSON", func(r *quepaxa.MembershipRecord) {
-			r.Transitions[0].Freeze.Certificate = json.RawMessage(`PRIVATE-invalid`)
-		}, "hash_valid=false"},
+		{"opaque non-JSON certificate", func(r *quepaxa.MembershipRecord) {
+			r.Transitions[0].Freeze.Certificate = []byte(`PRIVATE-invalid`)
+		}, "transition_field=freeze_certificate"},
 		{"large private value", func(r *quepaxa.MembershipRecord) {
 			r.Transitions[0].Freeze.Value = bytes.Repeat([]byte("PRIVATE"), 1<<16)
 		}, "transition_field=freeze_value"},

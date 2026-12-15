@@ -242,8 +242,7 @@ func localReceiptEntryBound(nodeID NodeID, headerBytes uint64) (uint64, error) {
 }
 
 func localCertificateBound(nodeID NodeID, configID uint) (uint64, error) {
-	// The all-0xff vectors maximize JSON numeric width. This is a structural
-	// codec ceiling, not a claim that the synthetic hash matches a real value.
+	// Both proposal references are present; priority and hash are fixed-width.
 	var priority Priority
 	var hash ValueHash
 	for i := range priority {
@@ -270,31 +269,7 @@ func (m localCostModel) entryBytes(valueBytes uint64) (uint64, error) {
 }
 
 func (m localCostModel) decisionBytes(valueBytes uint64) (uint64, error) {
-	encodedValueBytes, err := base64Length(valueBytes)
-	if err != nil {
-		return 0, err
-	}
-	payloadBytes, err := checkedAdd(27, encodedValueBytes)
-	if err != nil {
-		return 0, err
-	}
-	// A zero-length non-nil []byte marshals as "", but nil []byte marshals
-	// as null. Length-only callers cannot distinguish them, so cover null.
-	if valueBytes == 0 {
-		payloadBytes, err = checkedAdd(payloadBytes, 2)
-		if err != nil {
-			return 0, err
-		}
-	}
-	payloadBytes, err = checkedAdd(payloadBytes, m.certificateBytes)
-	if err != nil {
-		return 0, err
-	}
-	payloadBytes, err = checkedAdd(payloadBytes, uint64(len(decisionEntryMagic)))
-	if err != nil {
-		return 0, err
-	}
-	return checkedAdd(m.entryHeaderBytes, payloadBytes)
+	return checkedAdd(m.entryHeaderBytes, uint64(len(decisionEntryMagic)), uint64(decisionRecordHeader), valueBytes, m.certificateBytes)
 }
 
 func (m localCostModel) slotBytes(valueBytes uint64) (uint64, error) {
@@ -561,20 +536,18 @@ func (c *Core) localValidateDecisionPrefixOwned(through Slot) error {
 }
 
 func decisionEntry(value DecidedValue) (qlog.Entry, error) {
-	record, err := encodeDecisionRecord(value.Value, value.Certificate)
+	if _, _, err := decodeCertificate(value.Certificate); err != nil {
+		return qlog.Entry{}, err
+	}
+	return validatedDecisionEntry(value)
+}
+
+func validatedDecisionEntry(value DecidedValue) (qlog.Entry, error) {
+	payload, err := frameDecisionRecord(decisionEntryMagic, value.Value, value.Certificate)
 	if err != nil {
 		return qlog.Entry{}, err
 	}
-	payload := append(append([]byte(nil), decisionEntryMagic...), record...)
 	return qlog.Entry{Slot: uint64(value.Slot), Hash: value.Hash, Type: qlog.EntryDecide, Payload: payload}, nil
-}
-
-func base64Length(valueBytes uint64) (uint64, error) {
-	groups := valueBytes / 3
-	if valueBytes%3 != 0 {
-		groups++
-	}
-	return checkedMul(groups, 4)
 }
 
 func checkedAdd(values ...uint64) (uint64, error) {

@@ -4,19 +4,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
-func TestSQLBlobWireAndFingerprintCompatibility(t *testing.T) {
+func TestSQLBlobBinaryWireAndFingerprint(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		blob []byte
-		wire string
 	}{
-		{"nil", nil, ""},
-		{"empty", []byte{}, ""},
-		{"binary", []byte{0, 255}, "AP8="},
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"binary", []byte{0, 255}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			command := SQLCommand{RequestID: "blob", SQL: "SELECT ?", Args: []any{test.blob}, Statements: []SQLStatement{{SQL: "SELECT ?", Args: []any{test.blob}}}}
@@ -28,17 +26,22 @@ func TestSQLBlobWireAndFingerprintCompatibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := "{\"request_id\":\"blob\",\"sql\":\"SELECT ?\",\"args\":[{\"$rhiza_blob\":\"" + test.wire + "\"}],\"statements\":[{\"sql\":\"SELECT ?\",\"args\":[{\"$rhiza_blob\":\"" + test.wire + "\"}]}]}"
-			if string(encoded) != want {
-				t.Fatalf("wire=%s want=%s", encoded, want)
+			want := bytes.Clone(encoded)
+			if json.Valid(encoded) || !bytes.Contains(encoded, test.blob) {
+				t.Fatalf("expected raw binary item %x", encoded)
 			}
 			after, err := json.Marshal(command)
 			if err != nil || !bytes.Equal(before, after) {
 				t.Fatalf("input changed: %s -> %s err=%v", before, after, err)
 			}
 			fingerprint, err := SQLFingerprint(command)
-			fingerprintWire := strings.Replace(want, "\"request_id\":\"blob\"", "\"request_id\":\"\"", 1)
-			wantFingerprint := sha256.Sum256(append([]byte("rhiza/sql\x00"), []byte(fingerprintWire)...))
+			noID := command
+			noID.RequestID = ""
+			fingerprintWire, encodeErr := EncodeSQLBatchItem(noID)
+			if encodeErr != nil {
+				t.Fatal(encodeErr)
+			}
+			wantFingerprint := sha256.Sum256(append([]byte("rhiza/sql\x00"), fingerprintWire...))
 			if err != nil || fingerprint != wantFingerprint {
 				t.Fatalf("fingerprint=%x want=%x err=%v", fingerprint, wantFingerprint, err)
 			}
@@ -54,7 +57,7 @@ func TestSQLBlobWireAndFingerprintCompatibility(t *testing.T) {
 			}
 			if len(test.blob) > 0 {
 				test.blob[0] ^= 1
-				if string(encoded) != want || decoded[0].Args[0].([]byte)[0] != 0 {
+				if !bytes.Equal(encoded, want) || decoded[0].Args[0].([]byte)[0] != 0 {
 					t.Fatal("encoded or decoded output aliases caller blob")
 				}
 			}
@@ -90,7 +93,7 @@ func TestSQLBlobCodecPreservesErrorAndObjectSemantics(t *testing.T) {
 	blob := []byte{1, 2}
 	bad := SQLCommand{RequestID: "unsupported", Args: []any{blob, unsupported}}
 	if _, err := EncodeSQLBatchItem(bad); err == nil {
-		t.Fatal("unsupported JSON value accepted")
+		t.Fatal("unsupported dynamic value accepted")
 	}
 	if got, ok := bad.Args[0].([]byte); !ok || !bytes.Equal(got, blob) || bad.Args[1] != unsupported {
 		t.Fatal("failed encoding changed caller input")

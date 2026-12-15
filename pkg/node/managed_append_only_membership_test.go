@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -235,23 +234,21 @@ func testManagedAppendOnlyArchiveMembership(t *testing.T, count int) {
 		}
 		terminal := history.Transitions[len(history.Transitions)-1].Terminal
 		alternate := terminal
-		var certificate map[string]json.RawMessage
-		if err := json.Unmarshal(terminal.Certificate, &certificate); err != nil {
+		configID, certificate, err := quepaxa.DecodeCertificate(terminal.Certificate)
+		if err != nil {
 			t.Fatal(err)
 		}
-		var summaries []json.RawMessage
-		if err := json.Unmarshal(certificate["summaries"], &summaries); err != nil || len(summaries) < 2 {
+		summaries := certificate.Summaries
+		if len(summaries) < 2 {
 			t.Fatalf("actual quorum summaries unavailable: count=%d err=%v", len(summaries), err)
 		}
 		for i, j := 0, len(summaries)-1; i < j; i, j = i+1, j-1 {
 			summaries[i], summaries[j] = summaries[j], summaries[i]
 		}
-		var err error
-		reordered, err := json.Marshal(summaries)
+		alternate.Certificate, err = quepaxa.EncodeCertificateForBudget(configID, certificate)
 		if err != nil {
 			t.Fatal(err)
 		}
-		alternate.Certificate = bytes.Replace(terminal.Certificate, certificate["summaries"], reordered, 1)
 		if bytes.Equal(terminal.Certificate, alternate.Certificate) || terminal.Slot != alternate.Slot || terminal.Hash != alternate.Hash || !bytes.Equal(terminal.Value, alternate.Value) {
 			t.Fatal("certificate permutation changed the decision or did not change proof bytes")
 		}

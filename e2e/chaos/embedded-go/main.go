@@ -137,7 +137,7 @@ type qualificationArchiveHeadEvidence struct {
 func qualificationArchiveHead(input io.Reader) (qualificationArchiveHeadEvidence, error) {
 	const header, crcSize, maxSize = 128, 4, 8388632
 	data, err := io.ReadAll(io.LimitReader(input, maxSize+1))
-	if err != nil || len(data) < header+crcSize || len(data) > maxSize || string(data[:8]) != "RHZAHD2!" || binary.BigEndian.Uint32(data[8:12]) != uint32(len(data)) {
+	if err != nil || len(data) < header+crcSize || len(data) > maxSize || string(data[:8]) != "RHZAHD3!" || binary.BigEndian.Uint32(data[8:12]) != uint32(len(data)) {
 		return qualificationArchiveHeadEvidence{}, errors.New("invalid archive head header")
 	}
 	flags := binary.BigEndian.Uint32(data[12:16])

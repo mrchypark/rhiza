@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -18,26 +17,6 @@ import (
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
 )
-
-type archiveMemoryProposal struct {
-	Priority   quepaxa.Priority  `json:"priority"`
-	ProposerID quepaxa.NodeID    `json:"proposer_id"`
-	Hash       quepaxa.ValueHash `json:"hash"`
-}
-
-type archiveMemorySummary struct {
-	RecorderID   quepaxa.NodeID         `json:"recorder_id"`
-	Step         quepaxa.Step           `json:"step"`
-	FirstCurrent *archiveMemoryProposal `json:"first_current,omitempty"`
-}
-
-type archiveMemoryCertificate struct {
-	ConfigID  uint                   `json:"config_id"`
-	Slot      quepaxa.Slot           `json:"slot"`
-	Step      quepaxa.Step           `json:"step"`
-	Proposal  archiveMemoryProposal  `json:"proposal"`
-	Summaries []archiveMemorySummary `json:"summaries"`
-}
 
 type archiveMemorySource struct {
 	count        int
@@ -72,13 +51,23 @@ func fillArchiveMemoryValue(value []byte, slot quepaxa.Slot) {
 	}
 }
 
-func archiveMemoryCertificateBytes(slot quepaxa.Slot, hash quepaxa.ValueHash) ([]byte, error) {
-	proposal := archiveMemoryProposal{Priority: quepaxa.Priority{0: 1}, ProposerID: "memory-test", Hash: hash}
-	certificate := archiveMemoryCertificate{
-		ConfigID: 1, Slot: slot, Step: 4, Proposal: proposal,
-		Summaries: []archiveMemorySummary{{RecorderID: "memory-test", Step: 4, FirstCurrent: &proposal}},
+func localFixtureDecision(t *testing.T, slot quepaxa.Slot, value []byte) quepaxa.DecidedValue {
+	t.Helper()
+	hash := sha256.Sum256(value)
+	cert, err := archiveMemoryCertificateBytes(slot, hash)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return json.Marshal(certificate)
+	return quepaxa.DecidedValue{Slot: slot, Value: value, Hash: hash, Certificate: cert}
+}
+
+func archiveMemoryCertificateBytes(slot quepaxa.Slot, hash quepaxa.ValueHash) ([]byte, error) {
+	proposal := quepaxa.Proposal{Priority: quepaxa.Priority{0: 1}, ProposerID: "memory-test", Hash: hash}
+	certificate := quepaxa.Decision{
+		ConfigID: 1, Slot: slot, Step: 4, Proposal: proposal,
+		Summaries: []quepaxa.Summary{{RecorderID: "memory-test", Step: 4, FirstCurrent: &proposal}},
+	}
+	return quepaxa.EncodeCertificateForBudget(1, certificate)
 }
 
 func (s *archiveMemorySource) DecisionsFromBounded(from quepaxa.Slot, itemLimit, payloadByteLimit int) ([]quepaxa.DecidedValue, quepaxa.Slot, error) {

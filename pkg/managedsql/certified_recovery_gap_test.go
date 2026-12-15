@@ -201,12 +201,8 @@ func testCertifiedRecoveryOriginalSlot(t *testing.T) {
 	if ack.Slot > uint64(len(values)) || values[ack.Slot-1].Hash != originalHash {
 		t.Fatal("ACK certificate does not cover the gated original bytes")
 	}
-	var certificate struct {
-		Summaries []struct {
-			RecorderID quepaxa.NodeID `json:"recorder_id"`
-		} `json:"summaries"`
-	}
-	if err := json.Unmarshal(values[ack.Slot-1].Certificate, &certificate); err != nil {
+	_, certificate, err := quepaxa.DecodeCertificate(values[ack.Slot-1].Certificate)
+	if err != nil {
 		t.Fatal(err)
 	}
 	recorders := make(map[quepaxa.NodeID]bool)

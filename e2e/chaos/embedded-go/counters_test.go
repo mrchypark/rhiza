@@ -2800,7 +2800,7 @@ func TestQualificationArchiveHeadEvidence(t *testing.T) {
 	copy(payload[16:], value)
 	copy(payload[16+len(value):], certificate)
 	data := make([]byte, headerSize+len(payload)+4)
-	copy(data[:8], "RHZAHD2!")
+	copy(data[:8], "RHZAHD3!")
 	binary.BigEndian.PutUint32(data[8:12], uint32(len(data)))
 	binary.BigEndian.PutUint32(data[12:16], 1) // regular checkpoint, publication not permanently fenced
 	binary.BigEndian.PutUint64(data[16:24], 1)

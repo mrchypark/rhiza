@@ -104,6 +104,12 @@ func TestWALProtectedHeaderAndRestore(t *testing.T) {
 }
 
 func TestWALLegacyManifestRefusedWithoutMutation(t *testing.T) {
+	for _, marker := range []string{"RHZAWAL!", "RHZAWAL2"} {
+		t.Run(marker, func(t *testing.T) { rejectLegacyManifest(t, marker) })
+	}
+}
+
+func rejectLegacyManifest(t *testing.T, marker string) {
 	old := legacyEntry(Entry{Slot: 1, Payload: []byte("legacy")})
 	for _, data := range [][]byte{nil, old, old[:12], old[:len(old)-1], legacyEntry(Entry{})} {
 		t.Run(fmt.Sprint(len(data)), func(t *testing.T) {
@@ -119,7 +125,7 @@ func TestWALLegacyManifestRefusedWithoutMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			copy(manifest[:8], "RHZAWAL!")
+			copy(manifest[:8], marker)
 			binary.BigEndian.PutUint32(manifest[len(manifest)-4:], crc32.Checksum(manifest[:len(manifest)-4], entryCRCTable))
 			mp := filepath.Join(dir, "manifest_00000000000000000001.bin")
 			sp := filepath.Join(dir, "seg_001.log")
@@ -129,8 +135,8 @@ func TestWALLegacyManifestRefusedWithoutMutation(t *testing.T) {
 			if err = os.WriteFile(sp, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			for i := 0; i < 2; i++ {
-				if opened, err := Open(dir); err == nil {
+			for _, open := range []func(string) (*WAL, error){OpenReadOnly, OpenLocalDeferredCleanup, Open} {
+				if opened, err := open(dir); err == nil {
 					opened.Close()
 					t.Fatal("legacy WAL accepted")
 				}

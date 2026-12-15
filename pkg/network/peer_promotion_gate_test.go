@@ -2,7 +2,6 @@ package network
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"testing"
 	"time"
@@ -71,8 +70,8 @@ func testLearnerPromotionGate(t *testing.T, borrowed bool) {
 	if err == nil || core.Tip() != 0 {
 		t.Fatalf("VerifyPrefix bypassed promotion gate: tip=%d err=%v", core.Tip(), err)
 	}
-	var sourceDecision quepaxa.Decision
-	if err := json.Unmarshal(values[0].Certificate, &sourceDecision); err != nil {
+	_, sourceDecision, err := quepaxa.DecodeCertificate(values[0].Certificate)
+	if err != nil {
 		t.Fatal(err)
 	}
 	sourceDecision.Proposal.Value = values[0].Value
@@ -124,8 +123,8 @@ func TestCertifiedLearnReadinessDoesNotOpenClientAdmission(t *testing.T) {
 
 func TestActualRecordedProposalLearnsCertificateBeforeSQLReadiness(t *testing.T) {
 	cluster, values := catchUpValues(t, 1)
-	var decision quepaxa.Decision
-	if err := json.Unmarshal(values[0].Certificate, &decision); err != nil {
+	_, decision, err := quepaxa.DecodeCertificate(values[0].Certificate)
+	if err != nil {
 		t.Fatal(err)
 	}
 	decision.Proposal.Value = values[0].Value

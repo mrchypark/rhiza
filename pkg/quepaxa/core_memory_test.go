@@ -21,7 +21,11 @@ func newMemoryEvidenceCore(items, valueBytes, certificateBytes int) (*Core, erro
 			return nil, err
 		}
 		if len(certificate) < certificateBytes {
-			certificate = append(certificate, bytes.Repeat([]byte{' '}, certificateBytes-len(certificate))...)
+			id := NodeID("memory-test" + string(bytes.Repeat([]byte("x"), certificateBytes-len(certificate))))
+			certificate, err = encodeCertificate(1, Decision{Slot: slot, Step: 4, Proposal: proposal, Summaries: []Summary{{RecorderID: id, Step: 4, FirstCurrent: cloneProposal(&proposal)}}})
+			if err != nil {
+				return nil, err
+			}
 		}
 		hash := sha256.Sum256(value)
 		decided[slot] = DecidedValue{Slot: slot, Hash: hash, Value: value, Certificate: certificate}
