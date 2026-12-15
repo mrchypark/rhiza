@@ -67,6 +67,7 @@ type mutationBatcher[T any] struct {
 	once           sync.Once
 	wg             sync.WaitGroup
 	budgetMu       sync.Mutex
+	closed         bool
 	queuedN        int
 	queuedByte     int
 	inflightB      int
@@ -166,29 +167,12 @@ func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encod
 			return 0, ErrInvalidRequest
 		}
 	}
-	if !b.reserveQueue(item.reserved) {
+	if err := b.enqueue(item); err != nil {
 		item.releaseLease()
-		localtesthooks.Hit("network:mutation-queue:reservation-rejected")
-		return 0, ErrOverloaded
+		return 0, err
 	}
-	select {
-	case b.input <- item:
-		if localtesthooks.Enabled {
-			localtesthooks.Hit("network:mutation-batcher:enqueued")
-		}
-	case <-ctx.Done():
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		return 0, ctx.Err()
-	case <-b.ctx.Done():
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		return 0, ErrNotReady
-	default:
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		localtesthooks.Hit("network:mutation-queue:input-channel-full")
-		return 0, ErrOverloaded
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("network:mutation-batcher:enqueued")
 	}
 	select {
 	case result := <-item.result:
@@ -211,15 +195,33 @@ func (item *batchItem) releaseLease() {
 	}
 }
 
-func (b *mutationBatcher[T]) reserveQueue(size int) bool {
+func (b *mutationBatcher[T]) enqueue(item *batchItem) error {
+	done := item.ctx.Done()
+	// Publish and charge atomically with respect to Close and releaseQueue.
 	b.budgetMu.Lock()
-	defer b.budgetMu.Unlock()
-	if b.queuedN >= maxQueuedRequests || size > maxQueuedEncodedBytes-b.queuedByte {
-		return false
+	if b.queuedN >= maxQueuedRequests || item.reserved > maxQueuedEncodedBytes-b.queuedByte {
+		b.budgetMu.Unlock()
+		localtesthooks.Hit("network:mutation-queue:reservation-rejected")
+		return ErrOverloaded
 	}
-	b.queuedN++
-	b.queuedByte += size
-	return true
+	if b.closed {
+		b.budgetMu.Unlock()
+		return ErrNotReady
+	}
+	select {
+	case b.input <- item:
+		b.queuedN++
+		b.queuedByte += item.reserved
+		b.budgetMu.Unlock()
+		return nil
+	case <-done:
+		b.budgetMu.Unlock()
+		return item.ctx.Err()
+	default:
+		b.budgetMu.Unlock()
+		localtesthooks.Hit("network:mutation-queue:input-channel-full")
+		return ErrOverloaded
+	}
 }
 
 func (b *mutationBatcher[T]) releaseQueue(size int) {
@@ -236,7 +238,7 @@ func (b *mutationBatcher[T]) run() {
 	var ewmaRate float64
 	var lastArrival time.Time
 	var timer *time.Timer
-	var previousBurst bool
+	var burstArrival time.Time
 	for {
 		first, ok := b.next(carry)
 		carry = nil
@@ -252,7 +254,9 @@ func (b *mutationBatcher[T]) run() {
 		encodedSize := b.baseSize + len(first.encoded)
 		// A completed batch can wake many callers just before the queue refills.
 		// Measure idle time from completion, not dispatch (which may be slow).
-		coalesce, completion := b.collectionDemand(first.enqueued, previousBurst)
+		coalesce, completion := b.collectionDemand(first.enqueued, !burstArrival.IsZero())
+		// A stalled worker is not evidence of continuing arrivals.
+		recentBurst := first.enqueued.Sub(burstArrival) < idleRateReset
 		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
@@ -269,7 +273,7 @@ func (b *mutationBatcher[T]) run() {
 				// Only sustained demand can wait for a worker. A lone
 				// overlapping request keeps its ordinary adaptive window.
 				var wake <-chan struct{}
-				if completion != nil && (previousBurst || len(items) > 1) {
+				if completion != nil && (recentBurst || hasActivePair(items)) {
 					wake = completion
 					wait = maxOldestQueueAge - age
 				}
@@ -307,8 +311,7 @@ func (b *mutationBatcher[T]) run() {
 			encoded = append(encoded, next.encoded)
 			encodedSize += 1 + len(next.encoded)
 		}
-		previousBurst = len(items) > 1
-		b.dispatch(items, encoded)
+		burstArrival = b.dispatch(items, encoded)
 	}
 }
 
@@ -383,7 +386,20 @@ func adaptiveWait(rate float64, currentBytes int, age time.Duration) time.Durati
 	return wait
 }
 
-func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) {
+func hasActivePair(items []*batchItem) bool {
+	found := false
+	for _, item := range items {
+		if item.ctx.Err() == nil {
+			if found {
+				return true
+			}
+			found = true
+		}
+	}
+	return false
+}
+
+func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) (burstArrival time.Time) {
 	active := items[:0]
 	activeEncoded := encoded[:0]
 	for i, item := range items {
@@ -419,10 +435,14 @@ func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) {
 	b.budgetMu.Unlock()
 	select {
 	case b.jobs <- batchJob{items: active, value: value}:
+		if len(active) > 1 {
+			return active[len(active)-1].enqueued
+		}
 	case <-b.ctx.Done():
 		b.releaseInflight(len(value))
 		b.fail(active, ErrNotReady)
 	}
+	return
 }
 
 func (b *mutationBatcher[T]) worker() {
@@ -468,6 +488,10 @@ func (b *mutationBatcher[T]) fail(items []*batchItem, err error) {
 }
 
 func (b *mutationBatcher[T]) rejectQueued(err error) {
+	// Seal admission before observing an empty buffer, even on direct cancellation.
+	b.budgetMu.Lock()
+	b.closed = true
+	b.budgetMu.Unlock()
 	for {
 		select {
 		case item := <-b.input:

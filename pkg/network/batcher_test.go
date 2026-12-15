@@ -435,8 +435,55 @@ func TestLocalMutationRetainsRollingWindow(t *testing.T) {
 	})
 }
 
+type pausedAdmissionContext struct {
+	context.Context
+	entered, resume chan struct{}
+	once            sync.Once
+}
+
+func (c *pausedAdmissionContext) Done() <-chan struct{} {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.resume
+	})
+	return c.Context.Done()
+}
+
+func TestMutationAdmissionDuringClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newSQLBatcher(nil, nil)
+		ctx := &pausedAdmissionContext{Context: context.Background(), entered: make(chan struct{}), resume: make(chan struct{})}
+		var released atomic.Int32
+		lease := &mutationLease{release: func() { released.Add(1) }}
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.submit(ctx, types.SQLCommand{RequestID: "late", SQL: "SELECT 1"}, lease)
+			done <- err
+		}()
+		<-ctx.entered // Lease transferred, send not yet selected.
+		b.Close()
+		close(ctx.resume)
+		if err := <-done; err != ErrNotReady {
+			t.Fatalf("late admission: %v", err)
+		}
+		if released.Load() != 1 || len(b.input) != 0 || b.queuedN != 0 || b.queuedByte != 0 {
+			t.Fatalf("released=%d buffered=%d queued=%d bytes=%d", released.Load(), len(b.input), b.queuedN, b.queuedByte)
+		}
+	})
+}
+
+func TestMutationAdmissionFullDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &mutationBatcher[int]{input: make(chan *batchItem, 1)}
+		b.input <- &batchItem{}
+		if err := b.enqueue(&batchItem{ctx: context.Background(), reserved: 1}); err != ErrOverloaded || b.queuedN != 0 || b.queuedByte != 0 {
+			t.Fatalf("full admission: err=%v queued=%d bytes=%d", err, b.queuedN, b.queuedByte)
+		}
+	})
+}
+
 func TestMutationCompletionWait(t *testing.T) {
-	for _, scenario := range []string{"settle", "stalled", "shutdown"} {
+	for _, scenario := range []string{"settle", "stalled", "shutdown", "canceled", "sustained"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				values := make(chan []byte, 8)
@@ -475,7 +522,9 @@ func TestMutationCompletionWait(t *testing.T) {
 
 				start = time.Now()
 				submit(ctx, "a")
-				submit(ctx, "b")
+				if scenario != "canceled" {
+					submit(ctx, "b")
+				}
 				cancelCtx, cancel := context.WithCancel(ctx)
 				canceled := submit(cancelCtx, "canceled")
 				cancel()
@@ -489,6 +538,8 @@ func TestMutationCompletionWait(t *testing.T) {
 				}
 				want := 2
 				switch scenario {
+				case "canceled":
+					want = 1
 				case "shutdown":
 					b.Close()
 					if len(values) != 0 || released.Load() != 5 {
@@ -519,6 +570,24 @@ func TestMutationCompletionWait(t *testing.T) {
 				}
 				if scenario == "settle" && elapsed > 5*maxAdaptiveLinger {
 					t.Fatalf("waited beyond one completion: %v", elapsed)
+				}
+				switch scenario {
+				case "stalled", "canceled", "sustained":
+					if scenario == "stalled" {
+						time.Sleep(idleRateReset + time.Millisecond)
+					}
+					start = time.Now()
+					submit(ctx, "singleton")
+					<-values
+					delay := time.Since(start)
+					if scenario == "sustained" {
+						if delay != maxOldestQueueAge {
+							t.Fatalf("lost sustained grouping: %v", delay)
+						}
+					} else if delay > maxAdaptiveLinger {
+						t.Fatalf("stale burst delayed singleton: %v", delay)
+					}
+					want++
 				}
 				close(release)
 				synctest.Wait()
