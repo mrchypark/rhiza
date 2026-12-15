@@ -378,6 +378,7 @@ func (n *Node) replayLocalDecisionsTo(ctx context.Context, through quepaxa.Slot)
 				limit = int(remaining)
 			}
 		}
+		localtesthooks.Hit("node:replay-local-decisions:before-page")
 		decisions, tip, err := n.core.DecisionsFrom(from, limit)
 		if err != nil {
 			return from, err

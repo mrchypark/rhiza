@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/qlog"
@@ -490,6 +491,94 @@ func TestSyncThroughCoalescesAlreadyDecidedSuffix(t *testing.T) {
 	}
 	if puts, blocks, heads, locks := bucket.puts.Load(), bucket.blockPuts.Load(), bucket.archiveHeadPuts.Load(), bucket.publicationLockPuts.Load(); puts != 2 || blocks != 1 || heads != 1 || locks != 0 {
 		t.Fatalf("object uploads=%d (blocks=%d heads=%d publication-lock=%d), want 2 (1/1/0)", puts, blocks, heads, locks)
+	}
+}
+
+func TestSyncThroughAdmissionCoalescing(t *testing.T) {
+	for _, delay := range []time.Duration{0, 2 * time.Millisecond, 10 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				counts := &countingBucket{Bucket: objstore.NewInMemBucket()}
+				gate := &archiveSyncAdmissionBucket{Bucket: counts, firstHead: make(chan struct{}), releaseFirstHead: make(chan struct{})}
+				m := NewManager(gate, "cluster", 1)
+				defer m.Close()
+				if delay > 0 {
+					m.SetGroupDelay(delay)
+				}
+				src := &archiveBenchmarkSource{prefixes: [][32]byte{{}}}
+				add := func(slot quepaxa.Slot) {
+					value := []byte{byte(slot)}
+					hash := sha256.Sum256(value)
+					src.decisions = append(src.decisions, quepaxa.DecidedValue{Slot: slot, Value: value, Hash: hash, Certificate: []byte("cert")})
+					src.prefixes = append(src.prefixes, quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, hash))
+				}
+				add(1)
+				done := make(chan error, 2)
+				start := time.Now()
+				go func() { done <- m.SyncThrough(ctx, src, 1) }()
+				<-gate.firstHead
+				if elapsed := time.Since(start); elapsed != delay {
+					t.Errorf("virtual time to admission = %v, want %v", elapsed, delay)
+				}
+				add(2)
+				go func() { done <- m.SyncThrough(ctx, src, 2) }()
+				synctest.Wait()
+				if len(done) != 0 || m.batch == nil || m.batch.target != 2 {
+					t.Error("second waiter did not join pending publication")
+				}
+				close(gate.releaseFirstHead)
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if m.Tip() != 2 || counts.blockPuts.Load() != 1 || counts.archiveHeadPuts.Load() != 1 {
+					t.Fatalf("tip=%d blocks=%d heads=%d", m.Tip(), counts.blockPuts.Load(), counts.archiveHeadPuts.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestPublishedExtentsDetachedPrefix(t *testing.T) {
+	backing := []Extent{{End: 1}, {End: 99}}
+	p := publishedExtents{prefix: backing[:1], suffix: []Extent{{End: 2}}}
+	for _, current := range [][]Extent{backing, {{End: 3}}, nil} {
+		got := p.metadata(current)
+		if len(got) != 2 || got[0].End != 1 || got[1].End != 2 || backing[1].End != 99 {
+			t.Fatal("detached publication must use its exact snapshot without modifying other readers")
+		}
+	}
+}
+
+func TestSyncAppendRetainsMetadataPrefixAndReloads(t *testing.T) {
+	ctx, _, core, reader, writer := newArchiveSyncAdmissionManagers(t)
+	var first *Extent
+	for i := range 2 {
+		if _, _, err := core.Propose(ctx, []byte{byte(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.syncNow(ctx, core, core.Tip()); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			writer.extents = append(make([]Extent, 0, 2), writer.extents...)
+			first = &writer.extents[0]
+		}
+	}
+	if len(writer.extents) != 2 || writer.extents[1].End != 2 || writer.extents[1].Decisions != nil {
+		t.Fatal("expected two metadata-only extent references")
+	}
+	if first != &writer.extents[0] || first.End != 1 {
+		t.Error("append replaced or mutated the existing metadata prefix")
+	}
+	if err := reader.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, tip, err := reader.DecisionsFrom(ctx, 1, 2)
+	if err != nil || tip != 2 || len(got) != 2 || string(got[0].Value) != "\x01" || string(got[1].Value) != "\x02" {
+		t.Fatalf("reloaded decisions=%v tip=%d err=%v", got, tip, err)
 	}
 }
 

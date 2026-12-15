@@ -327,6 +327,26 @@ func (n *Node) checkInternalApplicationRuntimeObserved(ctx context.Context, retr
 	return state, nil
 }
 
+func (n *Node) replayManagedAdmission(ctx context.Context, target, verifiedBarrier quepaxa.Slot) error {
+	if verifiedBarrier == 0 {
+		if !isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
+			return n.replayLocalDecisions(ctx)
+		}
+		// Capture the continuous certified prefix once. This bounds work,
+		// not admission authority: later gaps still require recovery and
+		// unowned reads still need a complete final history.
+		target = max(target, n.core.Tip())
+		if target == 0 {
+			// Empty prefix: zero would select unbounded replay internally.
+			n.replayMu.Lock()
+			defer n.replayMu.Unlock()
+			return n.diskRecoveryErr
+		}
+	}
+	// Keep replay's disk recovery check even when already applied.
+	return n.replayLocalDecisionsThrough(ctx, target)
+}
+
 func (n *Node) admitInternalApplication(ctx context.Context) error {
 	binding, ctx, release, err := n.borrowInternalApplication(ctx)
 	if err != nil {
@@ -381,7 +401,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 	if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		localtesthooks.Hit("node:managed-control:post-readindex-owner-selected")
 		if verifiedBarrier == 0 {
-			verifiedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+			verifiedBarrier, err = n.managedControlProof(ctx, binding, false)
 		}
 		if err != nil {
 			logManagedGraphAdmissionTargetFailure("admitted", "owned_wait", target, err)
@@ -401,7 +421,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		}
 		return logManagedSQLQueryFailure(ctx, "admission_wait_tip", err)
 	}
-	if err := n.replayLocalDecisions(ctx); err != nil {
+	if err := n.replayManagedAdmission(ctx, target, verifiedBarrier); err != nil {
 		if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 			logManagedGraphAdmissionTargetFailure("admitted", "replay", target, err)
 		}
@@ -418,7 +438,9 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 	// Certified but unapplied decisions are handled separately below with a
 	// fixed local prefix, so recorder data never becomes admission authority.
 	if verifiedBarrier == 0 && state.RecorderTip > state.CertifiedTip && isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		verifiedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+		// This is the last recovery round. A passive certificate cannot
+		// protect the cut against another ISR at the final observation.
+		verifiedBarrier, err = n.managedControlProof(ctx, binding, false)
 		if err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionStageFailureRound("admitted", "pre_control", 2, err)
@@ -439,7 +461,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_wait_tip", err)
 		}
-		if err := n.replayLocalDecisions(ctx); err != nil {
+		if err := n.replayManagedAdmission(ctx, target, verifiedBarrier); err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionTargetFailureRound("admitted", "replay", 2, target, err)
 			}
@@ -1152,7 +1174,7 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 	var ownedBarrier quepaxa.Slot
 	if binding != nil && isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
 		var err error
-		ownedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+		ownedBarrier, err = n.managedControlProof(ctx, binding, false)
 		if err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionStageFailure("initial", "pre_control", err)

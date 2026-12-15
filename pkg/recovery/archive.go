@@ -32,7 +32,6 @@ const (
 	maxExtentPayload   = maxExtentSize - extentHeaderSize - archiveCRCSize - 8
 	maxHeadSize        = 64 << 10
 	maxArchiveHeadSize = headHeaderSize + 16 + maxExtentPayload + sha256.Size + archiveCRCSize
-	archiveGroupDelay  = 2 * time.Millisecond
 	archiveSyncTimeout = 5 * time.Minute
 	maxPublishRetries  = 8
 	maxCachedExtents   = 2
@@ -201,12 +200,13 @@ func NewAppendOnlyManagerWithValueValidator(bucket objstore.Bucket, prefix strin
 func NewManager(bucket objstore.Bucket, prefix string, configID uint) *Manager {
 	options := bucket.SupportedObjectUploadOptions()
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Manager{bucket: bucket, prefix: prefix, configID: configID, cas: slices.Contains(options, objstore.IfMatch) && slices.Contains(options, objstore.IfNotExists), cache: make(map[extentObject]Extent), ctx: ctx, cancel: cancel, groupDelay: archiveGroupDelay}
+	m := &Manager{bucket: bucket, prefix: prefix, configID: configID, cas: slices.Contains(options, objstore.IfMatch) && slices.Contains(options, objstore.IfNotExists), cache: make(map[extentObject]Extent), ctx: ctx, cancel: cancel}
 	m.readCond = sync.NewCond(&m.readMu)
 	return m
 }
 
-// SetGroupDelay selects the maximum linger used to coalesce archive writes.
+// SetGroupDelay selects the linger for cost-oriented batching. The default
+// profile coalesces during publication admission without a separate timer.
 func (m *Manager) SetGroupDelay(delay time.Duration) {
 	if delay > 0 {
 		m.groupDelay = delay
@@ -576,7 +576,32 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 	return fmt.Errorf("shared archive trim conflicted too many times")
 }
 
-func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, refs []Extent, candidates ...Extent) error {
+func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, refs []Extent) error {
+	metadata := make([]Extent, len(refs))
+	for i := range refs {
+		metadata[i] = extentRef(refs[i])
+	}
+	return m.installPublishedHead(ctx, expected, priorCAS, publishedExtents{prefix: metadata, candidates: refs})
+}
+
+type publishedExtents struct {
+	prefix, suffix []Extent // exact metadata used for publication
+	candidates     []Extent // bounded cache input for ordinary appends
+}
+
+// Called under mu after readback and version checks. Only the current chain
+// owns spare capacity. A detached snapshot must never write into that space.
+func (p publishedExtents) metadata(current []Extent) []Extent {
+	if len(p.suffix) == 0 {
+		return p.prefix
+	}
+	if len(current) > 0 && len(current) == len(p.prefix) && &current[0] == &p.prefix[0] {
+		return append(current, p.suffix...)
+	}
+	return append(slices.Clip(p.prefix), p.suffix...)
+}
+
+func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, publication publishedExtents) error {
 	name := m.key("archive/head.bin")
 	attributes, data, err := m.readPublishedHead(ctx, name)
 	if err != nil {
@@ -597,10 +622,6 @@ func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead
 		}
 		return nil
 	}
-	metadataRefs := make([]Extent, len(refs))
-	for i := range refs {
-		metadataRefs[i] = extentRef(refs[i])
-	}
 	m.mu.Lock()
 	if !sameNullableObjectVersion(m.headCAS, priorCAS) {
 		if archiveHeadsEqual(m.head, expected) && sameObjectVersion(m.headCAS, attributes.Version) {
@@ -610,18 +631,12 @@ func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead
 		m.mu.Unlock()
 		return errArchiveStateChanged
 	}
-	m.extents, m.head, m.tip, m.headCAS = metadataRefs, head, head.Tip, attributes.Version
+	m.extents, m.head, m.tip, m.headCAS = publication.metadata(m.extents), head, head.Tip, attributes.Version
 	m.mu.Unlock()
-	remember := func(ref Extent) {
+	for _, ref := range publication.candidates {
 		if len(ref.Decisions) != 0 {
 			m.rememberExtent(ref)
 		}
-	}
-	for _, ref := range refs {
-		remember(ref)
-	}
-	for _, ref := range candidates {
-		remember(ref)
 	}
 	return nil
 }
@@ -935,12 +950,17 @@ func (m *Manager) SyncThrough(ctx context.Context, core source, through quepaxa.
 
 func (m *Manager) flushBatch(batch *syncBatch, core source) {
 	defer m.batchWG.Done()
-	timer := time.NewTimer(m.groupDelay)
-	select {
-	case <-m.ctx.Done():
-		timer.Stop()
+	if m.groupDelay > 0 {
+		timer := time.NewTimer(m.groupDelay)
+		select {
+		case <-m.ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	if m.ctx.Err() != nil {
 		batch.err = ErrArchiveClosed
-	case <-timer.C:
+	} else {
 		m.batchMu.Lock()
 		target := batch.target
 		m.batchMu.Unlock()
@@ -1092,7 +1112,7 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 			m.mu.Unlock()
 			return ErrArchiveHeadMissing
 		}
-		// Append only after publication; Clip prevents reuse of the shared backing array.
+		// Only the live slice under mu may reuse spare capacity after readback.
 		tip, head, refs, headCAS := m.tip, m.head, slices.Clip(m.extents), m.headCAS
 		m.mu.Unlock()
 		if head.Sealed {
@@ -1143,7 +1163,9 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		}
 		head.Generation = nextGeneration
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
-			return m.refreshPublishedHead(ctx, head, headCAS, append(refs, added...), cacheTail[:cacheTailCount]...)
+			return m.installPublishedHead(ctx, head, headCAS, publishedExtents{
+				prefix: refs, suffix: added, candidates: cacheTail[:cacheTailCount],
+			})
 		} else if !m.cas {
 			return err
 		} else if optimistic {

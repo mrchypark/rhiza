@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -307,6 +308,293 @@ func BenchmarkSQLBatcherParallel(b *testing.B) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestIdleMutationDispatchWithoutLinger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		propose := func(context.Context, []byte) (quepaxa.Slot, error) { return 1, nil }
+		checkIdleDispatch(t, newSQLBatcher(propose, nil), types.SQLCommand{RequestID: "sql", SQL: "SELECT 1"})
+		kv := types.KVCommand{RequestID: "kv", Operation: "put", Key: "k"}
+		checkIdleDispatch(t, newKVBatcher(propose, nil), kv)
+		checkIdleDispatch(t, newManagedKVBatcher(propose, nil), kv)
+		graph := types.GraphCommand{RequestID: "graph", Cypher: "CREATE (:Item)"}
+		checkIdleDispatch(t, newGraphBatcher(propose, nil), graph)
+		checkIdleDispatch(t, newManagedGraphBatcher(propose, nil), graph)
+	})
+}
+
+func checkIdleDispatch[T any](t *testing.T, b *mutationBatcher[T], command T) {
+	t.Helper()
+	defer b.Close()
+	start := time.Now()
+	slot, err := b.submit(context.Background(), command)
+	if err != nil || slot != 1 || !time.Now().Equal(start) {
+		t.Fatalf("%T: slot=%d err=%v virtual delay=%v", command, slot, err, time.Since(start))
+	}
+}
+
+func TestBusyMutationCoalescesSuccessiveWaves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 10)
+		release := make(chan struct{})
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			<-release
+			return 1, nil
+		}, nil)
+		defer b.Close()
+		done := make(chan error, 10)
+		submit := func(id string) {
+			_, err := b.submit(context.Background(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			done <- err
+		}
+		check := func(ids ...string) {
+			t.Helper()
+			cmds, ok, err := types.DecodeSQLBatch(<-values)
+			if !ok || err != nil || len(cmds) != len(ids) {
+				t.Fatalf("want %v, batch=%v err=%v", ids, cmds, err)
+			}
+			for i, id := range ids {
+				if cmds[i].RequestID != id {
+					t.Fatalf("want %v, batch=%v", ids, cmds)
+				}
+			}
+		}
+		// The first arrival overlaps a proposal that completes before its peers arrive.
+		go submit("busy")
+		check("busy")
+		time.Sleep(idleRateReset)
+		go submit("a")
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		for _, wave := range [][]string{{"a", "b", "c"}, {"d", "e", "f"}} {
+			if wave[0] == "d" {
+				// No in-flight proposal: only the preceding burst signals demand.
+				go submit("d")
+				synctest.Wait()
+			}
+			for _, id := range wave[1:] {
+				time.Sleep(maxAdaptiveLinger * 3 / 4)
+				go submit(id)
+				synctest.Wait()
+			}
+			check(wave...)
+			synctest.Wait()
+		}
+		time.Sleep(idleRateReset)
+		start := time.Now()
+		go submit("idle")
+		check("idle")
+		if !time.Now().Equal(start) {
+			t.Error("burst linger survived idle reset")
+		}
+		for range 8 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestLocalMutationRetainsRollingWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 2)
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			return 1, nil
+		}, nil)
+		b.localMode = true
+		defer b.Close()
+		done := make(chan error, 2)
+		submit := func(id string) {
+			_, err := b.submit(context.Background(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			done <- err
+		}
+		go submit("a")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		go submit("b")
+		synctest.Wait()
+		time.Sleep(maxAdaptiveLinger / 2)
+		synctest.Wait()
+		if len(values) != 0 {
+			t.Error("Local did not renew the linger window")
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmds, ok, err := types.DecodeSQLBatch(<-values)
+		if !ok || err != nil || len(cmds) != 2 {
+			t.Fatalf("batch=%v err=%v", cmds, err)
+		}
+	})
+}
+
+type pausedAdmissionContext struct {
+	context.Context
+	entered, resume chan struct{}
+	once            sync.Once
+}
+
+func (c *pausedAdmissionContext) Done() <-chan struct{} {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.resume
+	})
+	return c.Context.Done()
+}
+
+func TestMutationAdmissionDuringClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newSQLBatcher(nil, nil)
+		ctx := &pausedAdmissionContext{Context: context.Background(), entered: make(chan struct{}), resume: make(chan struct{})}
+		var released atomic.Int32
+		lease := &mutationLease{release: func() { released.Add(1) }}
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.submit(ctx, types.SQLCommand{RequestID: "late", SQL: "SELECT 1"}, lease)
+			done <- err
+		}()
+		<-ctx.entered // Lease transferred, send not yet selected.
+		b.Close()
+		close(ctx.resume)
+		if err := <-done; err != ErrNotReady {
+			t.Fatalf("late admission: %v", err)
+		}
+		if released.Load() != 1 || len(b.input) != 0 || b.queuedN != 0 || b.queuedByte != 0 {
+			t.Fatalf("released=%d buffered=%d queued=%d bytes=%d", released.Load(), len(b.input), b.queuedN, b.queuedByte)
+		}
+	})
+}
+
+func TestMutationAdmissionFullDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &mutationBatcher[int]{input: make(chan *batchItem, 1)}
+		b.input <- &batchItem{}
+		if err := b.enqueue(&batchItem{ctx: context.Background(), reserved: 1}); err != ErrOverloaded || b.queuedN != 0 || b.queuedByte != 0 {
+			t.Fatalf("full admission: err=%v queued=%d bytes=%d", err, b.queuedN, b.queuedByte)
+		}
+	})
+}
+
+func TestMutationCompletionWait(t *testing.T) {
+	for _, scenario := range []string{"settle", "stalled", "shutdown", "canceled", "sustained"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				values := make(chan []byte, 8)
+				release := make(chan struct{})
+				b := newSQLBatcher(func(ctx context.Context, value []byte) (quepaxa.Slot, error) {
+					values <- value
+					select {
+					case <-release:
+						return 1, nil
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				}, nil)
+				defer b.Close()
+				var released atomic.Int32
+				submit := func(ctx context.Context, id string) <-chan error {
+					done := make(chan error, 1)
+					lease := &mutationLease{release: func() { released.Add(1) }}
+					go func() {
+						_, err := b.submit(ctx, types.SQLCommand{RequestID: id, SQL: "SELECT 1"}, lease)
+						done <- err
+					}()
+					synctest.Wait()
+					return done
+				}
+				ctx := context.Background()
+				submit(ctx, "blocked")
+				<-values
+				// Incidental overlap must not wait for a stalled worker.
+				start := time.Now()
+				submit(ctx, "incidental")
+				<-values
+				if time.Since(start) > maxAdaptiveLinger {
+					t.Fatal("incidental overlap waited for completion")
+				}
+
+				start = time.Now()
+				submit(ctx, "a")
+				if scenario != "canceled" {
+					submit(ctx, "b")
+				}
+				cancelCtx, cancel := context.WithCancel(ctx)
+				canceled := submit(cancelCtx, "canceled")
+				cancel()
+				if err := <-canceled; !errors.Is(err, ErrCommitUnknown) {
+					t.Fatalf("queued cancellation: %v", err)
+				}
+				time.Sleep(3 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(values) != 0 || released.Load() != 0 {
+					t.Fatal("premature dispatch or lease release")
+				}
+				want := 2
+				switch scenario {
+				case "canceled":
+					want = 1
+				case "shutdown":
+					b.Close()
+					if len(values) != 0 || released.Load() != 5 {
+						t.Fatal("shutdown dispatched pending work or leaked leases")
+					}
+					return
+				case "settle":
+					// Leave the second worker blocked. One completion must
+					// suffice, with time left for a newly awakened writer.
+					release <- struct{}{}
+					synctest.Wait()
+					time.Sleep(minAdaptiveLinger / 2)
+					submit(ctx, "c")
+					want++
+				}
+				cmds, ok, err := types.DecodeSQLBatch(<-values)
+				if !ok || err != nil || len(cmds) != want {
+					t.Fatalf("batch=%v err=%v", cmds, err)
+				}
+				for i, cmd := range cmds {
+					if cmd.RequestID != []string{"a", "b", "c"}[i] {
+						t.Fatalf("batch=%v", cmds)
+					}
+				}
+				elapsed := time.Since(start)
+				if scenario == "stalled" && elapsed != maxOldestQueueAge {
+					t.Fatalf("stalled wait=%v", elapsed)
+				}
+				if scenario == "settle" && elapsed > 5*maxAdaptiveLinger {
+					t.Fatalf("waited beyond one completion: %v", elapsed)
+				}
+				switch scenario {
+				case "stalled", "canceled", "sustained":
+					if scenario == "stalled" {
+						time.Sleep(idleRateReset + time.Millisecond)
+					}
+					start = time.Now()
+					submit(ctx, "singleton")
+					<-values
+					delay := time.Since(start)
+					if scenario == "sustained" {
+						if delay != maxOldestQueueAge {
+							t.Fatalf("lost sustained grouping: %v", delay)
+						}
+					} else if delay > maxAdaptiveLinger {
+						t.Fatalf("stale burst delayed singleton: %v", delay)
+					}
+					want++
+				}
+				close(release)
+				synctest.Wait()
+				if released.Load() != int32(want+3) {
+					t.Fatal("lease leak")
+				}
+			})
 		})
 	}
 }

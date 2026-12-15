@@ -49,25 +49,29 @@ type batchJob struct {
 }
 
 type mutationBatcher[T any] struct {
-	propose    func(context.Context, []byte) (quepaxa.Slot, error)
-	apply      func(context.Context, quepaxa.Slot) error
-	encodeItem func(T) ([]byte, error)
-	assemble   func([][]byte) ([]byte, error)
-	requestID  func(T) string
-	baseSize   int
-	valueLimit int
-	batchLimit int
-	input      chan *batchItem
-	jobs       chan batchJob
-	inflight   chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	once       sync.Once
-	wg         sync.WaitGroup
-	budgetMu   sync.Mutex
-	queuedN    int
-	queuedByte int
-	inflightB  int
+	propose        func(context.Context, []byte) (quepaxa.Slot, error)
+	apply          func(context.Context, quepaxa.Slot) error
+	encodeItem     func(T) ([]byte, error)
+	assemble       func([][]byte) ([]byte, error)
+	requestID      func(T) string
+	baseSize       int
+	valueLimit     int
+	batchLimit     int
+	localMode      bool // Set before publication; read only after receiving the first item.
+	input          chan *batchItem
+	jobs           chan batchJob
+	inflight       chan struct{}
+	completed      chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	once           sync.Once
+	wg             sync.WaitGroup
+	budgetMu       sync.Mutex
+	closed         bool
+	queuedN        int
+	queuedByte     int
+	inflightB      int
+	lastCompletion time.Time // protected by budgetMu
 }
 
 func (b *mutationBatcher[T]) encodedValueLimit() int {
@@ -99,7 +103,8 @@ func newMutationBatcherWithLimits[T any](propose func(context.Context, []byte) (
 		baseSize:   envelopeBytes,
 		valueLimit: valueLimit, batchLimit: batchLimit,
 		input: make(chan *batchItem, maxQueuedRequests), jobs: make(chan batchJob), inflight: make(chan struct{}, maxInflightBatches),
-		ctx: ctx, cancel: cancel,
+		completed: make(chan struct{}, 1),
+		ctx:       ctx, cancel: cancel,
 	}
 	b.wg.Add(1 + maxInflightBatches)
 	go b.run()
@@ -162,29 +167,12 @@ func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encod
 			return 0, ErrInvalidRequest
 		}
 	}
-	if !b.reserveQueue(item.reserved) {
+	if err := b.enqueue(item); err != nil {
 		item.releaseLease()
-		localtesthooks.Hit("network:mutation-queue:reservation-rejected")
-		return 0, ErrOverloaded
+		return 0, err
 	}
-	select {
-	case b.input <- item:
-		if localtesthooks.Enabled {
-			localtesthooks.Hit("network:mutation-batcher:enqueued")
-		}
-	case <-ctx.Done():
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		return 0, ctx.Err()
-	case <-b.ctx.Done():
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		return 0, ErrNotReady
-	default:
-		b.releaseQueue(item.reserved)
-		item.releaseLease()
-		localtesthooks.Hit("network:mutation-queue:input-channel-full")
-		return 0, ErrOverloaded
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("network:mutation-batcher:enqueued")
 	}
 	select {
 	case result := <-item.result:
@@ -207,15 +195,33 @@ func (item *batchItem) releaseLease() {
 	}
 }
 
-func (b *mutationBatcher[T]) reserveQueue(size int) bool {
+func (b *mutationBatcher[T]) enqueue(item *batchItem) error {
+	done := item.ctx.Done()
+	// Publish and charge atomically with respect to Close and releaseQueue.
 	b.budgetMu.Lock()
-	defer b.budgetMu.Unlock()
-	if b.queuedN >= maxQueuedRequests || size > maxQueuedEncodedBytes-b.queuedByte {
-		return false
+	if b.queuedN >= maxQueuedRequests || item.reserved > maxQueuedEncodedBytes-b.queuedByte {
+		b.budgetMu.Unlock()
+		localtesthooks.Hit("network:mutation-queue:reservation-rejected")
+		return ErrOverloaded
 	}
-	b.queuedN++
-	b.queuedByte += size
-	return true
+	if b.closed {
+		b.budgetMu.Unlock()
+		return ErrNotReady
+	}
+	select {
+	case b.input <- item:
+		b.queuedN++
+		b.queuedByte += item.reserved
+		b.budgetMu.Unlock()
+		return nil
+	case <-done:
+		b.budgetMu.Unlock()
+		return item.ctx.Err()
+	default:
+		b.budgetMu.Unlock()
+		localtesthooks.Hit("network:mutation-queue:input-channel-full")
+		return ErrOverloaded
+	}
 }
 
 func (b *mutationBatcher[T]) releaseQueue(size int) {
@@ -231,6 +237,8 @@ func (b *mutationBatcher[T]) run() {
 	var carry *batchItem
 	var ewmaRate float64
 	var lastArrival time.Time
+	var timer *time.Timer
+	var burstArrival time.Time
 	for {
 		first, ok := b.next(carry)
 		carry = nil
@@ -244,70 +252,89 @@ func (b *mutationBatcher[T]) run() {
 		items := []*batchItem{first}
 		encoded := [][]byte{first.encoded}
 		encodedSize := b.baseSize + len(first.encoded)
-		now := time.Now()
-		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(first.encoded))
+		// A completed batch can wake many callers just before the queue refills.
+		// Measure idle time from completion, not dispatch (which may be slow).
+		coalesce, completion := b.collectionDemand(first.enqueued, !burstArrival.IsZero())
+		// A stalled worker is not evidence of continuing arrivals.
+		recentBurst := first.enqueued.Sub(burstArrival) < idleRateReset
+		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
-		for len(items) < b.commandBatchLimit() {
-			if encodedSize >= targetBatchBytes {
-				break
-			}
+		for len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
+			var next *batchItem
 			select {
-			case next := <-b.input:
-				b.releaseQueue(next.reserved)
-				now = time.Now()
-				ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(next.encoded))
-				if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
-					carry = next
-					break collect
-				}
-				items = append(items, next)
-				encoded = append(encoded, next.encoded)
-				encodedSize += 1 + len(next.encoded)
-				continue
+			case next = <-b.input:
 			default:
-			}
-
-			wait := adaptiveWait(ewmaRate, encodedSize, time.Since(first.enqueued))
-			if wait <= 0 {
-				break
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case next := <-b.input:
-				timer.Stop()
-				b.releaseQueue(next.reserved)
-				now = time.Now()
-				ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, now, len(next.encoded))
-				if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
-					carry = next
+				if !coalesce && len(items) == 1 {
 					break collect
 				}
-				items = append(items, next)
-				encoded = append(encoded, next.encoded)
-				encodedSize += 1 + len(next.encoded)
-			case <-timer.C:
-				break collect
-			case <-b.ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
+				age := time.Since(first.enqueued)
+				wait := adaptiveWait(ewmaRate, encodedSize, age)
+				// Only sustained demand can wait for a worker. A lone
+				// overlapping request keeps its ordinary adaptive window.
+				var wake <-chan struct{}
+				if completion != nil && (recentBurst || hasActivePair(items)) {
+					wake = completion
+					wait = maxOldestQueueAge - age
 				}
-				b.fail(items, ErrNotReady)
-				if carry != nil {
-					b.fail([]*batchItem{carry}, ErrNotReady)
+				if wait <= 0 {
+					break collect
 				}
-				b.rejectQueued(ErrNotReady)
-				return
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
+				select {
+				case next = <-b.input:
+					timer.Stop()
+				case <-wake:
+					timer.Stop()
+					completion = nil // Settle adaptively; never wait for a second worker.
+					continue collect
+				case <-timer.C:
+					break collect
+				case <-b.ctx.Done():
+					timer.Stop()
+					b.fail(items, ErrNotReady)
+					b.rejectQueued(ErrNotReady)
+					return
+				}
 			}
+			b.releaseQueue(next.reserved)
+			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(next.encoded))
+			if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+				carry = next
+				break collect
+			}
+			items = append(items, next)
+			encoded = append(encoded, next.encoded)
+			encodedSize += 1 + len(next.encoded)
 		}
-		if !lastArrival.IsZero() && time.Since(lastArrival) >= idleRateReset {
-			ewmaRate = 0
-		}
-		b.dispatch(items, encoded)
+		burstArrival = b.dispatch(items, encoded)
 	}
+}
+
+func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst bool) (bool, <-chan struct{}) {
+	if b.localMode {
+		return true, nil
+	}
+	b.budgetMu.Lock()
+	defer b.budgetMu.Unlock()
+	// A completion since enqueue already counts, even if other workers remain.
+	if enqueued.Before(b.lastCompletion) {
+		return true, nil
+	}
+	if b.inflightB == 0 {
+		return previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset, nil
+	}
+	// The collector is the sole receiver. Discard stale signals under the
+	// same lock as worker completion so the next wake cannot be lost.
+	select {
+	case <-b.completed:
+	default:
+	}
+	return true, b.completed
 }
 
 func (b *mutationBatcher[T]) next(carry *batchItem) (*batchItem, bool) {
@@ -359,7 +386,20 @@ func adaptiveWait(rate float64, currentBytes int, age time.Duration) time.Durati
 	return wait
 }
 
-func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) {
+func hasActivePair(items []*batchItem) bool {
+	found := false
+	for _, item := range items {
+		if item.ctx.Err() == nil {
+			if found {
+				return true
+			}
+			found = true
+		}
+	}
+	return false
+}
+
+func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) (burstArrival time.Time) {
 	active := items[:0]
 	activeEncoded := encoded[:0]
 	for i, item := range items {
@@ -395,10 +435,14 @@ func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) {
 	b.budgetMu.Unlock()
 	select {
 	case b.jobs <- batchJob{items: active, value: value}:
+		if len(active) > 1 {
+			return active[len(active)-1].enqueued
+		}
 	case <-b.ctx.Done():
 		b.releaseInflight(len(value))
 		b.fail(active, ErrNotReady)
 	}
+	return
 }
 
 func (b *mutationBatcher[T]) worker() {
@@ -412,6 +456,11 @@ func (b *mutationBatcher[T]) worker() {
 func (b *mutationBatcher[T]) releaseInflight(size int) {
 	b.budgetMu.Lock()
 	b.inflightB -= size
+	b.lastCompletion = time.Now()
+	select {
+	case b.completed <- struct{}{}:
+	default:
+	}
 	b.budgetMu.Unlock()
 	<-b.inflight
 }
@@ -439,6 +488,10 @@ func (b *mutationBatcher[T]) fail(items []*batchItem, err error) {
 }
 
 func (b *mutationBatcher[T]) rejectQueued(err error) {
+	// Seal admission before observing an empty buffer, even on direct cancellation.
+	b.budgetMu.Lock()
+	b.closed = true
+	b.budgetMu.Unlock()
 	for {
 		select {
 		case item := <-b.input:

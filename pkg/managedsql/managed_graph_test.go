@@ -80,10 +80,11 @@ func TestManagedGraphRustOffsetMaxOnPublicHost(t *testing.T) {
 		{RequestID: "graph-offset-max", StreamOffset: &types.GraphStreamOffsetMutation{Stream: "graph-ci-events", Consumer: "graph-ci-consumer", Sequence: ^uint64(0)}},
 		{RequestID: "graph-trim-max", StreamTrim: &types.GraphStreamTrimMutation{Stream: "graph-ci-trim", ThroughSequence: ^uint64(0)}},
 	}
+	waitGraphHostPublicReady(t, ctx, hosts[0])
 	for i, command := range commands[:4] {
 		result, err := hosts[0].GraphExecute(ctx, command)
 		if err != nil || result.Slot == 0 || result.Status != types.MutationCommitted || !result.Applied {
-			t.Fatalf("Rust Graph command %d did not return a committed receipt", i+1)
+			t.Fatalf("Rust Graph command %d did not return a committed receipt: slot=%d status=%v applied=%t error=%v", i+1, result.Slot, result.Status, result.Applied, err)
 		}
 	}
 	trimStream, err := hosts[0].GraphStreamRead(ctx, network.GraphStreamReadRequest{Stream: "graph-ci-trim", Limit: 10, Consistency: "linearizable"})
@@ -92,7 +93,7 @@ func TestManagedGraphRustOffsetMaxOnPublicHost(t *testing.T) {
 	}
 	trim, err := hosts[0].GraphExecute(ctx, commands[4])
 	if err != nil || trim.Slot == 0 || trim.Status != types.MutationCommitted || !trim.Applied {
-		t.Fatal("Rust Graph trim-max did not return a committed receipt")
+		t.Fatalf("Rust Graph trim-max did not return a committed receipt: slot=%d status=%v applied=%t error=%v", trim.Slot, trim.Status, trim.Applied, err)
 	}
 	offset, err := hosts[0].GraphStreamOffset(ctx, network.GraphStreamOffsetRequest{Stream: "graph-ci-events", Consumer: "graph-ci-consumer"})
 	if err != nil || !offset.Found || offset.Sequence != ^uint64(0) {

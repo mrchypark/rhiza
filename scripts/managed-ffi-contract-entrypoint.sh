@@ -142,6 +142,18 @@ run_contract() {
         }
         next
       }
+      if (diagnostic ~ /^MANAGED_CONTROL_TIMING/) {
+        if (diagnostic ~ /^MANAGED_CONTROL_TIMING role=before_ack outcome=(success|error) phase=(wal|archive) elapsed_us=[0-9]+$/ ||
+            diagnostic ~ /^MANAGED_CONTROL_TIMING role=(worker|waiter) outcome=(success|error|deadline) phase=(queued|propose|wait_tip|certificate|replay|done) elapsed_us=[0-9]+ barrier_age_us=[0-9]+ queued_us=[0-9]+ propose_us=[0-9]+ wait_tip_us=[0-9]+ certificate_us=[0-9]+ replay_us=[0-9]+$/) {
+          timing_count=split(diagnostic, timing_fields, " ")
+          for (timing_i=5;timing_i<=timing_count;timing_i++) {
+            sub(/^[a-z_]+=/,"",timing_fields[timing_i])
+            if (!uint64(timing_fields[timing_i])) next
+          }
+          emit(diagnostic)
+        }
+        next
+      }
       if (diagnostic ~ /^MANAGED_CONTROL_WAIT_FAILURE/) {
         if (diagnostic ~ /^MANAGED_CONTROL_WAIT_FAILURE leaf=(binding|budget|context|observe|prefix_recheck_error|prefix_recheck_false|worker_propose|worker_wait_tip|worker_certificate|worker_replay|waiter_error|waiter_slot) cause=(canceled|deadline|not_ready|reconfiguration_drain|invalid_request|request_conflict|quorum_unavailable|other)$/)
           emit(diagnostic)
@@ -555,6 +567,24 @@ if [ "${1-}" = --diagnostic-self-test ]; then
     if grep -Fx "MANAGED_CONTROL_OBSERVATION_REJECTED reason=$reason" "$diag_dir/active.log"; then exit 1; fi
     if grep -F 'secret-DO-NOT-RETAIN' "$diag_dir/active.log"; then exit 1; fi
   done
+  timing_tail='elapsed_us=8 barrier_age_us=9 queued_us=0 propose_us=2 wait_tip_us=3 certificate_us=1 replay_us=2'
+  timing_wal='MANAGED_CONTROL_TIMING role=before_ack outcome=success phase=wal elapsed_us=0'
+  timing_archive='MANAGED_CONTROL_TIMING role=before_ack outcome=error phase=archive elapsed_us=42'
+  timing_worker="MANAGED_CONTROL_TIMING role=worker outcome=success phase=done $timing_tail"
+  timing_waiter="MANAGED_CONTROL_TIMING role=waiter outcome=deadline phase=wait_tip $timing_tail"
+  run_contract rust-restart printf '%s\n' "2026/11/03 12:00:00 $timing_wal" "$timing_archive" "$timing_worker" "$timing_waiter" \
+    "$timing_wal extra=DO-NOT-RETAIN" "forged $timing_worker" "$timing_waiter secret" \
+    'MANAGED_CONTROL_TIMING role=before_ack outcome=deadline phase=wal elapsed_us=1' \
+    'MANAGED_CONTROL_TIMING role=before_ack outcome=success phase=archive elapsed_us=-1' \
+    'MANAGED_CONTROL_TIMING role=worker outcome=error phase=queued elapsed_us=1' \
+    "MANAGED_CONTROL_TIMING role=unknown outcome=success phase=done $timing_tail" \
+    "MANAGED_CONTROL_TIMING role=worker outcome=error phase=wal $timing_tail" \
+    "MANAGED_CONTROL_TIMING role=waiter outcome=unknown phase=replay $timing_tail" \
+    "${timing_worker%2}-2" "${timing_worker%2}18446744073709551616"
+  for timing in "$timing_wal" "$timing_archive" "$timing_worker" "$timing_waiter"; do
+    grep -Fx "$timing" "$diag_dir/active.log" >/dev/null
+  done
+  [ "$(grep -Fc MANAGED_CONTROL_TIMING "$diag_dir/active.log")" = 4 ]
   run_contract rust-restart sh -c 'printf "%s\n" \
     "MANAGED_CONTROL_WAIT_FAILURE leaf=observe cause=quorum_unavailable" \
     "2026/11/03 12:00:00 MANAGED_CONTROL_WAIT_FAILURE leaf=waiter_slot cause=deadline" \

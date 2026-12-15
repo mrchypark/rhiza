@@ -6,6 +6,25 @@ import (
 	"time"
 )
 
+func TestConfigFromEnvBatchDelay(t *testing.T) {
+	for _, tc := range []struct {
+		local, delay string
+		want         time.Duration
+	}{
+		{"false", "", 0},
+		{"true", "", 2 * time.Millisecond},
+		{"false", "2ms", 2 * time.Millisecond},
+		{"true", "10ms", 10 * time.Millisecond},
+	} {
+		t.Setenv("RHIZA_LOCAL", tc.local)
+		t.Setenv("RHIZA_OBJSTORE_BATCH_DELAY", tc.delay)
+		cfg, err := ConfigFromEnv()
+		if err != nil || cfg.ObjStoreBatchDelay != tc.want {
+			t.Fatalf("local=%s delay=%q: got %v, %v; want %v", tc.local, tc.delay, cfg.ObjStoreBatchDelay, err, tc.want)
+		}
+	}
+}
+
 func TestConfigFromEnvLocal(t *testing.T) {
 	for _, key := range []string{"RHIZA_OBJSTORE_PROVIDER", "RHIZA_OBJSTORE_BUCKET", "RHIZA_OBJSTORE_ENDPOINT", "RHIZA_OBJSTORE_DIR", "RHIZA_FILESYSTEM_DIR", "RHIZA_OBJSTORE_DURABILITY", "RHIZA_BIND_ADDR", "RHIZA_PEER_ADDR"} {
 		t.Setenv(key, "")

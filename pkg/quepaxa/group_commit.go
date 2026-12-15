@@ -47,15 +47,15 @@ func (g *groupCommit) syncBatch(ctx context.Context, immediate bool) error {
 	}
 	batch := g.pending
 	batch.waiters++
-	if !g.running {
-		g.running = true
-		go g.flush()
-	}
 	if immediate || batch.waiters >= g.max {
 		select {
 		case g.wake <- struct{}{}:
 		default:
 		}
+	}
+	if !g.running {
+		g.running = true
+		go g.flush()
 	}
 	g.mu.Unlock()
 	select {
@@ -68,11 +68,17 @@ func (g *groupCommit) syncBatch(ctx context.Context, immediate bool) error {
 
 func (g *groupCommit) flush() {
 	for {
-		timer := time.NewTimer(g.delay)
+		// An urgent batch (including one queued during the previous Sync)
+		// already has a wake. Avoid creating a timer just to stop it.
 		select {
-		case <-timer.C:
 		case <-g.wake:
-			timer.Stop()
+		default:
+			timer := time.NewTimer(g.delay)
+			select {
+			case <-timer.C:
+			case <-g.wake:
+				timer.Stop()
+			}
 		}
 		g.mu.Lock()
 		batch := g.pending

@@ -131,7 +131,10 @@ type Config struct {
 	ObjStoreAzureUserAssignedID    string
 	ObjStoreDurability             ObjectStoreDurability
 	ObjStoreSyncInterval           time.Duration
-	ObjStoreBatchDelay             time.Duration
+	// ObjStoreBatchDelay adds a linger before archive publication. At zero,
+	// HA coalesces writes during admission without waiting on a timer.
+	// ConfigFromEnv defaults to zero for HA and 2ms for Local.
+	ObjStoreBatchDelay time.Duration
 	// ObjStoreGCInterval controls Local backup GC. Non-Local HA checkpoint and
 	// archive managers are append-only and perform no online GC.
 	ObjStoreGCInterval time.Duration

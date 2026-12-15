@@ -731,7 +731,7 @@ func (c *Core) storeValue(hash ValueHash, value []byte) error {
 	if durable {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -1756,19 +1756,20 @@ func (c *Core) recordQuorum(ctx context.Context, requests map[NodeID]RecordReque
 	}
 	quorum := cluster.QuorumSize()
 	summaries := make([]Summary, 0, quorum)
+	_, localPending := requests[c.nodeID]
 	var firstErr error
 	for completed := 0; completed < len(requests); completed++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case result := <-results:
+			if result.id == c.nodeID {
+				localPending = false
+			}
+			if request := requests[result.id]; result.err == nil && request.ReconfigurationID != (ValueHash{}) && result.summary.ReconfigurationID != request.ReconfigurationID {
+				result.err = fmt.Errorf("recorder %s returned a mismatched reconfiguration ID", result.id)
+			}
 			if result.err == nil {
-				if request := requests[result.id]; request.ReconfigurationID != (ValueHash{}) && result.summary.ReconfigurationID != request.ReconfigurationID {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("recorder %s returned a mismatched reconfiguration ID", result.id)
-					}
-					continue
-				}
 				summaries = append(summaries, result.summary)
 				if len(summaries) == quorum {
 					return summaries, nil
@@ -1776,6 +1777,15 @@ func (c *Core) recordQuorum(ctx context.Context, requests map[NodeID]RecordReque
 			} else if firstErr == nil {
 				firstErr = result.err
 			}
+		}
+		remaining := len(requests) - completed - 1
+		// Do not release a failed proposal's slot while our own Record may
+		// still append or sync its receipt. Caller cancellation still wins.
+		if !localPending && len(summaries)+remaining < quorum {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			break
 		}
 	}
 	if firstErr != nil {
@@ -2264,7 +2274,7 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 				}
 				return summary, nil
 			}
-			if err := c.commits.Sync(ctx); err != nil {
+			if err := c.syncWrite(ctx); err != nil {
 				return Summary{}, err
 			}
 			c.mu.Lock()
@@ -2317,13 +2327,19 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 	}
 	c.recorders[request.Slot] = next
 	c.mu.Unlock()
-	if err := c.commits.Sync(ctx); err != nil {
+	if err := c.syncWrite(ctx); err != nil {
 		return Summary{}, err
 	}
 	c.mu.Lock()
 	c.valueDurable[request.Proposal.Hash] = true
 	c.mu.Unlock()
 	return summary, nil
+}
+
+// syncWrite lets clustered writes share the pending WAL barrier without
+// waiting for another request. Explicit Local keeps its batching policy.
+func (c *Core) syncWrite(ctx context.Context) error {
+	return c.commits.syncBatch(ctx, !c.localMode)
 }
 
 func (c *Core) SetCheckpointValidator(validator func(context.Context, CheckpointSeal) error) {
@@ -2978,7 +2994,7 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 			return err
 		}
 	} else {
-		if err := c.commits.syncBatch(ctx, !c.localMode); err != nil {
+		if err := c.syncWrite(ctx); err != nil {
 			return err
 		}
 	}
@@ -3070,7 +3086,7 @@ func (c *Core) ensureDurableLocked(slot Slot) error {
 		c.markDecisionLoggedLocked(index)
 	}
 	c.mu.Unlock()
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -3895,7 +3911,7 @@ func (c *Core) acceptCertifiedValues(values []DecidedValue, durable bool) error 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -3959,7 +3975,7 @@ func (c *Core) acceptReconfigurationValues(values []DecidedValue, durable bool) 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.commits.Sync(context.Background()); err != nil {
+	if err := c.syncWrite(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()

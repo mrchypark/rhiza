@@ -291,9 +291,31 @@ func TestManagedKVHostLocalObservationSurvivesQuorumLoss(t *testing.T) {
 	seed := types.EncodeReadBarrier(nonce)
 	seedHash := sha256.Sum256(seed)
 	seedSlot := quepaxa.Slot(beforeSeed.RecorderTip + 1)
-	summary, err := client.SendRecord(ctx, configs[0].Runtime.NodeID, quepaxa.RecordRequest{Slot: seedSlot, Step: 4, ConfigID: 1, Proposal: quepaxa.Proposal{Priority: quepaxa.Priority{31: 1}, ProposerID: configs[0].Runtime.NodeID, Hash: seedHash, Value: seed}})
-	if err != nil || summary.FirstCurrent == nil || summary.FirstCurrent.Hash != seedHash {
-		t.Fatal("actual pending read-barrier ISR was not recorded", err)
+	id := configs[0].Runtime.NodeID
+	proposal := quepaxa.Proposal{Priority: quepaxa.Priority{31: 1}, ProposerID: id, Hash: seedHash, Value: seed}
+	for attempt := 0; ; attempt++ {
+		summary, err := client.SendRecord(ctx, id, quepaxa.RecordRequest{Slot: seedSlot, Step: 4, ConfigID: 1, Proposal: proposal})
+		if err != nil || summary.FirstCurrent == nil {
+			t.Fatalf("record pending barrier at slot %d: summary=%+v err=%v", seedSlot, summary, err)
+		}
+		if summary.FirstCurrent.Hash == seedHash {
+			break
+		}
+		// ManagedState does not reserve the next slot. A concurrent checkpoint
+		// seal can win it, and ISR.Record preserves FirstCurrent at step 4.
+		// Only a verified local seal permits one attempt at the next slot.
+		first := summary.FirstCurrent
+		if attempt != 0 || first.ProposerID != id || summary.Step < 4 {
+			t.Fatalf("unexpected competing ISR at slot %d step %d: %+v", seedSlot, summary.Step, first)
+		}
+		value, err := client.FetchValue(ctx, id, first.Hash)
+		if err != nil || sha256.Sum256(value) != first.Hash {
+			t.Fatalf("cannot verify competing ISR at slot %d: %v", seedSlot, err)
+		}
+		if _, seal, err := quepaxa.DecodeCheckpointSeal(value); err != nil || !seal {
+			t.Fatalf("competing ISR at slot %d is not a checkpoint seal: %v", seedSlot, err)
+		}
+		seedSlot++
 	}
 	beforeWrite, err := h.node.ManagedState()
 	if err != nil || beforeWrite.RecorderTip < uint64(seedSlot) || beforeWrite.RecorderTip <= beforeWrite.CertifiedTip || beforeWrite.CertifiedTip != beforeSeed.CertifiedTip || beforeWrite.AppliedTip != beforeSeed.AppliedTip {
