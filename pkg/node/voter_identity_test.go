@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -38,6 +40,53 @@ func registerTestVoter(t *testing.T, config *types.ExecutionConfig, bucket objst
 	}
 	defer wal.Close()
 	return ensureVoterIdentity(context.Background(), config, bucket, wal, state, enroll)
+}
+
+func TestVoterIdentityRejectsInvalidRemoteRegistration(t *testing.T) {
+	const key = "cluster/voters/membership.json"
+	const limit = 64 << 10
+	for _, tc := range []struct {
+		name   string
+		size   int
+		reason string
+	}{
+		{"empty", 0, "invalid remote registration"},
+		{"malformed", 1, "immutable voter registration differs"},
+		{"below limit", limit - 1, "immutable voter registration differs"},
+		{"at limit", limit, "invalid remote registration"},
+		{"above limit", limit + 1, "invalid remote registration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, bucket := voterTestConfig(t), objstore.NewInMemBucket()
+			if err := registerTestVoter(t, config, bucket, false); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(config.DataDir, "qlog", "voter-identity.json")
+			before, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad := bytes.Repeat([]byte{'{'}, tc.size)
+			if err := bucket.Upload(t.Context(), key, bytes.NewReader(bad)); err != nil {
+				t.Fatal(err)
+			}
+			err = registerTestVoter(t, config, bucket, false)
+			if !errors.Is(err, ErrVoterStateLost) || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("got %v, want ErrVoterStateLost: %s", err, tc.reason)
+			}
+			if after, err := os.ReadFile(marker); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("local registration changed: %v", err)
+			}
+			r, err := bucket.Get(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, bad) {
+				t.Fatalf("remote registration changed: %v", err)
+			}
+		})
+	}
 }
 
 func TestVoterIdentityRejectsLostWALBeforeVoting(t *testing.T) {

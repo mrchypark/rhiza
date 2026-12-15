@@ -186,196 +186,59 @@ func TestRecoverApplicationEvidenceQueryProof(t *testing.T) {
 	}
 }
 
-func TestRecoverApplicationEvidenceBadHash(t *testing.T) {
-	ctx := context.Background()
-	bucket, srcPrefix, sourceBootstrap := buildSourceWithSQL(t)
-	targetPrefix := "bad-hash"
-	opID := "bad-op"
-	result, targetMembership, _ := forkToTarget(t, bucket, srcPrefix, targetPrefix, opID, sourceBootstrap)
-
-	var badHash [32]byte
-	badHash[0] = 0xff
-	_, err := RecoverApplicationEvidence(ctx, bucket, targetPrefix, EvidenceOptions{
-		ExpectedAnchorHash:   badHash,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   result,
-		ExpectedSourcePrefix: srcPrefix,
-		ExpectedOperationID:  opID,
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked on bad hash")
+func TestRecoverApplicationEvidenceRejectsMismatches(t *testing.T) {
+	ctx := t.Context()
+	bucket, source, bootstrap := buildSourceWithSQL(t)
+	const target, op = "target", "fork"
+	result, membership, hash := forkToTarget(t, bucket, source, target, op, bootstrap)
+	valid := EvidenceOptions{
+		ExpectedAnchorHash: hash, ExpectedMembership: membership, ExpectedForkResult: result,
+		ExpectedSourcePrefix: source, ExpectedOperationID: op,
+	}
+	const registration = "verify generation anchor: generation anchor does not match target registration"
+	const forkMismatch = "generation anchor does not match expected fork result"
+	wrong := quepaxa.Member{ID: "wrong", PublicKey: testPublicKey("wrong")}
+	for _, tc := range []struct {
+		name   string
+		change func(*EvidenceOptions)
+		want   string
+	}{
+		{"hash", func(o *EvidenceOptions) { o.ExpectedAnchorHash[0] ^= 1 }, registration},
+		{"membership", func(o *EvidenceOptions) {
+			o.ExpectedMembership = NewMembershipRecord(target, []quepaxa.Member{wrong}, "async")
+		}, registration},
+		{"tip", func(o *EvidenceOptions) { o.ExpectedForkResult.Tip++ }, forkMismatch},
+		{"prefix hash", func(o *EvidenceOptions) { o.ExpectedForkResult.PrefixHash = result.ManifestHash }, forkMismatch},
+		{"manifest hash", func(o *EvidenceOptions) { o.ExpectedForkResult.ManifestHash = result.PrefixHash }, forkMismatch},
+		{"source", func(o *EvidenceOptions) { o.ExpectedSourcePrefix = "other" }, "generation anchor source prefix does not match"},
+		{"operation", func(o *EvidenceOptions) { o.ExpectedOperationID = "other" }, "generation anchor operation ID does not match"},
+		{"empty source", func(o *EvidenceOptions) { o.ExpectedSourcePrefix = "" }, "expected source prefix is required"},
+		{"empty operation", func(o *EvidenceOptions) { o.ExpectedOperationID = "" }, "expected operation ID is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := valid
+			tc.change(&opts)
+			_, err := RecoverApplicationEvidence(ctx, bucket, target, opts, func(context.Context, *RecoveredMaterializer) error {
+				t.Fatal("callback invoked with invalid evidence")
+				return nil
+			})
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
+	}
+	if _, err := RecoverApplicationEvidence(ctx, bucket, target, valid, nil); err == nil || err.Error() != "recovery callback is required" {
+		t.Fatalf("nil callback: %v", err)
+	}
+	if err := bucket.Delete(ctx, GenerationAnchorKey(target)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := RecoverApplicationEvidence(ctx, bucket, target, valid, func(context.Context, *RecoveredMaterializer) error {
+		t.Fatal("callback invoked without an anchor")
 		return nil
 	})
-	if err == nil {
-		t.Fatal("expected error for bad anchor hash")
-	}
-}
-
-func TestRecoverApplicationEvidenceMissingAnchor(t *testing.T) {
-	ctx := context.Background()
-	bucket := objstore.NewInMemBucket()
-	targetMembers := []quepaxa.Member{{ID: "new", PublicKey: testPublicKey("new")}}
-	targetMembership := NewMembershipRecord("missing", targetMembers, "async")
-	var badHash [32]byte
-	badHash[0] = 0x01
-	_, err := RecoverApplicationEvidence(ctx, bucket, "missing", EvidenceOptions{
-		ExpectedAnchorHash:   badHash,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   ForkResult{Tip: 1, PrefixHash: "a", ManifestHash: "b"},
-		ExpectedSourcePrefix: "source",
-		ExpectedOperationID:  "op",
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked")
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected error for missing anchor")
-	}
-}
-
-func TestRecoverApplicationEvidenceBadMembership(t *testing.T) {
-	ctx := context.Background()
-	bucket, srcPrefix, sourceBootstrap := buildSourceWithSQL(t)
-	targetPrefix := "bad-membership"
-	opID := "membership-op"
-	result, _, anchorHash := forkToTarget(t, bucket, srcPrefix, targetPrefix, opID, sourceBootstrap)
-
-	wrongMembers := []quepaxa.Member{{ID: "wrong", PublicKey: testPublicKey("wrong")}}
-	wrongMembership := NewMembershipRecord(targetPrefix, wrongMembers, "async")
-	_, err := RecoverApplicationEvidence(ctx, bucket, targetPrefix, EvidenceOptions{
-		ExpectedAnchorHash:   anchorHash,
-		ExpectedMembership:   wrongMembership,
-		ExpectedForkResult:   result,
-		ExpectedSourcePrefix: srcPrefix,
-		ExpectedOperationID:  opID,
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked on bad membership")
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected error for bad membership")
-	}
-}
-
-func TestRecoverApplicationEvidenceBadForkResult(t *testing.T) {
-	ctx := context.Background()
-	bucket, srcPrefix, sourceBootstrap := buildSourceWithSQL(t)
-	targetPrefix := "bad-fork"
-	opID := "fork-op"
-	_, targetMembership, anchorHash := forkToTarget(t, bucket, srcPrefix, targetPrefix, opID, sourceBootstrap)
-
-	_, err := RecoverApplicationEvidence(ctx, bucket, targetPrefix, EvidenceOptions{
-		ExpectedAnchorHash:   anchorHash,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   ForkResult{Tip: 999, PrefixHash: "wrong", ManifestHash: "wrong"},
-		ExpectedSourcePrefix: srcPrefix,
-		ExpectedOperationID:  opID,
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked on bad fork result")
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected error for bad fork result")
-	}
-}
-
-func TestRecoverApplicationEvidenceBadSourcePrefix(t *testing.T) {
-	ctx := context.Background()
-	bucket, srcPrefix, sourceBootstrap := buildSourceWithSQL(t)
-	targetPrefix := "bad-source"
-	opID := "source-op"
-	result, targetMembership, anchorHash := forkToTarget(t, bucket, srcPrefix, targetPrefix, opID, sourceBootstrap)
-
-	_, err := RecoverApplicationEvidence(ctx, bucket, targetPrefix, EvidenceOptions{
-		ExpectedAnchorHash:   anchorHash,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   result,
-		ExpectedSourcePrefix: "wrong-source",
-		ExpectedOperationID:  opID,
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked on bad source prefix")
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected error for bad source prefix")
-	}
-}
-
-func TestRecoverApplicationEvidenceBadOperationID(t *testing.T) {
-	ctx := context.Background()
-	bucket, srcPrefix, sourceBootstrap := buildSourceWithSQL(t)
-	targetPrefix := "bad-opid"
-	opID := "opid-op"
-	result, targetMembership, anchorHash := forkToTarget(t, bucket, srcPrefix, targetPrefix, opID, sourceBootstrap)
-
-	_, err := RecoverApplicationEvidence(ctx, bucket, targetPrefix, EvidenceOptions{
-		ExpectedAnchorHash:   anchorHash,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   result,
-		ExpectedSourcePrefix: srcPrefix,
-		ExpectedOperationID:  "wrong-opid",
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error {
-		t.Fatal("callback should not be invoked on bad operation ID")
-		return nil
-	})
-	if err == nil {
-		t.Fatal("expected error for bad operation ID")
-	}
-}
-
-func TestRecoverApplicationEvidenceNilCallback(t *testing.T) {
-	ctx := context.Background()
-	bucket := objstore.NewInMemBucket()
-	targetMembers := []quepaxa.Member{{ID: "new", PublicKey: testPublicKey("new")}}
-	targetMembership := NewMembershipRecord("nil-cb", targetMembers, "async")
-	var h [32]byte
-	h[0] = 0x01
-	_, err := RecoverApplicationEvidence(ctx, bucket, "nil-cb", EvidenceOptions{
-		ExpectedAnchorHash:   h,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   ForkResult{Tip: 1, PrefixHash: "a", ManifestHash: "b"},
-		ExpectedSourcePrefix: "source",
-		ExpectedOperationID:  "op",
-	}, nil)
-	if err == nil {
-		t.Fatal("expected error for nil callback")
-	}
-}
-
-func TestRecoverApplicationEvidenceEmptySourcePrefix(t *testing.T) {
-	ctx := context.Background()
-	bucket := objstore.NewInMemBucket()
-	targetMembers := []quepaxa.Member{{ID: "new", PublicKey: testPublicKey("new")}}
-	targetMembership := NewMembershipRecord("empty-src", targetMembers, "async")
-	var h [32]byte
-	h[0] = 0x01
-	_, err := RecoverApplicationEvidence(ctx, bucket, "empty-src", EvidenceOptions{
-		ExpectedAnchorHash:   h,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   ForkResult{Tip: 1, PrefixHash: "a", ManifestHash: "b"},
-		ExpectedSourcePrefix: "",
-		ExpectedOperationID:  "op",
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error { return nil })
-	if err == nil {
-		t.Fatal("expected error for empty source prefix")
-	}
-}
-
-func TestRecoverApplicationEvidenceEmptyOperationID(t *testing.T) {
-	ctx := context.Background()
-	bucket := objstore.NewInMemBucket()
-	targetMembers := []quepaxa.Member{{ID: "new", PublicKey: testPublicKey("new")}}
-	targetMembership := NewMembershipRecord("empty-opid", targetMembers, "async")
-	var h [32]byte
-	h[0] = 0x01
-	_, err := RecoverApplicationEvidence(ctx, bucket, "empty-opid", EvidenceOptions{
-		ExpectedAnchorHash:   h,
-		ExpectedMembership:   targetMembership,
-		ExpectedForkResult:   ForkResult{Tip: 1, PrefixHash: "a", ManifestHash: "b"},
-		ExpectedSourcePrefix: "source",
-		ExpectedOperationID:  "",
-	}, func(ctx context.Context, rm *RecoveredMaterializer) error { return nil })
-	if err == nil {
-		t.Fatal("expected error for empty operation ID")
+	if err == nil || err.Error() != registration {
+		t.Fatalf("missing anchor: %v", err)
 	}
 }
 
