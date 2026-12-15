@@ -267,21 +267,61 @@ func TestPersistentVoterDiskCheckpointCycles(t *testing.T) {
 		return network.KVMutationRequest{Key: key, RequestID: key, Value: bytes.Repeat([]byte{byte(i + 1)}, valueSize)}
 	}
 	var slots []uint64
-	for cycle := range cycles {
-		var peak [3]int64
+	// A quorum ACK need not include the third voter. Hold off checkpoint
+	// preparation and truncation until every voter has applied the batch;
+	// otherwise its entire WAL growth and rewrite can fall between samples.
+	writeBatch := func(cycle int) (peak [3]int64) {
+		t.Helper()
+		if cycle == 0 {
+			// Force one voter to miss every ACK-time sample.
+			if err := voters[2].Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			voters[2] = nil
+		}
+		for _, n := range voters {
+			if n != nil {
+				n.compactionMu.Lock()
+				defer n.compactionMu.Unlock()
+			}
+		}
 		for range perCycle {
 			ack, err := voters[cycle%len(voters)].server.KVPut(ctx, request(len(slots)))
 			if err != nil || ack.Status != types.MutationCommitted || ack.Slot == 0 {
 				t.Fatalf("cycle %d write %d: %+v err=%v", cycle, len(slots), ack, err)
 			}
 			slots = append(slots, ack.Slot)
-			for i := range voters {
-				peak[i] = max(peak[i], diskSegmentBytes(t, configs[i].DataDir))
+		}
+		var offlineBytes int64
+		if cycle == 0 {
+			offlineBytes = diskSegmentBytes(t, configs[2].DataDir)
+			n := New(&configs[2])
+			voters[2] = n
+			if err := n.Open(ctx); err != nil {
+				t.Fatal(err)
 			}
+			n.compactionMu.Lock()
+			defer n.compactionMu.Unlock()
 		}
 		last := slots[len(slots)-1]
 		for i, n := range voters {
+			wait(n, func() bool { return n.material.Tip() >= last })
+			peak[i] = diskSegmentBytes(t, configs[i].DataDir)
+		}
+		if cycle == 0 {
+			t.Logf("voter 2: offline at ACK=%d bytes, caught up before compaction=%d bytes", offlineBytes, peak[2])
+			if peak[2] <= offlineBytes {
+				t.Fatal("late voter did not record the missing batch before compaction")
+			}
+		}
+		return peak
+	}
+	for cycle := range cycles {
+		peak := writeBatch(cycle)
+		last := slots[len(slots)-1]
+		for i, n := range voters {
 			var after int64
+			t.Logf("cycle %d voter %d: last ACK=%d pre-compaction bytes=%d", cycle, i, last, peak[i])
 			wait(n, func() bool {
 				if uint64(n.core.CompactionFloor()) < last {
 					return false
