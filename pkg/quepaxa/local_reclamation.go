@@ -115,20 +115,15 @@ func (c *Core) LocalCheckpointRoots(ctx context.Context) ([]LocalCheckpointRoot,
 			if !bytes.HasPrefix(entry.Payload, decisionEntryMagic) {
 				return fmt.Errorf("unknown Local WAL decision record format")
 			}
-			value, certificate, err := decodeDecisionRecord(entry.Payload[len(decisionEntryMagic):])
+			decision, _, err := decodeStoredDecision(entry.Payload[len(decisionEntryMagic):], entry.Slot, entry.Hash)
 			if err != nil {
 				return fmt.Errorf("decode Local WAL decision: %w", err)
 			}
-			if err := addSeal(value); err != nil {
-				return fmt.Errorf("decode Local WAL decision checkpoint: %w", err)
+			if decision.ConfigID != c.config.ConfigID {
+				return fmt.Errorf("Local checkpoint decision certificate config mismatch")
 			}
-			if _, ok, err := DecodeCheckpointSeal(value); err != nil {
-				return err
-			} else if ok {
-				_, cert, err := decodeCertificate(certificate)
-				if err != nil || cert.Slot != Slot(entry.Slot) {
-					return fmt.Errorf("Local checkpoint decision certificate slot mismatch")
-				}
+			if err := addSeal(decision.Proposal.Value); err != nil {
+				return fmt.Errorf("decode Local WAL decision checkpoint: %w", err)
 			}
 		}
 		return nil

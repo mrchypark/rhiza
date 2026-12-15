@@ -2,7 +2,6 @@ package recovery
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,7 +110,7 @@ func TestLocalPublicationExtentReadsScaleLinearly(t *testing.T) {
 			for i := 1; i <= count; i++ {
 				slot := quepaxa.Slot(i)
 				value := []byte(fmt.Sprintf("value-%d", i))
-				decision := quepaxa.DecidedValue{Slot: slot, Value: value, Hash: sha256.Sum256(value), Certificate: json.RawMessage(`{}`)}
+				decision := localFixtureDecision(t, slot, value)
 				source.values = append(source.values, decision)
 				source.prefixes[slot] = quepaxa.AdvancePrefixHash(source.prefixes[slot-1], slot, decision.Hash)
 				source.tip = slot
@@ -266,7 +265,7 @@ func TestLocalSyncThroughSkipsRedundantMetadataReads(t *testing.T) {
 	}
 	src := localArchiveSuffix{prefixes: map[quepaxa.Slot][32]byte{0: {}}}
 	add := func(slot quepaxa.Slot, val []byte) {
-		dec := quepaxa.DecidedValue{Slot: slot, Value: val, Hash: sha256.Sum256(val), Certificate: json.RawMessage(`{}`)}
+		dec := localFixtureDecision(t, slot, val)
 		src.values = append(src.values, dec)
 		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, dec.Hash)
 		src.tip = slot
@@ -323,7 +322,7 @@ func (b *localTailFaultBucket) Upload(ctx context.Context, name string, r io.Rea
 
 func TestLocalSyncThroughDeterministicFaults(t *testing.T) {
 	addDecision := func(src *localArchiveSuffix, slot quepaxa.Slot, val string) {
-		dec := quepaxa.DecidedValue{Slot: slot, Value: []byte(val), Hash: sha256.Sum256([]byte(val)), Certificate: json.RawMessage(`{}`)}
+		dec := localFixtureDecision(t, slot, []byte(val))
 		src.values = append(src.values, dec)
 		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, dec.Hash)
 		src.tip = slot
@@ -420,7 +419,7 @@ func TestLocalSyncThroughDeterministicFaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		snap := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: quepaxa.DecidedValue{Slot: 2, Value: encodedSeal, Hash: sha256.Sum256(encodedSeal), Certificate: json.RawMessage(`{}`)}}
+		snap := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: localFixtureDecision(t, 2, encodedSeal)}
 		if err := StoreLocalSnapshot(ctx, bucket, "local", snap); err != nil {
 			t.Fatal(err)
 		}
@@ -500,7 +499,7 @@ func TestLocalArchivePropertyModelAndCrashRecovery(t *testing.T) {
 					count := 1 + rng.IntN(3)
 					for k := 0; k < count; k++ {
 						val := []byte(fmt.Sprintf("seed-%d-slot-%d", seed, nextSlot))
-						dec := quepaxa.DecidedValue{Slot: nextSlot, Value: val, Hash: sha256.Sum256(val), Certificate: json.RawMessage(`{}`)}
+						dec := localFixtureDecision(t, nextSlot, val)
 						src.values = append(src.values, dec)
 						src.prefixes[nextSlot] = quepaxa.AdvancePrefixHash(src.prefixes[nextSlot-1], nextSlot, dec.Hash)
 						src.tip = nextSlot
@@ -542,7 +541,7 @@ func TestLocalArchivePropertyModelAndCrashRecovery(t *testing.T) {
 					}
 					sealSlot := nextSlot
 					nextSlot++
-					sealDec := quepaxa.DecidedValue{Slot: sealSlot, Value: encoded, Hash: sha256.Sum256(encoded), Certificate: json.RawMessage(`{}`)}
+					sealDec := localFixtureDecision(t, sealSlot, encoded)
 					src.values = append(src.values, sealDec)
 					src.prefixes[sealSlot] = quepaxa.AdvancePrefixHash(src.prefixes[sealSlot-1], sealSlot, sealDec.Hash)
 					src.tip = sealSlot

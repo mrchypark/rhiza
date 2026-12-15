@@ -43,8 +43,8 @@ type Runtime struct {
 	closeErr  error
 }
 
-// Open loads managed configuration, opens the host and starts the replacement
-// loop. The loop stops when ctx is cancelled or Close is called.
+// Open loads managed configuration and opens the host. Only ordinary hosts
+// reconcile replacements; guarded writers require their original membership.
 func Open(ctx context.Context, req RuntimeRequest) (*Runtime, error) {
 	if err := validate(req); err != nil {
 		return nil, err
@@ -113,6 +113,9 @@ func validate(req RuntimeRequest) error {
 	if req.IdentityPath == "" || req.BootstrapPath == "" || req.RepairPath == "" {
 		return errors.New("managed bootstrap paths required")
 	}
+	if req.Profile.GuardOnly != nil && !req.Profile.EmbeddedRuntime {
+		return errors.New("reference guard profile cannot open an embedded runtime")
+	}
 	return nil
 }
 
@@ -164,6 +167,9 @@ func requestFromEnvironment() (RuntimeRequest, error) {
 // RunReplacementLoop reconciles managed membership until ctx is cancelled.
 // The caller must wait for it to return before closing host.
 func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
+	if cfg.ExperimentalGenerationGuard {
+		return
+	}
 	ctx = localtesthooks.WithManagedControlLoop(ctx)
 	last := ""
 	for {

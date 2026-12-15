@@ -12,8 +12,8 @@ import (
 
 var archiveCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
-var extentMagic = [8]byte{'R', 'H', 'Z', 'A', 'E', 'X', 'T', '!'}
-var headMagic = [8]byte{'R', 'H', 'Z', 'A', 'H', 'D', '2', '!'}
+var extentMagic = [8]byte{'R', 'H', 'Z', 'A', 'E', 'X', 'T', '2'}
+var headMagic = [8]byte{'R', 'H', 'Z', 'A', 'H', 'D', '3', '!'}
 
 const (
 	extentHeaderSize = 8 + 4 + 4 + 8 + 8 + 4 + 4 + 32 + 32 + 32 + 8

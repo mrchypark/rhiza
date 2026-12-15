@@ -54,7 +54,7 @@ func handler(db managedruntime.App) http.Handler {
 	mux.HandleFunc("POST /graph/stream/read", post(db.GraphStreamRead))
 	mux.HandleFunc("POST /graph/stream/offset", post(db.GraphStreamOffset))
 	mux.HandleFunc("POST /request/status", post(db.RequestStatus))
-	return mux
+	return managedruntime.WithGuardProbe(mux, db)
 }
 
 func post[Request, Response any](call func(context.Context, Request) (Response, error)) http.HandlerFunc {

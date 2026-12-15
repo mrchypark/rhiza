@@ -590,6 +590,9 @@ func validateRepairPromotionPaths(stagingDir, finalDir string) error {
 func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, podName, podUID, identity, bootstrapPath, repairPath string, profile operator.V1Alpha2RuntimeProfile) (managedsql.Config, func() error, error) {
 	var empty managedsql.Config
 	noop := func() error { return nil }
+	if profile.GuardOnly != nil || os.Getenv(operator.GenerationGuardEnv) != "" {
+		return empty, noop, errors.New("guard-only writers require original membership")
+	}
 	if err := operator.ValidateV1Alpha2ApplicationProfile(profile.ApplicationProtocol, profile.EvidenceFormat); err != nil {
 		return empty, noop, err
 	}

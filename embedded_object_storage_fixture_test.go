@@ -31,6 +31,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/mrchypark/rhiza"
 	localobj "github.com/mrchypark/rhiza/internal/objstore"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	thanosobj "github.com/thanos-io/objstore"
 	"google.golang.org/api/option"
@@ -373,7 +374,7 @@ func embeddedValidateLocalControl(cfg rhiza.Config, image map[string][]byte, con
 		return "", fmt.Errorf("trailing Local maintenance control data at %s", controlName)
 	}
 	wantBindingHash := sha256.Sum256(bindingData)
-	if binding.Version != 2 || control.Version != 2 || control.LocationHash != binding.ArchiveLocationHash || control.BindingHash != hex.EncodeToString(wantBindingHash[:]) {
+	if binding.Version != types.LocalArchiveFormatVersion || control.Version != types.LocalArchiveFormatVersion || control.LocationHash != binding.ArchiveLocationHash || control.BindingHash != hex.EncodeToString(wantBindingHash[:]) {
 		return "", fmt.Errorf("control does not match the current archive binding at %s", controlName)
 	}
 	if cfg.Local && localobj.Provider(cfg.ObjStoreProvider) == localobj.ProviderFilesystem {

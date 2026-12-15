@@ -412,7 +412,7 @@ spec:
                             generation: {type: integer, format: int64, minimum: 0}
                             deploymentUID: {type: string, maxLength: 256}
                             storageID: {type: string, maxLength: 256}
-                        originalSQL: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                        originalSQL: {type: string, format: byte, minLength: 4, maxLength: 43692}
                         originalKV:
                           type: object
                           required: [request_id_b64, operation, key_b64, value, expected, expected_exists, ttl_ms]

@@ -18,6 +18,12 @@ the same Go API.
 
 ## Requirements and installation
 
+> **v0.38.0 is for new clusters and fresh Local stores only.** Start with an
+> empty data directory and a new archive prefix. Do not reuse an earlier
+> release's WAL, shared archive, or Local backup archive. Mixed-version peers
+> and rolling upgrades are not supported. Preserve the old installation and
+> migrate logically using the old binaries to read the source.
+
 SQL execution policy 7 adds graph query work accounting to policy 6's bounded
 embedded mutation admission and durable SQL result retention; it requires a new
 cluster for existing installations, including earlier policies.
@@ -111,7 +117,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.37.0"` in your Cargo dependencies.
+Use `rhizadb = "0.38.0"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer

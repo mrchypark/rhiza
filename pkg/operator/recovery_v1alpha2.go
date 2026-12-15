@@ -60,6 +60,10 @@ func AssessV1Alpha2Quorum(
 	completed []time.Time,
 	probe V1Alpha2ProbeFunc,
 ) (V1Alpha2QuorumHealth, error) {
+	return assessV1Alpha2Quorum(ctx, store, ref, adminToken, policy, storeAvailable, now, suspectedSince, completed, probe, nil)
+}
+
+func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, adminToken string, policy AutoPolicy, storeAvailable bool, now, suspectedSince time.Time, completed []time.Time, probe V1Alpha2ProbeFunc, guard *guardIntent) (V1Alpha2QuorumHealth, error) {
 	if store == nil || store.Kube == nil {
 		return V1Alpha2QuorumHealth{}, fmt.Errorf("v1alpha2 status store is required")
 	}
@@ -83,7 +87,16 @@ func AssessV1Alpha2Quorum(
 	if err != nil {
 		return V1Alpha2QuorumHealth{}, err
 	}
-	genPods, listErr := listV1Alpha2GenerationPods(ctx, store.Kube, ref.Namespace, ref.UID, deploymentName, generation)
+	var genPods []object
+	var listErr error
+	if guard != nil {
+		genPods, err = guard.verifiedProbePods(ctx, snapshot, bootstrap)
+		if err != nil {
+			return V1Alpha2QuorumHealth{}, err
+		}
+	} else {
+		genPods, listErr = listV1Alpha2GenerationPods(ctx, store.Kube, ref.Namespace, ref.UID, deploymentName, generation)
+	}
 	podsByUID := make(map[string]object, len(genPods))
 	for _, pod := range genPods {
 		podsByUID[str(nested(pod, "metadata", "uid"))] = pod

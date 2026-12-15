@@ -244,7 +244,7 @@ func TestLocalFilesystemUnownedOpenIsReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	value := []byte("readable archived decision")
-	decision := quepaxa.DecidedValue{Slot: 1, Value: value, Hash: sha256.Sum256(value), Certificate: json.RawMessage(`{}`)}
+	decision := localFixtureDecision(t, 1, value)
 	archivedPrefix := quepaxa.AdvancePrefixHash([32]byte{}, decision.Slot, decision.Hash)
 	source := localArchiveSuffix{values: []quepaxa.DecidedValue{decision}, prefixes: map[quepaxa.Slot][32]byte{0: {}, 1: archivedPrefix}, tip: 1}
 	if err := archive.SyncThrough(ctx, source, source.tip); err != nil {

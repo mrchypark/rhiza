@@ -1,15 +1,15 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.37.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+대상은 운영자 이미지 v0.38.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-v0.37.0 소스에는 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)이 사용하는 `managedruntime.OpenAppFromEnvironment` API가 포함됩니다. 차트와 운영자 이미지는 같은 버전으로 맞추세요.
+v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.38.0으로 맞추세요.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
 ### Rust 앱 연결
 
 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
-[Rust SDK](../sdk/rust/README.md) 0.37.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+[Rust SDK](../sdk/rust/README.md) 0.38.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
 관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
@@ -192,6 +192,10 @@ spec:
 | `activeDeadlineSeconds` | 선택 사항으로 1초 이상입니다. 지정 여부와 값 모두 변경할 수 없습니다. |
 | `ttlSecondsAfterFinished` | 0 이상이며 변경할 수 있습니다. 생략하면 요청을 보존합니다. Complete 또는 Failed 요청 기록에만 적용하는 보존 조건이며, 워크로드나 데이터의 수명을 정하지 않습니다. |
 
-별도의 [GuardOnly 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 전용 참조 호스트에서만 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guard-only-rbac.yaml)가 필요합니다. 내장 앱이나 PVC에는 사용할 수 없습니다. 이 경로는 일반 이미지 변경·자동 확장 루프를 대체하며, 수동 요청은 RhizaRecovery가 아닌 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
+내장 앱의 GuardOnly 설정은 일반 내장 배포와 다릅니다. 가드를 지원하는 운영자·초기화 이미지·앱을 함께 사용하세요. `EmbeddedRuntime: true`와 `GuardOnly.WriterImage`에 맞는 앱 다이제스트를 지정하고, 참조 호스트 BeforeAck 전용인 `GuardOnly.SQLSecret`은 넣지 않습니다. 앱이 사용자 인증을 담당하며 운영자의 관리자 토큰을 사용자 인증에 쓰면 안 됩니다. 운영자가 주입하는 `RHIZA_GENERATION_GUARD`와 클러스터 식별자를 덮어쓰지 마세요.
+
+앱의 HTTP 준비 검사와 인증된 `GET /recovery/probe`는 같은 포트를 사용합니다. 독립 Service의 유일한 TCP 포트를 이 포트로 연결하고 복구 경로는 운영자만 접근하도록 제한하세요. 모든 원본 Pod가 Ready이고 인증된 쿼럼 응답이 확인되어야 자동 복구가 활성화됩니다. 최초 경로 오류로는 활성화되지 않지만 활성화 이후의 지속적인 통신 장애는 복구를 유발할 수 있습니다. 수동 요청은 이 최초 확인을 요구하지 않습니다. 대상의 모든 Pod가 Ready이고 인증된 복구 지점 확인이 끝나야 Service가 전환됩니다.
+
+별도의 [GuardOnly 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guard-only-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 이 경로는 일반 이미지 변경·자동 확장 루프를 대체하며, 수동 요청은 RhizaRecovery가 아닌 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
 
 일반 구성에서 쿼럼을 잃으면 새 쓰기와 자동 변경을 중지하고 원래의 디스크, 아카이브, 미확정 요청과 권한 증거를 보존하세요. Pod 삭제 응답은 격리된 프로세스의 종료 증거가 아닙니다. 기존 쓰기 주체 전체의 종료, 재생성 방지, 진행 중인 저장소 작업 완료와 복원 범위 및 새 쿼럼의 권한을 확인할 수 없다면 복구를 진행하지 마세요. 상태나 잠금을 직접 편집하거나 같은 이름으로 CR을 다시 만들어 복구하지 않습니다.

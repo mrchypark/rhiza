@@ -3,6 +3,7 @@ package managedsql
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,14 +53,23 @@ func TestManagedBeforeAckSealedGenerationLiveQuorum(t *testing.T) {
 		t.Fatalf("KV seed: %+v %v", ack, err)
 	}
 	query := QueryRequest{SQL: "SELECT COUNT(*) FROM seal_source", Consistency: "linearizable"}
+	batch := []ExperimentalBatchQuery{{SQL: "SELECT COUNT(*) FROM seal_source"}, {SQL: "SELECT 9007199254740993"}}
 	read := network.KVGetRequest{Key: kv.Key, Consistency: "linearizable"}
 	for _, h := range hosts {
 		if _, err := h.Query(ctx, query); err != nil {
 			t.Fatal(err)
 		}
+		if result, err := h.ExperimentalQueryBatch(ctx, batch); err != nil || len(result.Results) != 2 || result.Results[0].Rows[0][0] != int64(0) || result.Results[1].Rows[0][0] != int64(9007199254740993) {
+			t.Fatalf("batch before seal: %+v %v", result, err)
+		}
 		if result, err := h.KVGet(ctx, read); err != nil || !result.Found || result.AppliedSlot < ack.Slot {
 			t.Fatalf("KV before seal: %+v %v", result, err)
 		}
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if result, err := hosts[0].ExperimentalQueryBatch(canceled, batch); !errors.Is(err, context.Canceled) || len(result.Results) != 0 {
+		t.Fatalf("canceled batch: %+v %v", result, err)
 	}
 	before := hostApplicationDecisionCount(t, ctx, configs[0])
 	cfg := configs[0].Runtime
@@ -95,6 +105,11 @@ func TestManagedBeforeAckSealedGenerationLiveQuorum(t *testing.T) {
 		}
 		_, err := h.Query(ctx, query)
 		blocked("linearizable SQL", err)
+		batchResult, err := h.ExperimentalQueryBatch(ctx, batch)
+		blocked("linearizable SQL batch", err)
+		if len(batchResult.Results) != 0 || batchResult.AppliedSlot != 0 {
+			t.Fatalf("sealed batch exposed results: %+v", batchResult)
+		}
 		_, err = h.KVGet(ctx, read)
 		blocked("linearizable KV", err)
 		_, err = h.Execute(ctx, sql)
@@ -514,10 +529,20 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		}
 	}
 	write := ExecuteRequest{RequestID: "new-write", SQL: "INSERT INTO restored VALUES(1)"}
+	nonce := strings.Repeat("a", 64)
+	token := fresh[0].cfg.Runtime.AdminToken
+	probe, err := fresh[0].GuardProbe(ctx, "Bearer "+token, nonce)
+	if err != nil || !network.VerifyRecoveryProbe(probe, nonce, token) || !probe.Status.Quorum ||
+		probe.Status.Durability != string(durability) || probe.Status.AppliedTip < uint64(result.Tip) {
+		t.Fatalf("restored voter probe failed: %v", err)
+	}
 	query := QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"}
 	for _, h := range old {
 		if err := h.Ready(ctx); err != nil {
 			t.Fatal("source stopped", err)
+		}
+		if probe, err := h.GuardProbe(ctx, "Bearer "+h.cfg.Runtime.AdminToken, nonce); !errors.Is(err, network.ErrDurabilityUnavailable) || probe.MAC != "" {
+			t.Fatal("sealed source returned recovery proof", err)
 		}
 		if _, err := h.Query(ctx, query); !errors.Is(err, network.ErrDurabilityUnavailable) {
 			t.Fatal("sealed source linearizable SQL", err)

@@ -53,13 +53,22 @@ func TestLocalArchiveUsesOneFixedSchemaAndReadOnlyOpen(t *testing.T) {
 	if _, err := OpenLocalArchive(ctx, bucket, "local"); err != nil {
 		t.Fatal(err)
 	}
-	archive.head.Version = 1
-	old, _ := json.Marshal(archive.head)
-	if err := bucket.Upload(ctx, "local/HEAD", bytes.NewReader(old)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := OpenLocalArchive(ctx, bucket, "local"); err == nil {
-		t.Fatal("unsupported archive format was accepted")
+	for _, version := range []uint{1, 2} {
+		archive.head.Version = version
+		old, err := json.Marshal(archive.head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bucket.Upload(ctx, "local/HEAD", bytes.NewReader(old)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenLocalArchive(ctx, bucket, "local"); err == nil {
+			t.Fatal("unsupported archive format was accepted", version)
+		}
+		after, err := archive.read(ctx, "HEAD", maxLocalHeadSize)
+		if err != nil || !bytes.Equal(after, old) {
+			t.Fatal("unsupported archive was rewritten", version, err)
+		}
 	}
 }
 
@@ -141,7 +150,7 @@ func TestLocalGCCatalogRetentionAndRestorePin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		snapshot := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: quepaxa.DecidedValue{Slot: quepaxa.Slot(i + 1), Value: encoded, Hash: sha256.Sum256(encoded), Certificate: json.RawMessage(`{}`)}}
+		snapshot := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: localFixtureDecision(t, quepaxa.Slot(i+1), encoded)}
 		if err := StoreLocalSnapshot(ctx, bucket, "local", snapshot); err != nil {
 			t.Fatal(err)
 		}
@@ -178,7 +187,7 @@ func TestLocalGCCatalogRetentionAndRestorePin(t *testing.T) {
 	}
 	// Rebase after admission. B remains required by the reader's captured view.
 	head = archive.head
-	head.Version, head.Catalog = 2, snapshots
+	head.Version, head.Catalog = localArchiveFormatVersion, snapshots
 	head.Origin, head.Snapshot = &current, &current
 	head.Tip, head.Prefix, head.Tail = current.Seal.Index, current.Seal.PrefixHash, [32]byte{}
 	if err := archive.publish(ctx, head); err != nil {
@@ -501,7 +510,7 @@ func TestLocalPinViewWithoutSnapshotProtectsTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	value := []byte("tail-only-write")
-	decision := quepaxa.DecidedValue{Slot: 1, Value: value, Hash: sha256.Sum256(value), Certificate: json.RawMessage(`{}`)}
+	decision := localFixtureDecision(t, 1, value)
 	extent := Extent{ConfigID: 1, Start: 1, End: 1, Decisions: []quepaxa.DecidedValue{decision}, EndPrefix: quepaxa.AdvancePrefixHash([32]byte{}, 1, decision.Hash)}
 	encoded, err := encodeExtent(extent)
 	if err != nil {
@@ -708,12 +717,12 @@ func TestLocalGCCatalogBoundedAcrossCompletedRetirements(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		snapshot := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: quepaxa.DecidedValue{Slot: quepaxa.Slot(cycle + 1), Value: encoded, Hash: sha256.Sum256(encoded), Certificate: json.RawMessage(`{}`)}}
+		snapshot := LocalSnapshot{Seal: seal, PortableRoot: root.RootHash, Descriptor: json.RawMessage(`{}`), Decision: localFixtureDecision(t, quepaxa.Slot(cycle+1), encoded)}
 		if err := StoreLocalSnapshot(ctx, bucket, "local", snapshot); err != nil {
 			t.Fatal(err)
 		}
 		head := archive.head
-		head.Version, head.Tip, head.Prefix = 2, seal.Index, seal.PrefixHash
+		head.Version, head.Tip, head.Prefix = localArchiveFormatVersion, seal.Index, seal.PrefixHash
 		head.Origin, head.Snapshot = &snapshot, &snapshot
 		head.Catalog = append(append([]LocalSnapshot(nil), head.Catalog...), snapshot)
 		if err := archive.publish(ctx, head); err != nil {
@@ -800,7 +809,6 @@ func TestLocalOversizedHeadRejectedBeforePublicationIO(t *testing.T) {
 	}
 	bucket.uploads.Store(0)
 	oversized := archive.head
-	oversized.Version = 2
 	oversized.Catalog = make([]LocalSnapshot, 512)
 	descriptor := json.RawMessage(`"` + strings.Repeat("x", (16<<10)-2) + `"`)
 	for i := range oversized.Catalog {

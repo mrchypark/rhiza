@@ -13,6 +13,7 @@ import (
 	"path"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -33,6 +34,9 @@ type ExecuteRequest = network.ExecuteRequest
 type ExecuteResponse = network.ExecuteResponse
 type QueryRequest = network.QueryRequest
 type QueryResponse = network.QueryResponse
+
+var errGuardMembership = errors.New("guarded writers require original membership")
+var errGuardBinding = errors.New("guarded assignment requires matching generation guard and recovery pin")
 
 type Config struct {
 	StorageRoot string
@@ -102,6 +106,15 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	}
 	if cfg.Store == nil || cfg.PodUID == "" {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("exact SQL initialization plan, store, and Pod UID required"))
+	}
+	// Recheck at the public Host boundary, even if callers bypass LoadConfig.
+	if strings.HasPrefix(cfg.Plan.AssignmentID, "guard-v1-") {
+		if !cfg.ExperimentalGenerationGuard || strings.HasPrefix(cfg.Ref.Name, "rhiza-dr-") != (cfg.RecoveryAnchorHash != [32]byte{}) {
+			return nil, logManagedHostOpenFailure(openStage, errGuardBinding)
+		}
+	}
+	if cfg.ExperimentalGenerationGuard && (cfg.Runtime.Learner != nil || cfg.Prepared != nil || len(cfg.RepairOrigin) != 0) {
+		return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
 	}
 	if cfg.Plan.ApplicationProtocol != "" && cfg.Plan.Generation != 0 {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("mixed managed generation is not supported"))
@@ -623,6 +636,9 @@ func (h *Host) RemoveRepairVoter(ctx context.Context, repairID string) error {
 // the current roster before its sole ADD. A later live HEAD is never
 // substituted for an already captured one.
 func (h *Host) CaptureRepairHandoff(ctx context.Context, repairID string) (operator.V1Alpha2RepairHandoff, error) {
+	if h.cfg.ExperimentalGenerationGuard {
+		return operator.V1Alpha2RepairHandoff{}, errGuardMembership
+	}
 	a, err := h.live(ctx)
 	if err != nil {
 		return operator.V1Alpha2RepairHandoff{}, err
@@ -703,6 +719,9 @@ func (h *Host) AddRepairVoter(ctx context.Context, repairID, registeredWALIdenti
 }
 
 func (h *Host) closedRepair(ctx context.Context, repairID string) (operator.V1Alpha2RepairRecord, error) {
+	if h.cfg.ExperimentalGenerationGuard {
+		return operator.V1Alpha2RepairRecord{}, errGuardMembership
+	}
 	a, err := h.live(ctx)
 	if err != nil {
 		return operator.V1Alpha2RepairRecord{}, err

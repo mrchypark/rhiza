@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -48,10 +47,7 @@ func TestLocalWALCostsAndPureValueValidation(t *testing.T) {
 		}
 		v := uint64(length)
 		wantProposal := uint64(53) + v
-		wantDecision := uint64(85) + 4*((v+2)/3) + model.certificateBytes
-		if v == 0 {
-			wantDecision += 2 // The length-only estimate also covers nil []byte => null.
-		}
+		wantDecision := uint64(53+5+12) + v + model.certificateBytes
 		wantSlot := wantProposal + 3*model.receiptEntryBytes + wantDecision
 		if got.ProposalEntryBytes != wantProposal || got.DecisionEntryBytes != wantDecision || got.SlotBytes != wantSlot {
 			t.Fatalf("cost(%d)=%+v, want P=%d D=%d B=%d", length, got, wantProposal, wantDecision, wantSlot)
@@ -118,9 +114,8 @@ func TestLocalCostRejectsInvalidOrImpossibleIDsBeforeWALMutation(t *testing.T) {
 func TestLocalUndurableDecisionBytesMatchesAppendSerializer(t *testing.T) {
 	core, wal := localReserveCore(t, t.TempDir(), "local")
 	defer wal.Close()
-	certOne := []byte(" { \"unknown\" : \"<keep & exact>\" } \n")
-	certTwo := append([]byte(`{"unknown":"`), bytes.Repeat([]byte("x"), 1500)...)
-	certTwo = append(certTwo, []byte(`"}`)...)
+	certOne := costCertificate(t, "local")
+	certTwo := costCertificate(t, NodeID(bytes.Repeat([]byte("x"), 1500)))
 	valueOne := []byte("one")
 	valueTwo := []byte("two-two")
 	core.mu.Lock()
@@ -189,7 +184,7 @@ func TestLocalRecoveryPlannerCountsSparseHistoricalDecisionExactly(t *testing.T)
 	core, wal := localReserveCore(t, t.TempDir(), "sparse-cost")
 	defer wal.Close()
 	value := []byte("sparse historical value")
-	decision := DecidedValue{Slot: 2, Hash: sha256.Sum256(value), Value: value, Certificate: []byte(` { "proof" : "retained" } `)}
+	decision := DecidedValue{Slot: 2, Hash: sha256.Sum256(value), Value: value, Certificate: costCertificate(t, "local")}
 	core.mu.Lock()
 	core.decided[2] = decision
 	core.logged[2] = false
@@ -240,8 +235,8 @@ func TestLocalUndurableDecisionBytesFailsClosedWithoutMutation(t *testing.T) {
 		fill func(*Core)
 	}{
 		{name: "gap", fill: func(core *Core) {
-			core.decided[1] = DecidedValue{Slot: 1, Certificate: []byte(`{}`)}
-			core.decided[3] = DecidedValue{Slot: 3, Certificate: []byte(`{}`)}
+			core.decided[1] = DecidedValue{Slot: 1, Certificate: costCertificate(t, "local")}
+			core.decided[3] = DecidedValue{Slot: 3, Certificate: costCertificate(t, "local")}
 		}},
 		{name: "invalid certificate", fill: func(core *Core) {
 			core.decided[1] = DecidedValue{Slot: 1, Certificate: []byte(`{`)}
@@ -272,7 +267,7 @@ func TestRecoveryBytesIsSingleSlotBoundNotSuffixBound(t *testing.T) {
 	var expected uint64
 	core.mu.Lock()
 	for slot := Slot(1); slot <= 3; slot++ {
-		decision := DecidedValue{Slot: slot, Hash: sha256.Sum256(value), Value: value, Certificate: []byte(`{}`)}
+		decision := DecidedValue{Slot: slot, Hash: sha256.Sum256(value), Value: value, Certificate: costCertificate(t, "local")}
 		core.decided[slot] = decision
 		entry := mustDecisionEntry(t, decision)
 		expected += uint64(len(entry.Encode()))
@@ -929,9 +924,20 @@ func mustDecisionEntry(t *testing.T, value DecidedValue) qlog.Entry {
 	return entry
 }
 
-func TestDecisionEntryMatchesExistingAppendSerializer(t *testing.T) {
+func costCertificate(t *testing.T, id NodeID) []byte {
+	t.Helper()
+	p := newProposal(highestPriority, id, []byte("fixture"))
+	cert, err := encodeCertificate(1, Decision{Slot: 1, Step: 4, Proposal: p, Summaries: []Summary{{RecorderID: id, Step: 4, FirstCurrent: &p}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func TestDecisionEntryMatchesBinarySerializer(t *testing.T) {
 	value := []byte{1, 2, 3, 4}
-	cert := []byte(" { \"k\" : \"<&>\" } ")
+	cert := costCertificate(t, "local")
+	before := bytes.Clone(cert)
 	decision := DecidedValue{Slot: 9, Hash: sha256.Sum256(value), Value: value, Certificate: cert}
 	entry, err := decisionEntry(decision)
 	if err != nil {
@@ -940,14 +946,13 @@ func TestDecisionEntryMatchesExistingAppendSerializer(t *testing.T) {
 	if got := uint64(len(entry.Encode())); got != mustDecisionEntryLength(t, decision) {
 		t.Fatalf("encoded QDEC entry bytes=%d, calculated=%d", got, mustDecisionEntryLength(t, decision))
 	}
-	wantRecord, err := json.Marshal(decisionRecord{Value: value, Certificate: cert})
-	if err != nil {
-		t.Fatal(err)
+	wantRecord := append([]byte("QDR\x01\x00\x00\x00\x04\x00\x00\x00"), byte(len(cert)))
+	wantRecord = append(wantRecord, value...)
+	wantRecord = append(wantRecord, cert...)
+	if !bytes.Equal(entry.Payload, append(bytes.Clone(decisionEntryMagic), wantRecord...)) {
+		t.Fatal("wrong binary record")
 	}
-	if !bytes.Equal(entry.Payload, append(append([]byte(nil), decisionEntryMagic...), wantRecord...)) {
-		t.Fatal("QDEC payload differs from existing decision-record JSON encoding")
-	}
-	if !bytes.Equal(cert, []byte(" { \"k\" : \"<&>\" } ")) {
+	if !bytes.Equal(cert, before) {
 		t.Fatal("decision serializer mutated caller certificate")
 	}
 	if _, _, err := decodeDecisionRecord(entry.Payload[len(decisionEntryMagic):]); err != nil {
@@ -963,22 +968,22 @@ func TestZeroLengthValueCostCoversNilAndEmptySerialization(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, value := range [][]byte{nil, {}} {
-		decision := DecidedValue{Slot: 1, Value: value, Certificate: []byte(`{}`)}
+		decision := DecidedValue{Slot: 1, Value: value, Certificate: costCertificate(t, "local")}
 		entry := mustDecisionEntry(t, decision)
 		if actual := uint64(len(entry.Encode())); actual > cost.DecisionEntryBytes {
 			t.Fatalf("zero-length value entry bytes=%d exceed DecisionEntryBytes=%d (nil=%v)", actual, cost.DecisionEntryBytes, value == nil)
 		}
 	}
-	nilRecord, err := encodeDecisionRecord(nil, []byte(`{}`))
+	nilRecord, err := encodeDecisionRecord(nil, costCertificate(t, "local"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyRecord, err := encodeDecisionRecord([]byte{}, []byte(`{}`))
+	emptyRecord, err := encodeDecisionRecord([]byte{}, costCertificate(t, "local"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(nilRecord) != len(emptyRecord)+2 {
-		t.Fatalf("nil/empty JSON sizes=%d/%d, want null to require 2 extra bytes", len(nilRecord), len(emptyRecord))
+	if len(nilRecord) != len(emptyRecord) {
+		t.Fatalf("nil/empty binary sizes=%d/%d", len(nilRecord), len(emptyRecord))
 	}
 }
 
@@ -995,6 +1000,6 @@ func TestLocalCostCheckedArithmetic(t *testing.T) {
 		t.Fatal("checkedMul accepted uint64 overflow")
 	}
 	if _, err := decisionEntry(DecidedValue{Certificate: []byte("not-json")}); err == nil {
-		t.Fatal("decision serializer accepted invalid certificate JSON")
+		t.Fatal("decision serializer accepted invalid binary certificate")
 	}
 }

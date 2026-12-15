@@ -242,7 +242,18 @@ func (req V1Alpha2BeforeAckRequest) authorize(ctx context.Context, store *V1Alph
 	if auto.Authority != a.Authority() || strings.TrimSpace(auto.AdminToken) == "" {
 		return fmt.Errorf("automatic recovery requires current authority and probe credentials")
 	}
-	health, err := AssessV1Alpha2Quorum(ctx, store, req.Source, auto.AdminToken, auto.Policy, true, time.Now(), auto.SuspectedSince, auto.Completed, probe)
+	intent, _ := req.Guards.(*guardIntent)
+	if probe == nil {
+		if intent == nil {
+			return fmt.Errorf("%w: missing verified probe inventory", errGuardObservationReset)
+		}
+		probe = defaultV1Alpha2RecoveryProbe(guardHTTPClient())
+	} else if intent != nil {
+		if _, live := intent.guardChecks.(*guardWriters); !live {
+			intent = nil
+		}
+	}
+	health, err := assessV1Alpha2Quorum(ctx, store, req.Source, auto.AdminToken, auto.Policy, true, time.Now(), auto.SuspectedSince, auto.Completed, probe, intent)
 	if err != nil {
 		return errors.Join(errGuardObservationReset, err)
 	}
@@ -391,6 +402,11 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		if intent, ok := req.Guards.(*guardIntent); ok {
 			if err := intent.check(ctx, a); err != nil {
 				return zero, err
+			}
+			if intent.version == GuardOnlyVersion || intent.embedded {
+				if err := intent.verifyTargetHostLiveAccess(ctx); err != nil {
+					return zero, err
+				}
 			}
 		}
 		if err := sealBeforeAckSource(ctx, bucket, r); err != nil {

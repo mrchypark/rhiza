@@ -1844,9 +1844,30 @@ func TestReplicatedMutationRejectsTooManySQLCommands(t *testing.T) {
 	for i := range commands {
 		commands[i] = types.SQLCommand{RequestID: fmt.Sprint(i), SQL: "SELECT 1"}
 	}
-	value, err := types.EncodeSQLBatch(commands)
+	if _, err := types.EncodeSQLBatch(commands); err == nil {
+		t.Fatal("encoded SQL batch above the per-value command limit")
+	}
+	const limit = types.MaxSQLCommandsPerDecidedValue
+	value, err := types.EncodeSQLBatch(commands[:limit])
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := validateReplicatedMutation(value); err != nil {
+		t.Fatalf("rejected SQL batch at the command limit: %v", err)
+	}
+	// Bypass only the encoder's count check: QBAT + policy byte, zero
+	// format byte, one-byte count, then zero-separated binary items.
+	if len(value) < 7 || value[5] != 0 || value[6] != limit {
+		t.Fatal("unexpected SQL batch framing")
+	}
+	extra, err := types.EncodeSQLBatchItem(commands[limit])
+	if err != nil {
+		t.Fatal(err)
+	}
+	value[6]++
+	value = append(append(value, 0), extra...)
+	if len(value) > quepaxa.MaxReplicatedValueBytes {
+		t.Fatal("fixture also exceeds the replicated byte limit")
 	}
 	if err := validateReplicatedMutation(value); err == nil {
 		t.Fatal("admitted SQL batch above the per-value command limit")

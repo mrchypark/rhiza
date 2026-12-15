@@ -86,17 +86,27 @@ func TestMembershipHistoryValidation(t *testing.T) {
 		{"value", func(r *MembershipRecord) { r.Transitions[0].Terminal.Value[0] ^= 1 }},
 		{"slot", func(r *MembershipRecord) { r.Transitions[0].Terminal.Slot++ }},
 		{"missing-quorum", func(r *MembershipRecord) {
-			var c certificate
-			_ = json.Unmarshal(r.Transitions[0].Terminal.Certificate, &c)
+			id, c, err := DecodeCertificate(r.Transitions[0].Terminal.Certificate)
+			if err != nil {
+				t.Fatal(err)
+			}
 			c.Summaries = c.Summaries[:1]
-			r.Transitions[0].Terminal.Certificate, _ = json.Marshal(c)
+			r.Transitions[0].Terminal.Certificate, err = encodeCertificate(id, c)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}},
 		{"wrong-freeze", func(r *MembershipRecord) {
-			var c certificate
-			_ = json.Unmarshal(r.Transitions[0].Terminal.Certificate, &c)
+			id, c, err := DecodeCertificate(r.Transitions[0].Terminal.Certificate)
+			if err != nil {
+				t.Fatal(err)
+			}
 			wrong := ValueHash{9}
-			c.Summaries[0].ReconfigurationID = &wrong
-			r.Transitions[0].Terminal.Certificate, _ = json.Marshal(c)
+			c.Summaries[0].ReconfigurationID = wrong
+			r.Transitions[0].Terminal.Certificate, err = encodeCertificate(id, c)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}},
 		{"reordered", func(r *MembershipRecord) { r.Transitions = append(r.Transitions, r.Transitions[0]) }},
 	} {

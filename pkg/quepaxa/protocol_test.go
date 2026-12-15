@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -219,15 +218,7 @@ func TestCertificateRejectsNumberedObject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var object map[string]any
-	if err := json.Unmarshal(data, &object); err != nil {
-		t.Fatal(err)
-	}
-	object["version"] = 2
-	data, err = json.Marshal(object)
-	if err != nil {
-		t.Fatal(err)
-	}
+	data[3]++
 	if _, _, err := decodeCertificate(data); err == nil {
 		t.Fatal("accepted numbered certificate")
 	}

@@ -21,7 +21,37 @@ func asyncGuardProfile() V1Alpha2RuntimeProfile {
 	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync
 	p.GuardOnly.Version = AsyncGuardVersion
 	p.GuardOnly.Policy.AllowDataLoss = true
+	p.GuardOnly.SQLSecret = nil
 	return p
+}
+
+func TestAsyncGuardRetainsOriginalAssignmentAndNoSQLSecret(t *testing.T) {
+	p := asyncGuardProfile()
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "async", UID: "target-uid"}
+	plan, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := p.GuardOnly
+	want := guardAssignmentPrefix + hashJSON([]string{g.Version, ref.Namespace, ref.Name, ref.UID, "dep", p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service})
+	if plan.AssignmentID != want {
+		t.Fatal("async assignment changed")
+	}
+	pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: g.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, vol := range pod["volumes"].([]any) {
+		if asObject(vol)["name"] == V1Alpha2GuardSQLSecretVolume {
+			t.Fatal("async acquired SQL secret mount")
+		}
+	}
+	args := pod["initContainers"].([]map[string]any)[0]["args"].([]string)
+	for _, arg := range args {
+		if arg == "--guard-sql-secret" {
+			t.Fatal("async acquired SQL secret preflight")
+		}
+	}
 }
 
 func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
@@ -95,7 +125,7 @@ func TestGuardAsyncTargetHealth(t *testing.T) {
 	pods := []object{}
 	target := V1Alpha2BeforeAckTarget{Bootstrap: V1Alpha2BootstrapPlan{Durability: types.ObjectStoreDurabilityAsync}}
 	for _, id := range []string{"one", "two", "three"} {
-		pods = append(pods, object{"metadata": object{"uid": id}})
+		pods = append(pods, runningGuardTestPod(id))
 		target.Bootstrap.Members = append(target.Bootstrap.Members, V1Alpha2BootstrapMember{PodUID: id})
 	}
 	for _, durability := range []string{"async", "before-ack", ""} {

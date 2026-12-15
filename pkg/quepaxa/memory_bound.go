@@ -2,7 +2,6 @@ package quepaxa
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 	"slices"
 
@@ -123,14 +122,11 @@ func (c *Core) readColdDecision(slot Slot, cold coldDecision) (DecidedValue, err
 	if !bytes.HasPrefix(entry.Payload, decisionEntryMagic) {
 		return DecidedValue{}, fmt.Errorf("cold WAL entry at slot %d is not a decision record", slot)
 	}
-	value, certificate, err := decodeDecisionRecord(entry.Payload[len(decisionEntryMagic):])
+	decision, certificate, err := decodeStoredDecision(entry.Payload[len(decisionEntryMagic):], entry.Slot, entry.Hash)
 	if err != nil {
 		return DecidedValue{}, fmt.Errorf("decode cold decision slot %d: %w", slot, err)
 	}
-	if sha256.Sum256(value) != cold.hash {
-		return DecidedValue{}, fmt.Errorf("cold decision hash mismatch at slot %d", slot)
-	}
-	return DecidedValue{Slot: slot, Hash: cold.hash, Value: value, Certificate: certificate}, nil
+	return DecidedValue{Slot: slot, Hash: cold.hash, Value: decision.Proposal.Value, Certificate: certificate}, nil
 }
 
 func (c *Core) loadDecidedLocked(slot Slot) (DecidedValue, bool, error) {

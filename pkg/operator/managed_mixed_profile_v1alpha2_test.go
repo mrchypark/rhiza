@@ -96,6 +96,13 @@ func TestManagedMixedProfileCELReservationSelectors(t *testing.T) {
 			schema = get(get(version, "schema"), "openAPIV3Schema")
 		}
 	}
+	original := schema
+	for _, name := range []string{"status", "authority", "pendingRequest", "originalSQL"} {
+		original = get(get(original, "properties"), name)
+	}
+	if get(original, "type") != "string" || get(original, "format") != "byte" || get(original, "minLength") != 4 || get(original, "maxLength") != 43692 {
+		t.Fatalf("pending SQL CRD field=%v", original)
+	}
 	rules, _ := get(schema, "x-kubernetes-validations").([]any)
 	if len(rules) < 3 {
 		t.Fatal("root validation rules missing")
@@ -312,7 +319,7 @@ func TestManagedMixedProfileRejectsInflationAndMutation(t *testing.T) {
 		func(_ map[string]json.RawMessage, auth map[string]json.RawMessage) {
 			var r v1alpha2PendingRequest
 			_ = json.Unmarshal(auth["pendingRequest"], &r)
-			r.OriginalSQL = json.RawMessage(`{}`)
+			r.OriginalSQL = []byte("invalid SQL item")
 			auth["pendingRequest"], _ = json.Marshal(r)
 		},
 		func(_ map[string]json.RawMessage, auth map[string]json.RawMessage) {

@@ -91,8 +91,8 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 				t.Fatalf("actual certified decision: %v", err)
 			}
 			value := page.Decisions[0]
-			var decision quepaxa.Decision
-			if err := json.Unmarshal(value.Certificate, &decision); err != nil {
+			_, decision, err := quepaxa.DecodeCertificate(value.Certificate)
+			if err != nil {
 				t.Fatal(err)
 			}
 			decision.Proposal.Value = value.Value

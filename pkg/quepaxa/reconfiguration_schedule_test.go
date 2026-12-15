@@ -3,6 +3,7 @@ package quepaxa
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/mrchypark/rhiza/pkg/qlog"
 	"os"
@@ -121,54 +122,118 @@ func TestReconfigurationSparseScheduleFreezeFailsClosed(t *testing.T) {
 	}
 }
 
+// Reframe only the test fixture's decision envelopes. Keep the original
+// proposals, schedule, quorum references and hashes, so the binary replay
+// still exercises schedule validation rather than stopping at the codec.
+func binaryScheduleFixture(t *testing.T, source string) string {
+	t.Helper()
+	segment, err := os.ReadFile(filepath.Join(source, "seg_001.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	w, err := qlog.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendFixture := func(entry qlog.Entry) error {
+		if entry.Type == qlog.EntryDecide {
+			var legacy struct {
+				Value       []byte
+				Certificate Decision
+			}
+			if err := json.Unmarshal(bytes.TrimPrefix(entry.Payload, decisionEntryMagic), &legacy); err != nil {
+				return err
+			}
+			cert, err := encodeCertificate(legacy.Certificate.ConfigID, legacy.Certificate)
+			if err != nil {
+				return err
+			}
+			entry.Payload, err = frameDecisionRecord(decisionEntryMagic, legacy.Value, cert)
+			if err != nil {
+				return err
+			}
+		}
+		return w.Append(entry)
+	}
+	for len(segment) > 0 {
+		entry, size, err := qlog.DecodeEntry(segment)
+		if err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		if err := appendFixture(entry); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		segment = segment[size:]
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestLegacyContiguousScheduleWALRejected(t *testing.T) {
 	for _, phase := range []string{"drain", "abort"} {
-		t.Run(phase, func(t *testing.T) {
-			source := filepath.Join("..", "..", "testdata", "reconfiguration-schedule", phase)
-			entries, err := os.ReadDir(source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			dir := t.TempDir()
-			before := map[string][]byte{}
-			for _, entry := range entries {
-				data, err := os.ReadFile(filepath.Join(source, entry.Name()))
+		for _, format := range []string{"legacy", "binary"} {
+			t.Run(phase+"/"+format, func(t *testing.T) {
+				source := filepath.Join("..", "..", "testdata", "reconfiguration-schedule", phase)
+				want := "invalid or unsupported WAL manifest"
+				if format == "binary" {
+					source = binaryScheduleFixture(t, source)
+					want = "incompatible leader schedule history at slot 97"
+				}
+				entries, err := os.ReadDir(source)
 				if err != nil {
 					t.Fatal(err)
 				}
-				before[entry.Name()] = data
-				if err := os.WriteFile(filepath.Join(dir, entry.Name()), data, 0600); err != nil {
-					t.Fatal(err)
+				dir := t.TempDir()
+				before := map[string][]byte{}
+				for _, entry := range entries {
+					data, err := os.ReadFile(filepath.Join(source, entry.Name()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					before[entry.Name()] = data
+					if err := os.WriteFile(filepath.Join(dir, entry.Name()), data, 0600); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			wal, err := qlog.Open(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = New(Config{NodeID: "a", Cluster: Cluster{ConfigID: 1, Members: []Member{{ID: "a"}, {ID: "b"}, {ID: "c"}}}, WAL: wal, Transport: &clusterTransport{}, EnableReconfiguration: true})
-			if err == nil || !strings.Contains(err.Error(), "incompatible leader schedule history at slot 97") {
-				t.Fatalf("recovery error=%v", err)
-			}
-			if err := wal.Close(); err != nil {
-				t.Fatal(err)
-			}
-			after, err := os.ReadDir(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(after) != len(before) {
-				t.Fatal("recovery changed WAL file set")
-			}
-			for name, expected := range before {
-				actual, err := os.ReadFile(filepath.Join(dir, name))
+				wal, err := qlog.Open(dir)
+				if format == "binary" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = New(Config{NodeID: "a", Cluster: Cluster{ConfigID: 1, Members: []Member{{ID: "a"}, {ID: "b"}, {ID: "c"}}}, WAL: wal, Transport: &clusterTransport{}, EnableReconfiguration: true})
+					if closeErr := wal.Close(); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+				} else if err == nil {
+					wal.Close()
+					t.Fatal("accepted old WAL manifest")
+				}
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("recovery error=%v", err)
+				}
+				after, err := os.ReadDir(dir)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !bytes.Equal(actual, expected) {
-					t.Fatalf("recovery changed evidence %s", name)
+				if len(after) != len(before) {
+					t.Fatal("recovery changed WAL file set")
 				}
-			}
-		})
+				for name, expected := range before {
+					actual, err := os.ReadFile(filepath.Join(dir, name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(actual, expected) {
+						t.Fatalf("recovery changed evidence %s", name)
+					}
+				}
+			})
+		}
 	}
 }
 

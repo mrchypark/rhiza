@@ -26,6 +26,7 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 		{"operator pin occupied", "occupied", false, false},
 		{"host complete", "", true, true},
 		{"host cannot read", "configmaps/get/" + pin, true, false},
+		{"host cannot read SQL secret", "secrets/get/sql-only", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token := "operator"
@@ -59,7 +60,7 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 				}
 				attrs := asObject(nested(req, "spec", "resourceAttributes"))
 				key := str(attrs["resource"]) + "/" + str(attrs["verb"]) + "/" + str(attrs["name"])
-				if attrs["namespace"] != ref.Namespace || tc.host && key != "configmaps/get/"+pin {
+				if attrs["namespace"] != ref.Namespace || tc.host && key != "configmaps/get/"+pin && key != "secrets/get/sql-only" {
 					t.Errorf("wrong scope: %s", key)
 				}
 				req["status"] = object{"allowed": key != tc.deny}
@@ -72,7 +73,7 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 			k := &Kubernetes{Namespace: ref.Namespace, BaseURL: srv.URL, Client: srv.Client(), TokenFile: tokenPath}
 			var err error
 			if tc.host {
-				err = VerifyGuardPinAccess(t.Context(), k, ref)
+				err = VerifyGuardHostAccess(t.Context(), k, ref, "sql-only")
 			} else {
 				g := guardWriters{kube: k, profile: profile, target: guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref}, Deployment: "candidate"}}
 				err = g.verifyActivationAccess(t.Context())
@@ -95,6 +96,9 @@ func TestGuardPinReviewOnlyForStagedHost(t *testing.T) {
 		args := pod["initContainers"].([]map[string]any)[0]["args"].([]string)
 		if slices.Contains(args, "--verify-guard-pin-access") != (name != "source") {
 			t.Fatalf("guard pin preflight: %s", name)
+		}
+		if slices.Contains(args, "--guard-sql-secret") != (name != "source") || slices.Contains(args, "sql-only") != (name != "source") {
+			t.Fatalf("SQL secret access review missing: %s", name)
 		}
 	}
 }

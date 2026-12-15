@@ -29,10 +29,10 @@ func TestExecutionPolicyRejectsLegacyAndUnknownValues(t *testing.T) {
 
 func TestDecodeSQLBatchCommandLimit(t *testing.T) {
 	commands := make([]SQLCommand, MaxSQLCommandsPerDecidedValue+1)
-	value, err := EncodeSQLBatch(commands)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := EncodeSQLBatch(commands); err == nil {
+		t.Fatal("oversized SQL batch encoded")
 	}
+	value := AssembleSQLBatch(make([][]byte, len(commands)))
 	if _, ok, err := DecodeSQLBatch(value); !ok || err == nil {
 		t.Fatalf("oversized SQL batch ok=%v err=%v", ok, err)
 	}

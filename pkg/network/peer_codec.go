@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	peerWireMagic uint32 = 0x52485a41
+	peerWireMagic uint32 = 0x52485a42
 	maxPeerFrame         = 1 << 20
 )
 

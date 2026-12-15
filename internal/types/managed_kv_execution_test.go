@@ -2,11 +2,10 @@ package types
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"math"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
@@ -72,46 +71,28 @@ func TestManagedKVExecutionStrict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(item, &fields); err != nil {
-		t.Fatal(err)
-	}
-	for key := range fields {
-		for _, replacement := range []string{"missing", "null", "[]"} {
-			copyFields := make(map[string]json.RawMessage)
-			for k, v := range fields {
-				copyFields[k] = v
-			}
-			if replacement == "missing" {
-				delete(copyFields, key)
-			} else {
-				copyFields[key] = json.RawMessage(replacement)
-			}
-			bad, _ := json.Marshal(copyFields)
-			// The two nullable blobs alone accept null.
-			if replacement == "null" && (key == "value" || key == "expected") {
-				continue
-			}
-			if _, err := decodeManagedKVExecution(bad); err == nil {
-				t.Fatalf("accepted %s %s", key, replacement)
-			}
+	for i := range item {
+		if _, err := decodeManagedKVExecution(item[:i]); err == nil {
+			t.Fatalf("accepted truncated item %d", i)
 		}
-		bad := append(bytes.Clone(item[:len(item)-1]), ',')
-		name, _ := json.Marshal(key)
-		bad = append(bad, name...)
-		bad = append(bad, ':')
-		bad = append(bad, fields[key]...)
-		bad = append(bad, '}')
+	}
+	for _, bad := range [][]byte{append(bytes.Clone(item), 0), []byte("{}"), []byte("null"), []byte("[]")} {
 		if _, err := decodeManagedKVExecution(bad); err == nil {
-			t.Fatalf("duplicate %s", key)
+			t.Fatal("accepted invalid item")
 		}
 	}
-	for _, bad := range []string{string(item) + "{}", `null`, `[]`, strings.Replace(string(item), `"request_id_b64":"aWQ="`, `"request_id_b64":"aWQ"`, 1), strings.Replace(string(item), `"operation":"delete"`, `"extra":0,"operation":"delete"`, 1)} {
-		if _, err := decodeManagedKVExecution([]byte(bad)); err == nil {
-			t.Fatalf("accepted %s", bad)
+	for _, offset := range []int{0, 1, 2, 26, 32, 42, 49, 53} {
+		bad := bytes.Clone(item)
+		bad[offset] = 255
+		if _, err := decodeManagedKVExecution(bad); err == nil {
+			t.Fatalf("accepted invalid item byte %d", offset)
 		}
 	}
-	for _, batch := range [][]byte{[]byte("QKVB\x01[]"), []byte("QKVB\x01null"), append([]byte("QKVB\x01["), append(bytes.Clone(item), []byte(",null]")...)...)} {
+	badOp := bytes.Replace(item, []byte("delete"), []byte("reject"), 1)
+	if _, err := decodeManagedKVExecution(badOp); err == nil {
+		t.Fatal("invalid managed operation")
+	}
+	for _, batch := range [][]byte{[]byte("QKVB\x01[]"), []byte("QKVB\x01null"), append([]byte("QKVB\x01"), kvBatchVersion, 0)} {
 		if _, ok, err := DecodeManagedKVBatch(batch); !ok || err == nil {
 			t.Fatal("invalid batch accepted")
 		}
@@ -130,7 +111,9 @@ func TestManagedKVExecutionStrict(t *testing.T) {
 	if _, err := AssembleManagedKVBatch(append(items, item)); err == nil {
 		t.Fatal("oversized count accepted")
 	}
-	tooMany := assembleBatch(managedKVBatchMagic, append(items, item))
+	tooMany := bytes.Clone(wire)
+	tooMany[6] = 65
+	tooMany = append(append(tooMany, kvNextItem), item...)
 	if _, _, err := DecodeManagedKVBatch(tooMany); err == nil {
 		t.Fatal("oversized decode accepted")
 	}
@@ -170,13 +153,17 @@ func TestManagedKVFingerprintIntent(t *testing.T) {
 func TestManagedKVExecutionLegacyGolden(t *testing.T) {
 	c := KVCommand{RequestID: "i", Operation: "put", Key: "k"}
 	wire, err := EncodeKVCommand(c)
-	if err != nil || string(wire) != "QKVC\x00"+`{"request_id":"i","operation":"put","key":"k"}` {
-		t.Fatalf("legacy wire changed %q", wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantItem, err := hex.DecodeString("8000" + "0000000000000000" + "0000000000000000" + "0000000000000000" + "0000000269" + "00000004707574" + "000000026b" + "0000000000000000")
+	if err != nil || !bytes.Equal(wire, append([]byte("QKVC\x00"), wantItem...)) {
+		t.Fatalf("ordinary binary changed %x", wire)
 	}
 	item, _ := EncodeKVBatchItem(c)
 	batch := AssembleKVBatch([][]byte{item})
-	if string(batch) != "QKVB\x00["+string(item)+"]" {
-		t.Fatal("legacy batch changed")
+	if !bytes.Equal(batch, append([]byte("QKVB\x00\x82\x01"), wantItem...)) {
+		t.Fatal("ordinary batch changed")
 	}
 	got, _ := KVFingerprint(c)
 	want := FingerprintBatchItem("rhiza/kv", []byte(`{"request_id":"","operation":"put","key":"k"}`))
@@ -254,13 +241,16 @@ func TestManagedKVExecutionPolicyConsensusBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Legal JSON whitespace makes an exact byte boundary independent of base64
-	// quantization. The parser ceiling is deliberately larger than execution.
-	atLimit := append(bytes.Clone(wire), bytes.Repeat([]byte{' '}, quepaxa.MaxReplicatedValueBytes-len(wire))...)
-	if len(atLimit) != 128<<10 || ValidateManagedKVExecutionPolicy(atLimit) != nil {
+	c := KVCommand{RequestID: "i", Operation: "put", Key: "k", Value: make([]byte, quepaxa.MaxReplicatedValueBytes-len(wire))}
+	atLimit, err := EncodeManagedKVCommand(c)
+	if err != nil || len(atLimit) != 128<<10 || ValidateManagedKVExecutionPolicy(atLimit) != nil {
 		t.Fatal("exact consensus boundary rejected")
 	}
-	over := append(bytes.Clone(atLimit), ' ')
+	c.Value = append(c.Value, 1)
+	over, err := EncodeManagedKVCommand(c)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok, err := DecodeManagedKVCommand(over); !ok || err != nil {
 		t.Fatal("parser safety ceiling confused with eligibility")
 	}
@@ -344,10 +334,10 @@ func TestManagedKVExecutionSizeBoundCanonicalBoundary(t *testing.T) {
 		}
 		command.Value = make([]byte, low+1)
 		over, err := ManagedKVExecutionSizeBound(command)
-		if err == nil || over <= quepaxa.MaxReplicatedValueBytes || over-bound > 4 {
-			t.Fatal("canonical base64 boundary not enforced", bound, over, err)
+		if err == nil || over <= quepaxa.MaxReplicatedValueBytes || over-bound != 1 {
+			t.Fatal("binary boundary not enforced", bound, over, err)
 		}
-		t.Logf("ttl=%d accepted_raw=%d bound=%d next_bound=%d cap=%d (canonical base64 quantization)", ttl, low, bound, over, quepaxa.MaxReplicatedValueBytes)
+		t.Logf("ttl=%d accepted_raw=%d bound=%d next_bound=%d cap=%d", ttl, low, bound, over, quepaxa.MaxReplicatedValueBytes)
 		// Ignored fields remain part of the bound even for delete.
 		command.Operation = "delete"
 		command.Value = nil

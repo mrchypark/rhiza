@@ -100,7 +100,11 @@ func TestManagedKVBatcherExecutionBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item = append(item, bytes.Repeat([]byte{' '}, quepaxa.MaxReplicatedValueBytes-7-len(item))...)
+	c.Value = make([]byte, quepaxa.MaxReplicatedValueBytes-7-len(item))
+	item, err = types.EncodeManagedKVBatchItem(c)
+	if err != nil || len(item)+7 != quepaxa.MaxReplicatedValueBytes {
+		t.Fatal("incorrect binary item boundary", len(item), err)
+	}
 	var proposals atomic.Int32
 	var actualBytes atomic.Int32
 	b := newManagedKVBatcher(func(_ context.Context, value []byte) (quepaxa.Slot, error) {
@@ -116,7 +120,8 @@ func TestManagedKVBatcherExecutionBoundary(t *testing.T) {
 	if _, err := b.submitEncoded(ctx, c, item); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.submitEncoded(ctx, c, append(bytes.Clone(item), ' ')); !errors.Is(err, ErrInvalidRequest) {
+	c.Value = append(c.Value, 1)
+	if _, err := b.submit(ctx, c); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatal("over-limit item admitted", err)
 	}
 	b.Close()

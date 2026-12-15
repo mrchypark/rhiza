@@ -152,8 +152,12 @@ func TestManagedKVHostMixedRoundTripAndDetailedRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.KVMutate(ctx, "put", network.KVMutationRequest{RequestID: "too-large-new", Key: "k", Value: bytes.Repeat([]byte{1}, 100000)}); !errors.Is(err, ErrKVNotSubmitted) {
+	if _, err := h.KVMutate(ctx, "put", network.KVMutationRequest{RequestID: "too-large-new", Key: "k", Value: bytes.Repeat([]byte{1}, quepaxa.MaxReplicatedValueBytes)}); !errors.Is(err, ErrKVNotSubmitted) {
 		t.Fatal("oversized new execution admitted", err)
+	}
+	missing, err := h.RequestStatus(ctx, network.RequestStatusRequest{Kind: "kv", RequestID: "too-large-new"})
+	if err != nil || missing.Receipt != nil {
+		t.Fatalf("oversized new execution produced a receipt: %+v %v", missing, err)
 	}
 	if _, err := h.Execute(ctx, ExecuteRequest{RequestID: "schema", SQL: "CREATE TABLE mixed_host(n INTEGER)"}); err != nil {
 		t.Fatal(err)

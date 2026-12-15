@@ -42,6 +42,8 @@ type ffiEntry struct {
 	local         bool
 	db            *rhiza.DB
 	managed       *managedsql.Host
+	runtime       *managedruntime.Runtime
+	guarded       bool
 	cleanup       func() error
 	repairDone    <-chan struct{}
 	ctx           context.Context
@@ -186,7 +188,7 @@ func goOpenContext(parent context.Context, input []byte) []byte {
 			return marshalError("invalid_request", "invalid application environment")
 		}
 		if cfg == nil {
-			return openManaged([]byte("{}"), true)
+			return openManaged(parent, []byte("{}"), true)
 		}
 		return openDirect(parent, *cfg, true)
 	}
@@ -194,6 +196,9 @@ func goOpenContext(parent context.Context, input []byte) []byte {
 }
 
 func openDirect(parent context.Context, config rhiza.Config, app bool) []byte {
+	if rejection := rejectGuardedDirect(); rejection != nil {
+		return rejection
+	}
 	db, err := rhiza.Open(parent, config)
 	if err != nil {
 		if db != nil {
@@ -208,6 +213,9 @@ func openDirect(parent context.Context, config rhiza.Config, app bool) []byte {
 }
 
 func goOpenFromEnv() []byte {
+	if rejection := rejectGuardedDirect(); rejection != nil {
+		return rejection
+	}
 	config, err := rhiza.ConfigFromEnv()
 	if err != nil {
 		return errorJSON(err)
@@ -294,7 +302,7 @@ func goCall(handle uint64, input []byte, timeoutMS uint64) []byte {
 	result, err := dispatch(ctx, entry, call)
 	if err != nil {
 		if entry.managed != nil {
-			return marshalFFIError(managedCallError(call.Operation, err))
+			return marshalFFIError(entry.operationError(call.Operation, err))
 		}
 		var syntax *json.SyntaxError
 		var typeError *json.UnmarshalTypeError

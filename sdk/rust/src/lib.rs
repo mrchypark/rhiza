@@ -9,6 +9,8 @@ use serde_json::{json, Map, Value};
 
 mod app;
 pub use app::App;
+mod guard;
+pub use guard::GuardProbeResponse;
 mod managed_graph;
 pub use managed_graph::{
     ManagedGraphCommand, ManagedGraphEvent, ManagedGraphOffset, ManagedGraphOffsetRead,

@@ -6,7 +6,7 @@ import (
 	"hash/crc32"
 )
 
-var manifestMagic = [8]byte{'R', 'H', 'Z', 'A', 'W', 'A', 'L', '2'}
+var manifestMagic = [8]byte{'R', 'H', 'Z', 'A', 'W', 'A', 'L', '3'}
 
 const (
 	manifestHeaderSize  = 8 + 8 + 4

@@ -67,7 +67,7 @@ func testLocalFilesystemRestoreAfterDeadMaintenanceHolder(t *testing.T, keepData
 		LocationHash string `json:"location_hash"`
 		BindingHash  string `json:"binding_hash"`
 	}
-	if err := json.Unmarshal(controlBefore, &control); err != nil || control.Version != 2 || control.Token == "" || control.LocationHash == "" || control.BindingHash == "" {
+	if err := json.Unmarshal(controlBefore, &control); err != nil || control.Version != types.LocalArchiveFormatVersion || control.Token == "" || control.LocationHash == "" || control.BindingHash == "" {
 		t.Fatalf("held Local maintenance control=%s err=%v", controlBefore, err)
 	}
 	locationHash, bindingHash := control.LocationHash, control.BindingHash
@@ -75,7 +75,7 @@ func testLocalFilesystemRestoreAfterDeadMaintenanceHolder(t *testing.T, keepData
 		Version             uint   `json:"version"`
 		ArchiveLocationHash string `json:"archive_location_hash"`
 	}
-	if err := json.Unmarshal(localDeadGateFilesystemObject(t, archiveDir, path.Join("dead-gate", "local/v1/BINDING")), &binding); err != nil || binding.Version != 2 || binding.ArchiveLocationHash != locationHash {
+	if err := json.Unmarshal(localDeadGateFilesystemObject(t, archiveDir, path.Join("dead-gate", "local/v1/BINDING")), &binding); err != nil || binding.Version != types.LocalArchiveFormatVersion || binding.ArchiveLocationHash != locationHash {
 		t.Fatalf("Local archive binding=%+v err=%v", binding, err)
 	}
 	live := New(&config)
@@ -118,7 +118,7 @@ func testLocalFilesystemRestoreAfterDeadMaintenanceHolder(t *testing.T, keepData
 		t.Fatalf("restored rows=%v err=%v, want confirmed row 7", rows.Rows, err)
 	}
 	controlAfter := localDeadGateFilesystemObject(t, archiveDir, controlKey)
-	if err := json.Unmarshal(controlAfter, &control); err != nil || control.Version != 2 || control.Token != "" || control.LocationHash != locationHash || control.BindingHash != bindingHash {
+	if err := json.Unmarshal(controlAfter, &control); err != nil || control.Version != types.LocalArchiveFormatVersion || control.Token != "" || control.LocationHash != locationHash || control.BindingHash != bindingHash {
 		_ = restored.Shutdown()
 		t.Fatalf("recovered Local maintenance control=%s err=%v, want only its token cleared", controlAfter, err)
 	}

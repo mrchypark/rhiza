@@ -98,12 +98,14 @@ func TestApplicationInitRetainsSQLBlob(t *testing.T) {
 func TestApplicationInitPendingSQLSizeBoundary(t *testing.T) {
 	const limit = 32 << 10
 	makeRequest := func(size int) network.ExecuteRequest {
-		req := network.ExecuteRequest{RequestID: "boundary", SQL: "SELECT ?", Args: []any{""}}
+		// Probe at the target varint width, then subtract the framing.
+		req := network.ExecuteRequest{RequestID: "boundary", SQL: "SELECT ?", Args: []any{strings.Repeat("x", size)}}
 		encoded, err := types.EncodeSQLBatchItem(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args})
-		if err != nil || len(encoded) >= size {
-			t.Fatalf("encode base request: size=%d err=%v", len(encoded), err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		req.Args[0] = strings.Repeat("x", size-len(encoded))
+		overhead := len(encoded) - size
+		req.Args[0] = strings.Repeat("x", size-overhead)
 		encoded, err = types.EncodeSQLBatchItem(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args})
 		if err != nil || len(encoded) != size {
 			t.Fatalf("encoded size=%d want=%d err=%v", len(encoded), size, err)
@@ -121,6 +123,15 @@ func TestApplicationInitPendingSQLSizeBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 		request := V1Alpha2WriteRequest{Kind: "sql", ID: req.RequestID, Fingerprint: fmt.Sprintf("%x", fingerprint)}
+		wire, err := json.Marshal(v1alpha2PendingRequest{OriginalSQL: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pending v1alpha2PendingRequest
+		err = decodeV1Alpha2(wire, &pending)
+		if (err == nil) != (size == limit) || err == nil && !bytes.Equal(pending.OriginalSQL, raw) {
+			t.Fatalf("SQL envelope size=%d: %v", size, err)
+		}
 		_, err = decodePendingSQL(raw, request)
 		if (err == nil) != (size == limit) {
 			t.Fatalf("historical SQL size=%d: %v", size, err)
@@ -393,5 +404,37 @@ func TestApplicationInitAdmissionReusesLoadedSnapshot(t *testing.T) {
 		got.SQLReservationsClosed() != want.SQLReservationsClosed() ||
 		!reflect.DeepEqual(got, want) {
 		t.Fatalf("snapshot-derived admission %+v differs from LoadV1Alpha2Admission %+v", got, want)
+	}
+}
+
+func TestPendingSQLBinaryEnvelope(t *testing.T) {
+	for _, field := range []string{"null", "{}", "[1,2]", "true", `""`, `"AQ"`, `"AR=="`, `"AQ==\n"`, `"AQ==","originalSQL":"Ag=="`} {
+		var pending v1alpha2PendingRequest
+		if err := decodeV1Alpha2([]byte(`{"originalSQL":`+field+"}"), &pending); err == nil {
+			t.Errorf("accepted invalid SQL field %s", field)
+		}
+	}
+	req := network.ExecuteRequest{RequestID: "id", SQL: "SELECT ?", Args: []any{[]byte{0, 255}}}
+	fp, err := sqlRequestFingerprint(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := V1Alpha2WriteRequest{Kind: "sql", ID: req.RequestID, Fingerprint: fmt.Sprintf("%x", fp)}
+	item, err := types.EncodeSQLBatchItem(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := json.Marshal(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]byte{legacy, item[:len(item)-1], append(bytes.Clone(item), 0), types.AssembleSQLBatch([][]byte{item})} {
+		if _, err := decodePendingSQL(bad, request); err == nil {
+			t.Error("invalid pending item accepted")
+		}
+	}
+	request.Fingerprint = strings.Repeat("0", 64)
+	if _, err := decodePendingSQL(item, request); err == nil {
+		t.Error("wrong fingerprint accepted")
 	}
 }

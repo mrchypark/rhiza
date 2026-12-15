@@ -23,7 +23,7 @@ import (
 
 // V1Alpha2RuntimeProfile is the installed SQL reference-host contract. Storage
 // may contain credentials: keep its JSON in a private file/Secret, never status
-// or logs. The selected main image must contain /usr/local/bin/rhiza-ha-init.
+// or logs. Only the reference main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
 	GuardOnly           *V1Alpha2GuardOnlyProfile `json:",omitempty"`
 	ApplicationProtocol string                    `json:",omitempty"`
@@ -238,6 +238,11 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	}
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret differs from installed profile")
+	}
+	if guardRequiresSQLSecret(profile) {
+		if err := verifyGuardedSQLSecret(ctx, kube, *profile.GuardOnly.SQLSecret, profile.ProfileSecretName, profile.Storage.AdminToken); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
 	}
 	var account struct {
 		APIVersion, Kind string

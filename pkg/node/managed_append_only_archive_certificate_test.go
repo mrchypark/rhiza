@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -63,12 +62,13 @@ func TestManagedAppendOnlyRootSelectorArchiveCertificateMustMatchCertifiedDecisi
 			name: "certificate without quorum",
 			certificate: func(t *testing.T, _ *quepaxa.Core, actual quepaxa.DecidedValue) []byte {
 				t.Helper()
-				var certificate map[string]json.RawMessage
-				if err := json.Unmarshal(actual.Certificate, &certificate); err != nil {
+				configID, certificate, err := quepaxa.DecodeCertificate(actual.Certificate)
+				if err != nil {
 					t.Fatalf("decode actual certificate for quorum-negative case: %v", err)
 				}
-				certificate["summaries"] = json.RawMessage("[]")
-				encoded, err := json.Marshal(certificate)
+				certificate.Summaries = certificate.Summaries[:1]
+				certificate.Summaries[0].RecorderID = "not-a-voter"
+				encoded, err := quepaxa.EncodeCertificateForBudget(configID, certificate)
 				if err != nil {
 					t.Fatalf("encode quorum-negative certificate: %v", err)
 				}
@@ -78,12 +78,24 @@ func TestManagedAppendOnlyRootSelectorArchiveCertificateMustMatchCertifiedDecisi
 			cacheModes: []string{"hit", "miss"},
 		},
 		{
-			name: "valid certificate with JSON whitespace",
+			name:      "binary certificate with trailing whitespace",
+			wantError: true,
 			certificate: func(_ *testing.T, _ *quepaxa.Core, actual quepaxa.DecidedValue) []byte {
 				return append(append([]byte(nil), actual.Certificate...), []byte(" \n\t")...)
 			},
 			cacheModes: []string{"hit", "miss"},
 		},
+		{name: "canonical certificate", certificate: func(t *testing.T, _ *quepaxa.Core, actual quepaxa.DecidedValue) []byte {
+			id, d, err := quepaxa.DecodeCertificate(actual.Certificate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := quepaxa.EncodeCertificateForBudget(id, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return b
+		}, cacheModes: []string{"hit", "miss"}},
 	}
 
 	for _, test := range tests {

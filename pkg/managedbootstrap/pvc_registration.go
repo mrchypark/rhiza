@@ -252,6 +252,9 @@ func (r ConfigRequest) resolvePVC(ctx context.Context) (context.Context, ConfigR
 	if err != nil || !present {
 		return ctx, r, err
 	}
+	if r.Profile.GuardOnly != nil {
+		return ctx, r, errors.New("guard-only writers cannot adopt a PVC registration")
+	}
 	if err := reg.verify(ctx, r.Kube, r.Ref, r.PodName, r.PodUID); err != nil {
 		return ctx, r, err
 	}

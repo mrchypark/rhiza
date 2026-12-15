@@ -19,6 +19,25 @@ import (
 // Migration is the same ordered schema definition used by the embedded DB.
 type Migration = types.Migration
 
+// MigrationRequestID returns the exact SQL request selector used by Migrate for
+// a validated version. Callers can derive it before sending the plan, including
+// when the HTTP response is lost. It is not evidence of submission or commit.
+// RequestStatus is a local observation; an absent receipt is not proof that a
+// version was never submitted. Recovery must use the original retained intent.
+func MigrationRequestID(migration Migration) (string, error) {
+	if err := network.ValidateMigrationInput(migration.Version, migration.Name, migration.Statements); err != nil {
+		return "", err
+	}
+	if migration.Version <= 0 || migration.Name == "" || len(migration.Statements) == 0 {
+		return "", fmt.Errorf("%w: invalid migration definition", network.ErrInvalidRequest)
+	}
+	if err := materializer.ValidateMigrationDefinition(migration); err != nil {
+		return "", fmt.Errorf("%w: %v", network.ErrInvalidRequest, err)
+	}
+	digest := types.MigrationChecksum(migration)
+	return hex.EncodeToString(digest[:]), nil
+}
+
 // Migrate applies the complete ordered migration plan through the same retained
 // original and receipt path as other SQL writes. DDL and the existing migration
 // ledger row commit atomically. A repeated definition is a no-op; an unknown
@@ -49,8 +68,10 @@ func (h *Host) Migrate(ctx context.Context, migrations []Migration) error {
 		}
 	}
 	for _, migration := range migrations {
-		digest := types.MigrationChecksum(migration)
-		checksum := hex.EncodeToString(digest[:])
+		checksum, err := MigrationRequestID(migration)
+		if err != nil {
+			return err
+		}
 		request := ExecuteRequest{RequestID: checksum, Statements: migration.Statements, Migration: &types.SQLMigration{Version: migration.Version, Name: migration.Name, Checksum: checksum}}
 		if err := network.ValidateExecuteRequest(request); err != nil {
 			return err

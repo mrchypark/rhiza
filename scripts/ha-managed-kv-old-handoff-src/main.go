@@ -79,10 +79,10 @@ func inspect(path string) (policy string, window, tip, rows uint64, err error) {
 }
 
 func run() error {
-	if len(os.Args) != 2 {
-		return errors.New("expected owned fixture directory")
+	if len(os.Args) != 3 || (os.Args[2] != "v037" && os.Args[2] != "candidate") {
+		return errors.New("expected owned fixture directory and v037 or candidate")
 	}
-	root := os.Args[1]
+	root, exporter := os.Args[1], os.Args[2]
 	raw, err := os.ReadFile(filepath.Join(root, "fixture.json"))
 	if err != nil {
 		return err
@@ -112,19 +112,41 @@ func run() error {
 	// This is the real baseline public loader, linked through the launcher's
 	// exact git-archive replacement. No copied decoder or new facade is used.
 	prepared, err := recovery.LoadPreparedStartup(ctx, observed, f.Prefix, 1, f.Bootstrap, filepath.Join(root, "handoff-v1"), v1Target, f.Identity)
-	if err != nil {
-		return fmt.Errorf("baseline Version1 counterexample did not reconstruct: %w", err)
-	}
-	policy, window, tip, rows, err := inspect(filepath.Join(prepared.Directory(), "sqlite.db"))
-	if err != nil || policy != "7" || window != 65536 || tip != f.Tip || rows != 1 || observed.reads.Load() == 0 || observed.writes.Load() != 0 {
-		return fmt.Errorf("baseline counterexample invalid: policy=%s window=%d tip=%d rows=%d reads=%d writes=%d error=%v", policy, window, tip, rows, observed.reads.Load(), observed.writes.Load(), err)
-	}
 	v1Reads := observed.reads.Load()
+	var policy, rejection string
+	var window uint64
+	var archiveReads int64
+	if exporter == "v037" {
+		if err != nil || prepared == nil {
+			return fmt.Errorf("baseline Version1 counterexample did not reconstruct: %v", err)
+		}
+		var tip, rows uint64
+		policy, window, tip, rows, err = inspect(filepath.Join(prepared.Directory(), "sqlite.db"))
+		if err != nil || policy != "7" || window != 65536 || tip != f.Tip || rows != 1 || v1Reads == 0 || observed.writes.Load() != 0 {
+			return fmt.Errorf("baseline counterexample invalid: policy=%s window=%d tip=%d rows=%d reads=%d writes=%d error=%v", policy, window, tip, rows, v1Reads, observed.writes.Load(), err)
+		}
+	} else {
+		// The old loader substitutes the captured HEAD from completed.json.
+		// It must reject that header before fetching any immutable object.
+		const invalidHead = "invalid archive head header"
+		if prepared != nil || err == nil || err.Error() != invalidHead || v1Reads != 0 || observed.writes.Load() != 0 {
+			return fmt.Errorf("candidate Version1 guard failed: reads=%d writes=%d error=%v", v1Reads, observed.writes.Load(), err)
+		}
+		if _, err := os.Lstat(v1Target); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("candidate Version1 created a target: %v", err)
+		}
+		rejection = invalidHead
+		// Separately prove the same rejection after actual bucket reads.
+		view, err := recovery.OpenReadOnlyView(ctx, observed, f.Prefix, 1, f.Bootstrap)
+		if view != nil || err == nil || err.Error() != invalidHead || observed.reads.Load() == 0 || observed.writes.Load() != 0 {
+			return fmt.Errorf("candidate live HEAD guard failed: reads=%d writes=%d error=%v", observed.reads.Load(), observed.writes.Load(), err)
+		}
+		archiveReads = observed.reads.Load()
+	}
 	observed.reads.Store(0)
-	observed.writes.Store(0)
 	v2Target := filepath.Join(root, "old-v2-target")
-	_, err = recovery.LoadPreparedStartup(ctx, observed, f.Prefix, 1, f.Bootstrap, filepath.Join(root, "handoff-v2"), v2Target, f.Identity)
-	if err == nil || !strings.Contains(err.Error(), "preparation identity mismatch") || observed.reads.Load() != 0 || observed.writes.Load() != 0 {
+	prepared, err = recovery.LoadPreparedStartup(ctx, observed, f.Prefix, 1, f.Bootstrap, filepath.Join(root, "handoff-v2"), v2Target, f.Identity)
+	if prepared != nil || err == nil || err.Error() != "preparation identity mismatch" || observed.reads.Load() != 0 || observed.writes.Load() != 0 {
 		return fmt.Errorf("baseline Version2 guard failed: reads=%d writes=%d error=%v", observed.reads.Load(), observed.writes.Load(), err)
 	}
 	if _, err := os.Lstat(v2Target); !errors.Is(err, os.ErrNotExist) {
@@ -135,17 +157,28 @@ func run() error {
 		return err
 	}
 	result := struct {
+		Exporter       string `json:"exporter"`
+		V1Rejection    string `json:"v1_rejection,omitempty"`
+		V1TargetAbsent bool   `json:"v1_target_absent"`
+		ArchiveReads   int64  `json:"live_archive_reads"`
+		SourceWrites   int64  `json:"source_writes"`
 		Baseline       string `json:"baseline"`
 		SourcePolicy   string `json:"source_policy"`
 		SourceWindow   uint64 `json:"source_window"`
-		RebuiltPolicy  string `json:"v1_rebuilt_policy"`
-		RebuiltWindow  uint64 `json:"v1_rebuilt_window"`
+		RebuiltPolicy  string `json:"v1_rebuilt_policy,omitempty"`
+		RebuiltWindow  uint64 `json:"v1_rebuilt_window,omitempty"`
 		Tip            uint64 `json:"tip"`
 		V1SourceReads  int64  `json:"v1_source_reads"`
 		V2SourceReads  int64  `json:"v2_source_reads"`
 		V2TargetAbsent bool   `json:"v2_target_absent"`
 		ManifestSHA    string `json:"manifest_sha256"`
-	}{baseline, sourcePolicy, sourceWindow, policy, window, tip, v1Reads, observed.reads.Load(), true, fmt.Sprintf("%x", sha256.Sum256(manifest))}
+	}{
+		Exporter: exporter, Baseline: baseline, SourcePolicy: sourcePolicy, SourceWindow: sourceWindow,
+		RebuiltPolicy: policy, RebuiltWindow: window, Tip: f.Tip, V1SourceReads: v1Reads,
+		V1Rejection: rejection, V1TargetAbsent: exporter == "candidate", ArchiveReads: archiveReads,
+		SourceWrites: observed.writes.Load(), V2SourceReads: observed.reads.Load(), V2TargetAbsent: true,
+		ManifestSHA: fmt.Sprintf("%x", sha256.Sum256(manifest)),
+	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
 

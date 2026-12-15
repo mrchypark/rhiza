@@ -20,6 +20,9 @@ import (
 // retarget it, including when its candidate disappeared. Missing Pods authorize
 // consensus replacement only, not a physical-death or storage-I/O claim.
 func (h *Host) PlanVoterReplacement(ctx context.Context, replacement operator.V1Alpha2RepairPodRequest, presentIDs []quepaxa.NodeID) (*operator.V1Alpha2RepairPlan, error) {
+	if h.cfg.ExperimentalGenerationGuard {
+		return nil, errGuardMembership
+	}
 	if _, _, err := types.ManagedApplicationPolicy(h.cfg.Plan.ApplicationProtocol); err != nil {
 		return nil, err
 	}

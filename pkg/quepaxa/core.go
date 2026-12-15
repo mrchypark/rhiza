@@ -3322,7 +3322,7 @@ func (c *Core) advanceReconfigurationTipLocked() error {
 
 // appendDecision writes metadata already validated when the value was installed.
 func (c *Core) appendDecision(value DecidedValue) error {
-	entry, err := decisionEntry(value)
+	entry, err := validatedDecisionEntry(value)
 	if err != nil {
 		return err
 	}
@@ -4374,20 +4374,19 @@ func (c *Core) recover() error {
 			if !bytes.HasPrefix(entry.Payload, decisionEntryMagic) {
 				return fmt.Errorf("recover QuePaxa decision: unknown WAL record format")
 			}
-			value, certificate, err := decodeDecisionRecord(entry.Payload[len(decisionEntryMagic):])
+			decision, certificate, err := decodeStoredDecision(entry.Payload[len(decisionEntryMagic):], entry.Slot, entry.Hash)
 			if err != nil {
 				return err
 			}
-			configID, decision, err := decodeCertificate(certificate)
-			if err != nil {
-				return err
-			}
-			if (!c.reconfigEnabled && configID != c.config.ConfigID) || sha256.Sum256(value) != decision.Proposal.Hash {
+			if !c.reconfigEnabled && decision.ConfigID != c.config.ConfigID {
 				return fmt.Errorf("recover QuePaxa decision identity mismatch")
 			}
-			decision.Proposal.Value = value
-			decision.ConfigID = configID
-			if !c.reconfigEnabled {
+			value := decision.Proposal.Value
+			if c.reconfigEnabled {
+				if err := c.checkValue(value); err != nil {
+					return err
+				}
+			} else {
 				if err := c.validateDecisionForRecovery(decision, true); err != nil {
 					return fmt.Errorf("recover QuePaxa decision: %w", err)
 				}

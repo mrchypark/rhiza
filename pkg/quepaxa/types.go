@@ -3,8 +3,8 @@ package quepaxa
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 )
@@ -152,10 +152,10 @@ func (value SlotValue) String() string {
 
 // DecidedValue is the durable value and quorum certificate bound to a slot.
 type DecidedValue struct {
-	Slot        Slot            `json:"slot"`
-	Hash        ValueHash       `json:"hash"`
-	Value       []byte          `json:"value"`
-	Certificate json.RawMessage `json:"certificate,omitempty"`
+	Slot        Slot      `json:"slot"`
+	Hash        ValueHash `json:"hash"`
+	Value       []byte    `json:"value"`
+	Certificate []byte    `json:"certificate,omitempty"`
 }
 
 type CheckpointSeal struct {

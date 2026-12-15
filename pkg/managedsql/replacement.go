@@ -59,6 +59,9 @@ func repairResumeFailure(stage repairResumeStage, err error) error {
 // the caller. It never proves physical death, executes pending SQL, or creates
 // a replacement identity; the Pod identity is validated by the status API.
 func (h *Host) ReplaceVoter(ctx context.Context, plan operator.V1Alpha2RepairPlan) error {
+	if h.cfg.ExperimentalGenerationGuard {
+		return errGuardMembership
+	}
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
 	return h.replaceVoterLocked(ctx, plan)

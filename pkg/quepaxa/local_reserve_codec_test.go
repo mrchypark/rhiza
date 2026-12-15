@@ -3,7 +3,6 @@ package quepaxa
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
 	"math"
 	"testing"
 
@@ -88,6 +87,12 @@ func TestLocalReserveCodecLengthEvidence(t *testing.T) {
 				}},
 			}
 			validCert, err := encodeCertificate(^uint(0), validShape)
+			if testID.name == "invalid_utf8" {
+				if err == nil {
+					t.Fatal("accepted malformed ID")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -120,27 +125,14 @@ func TestLocalReserveCodecLengthEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			maxRef := proposalRef{Priority: ceilingPriority, ProposerID: nodeID, Hash: ceilingHash}
-			maxSummary := summaryRef{RecorderID: nodeID, Step: 6, FirstCurrent: &maxRef, AggregatePrior: &maxRef}
-			boundCertificate, err := json.Marshal(certificate{
-				ConfigID: ^uint(0), Slot: Slot(math.MaxUint64), Step: 6,
-				Proposal: maxRef, Summaries: []summaryRef{maxSummary},
-			})
-			if err != nil {
-				t.Fatal(err)
+			boundCertificate := 32 + 3*(68+len(nodeID)) + 13 + len(nodeID)
+			if len(ceilingCert) != boundCertificate {
+				t.Fatalf("structural certificate bytes=%d, per-ID max-width canonical bound=%d", len(ceilingCert), boundCertificate)
 			}
-			if len(ceilingCert) != len(boundCertificate) {
-				t.Fatalf("structural certificate bytes=%d, per-ID max-width canonical bound=%d", len(ceilingCert), len(boundCertificate))
-			}
-			if len(validCert) > len(boundCertificate) || len(step4Cert) > len(boundCertificate) {
-				t.Fatalf("hash-matching certificate lengths step4=%d step6=%d exceed per-ID structural bound=%d", len(step4Cert), len(validCert), len(boundCertificate))
+			if len(validCert) > boundCertificate || len(step4Cert) > boundCertificate {
+				t.Fatalf("hash-matching certificate lengths step4=%d step6=%d exceed per-ID structural bound=%d", len(step4Cert), len(validCert), boundCertificate)
 			}
 			t.Logf("structural_codec_ceiling_certificate id=%q bytes=%d hash_is_value_matching=false", nodeID, len(ceilingCert))
-			jsonID, err := json.Marshal(string(nodeID))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("per_instance_bound id=%q raw_id_bytes=%d json_quoted_id_bytes=%d receipt_entry_max_bytes=%d certificate_bytes=%d", nodeID, len(nodeID), len(jsonID), receiptMax, len(boundCertificate))
 			ceilingRecord, err := encodeDecisionRecord(value, ceilingCert)
 			if err != nil {
 				t.Fatal(err)
@@ -151,12 +143,14 @@ func TestLocalReserveCodecLengthEvidence(t *testing.T) {
 			codecBound := len(proposalEntry) + 3*receiptMax + len(decisionEntry)
 			t.Logf("sampled_id_structural_ceiling id=%q proposal_entry_bytes=%d receipt_entry_max_bytes=%d receipt_attempts=3 decision_entry_bytes=%d combined_bytes=%d", nodeID, len(proposalEntry), receiptMax, len(decisionEntry), codecBound)
 			for _, remainder := range []int{0, 1, 2} {
-				base64Value := bytes.Repeat([]byte{0xff}, 3+remainder)
-				record, err := encodeDecisionRecord(base64Value, validCert)
+				rawValue := bytes.Repeat([]byte{0xff}, 3+remainder)
+				record, err := encodeDecisionRecord(rawValue, validCert)
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Logf("decision_base64_remainder id=%q remainder=%d value_bytes=%d record_bytes=%d", nodeID, remainder, len(base64Value), len(record))
+				if len(record) != 12+len(rawValue)+len(validCert) {
+					t.Fatal("unexpected decision record overhead")
+				}
 			}
 
 			// These are actual schedule/seal encodings at maximal numeric

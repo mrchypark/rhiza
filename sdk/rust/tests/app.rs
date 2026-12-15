@@ -91,7 +91,15 @@ fn receipt_fields(receipt: &ManagedKVReceipt) -> serde_json::Value {
 #[ignore = "only invoked by Sandbox with an isolated environment"]
 fn app_child() {
     let case = std::env::var("RHIZA_APP_TEST_CASE").unwrap();
-    if case == "reject" {
+    if case == "guard" {
+        for result in [
+            App::open_from_env().err(),
+            rhizadb::ManagedDb::open_from_env().err(),
+            rhizadb::Db::open_from_env().err(),
+        ] {
+            assert_eq!(result.unwrap().code, "invalid_request");
+        }
+    } else if case == "reject" {
         assert!(
             App::open_from_env().is_err(),
             "invalid config opened a writer"
@@ -104,6 +112,13 @@ fn app_child() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(matches!(&app, App::Direct(_)));
+        let target = format!("/recovery/probe?nonce={}", "ab".repeat(32));
+        let denial = app
+            .guard_probe("GET", &target, &["Bearer test-only"])
+            .err()
+            .expect("direct mode must not serve a recovery proof");
+        assert_eq!(denial.code, "invalid_request");
+        assert!(!denial.is_archive_sealed());
         if case == "seed" {
             app.execute(&ManagedExecuteRequest::sql(
                 "schema",
@@ -216,6 +231,23 @@ fn direct_local_restores_from_filesystem_backup() {
     sandbox.run("seed", "original", &vars);
     assert!(!sandbox.0.join("restored").exists());
     sandbox.run("read", "restored", &vars);
+}
+
+#[test]
+fn guarded_open_never_falls_back_or_accepts_direct() {
+    let sandbox = Sandbox::new();
+    for guard in ["", "before-ack-guard-v1", "async-guard-v1"] {
+        sandbox.run(
+            "guard",
+            "unexpected",
+            &[
+                ("RHIZA_GENERATION_GUARD", guard),
+                ("RHIZA_APP_MODE", "direct"),
+                ("RHIZA_LOCAL", "true"),
+            ],
+        );
+    }
+    assert!(!sandbox.0.join("unexpected").exists());
 }
 
 #[test]
