@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: ghcr.io/mrchypark/rhiza-operator:v0.39.1
+          image: ghcr.io/mrchypark/rhiza-operator:v0.39.2
           args: ["mode-controller"]
           envFrom:
             - secretRef:
