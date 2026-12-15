@@ -1756,19 +1756,20 @@ func (c *Core) recordQuorum(ctx context.Context, requests map[NodeID]RecordReque
 	}
 	quorum := cluster.QuorumSize()
 	summaries := make([]Summary, 0, quorum)
+	_, localPending := requests[c.nodeID]
 	var firstErr error
 	for completed := 0; completed < len(requests); completed++ {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case result := <-results:
+			if result.id == c.nodeID {
+				localPending = false
+			}
+			if request := requests[result.id]; result.err == nil && request.ReconfigurationID != (ValueHash{}) && result.summary.ReconfigurationID != request.ReconfigurationID {
+				result.err = fmt.Errorf("recorder %s returned a mismatched reconfiguration ID", result.id)
+			}
 			if result.err == nil {
-				if request := requests[result.id]; request.ReconfigurationID != (ValueHash{}) && result.summary.ReconfigurationID != request.ReconfigurationID {
-					if firstErr == nil {
-						firstErr = fmt.Errorf("recorder %s returned a mismatched reconfiguration ID", result.id)
-					}
-					continue
-				}
 				summaries = append(summaries, result.summary)
 				if len(summaries) == quorum {
 					return summaries, nil
@@ -1776,6 +1777,15 @@ func (c *Core) recordQuorum(ctx context.Context, requests map[NodeID]RecordReque
 			} else if firstErr == nil {
 				firstErr = result.err
 			}
+		}
+		remaining := len(requests) - completed - 1
+		// Do not release a failed proposal's slot while our own Record may
+		// still append or sync its receipt. Caller cancellation still wins.
+		if !localPending && len(summaries)+remaining < quorum {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			break
 		}
 	}
 	if firstErr != nil {
