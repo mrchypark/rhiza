@@ -528,6 +528,11 @@ func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target que
 		if errors.Is(op.err, quepaxa.ErrReconfigurationDrain) {
 			return 0, errors.Join(network.ErrNotReady, quepaxa.ErrReconfigurationDrain, refused)
 		}
+		// Preserve a guard refusal without attributing the shared worker's
+		// cancellation or deadline to a live waiter.
+		if errors.Is(op.err, network.ErrDurabilityUnavailable) {
+			return 0, errors.Join(network.ErrNotReady, network.ErrDurabilityUnavailable, refused)
+		}
 		return 0, errors.Join(network.ErrNotReady, refused)
 	}
 	if op.binding == nil || op.binding != n.internalApplication.Load() || op.binding.core != n.core || op.binding.lifetime.Err() != nil {

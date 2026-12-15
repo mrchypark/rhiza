@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -18,7 +19,13 @@ func TestManagedControlFailedWorkerDoesNotCancelLiveWaiter(t *testing.T) {
 	for _, workerError := range []struct {
 		name string
 		err  error
-	}{{"deadline", context.DeadlineExceeded}, {"canceled", context.Canceled}} {
+	}{
+		{"deadline", context.DeadlineExceeded},
+		{"canceled", context.Canceled},
+		{"unrelated", errors.New("unrelated proposal failure")},
+		{"durability", network.ErrDurabilityUnavailable},
+		{"wrapped-durability", fmt.Errorf("proposal: %w", network.ErrDurabilityUnavailable)},
+	} {
 		t.Run(workerError.name, func(t *testing.T) {
 			fixture := newManagedGraphAdmissionRaceFixture(t)
 			n := fixture.node
@@ -61,6 +68,9 @@ func TestManagedControlFailedWorkerDoesNotCancelLiveWaiter(t *testing.T) {
 			proof, err := n.waitManagedAppendOnlyBarrierProof(ctx, tip+1, op, done)
 			if ctx.Err() != nil || proof != 0 || !errors.Is(err, network.ErrNotReady) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("failed worker was attributed to the live waiter: proof=%d err=%v", proof, err)
+			}
+			if errors.Is(err, network.ErrDurabilityUnavailable) != errors.Is(workerError.err, network.ErrDurabilityUnavailable) {
+				t.Fatalf("wrong durability classification: %v", err)
 			}
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
