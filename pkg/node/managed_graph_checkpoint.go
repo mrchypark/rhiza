@@ -295,12 +295,18 @@ func (n *Node) advanceManagedGraphCheckpointCut(ctx context.Context) error {
 // Pending values are resolved by ordinary consensus at their original slots.
 // Once an owner is selected, its own certified barrier and replay are required.
 func (n *Node) waitManagedAppendOnlyControl(ctx context.Context, binding *internalApplicationBinding) error {
-	_, err := n.waitManagedAppendOnlyControlProof(ctx, binding)
+	_, err := n.managedControlProof(ctx, binding, false)
 	return err
 }
 
-// A zero slot means no owned barrier was needed, not certificate evidence.
+// Only the first normal admission round has another recovery opportunity
+// if a fresh recorder gap appears after passive certification.
 func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *internalApplicationBinding) (quepaxa.Slot, error) {
+	return n.managedControlProof(ctx, binding, true)
+}
+
+// A zero slot means no owned barrier was needed, not certificate evidence.
+func (n *Node) managedControlProof(ctx context.Context, binding *internalApplicationBinding, allowPassive bool) (quepaxa.Slot, error) {
 	if binding == nil || binding.core == nil || binding.core != n.core || n.server == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
 		return 0, logManagedControlWaitFailure("binding", fmt.Errorf("managed append-only admission binding unavailable"))
 	}
@@ -316,7 +322,7 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 		target = progress.RecorderTip
 	}
 	var candidate *quepaxa.ValueHash
-	if progress.SingleRecorderCandidate {
+	if allowPassive && progress.SingleRecorderCandidate {
 		candidate = &progress.RecorderHash
 	}
 	slot, err := n.selectManagedControlAt(ctx, binding, target, candidate)

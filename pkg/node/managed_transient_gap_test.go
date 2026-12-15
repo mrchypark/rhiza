@@ -142,3 +142,91 @@ func TestManagedTransientSQLGap(t *testing.T) {
 		})
 	}
 }
+
+// Finish any passive wait with real consensus, including an unintended
+// second wait. Only the first round may take that opportunity.
+func TestManagedTransientGapSecondRoundOwnsCutAcrossFreshISR(t *testing.T) {
+	f := newManagedGraphAdmissionRaceFixture(t)
+	f.transport.releaseHeld()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	n := f.node
+	write := func(id string) []byte {
+		t.Helper()
+		v, err := types.EncodeManagedGraphExecution(types.GraphCommand{RequestID: id, Cypher: "CREATE (:TransientGap {id:'" + id + "'})"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	first, second, fresh := write("first"), write("second"), write("fresh")
+	recordFreshAdmissionControl(t, ctx, f, 9, first, true)
+	var owner atomic.Pointer[managedGraphControlOperation]
+	var barriers atomic.Int32
+	defer localtesthooks.SetProposalEntry(func(value []byte) {
+		if ok, _ := types.DecodeReadBarrier(value); !ok {
+			return
+		}
+		barriers.Add(1)
+		n.managedGraphControlMu.Lock()
+		defer n.managedGraphControlMu.Unlock()
+		if op := n.managedGraphControl; op != nil && bytes.Equal(op.value, value) {
+			owner.Store(op)
+		}
+	})()
+	var waits atomic.Int32
+	afterRead, recorded, final := false, false, false
+	defer localtesthooks.Set(func(event string) {
+		switch event {
+		case "core:wait-tip:waiting":
+			p := n.core.RuntimeProgressSnapshot()
+			if !p.SingleRecorderCandidate || p.RecorderTip > 10 || owner.Load() != nil {
+				return
+			}
+			waits.Add(1)
+			v := first
+			if p.RecorderTip == 10 {
+				v = second
+			}
+			if slot, _, err := n.core.Propose(ctx, v); err != nil || slot != p.RecorderTip {
+				t.Fatalf("natural proposal slot=%d want=%d err=%v", slot, p.RecorderTip, err)
+			}
+		case "node:managed-control:post-readindex-owner-selected":
+			afterRead = true
+		case "node:managed-runtime-state:after-certified-tip":
+			if !afterRead || recorded {
+				return
+			}
+			recorded = true
+			if n.core.Tip() != 9 || n.material.Tip() != 9 || barriers.Load() != 0 {
+				t.Fatal("first natural certificate did not replay alone")
+			}
+			recordFreshAdmissionControl(t, ctx, f, 10, second, true)
+		case "node:managed-admission:before-final-runtime-observation":
+			final = true
+			recordFreshAdmissionControl(t, ctx, f, n.core.Tip()+1, fresh, false)
+		}
+	})()
+	if err := n.admitInternalApplication(ctx); err != nil {
+		t.Fatalf("fresh ISR invalidated admission: %v", err)
+	}
+	if !recorded || !final || waits.Load() != 1 || barriers.Load() != 1 {
+		t.Fatalf("second=%t final=%t waits=%d barriers=%d", recorded, final, waits.Load(), barriers.Load())
+	}
+	op := owner.Load()
+	if op == nil {
+		t.Fatal("no actual second-round owner")
+	}
+	d, ok := n.core.CertifiedValue(op.slot)
+	if !ok {
+		t.Fatal("missing owner decision")
+	}
+	requireFreshAdmissionOwnCertificate(t, f, 10, second, op, d.Value)
+	p := n.core.RuntimeProgressSnapshot()
+	if p.CertifiedTip != op.slot || n.material.Tip() != uint64(op.slot) || p.RecorderTip != op.slot+1 || p.RecorderHash != sha256.Sum256(fresh) || p.RecorderHashIsCertified {
+		t.Fatalf("fresh write crossed owned cut: %+v", p)
+	}
+	if _, ok := n.core.CertifiedValue(p.RecorderTip); ok {
+		t.Fatal("unexpected fresh certificate")
+	}
+}

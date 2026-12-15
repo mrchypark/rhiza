@@ -390,7 +390,7 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 	if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		localtesthooks.Hit("node:managed-control:post-readindex-owner-selected")
 		if verifiedBarrier == 0 {
-			verifiedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+			verifiedBarrier, err = n.managedControlProof(ctx, binding, false)
 		}
 		if err != nil {
 			logManagedGraphAdmissionTargetFailure("admitted", "owned_wait", target, err)
@@ -427,7 +427,9 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 	// Certified but unapplied decisions are handled separately below with a
 	// fixed local prefix, so recorder data never becomes admission authority.
 	if verifiedBarrier == 0 && state.RecorderTip > state.CertifiedTip && isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		verifiedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+		// This is the last recovery round. A passive certificate cannot
+		// protect the cut against another ISR at the final observation.
+		verifiedBarrier, err = n.managedControlProof(ctx, binding, false)
 		if err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionStageFailureRound("admitted", "pre_control", 2, err)
@@ -1161,7 +1163,7 @@ func (n *Node) AdmitManaged(ctx context.Context) error {
 	var ownedBarrier quepaxa.Slot
 	if binding != nil && isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
 		var err error
-		ownedBarrier, err = n.waitManagedAppendOnlyControlProof(ctx, binding)
+		ownedBarrier, err = n.managedControlProof(ctx, binding, false)
 		if err != nil {
 			if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				logManagedGraphAdmissionStageFailure("initial", "pre_control", err)
