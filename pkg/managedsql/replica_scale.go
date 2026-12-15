@@ -68,6 +68,9 @@ type replicaLeaveProof struct {
 // The Deployment is changed only by the operator; this method changes
 // membership only after the exact approved Pod topology appears.
 func (h *Host) ReconcileExternalReplicas(ctx context.Context) (string, error) {
+	if h.cfg.ExperimentalGenerationGuard {
+		return "disabled", errGuardMembership
+	}
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
 

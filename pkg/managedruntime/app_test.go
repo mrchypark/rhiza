@@ -10,7 +10,7 @@ import (
 )
 
 func TestAppConfigUsesOnlyPVCFile(t *testing.T) {
-	for _, key := range []string{"POD_NAME", "POD_NAMESPACE", "POD_UID", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID"} {
+	for _, key := range []string{"POD_NAME", "POD_NAMESPACE", "POD_UID", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_GENERATION_GUARD"} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
 			t.Fatal(err)
@@ -49,7 +49,7 @@ func TestAppConfigUsesOnlyPVCFile(t *testing.T) {
 }
 
 func TestOpenAppRejectsPartialManagedIdentityBeforeDirectOpen(t *testing.T) {
-	keys := []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}
+	keys := []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE", "RHIZA_GENERATION_GUARD"}
 	for _, key := range append(keys, "RHIZA_PVC_CONFIG") {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {

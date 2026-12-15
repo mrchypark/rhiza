@@ -33,13 +33,27 @@ type managedOpenRequest struct {
 }
 
 func goOpenManaged(input []byte) []byte {
-	return openManaged(input, false)
+	return openManaged(context.Background(), input, false)
 }
 
-func openManaged(input []byte, app bool) []byte {
+func rejectGuardedDirect() []byte {
+	if _, present := os.LookupEnv(operator.GenerationGuardEnv); present {
+		return marshalError("invalid_request", "guarded runtime requires managed mode")
+	}
+	return nil
+}
+
+func openManaged(parent context.Context, input []byte, app bool) []byte {
 	var request managedOpenRequest
 	if validInput(input) != nil || bytes.Equal(bytes.TrimSpace(input), []byte("null")) || decodeStrict(input, &request) != nil {
 		return marshalError("invalid_request", "invalid managed open request")
+	}
+	guard, guarded := os.LookupEnv(operator.GenerationGuardEnv)
+	if guarded {
+		cfg, err := managedruntime.AppConfigFromEnvironment()
+		if err != nil || cfg != nil || request != (managedOpenRequest{}) || (guard != operator.GuardOnlyVersion && guard != operator.AsyncGuardVersion) {
+			return marshalError("invalid_request", "guarded runtime requires installed managed configuration")
+		}
 	}
 	if request.RuntimeProfile == "" {
 		request.RuntimeProfile = operator.V1Alpha2ManagedRuntimeProfilePath
@@ -67,36 +81,28 @@ func openManaged(input []byte, app bool) []byte {
 	if err != nil {
 		return marshalError("invalid_request", "invalid managed profile")
 	}
+	if guarded != (profile.GuardOnly != nil) || guarded && (!profile.EmbeddedRuntime || profile.GuardOnly.Version != guard) {
+		return marshalError("invalid_request", "guarded runtime differs from installed profile")
+	}
 	kube, err := operator.NewInCluster(ref.Namespace)
 	if err != nil {
 		return marshalError("not_ready", "managed Kubernetes client unavailable")
 	}
 	localtesthooks.HitManagedKubeClient(kube.Client)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	opening, finishOpening := managedStartupContext(ctx, defaultTimeout)
-	cfg, cleanup, err := managedbootstrap.LoadConfig(opening, managedbootstrap.ConfigRequest{Kube: kube, Ref: ref, PodName: pod, PodUID: uid, IdentityPath: request.IdentityFile, BootstrapPath: request.HandoffFile, RepairPath: request.RepairHandoffFile, Profile: profile})
-	if err != nil {
-		err = errors.Join(err, finishOpening())
+	rt, err := managedruntime.Open(opening, managedruntime.RuntimeRequest{
+		Kube: kube, Ref: ref, PodName: pod, PodUID: uid, IdentityPath: request.IdentityFile,
+		BootstrapPath: request.HandoffFile, RepairPath: request.RepairHandoffFile, Profile: profile,
+	})
+	if err = errors.Join(err, finishOpening()); err != nil {
 		cancel()
-		_ = cleanup()
-		return managedOpenError(false, err)
-	}
-	host, err := managedsql.Open(opening, cfg)
-	err = errors.Join(err, finishOpening())
-	if err != nil {
-		cancel()
-		if host != nil {
-			_ = host.Close()
+		if rt != nil {
+			_ = rt.Close()
 		}
-		_ = cleanup()
 		return managedOpenError(true, err)
 	}
-	repairDone := make(chan struct{})
-	go func() {
-		defer close(repairDone)
-		managedruntime.RunReplacementLoop(ctx, host, cfg)
-	}()
-	return registerOpenedEntry(&ffiEntry{managed: host, cleanup: cleanup, repairDone: repairDone, ctx: ctx, cancel: cancel, drained: make(chan struct{})}, app)
+	return registerOpenedEntry(&ffiEntry{managed: rt.Host(), runtime: rt, guarded: guarded, ctx: ctx, cancel: cancel, drained: make(chan struct{})}, app)
 }
 
 // Only fixed labels are logged: underlying errors can contain credentials,
@@ -222,6 +228,9 @@ func registerOpenedEntry(entry *ffiEntry, app bool) []byte {
 }
 
 func (entry *ffiEntry) closeOwned() error {
+	if entry.runtime != nil {
+		return entry.runtime.Close()
+	}
 	var err error
 	if entry.repairDone != nil {
 		<-entry.repairDone
@@ -246,6 +255,11 @@ func dispatchManaged(ctx context.Context, entry *ffiEntry, call callEnvelope) (a
 		return nil
 	}
 	switch call.Operation {
+	case "guard_probe":
+		if !entry.guarded {
+			return nil, &ffiError{Code: "invalid_request", Message: "guarded runtime required"}
+		}
+		return forwardProbe(ctx, entry.managed.GuardProbe, call.Request)
 	case "execute":
 		var r managedsql.ExecuteRequest
 		if err := decode(&r); err != nil {

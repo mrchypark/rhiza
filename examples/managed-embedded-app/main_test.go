@@ -14,6 +14,7 @@ import (
 
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
+	"github.com/mrchypark/rhiza/pkg/network"
 )
 
 type fakeDB struct {
@@ -22,6 +23,33 @@ type fakeDB struct {
 	write          rhiza.ExecuteRequest
 	migrationError error
 	migrations     []rhiza.Migration
+}
+
+type probeDB struct{ *fakeDB }
+
+func (db probeDB) GuardProbe(_ context.Context, auth, nonce string) (network.RecoveryProbe, error) {
+	if auth != "Bearer operator" {
+		return network.RecoveryProbe{}, errors.New("unexpected credential")
+	}
+	return network.RecoveryProbe{Nonce: nonce}, nil
+}
+
+func TestAppSharesListenerWithRecoveryProbe(t *testing.T) {
+	h := handler(probeDB{&fakeDB{}})
+	nonce := strings.Repeat("a", 64)
+	req := httptest.NewRequest(http.MethodGet, "/recovery/probe?nonce="+nonce, nil)
+	req.Header.Set("Authorization", "Bearer operator")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var probe network.RecoveryProbe
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &probe) != nil || probe.Nonce != nonce {
+		t.Fatal("operator challenge did not reach app probe")
+	}
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusOK {
+		t.Fatal("application readiness route lost")
+	}
 }
 
 func TestInvalidModeOrPVCNeverFallsBack(t *testing.T) {

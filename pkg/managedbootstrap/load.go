@@ -5,6 +5,7 @@ package managedbootstrap
 import (
 	"context"
 	"errors"
+	"os"
 
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/operator"
@@ -21,6 +22,13 @@ type ConfigRequest struct {
 // LoadConfig returns verified configuration and an owned SDK cleanup function.
 // Cleanup must run after Host.Close; failed/partial local evidence is preserved.
 func LoadConfig(ctx context.Context, r ConfigRequest) (managedsql.Config, func() error, error) {
+	// Check before resolving any PVC or learner handoff. The original voter
+	// path additionally verifies the live assignment and recovery anchor.
+	guard := r.Profile.GuardOnly
+	env := os.Getenv(operator.GenerationGuardEnv)
+	if (guard == nil && env != "") || (guard != nil && (env == "" || env != guard.Version)) {
+		return managedsql.Config{}, func() error { return nil }, errors.New("managed writer guard differs from installed profile")
+	}
 	ctx, r, err := r.resolvePVC(ctx)
 	if err != nil {
 		return managedsql.Config{}, func() error { return nil }, err

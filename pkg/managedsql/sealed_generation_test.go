@@ -3,6 +3,7 @@ package managedsql
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -528,10 +529,20 @@ func runManagedForkLiveQuorums(t *testing.T, durability types.ObjectStoreDurabil
 		}
 	}
 	write := ExecuteRequest{RequestID: "new-write", SQL: "INSERT INTO restored VALUES(1)"}
+	nonce := strings.Repeat("a", 64)
+	token := fresh[0].cfg.Runtime.AdminToken
+	probe, err := fresh[0].GuardProbe(ctx, "Bearer "+token, nonce)
+	if err != nil || !network.VerifyRecoveryProbe(probe, nonce, token) || !probe.Status.Quorum ||
+		probe.Status.Durability != string(durability) || probe.Status.AppliedTip < uint64(result.Tip) {
+		t.Fatalf("restored voter probe failed: %v", err)
+	}
 	query := QueryRequest{SQL: "SELECT COUNT(*) FROM restored", Consistency: "linearizable"}
 	for _, h := range old {
 		if err := h.Ready(ctx); err != nil {
 			t.Fatal("source stopped", err)
+		}
+		if probe, err := h.GuardProbe(ctx, "Bearer "+h.cfg.Runtime.AdminToken, nonce); !errors.Is(err, network.ErrDurabilityUnavailable) || probe.MAC != "" {
+			t.Fatal("sealed source returned recovery proof", err)
 		}
 		if _, err := h.Query(ctx, query); !errors.Is(err, network.ErrDurabilityUnavailable) {
 			t.Fatal("sealed source linearizable SQL", err)

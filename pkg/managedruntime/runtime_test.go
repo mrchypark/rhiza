@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
@@ -14,6 +15,30 @@ func TestValidateRejectsIncompleteIdentity(t *testing.T) {
 	if err := validate(req); err == nil {
 		t.Fatal("missing kube client and pod identity must fail closed")
 	}
+}
+
+func TestGuardedEmbeddedStartup(t *testing.T) {
+	req := RuntimeRequest{
+		Kube: &operator.Kubernetes{}, Ref: operator.V1Alpha2ClusterRef{Name: "orders", Namespace: "orders", UID: "uid"},
+		PodName: "writer", PodUID: "pod", IdentityPath: "identity", BootstrapPath: "bootstrap", RepairPath: "repair",
+	}
+	for _, version := range []string{operator.GuardOnlyVersion, operator.AsyncGuardVersion} {
+		req.Profile = operator.V1Alpha2RuntimeProfile{GuardOnly: &operator.V1Alpha2GuardOnlyProfile{Version: version}}
+		if err := validate(req); err == nil {
+			t.Fatal("reference guard accepted as embedded")
+		}
+		req.Profile.EmbeddedRuntime = true
+		if err := validate(req); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(operator.GenerationGuardEnv, "")
+		if rt, err := Open(t.Context(), req); rt != nil || err == nil || err.Error() != "managed writer guard differs from installed profile" {
+			t.Fatalf("missing %s environment passed bootstrap: %v", version, err)
+		}
+	}
+	// Both Go and FFI call this entrypoint; it must not even inspect the
+	// authority or start a repair attempt for guarded configurations.
+	RunReplacementLoop(t.Context(), nil, managedsql.Config{ExperimentalGenerationGuard: true})
 }
 
 func TestConcurrentCloseRunsCleanupOnce(t *testing.T) {
