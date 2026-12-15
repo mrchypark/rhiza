@@ -66,9 +66,12 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	objStoreBatchDelay, err := parseConfigEnvDuration("RHIZA_OBJSTORE_BATCH_DELAY", "2ms", func(v time.Duration) bool { return v > 0 && v <= time.Second })
-	if err != nil {
-		return Config{}, err
+	var objStoreBatchDelay time.Duration
+	if local || os.Getenv("RHIZA_OBJSTORE_BATCH_DELAY") != "" {
+		objStoreBatchDelay, err = parseConfigEnvDuration("RHIZA_OBJSTORE_BATCH_DELAY", "2ms", func(v time.Duration) bool { return v > 0 && v <= time.Second })
+		if err != nil {
+			return Config{}, err
+		}
 	}
 	objStoreGCInterval, err := parseConfigEnvDuration("RHIZA_OBJSTORE_GC_INTERVAL", "1h", func(v time.Duration) bool { return v >= 0 })
 	if err != nil {
