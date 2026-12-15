@@ -802,8 +802,15 @@ func (n *Node) ensureGuardedAsyncDurability(ctx context.Context, through quepaxa
 	if n.archive.Tip() == 0 {
 		err := n.archive.CheckUnsealed(ctx)
 		if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.managedStartup.Identity.Fresh &&
-			!n.managedStartup.existingRegisteredWAL && n.managedApplicationStartDone.Load() {
-			return n.archive.SyncThrough(ctx, n.core, through)
+			!n.managedStartup.existingRegisteredWAL {
+			if n.managedApplicationStartDone.Load() {
+				return n.archive.SyncThrough(ctx, n.core, through)
+			}
+			// The first checkpoint may own a certified barrier before any
+			// migration. Do not authorize application writes at this boundary.
+			if n.managedInitiallyAdmitted.Load() && n.managedStartup.BootstrapMember && n.core.IsVoter() {
+				return n.syncInitialGuardedBarriers(ctx, through, err)
+			}
 		}
 		return err
 	}
@@ -851,6 +858,28 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 	return nil
 }
 
+// syncInitialGuardedBarriers is only for a fresh, unregistered original
+// voter that observed a missing HEAD. Require the entire local prefix to be
+// certified, applied read barriers. This does not record application start.
+func (n *Node) syncInitialGuardedBarriers(ctx context.Context, through quepaxa.Slot, missing error) error {
+	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || through == 0 || n.core.Tip() != through || n.core.RecorderTip() != through || n.material == nil || n.material.Tip() != uint64(through) {
+		return missing
+	}
+	for slot := through; slot > 0; slot-- {
+		decision, ok := n.core.CertifiedValue(slot)
+		if barrier, err := types.DecodeReadBarrier(decision.Value); !ok || err != nil || !barrier || len(decision.Certificate) == 0 {
+			return missing
+		}
+		if err := n.core.ValidateCertifiedValue(ctx, decision); err != nil {
+			return err
+		}
+	}
+	if err := n.archive.SyncThrough(ctx, n.core, through); err != nil {
+		return err
+	}
+	return n.checkManagedGeneration(ctx, through)
+}
+
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 	if err := n.checkManagedGeneration(ctx, 0); err != nil {
 		// Only a verified, freshly initialized original voter can originate
@@ -861,22 +890,7 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 			return err
 		}
 		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
-			// Initial admission may itself certify read barriers before the
-			// first Async publication. Never infer virginity from WAL alone.
-			if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || tip == 0 ||
-				n.core.RecorderTip() != tip || n.material.Tip() != uint64(tip) {
-				return err
-			}
-			for slot := tip; slot > 0; slot-- {
-				decision, ok := n.core.CertifiedValue(slot)
-				if barrier, decodeErr := types.DecodeReadBarrier(decision.Value); !ok || decodeErr != nil || !barrier {
-					return err
-				}
-			}
-			if err := n.archive.SyncThrough(ctx, n.core, tip); err != nil {
-				return err
-			}
-			if err := n.checkManagedGeneration(ctx, tip); err != nil {
+			if err := n.syncInitialGuardedBarriers(ctx, tip, err); err != nil {
 				return err
 			}
 		}

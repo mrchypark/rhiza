@@ -245,6 +245,11 @@ func newManagedGraphAppendOnlyAdmissionFixture(t *testing.T) *managedGraphAppend
 
 func newManagedAppendOnlyAdmissionFixture(t *testing.T, clusterName string, policy sqlpolicy.MaterializationPolicy, protocol string, validate func([]byte) error) *managedGraphAppendOnlyAdmissionFixture {
 	t.Helper()
+	return newManagedAdmissionPrefix(t, clusterName, policy, protocol, validate, 8, false)
+}
+
+func newManagedAdmissionPrefix(t *testing.T, clusterName string, policy sqlpolicy.MaterializationPolicy, protocol string, validate func([]byte) error, tip uint64, guardAsync bool) *managedGraphAppendOnlyAdmissionFixture {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	transport := newManagedAppendOnlyAdmissionTransport()
@@ -280,6 +285,12 @@ func newManagedAppendOnlyAdmissionFixture(t *testing.T, clusterName string, poli
 		config := &types.ExecutionConfig{NodeID: member.ID, ClusterID: clusterID, Members: cluster.Members, DataDir: t.TempDir(), ObjStorePrefix: clusterName, ObjStoreProvider: "memory", ObjStoreBucket: "test", ObjStoreRegion: "local"}
 		n := New(config)
 		n.managedStartup = &ManagedStartupConfig{expectedPolicy: policy, Identity: ManagedStartupIdentity{ApplicationProtocol: protocol, EvidenceFormat: protocol, Member: recovery.PreparedStartupIdentity{ClusterUID: string(clusterID), NodeID: string(member.ID)}}}
+		if guardAsync {
+			config.ObjStoreDurability = types.ObjectStoreDurabilityAsync
+			n.managedStartup.ExperimentalGenerationGuard = true
+			n.managedStartup.BootstrapMember = true
+			n.managedStartup.Identity.Fresh = true
+		}
 		source, memberDigest, err := n.preparedBindingDigestsForProtocol(protocol)
 		if err != nil {
 			t.Fatal(err)
@@ -340,7 +351,7 @@ func newManagedAppendOnlyAdmissionFixture(t *testing.T, clusterName string, poli
 	node1.managedInitiallyAdmitted.Store(true)
 	node1.managedGraphInitialRootDone = make(chan struct{})
 	close(node1.managedGraphInitialRootDone)
-	for slot := uint64(1); slot <= 8; slot++ {
+	for slot := uint64(1); slot <= tip; slot++ {
 		var nonce [types.ReadBarrierNonceSize]byte
 		for i := range nonce {
 			nonce[i] = byte(slot + uint64(i))
@@ -364,7 +375,10 @@ func newManagedAppendOnlyAdmissionFixture(t *testing.T, clusterName string, poli
 	}
 	node1.server = server
 	t.Cleanup(server.Close)
-	if node1.core.Tip() != 8 || node1.core.RecorderTip() != 8 || mat.Tip() != 8 {
+	if guardAsync {
+		node1.installManagedGenerationGuard(server)
+	}
+	if uint64(node1.core.Tip()) != tip || uint64(node1.core.RecorderTip()) != tip || mat.Tip() != tip {
 		t.Fatalf("fixture did not establish aligned actual prefix: certified=%d recorded=%d applied=%d", node1.core.Tip(), node1.core.RecorderTip(), mat.Tip())
 	}
 	return &managedGraphAppendOnlyAdmissionFixture{node: node1, transport: transport, policy: policy, protocol: protocol, validate: validate, bucket: bucket}
