@@ -1,0 +1,144 @@
+//go:build rhiza_local_testhooks
+
+package node
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
+)
+
+func TestManagedTransientSQLGap(t *testing.T) {
+	for _, mode := range []string{"certify", "concurrent-owner", "cancel", "binding-close", "persistent"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newManagedAppendOnlyAdmissionFixture(t, "transient-sql", sqlpolicy.ManagedRequestMaterializationPolicy, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, types.ValidateManagedKVExecutionPolicy)
+			n := f.node
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			defer f.transport.releaseAll()
+			value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "create", SQL: "CREATE TABLE transient_gap(id INTEGER PRIMARY KEY)"}, {RequestID: "insert", SQL: "INSERT INTO transient_gap VALUES(1)"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := quepaxa.ValueHash(sha256.Sum256(value))
+			var barriers atomic.Int32
+			defer localtesthooks.SetProposalEntry(func(v []byte) {
+				if ok, _ := types.DecodeReadBarrier(v); ok {
+					barriers.Add(1)
+				}
+			})()
+			if mode == "persistent" {
+				f.transport.releaseAll()
+				for _, core := range f.transport.graphReviewTransport {
+					if _, err := core.Record(ctx, quepaxa.RecordRequest{Slot: 9, Step: 5, ConfigID: 1, Proposal: quepaxa.Proposal{ProposerID: "n2", Hash: hash, Value: value}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := n.admitInternalApplication(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				proposal := make(chan error, 1)
+				go func() { _, _, err := n.core.Propose(ctx, value); proposal <- err }()
+				f.awaitPendingControl(t)
+				for n.core.RecorderCandidateValue(hash, len(value)) == nil {
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case <-time.After(time.Millisecond):
+					}
+				}
+				caller, stop := context.WithCancel(ctx)
+				defer stop()
+				var entered atomic.Bool
+				var owner chan error
+				defer localtesthooks.Set(func(name string) {
+					if name == "node:managed-control:waiter-entered" {
+						f.transport.releaseAll()
+					}
+					if name != "core:wait-tip:waiting" || !entered.CompareAndSwap(false, true) {
+						return
+					}
+					if mode == "cancel" {
+						stop()
+						return
+					}
+					if mode == "binding-close" {
+						n.internalApplication.Load().cancel()
+						return
+					}
+					f.transport.releaseAll()
+					if err := awaitProposal(t, proposal); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "concurrent-owner" {
+						f.transport.addGate(10)
+						owner = make(chan error, 1)
+						go func() { owner <- n.advanceManagedGraphCheckpointCut(ctx) }()
+						if !f.transport.waitEntered(ctx, 10) {
+							t.Fatal("publisher did not enter slot 10")
+						}
+					}
+				})()
+				binding := n.internalApplication.Load()
+				short, end := context.WithTimeout(ctx, time.Millisecond)
+				defer end()
+				if ordinaryWriteCertified(short, binding, 9, hash) || entered.Load() {
+					t.Fatal("short deadline took the speculative wait path")
+				}
+				slot, err := n.waitManagedAppendOnlyControlProof(caller, binding)
+				if !entered.Load() {
+					t.Fatal("ordinary candidate did not reach passive wait")
+				}
+				if mode == "cancel" || mode == "binding-close" {
+					wantErr := context.Canceled
+					if mode == "binding-close" {
+						wantErr = network.ErrNotReady
+					}
+					if !errors.Is(err, wantErr) || barriers.Load() != 0 || n.core.Tip() != 8 {
+						t.Fatalf("cancel: %v barriers=%d tip=%d", err, barriers.Load(), n.core.Tip())
+					}
+					f.transport.releaseAll()
+					if err := awaitProposal(t, proposal); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if owner != nil {
+					if err := awaitProposal(t, owner); err != nil {
+						t.Fatal(err)
+					}
+					if slot != 10 {
+						t.Fatalf("did not join publisher: proof=%d", slot)
+					}
+				} else if slot != 0 {
+					t.Fatalf("ordinary certificate became proof %d", slot)
+				}
+				if err := n.admitInternalApplication(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := uint64(10)
+			if mode == "certify" {
+				want = 9
+			}
+			d, ok := n.core.CertifiedValue(9)
+			if !ok || !bytes.Equal(d.Value, value) || len(d.Certificate) == 0 || uint64(n.core.Tip()) != want || n.material.Tip() != want || barriers.Load() != int32(want-9) {
+				t.Fatalf("certified=%t tip=%d applied=%d barriers=%d", ok, n.core.Tip(), n.material.Tip(), barriers.Load())
+			}
+		})
+	}
+}

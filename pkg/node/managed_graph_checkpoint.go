@@ -293,7 +293,7 @@ func (n *Node) advanceManagedGraphCheckpointCut(ctx context.Context) error {
 }
 
 // Pending values are resolved by ordinary consensus at their original slots.
-// Admission still requires this operation's own certified barrier and replay.
+// Once an owner is selected, its own certified barrier and replay are required.
 func (n *Node) waitManagedAppendOnlyControl(ctx context.Context, binding *internalApplicationBinding) error {
 	_, err := n.waitManagedAppendOnlyControlProof(ctx, binding)
 	return err
@@ -315,7 +315,11 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 	if progress.RecorderTip > progress.CertifiedTip {
 		target = progress.RecorderTip
 	}
-	slot, err := n.waitManagedControlAt(ctx, binding, target)
+	var candidate *quepaxa.ValueHash
+	if progress.SingleRecorderCandidate {
+		candidate = &progress.RecorderHash
+	}
+	slot, err := n.selectManagedControlAt(ctx, binding, target, candidate)
 	if !errors.Is(err, errManagedControlShortProof) {
 		return slot, err
 	}
@@ -332,21 +336,85 @@ func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *i
 }
 
 func (n *Node) waitManagedControlAt(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot) (quepaxa.Slot, error) {
-	n.managedGraphControlMu.Lock()
-	if op := n.managedGraphControl; op != nil {
-		select {
-		case <-op.done:
-			n.managedGraphControl = nil
-		default:
-			if op.binding != binding || !managedGraphControlOwnBarrierMatches(op, op.hash) {
-				n.managedGraphControlMu.Unlock()
-				return 0, logManagedControlWaitFailure("binding", network.ErrNotReady)
-			}
-			n.managedGraphControlMu.Unlock()
-			return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
-		}
+	return n.selectManagedControlAt(ctx, binding, target, nil)
+}
+
+func managedOrdinaryWrite(protocol string, value []byte) bool {
+	if len(value) == 0 || len(value) > quepaxa.MaxReplicatedValueBytes {
+		return false
 	}
-	if target == 0 {
+	if protocol == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
+		if _, ok, err := types.DecodeManagedGraphExecution(value); ok || err != nil {
+			return ok && err == nil
+		}
+	} else if protocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
+		return false
+	}
+	if batch, ok, err := types.DecodeSQLBatch(value); ok || err != nil {
+		return ok && err == nil && len(batch) > 0
+	}
+	if _, ok, err := types.DecodeManagedKVCommand(value); ok || err != nil {
+		return ok && err == nil
+	}
+	batch, ok, err := types.DecodeManagedKVBatch(value)
+	return ok && err == nil && len(batch) > 0
+}
+
+// Give the original proposer one brief chance to finish. Only a matching
+// contiguous certificate can remove the need to start recovery.
+func ordinaryWriteCertified(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot, hash quepaxa.ValueHash) bool {
+	const grace = 2 * time.Millisecond
+	// Leave short-budget callers on the immediate recovery path.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 4*grace {
+		return false
+	}
+	value := binding.core.RecorderCandidateValue(hash, 64<<10)
+	if len(value) == 0 || sha256.Sum256(value) != hash || !managedOrdinaryWrite(binding.identity.ApplicationProtocol, value) {
+		return false
+	}
+	wait, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+	stop := context.AfterFunc(binding.lifetime, cancel)
+	defer stop()
+	// Resolve a timeout racing tip notification against the actual decision.
+	_ = binding.core.WaitTip(wait, target)
+	return binding.core.HasRecentCertificate(target, hash)
+}
+
+func (n *Node) selectManagedControlAt(ctx context.Context, binding *internalApplicationBinding, target quepaxa.Slot, candidate *quepaxa.ValueHash) (quepaxa.Slot, error) {
+	certified := false
+	for {
+		n.managedGraphControlMu.Lock()
+		if op := n.managedGraphControl; op != nil {
+			select {
+			case <-op.done:
+				n.managedGraphControl = nil
+			default:
+				if op.binding != binding || !managedGraphControlOwnBarrierMatches(op, op.hash) {
+					n.managedGraphControlMu.Unlock()
+					return 0, logManagedControlWaitFailure("binding", network.ErrNotReady)
+				}
+				n.managedGraphControlMu.Unlock()
+				return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
+			}
+		}
+		if candidate != nil {
+			n.managedGraphControlMu.Unlock()
+			certified = ordinaryWriteCertified(ctx, binding, target, *candidate)
+			candidate = nil
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !binding.core.CanParticipateReadIndex() {
+				return 0, network.ErrNotReady
+			}
+			// Re-select under the mutex even on success. A concurrent owner
+			// must cover the original target, never a reduced minimum of zero.
+			continue
+		}
+		break
+	}
+	if target == 0 || certified {
 		n.managedGraphControlMu.Unlock()
 		return 0, nil
 	}
