@@ -523,6 +523,18 @@ Common settings are:
 | `RHIZA_ADMIN_TOKEN` | empty | Learner-to-voter sync credential |
 | `RHIZA_OBJSTORE_PROVIDER` | empty | `filesystem`, `s3`, `gcs`, or `azure` |
 | `RHIZA_OBJSTORE_DIR` | empty | Filesystem provider directory |
+| `RHIZA_OBJSTORE_BATCH_DELAY` | HA: unset; Local: `2ms` | Archive batching delay. If set, must be positive and at most `1s`. |
+
+In HA, the write batcher dispatches idle SQL, KV, and Graph writes immediately
+and groups requests that are already queued. The archive also starts without
+a batching timer by default. Set `RHIZA_OBJSTORE_BATCH_DELAY=2ms` to restore
+the previous environment default. This gives more writes a chance to share
+an archive publication but can delay acknowledgement in `BeforeAck` mode.
+These settings do not guarantee response times.
+
+`BeforeAck` still waits for durable archive publication before reporting success.
+With `Async`, losing all replicas and their local data can still erase
+acknowledged writes that have not yet reached the archive.
 
 Cloud credentials and tuning use the remaining `RHIZA_OBJSTORE_*` variables.
 `RHIZA_FILESYSTEM_DIR` remains an alias for `RHIZA_OBJSTORE_DIR`; conflicting

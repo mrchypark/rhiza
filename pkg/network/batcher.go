@@ -49,26 +49,27 @@ type batchJob struct {
 }
 
 type mutationBatcher[T any] struct {
-	propose    func(context.Context, []byte) (quepaxa.Slot, error)
-	apply      func(context.Context, quepaxa.Slot) error
-	encodeItem func(T) ([]byte, error)
-	assemble   func([][]byte) ([]byte, error)
-	requestID  func(T) string
-	baseSize   int
-	valueLimit int
-	batchLimit int
-	localMode  bool // Set before publication; read only after receiving the first item.
-	input      chan *batchItem
-	jobs       chan batchJob
-	inflight   chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	once       sync.Once
-	wg         sync.WaitGroup
-	budgetMu   sync.Mutex
-	queuedN    int
-	queuedByte int
-	inflightB  int
+	propose        func(context.Context, []byte) (quepaxa.Slot, error)
+	apply          func(context.Context, quepaxa.Slot) error
+	encodeItem     func(T) ([]byte, error)
+	assemble       func([][]byte) ([]byte, error)
+	requestID      func(T) string
+	baseSize       int
+	valueLimit     int
+	batchLimit     int
+	localMode      bool // Set before publication; read only after receiving the first item.
+	input          chan *batchItem
+	jobs           chan batchJob
+	inflight       chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	once           sync.Once
+	wg             sync.WaitGroup
+	budgetMu       sync.Mutex
+	queuedN        int
+	queuedByte     int
+	inflightB      int
+	lastCompletion time.Time // protected by budgetMu
 }
 
 func (b *mutationBatcher[T]) encodedValueLimit() int {
@@ -233,6 +234,7 @@ func (b *mutationBatcher[T]) run() {
 	var ewmaRate float64
 	var lastArrival time.Time
 	var timer *time.Timer
+	var previousBurst bool
 	for {
 		first, ok := b.next(carry)
 		carry = nil
@@ -246,6 +248,9 @@ func (b *mutationBatcher[T]) run() {
 		items := []*batchItem{first}
 		encoded := [][]byte{first.encoded}
 		encodedSize := b.baseSize + len(first.encoded)
+		// A completed batch can wake many callers just before the queue refills.
+		// Measure idle time from completion, not dispatch (which may be slow).
+		coalesce := b.localMode || b.hasDemand(first.enqueued, previousBurst)
 		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
 
 	collect:
@@ -254,16 +259,11 @@ func (b *mutationBatcher[T]) run() {
 			select {
 			case next = <-b.input:
 			default:
-				// HA: drain ready bursts even when idle, but only wait for future
-				// arrivals when there is proposal work to overlap.
-				if !b.localMode && len(b.inflight) == 0 {
+				if !coalesce && len(items) == 1 {
 					break collect
 				}
 				age := time.Since(first.enqueued)
 				wait := adaptiveWait(ewmaRate, encodedSize, age)
-				if !b.localMode {
-					wait = min(wait, maxAdaptiveLinger-age)
-				}
 				if wait <= 0 {
 					break collect
 				}
@@ -294,8 +294,17 @@ func (b *mutationBatcher[T]) run() {
 			encoded = append(encoded, next.encoded)
 			encodedSize += 1 + len(next.encoded)
 		}
+		previousBurst = len(items) > 1
 		b.dispatch(items, encoded)
 	}
+}
+
+func (b *mutationBatcher[T]) hasDemand(enqueued time.Time, previousBurst bool) bool {
+	b.budgetMu.Lock()
+	defer b.budgetMu.Unlock()
+	// Latch overlap even if the worker finished between enqueue and dequeue.
+	return len(b.inflight) != 0 || enqueued.Before(b.lastCompletion) ||
+		(previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset)
 }
 
 func (b *mutationBatcher[T]) next(carry *batchItem) (*batchItem, bool) {
@@ -400,6 +409,7 @@ func (b *mutationBatcher[T]) worker() {
 func (b *mutationBatcher[T]) releaseInflight(size int) {
 	b.budgetMu.Lock()
 	b.inflightB -= size
+	b.lastCompletion = time.Now()
 	b.budgetMu.Unlock()
 	<-b.inflight
 }

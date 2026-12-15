@@ -335,9 +335,9 @@ func checkIdleDispatch[T any](t *testing.T, b *mutationBatcher[T], command T) {
 	}
 }
 
-func TestBusyMutationLingerDoesNotRestart(t *testing.T) {
+func TestBusyMutationCoalescesSuccessiveWaves(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		values := make(chan []byte, 3)
+		values := make(chan []byte, 10)
 		release := make(chan struct{})
 		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
 			values <- v
@@ -345,32 +345,56 @@ func TestBusyMutationLingerDoesNotRestart(t *testing.T) {
 			return 1, nil
 		}, nil)
 		defer b.Close()
-		defer func() { close(release); synctest.Wait() }()
+		done := make(chan error, 10)
 		submit := func(id string) {
 			_, err := b.submit(context.Background(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
-			if err != nil {
-				t.Error(err)
+			done <- err
+		}
+		check := func(ids ...string) {
+			t.Helper()
+			cmds, ok, err := types.DecodeSQLBatch(<-values)
+			if !ok || err != nil || len(cmds) != len(ids) {
+				t.Fatalf("want %v, batch=%v err=%v", ids, cmds, err)
+			}
+			for i, id := range ids {
+				if cmds[i].RequestID != id {
+					t.Fatalf("want %v, batch=%v", ids, cmds)
+				}
 			}
 		}
+		// The first arrival overlaps a proposal that completes before its peers arrive.
 		go submit("busy")
-		<-values
+		check("busy")
 		time.Sleep(idleRateReset)
-		start := time.Now()
 		go submit("a")
 		synctest.Wait()
-		time.Sleep(maxAdaptiveLinger / 2)
-		go submit("b")
+		close(release)
 		synctest.Wait()
-		time.Sleep(maxAdaptiveLinger / 2)
-		synctest.Wait()
-		select {
-		case value := <-values:
-			cmds, ok, err := types.DecodeSQLBatch(value)
-			if !ok || err != nil || len(cmds) != 2 || cmds[0].RequestID != "a" || cmds[1].RequestID != "b" {
-				t.Fatalf("batch=%v err=%v", cmds, err)
+		for _, wave := range [][]string{{"a", "b", "c"}, {"d", "e", "f"}} {
+			if wave[0] == "d" {
+				// No in-flight proposal: only the preceding burst signals demand.
+				go submit("d")
+				synctest.Wait()
 			}
-		default:
-			t.Fatalf("no batch after %v virtual time", time.Since(start))
+			for _, id := range wave[1:] {
+				time.Sleep(maxAdaptiveLinger * 3 / 4)
+				go submit(id)
+				synctest.Wait()
+			}
+			check(wave...)
+			synctest.Wait()
+		}
+		time.Sleep(idleRateReset)
+		start := time.Now()
+		go submit("idle")
+		check("idle")
+		if !time.Now().Equal(start) {
+			t.Error("burst linger survived idle reset")
+		}
+		for range 8 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }
