@@ -1,7 +1,7 @@
 # Experimental managed SQL QueryBatch
 
-Unpublished: build the Go client and private reference host from the same
-checkout. The SQL-scoped `POST /v1/sql/query-batch` route requires an explicitly
+Experimental in v0.38.0: build the Go client and private reference host from
+the same release. The SQL-scoped `POST /v1/sql/query-batch` route requires an explicitly
 guarded `BeforeAck` host. Use trusted application SQL, not caller-supplied SQL.
 Requests and successful responses use only
 `application/vnd.rhiza.sql-batch.v1+binary`; there is no JSON fallback.
