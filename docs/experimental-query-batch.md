@@ -3,6 +3,8 @@
 Unpublished: build the Go client and private reference host from the same
 checkout. The SQL-scoped `POST /v1/sql/query-batch` route requires an explicitly
 guarded `BeforeAck` host. Use trusted application SQL, not caller-supplied SQL.
+Requests and successful responses use only
+`application/vnd.rhiza.sql-batch.v1+binary`; there is no JSON fallback.
 The bearer authorizes the route, not access to individual rows.
 
 ## One authorization decision, one call
@@ -44,7 +46,8 @@ as **one text argument**, not 90 placeholders. A successful query can return a
 subset: if all IDs must be authorized, require exact coverage of the requested
 IDs before allowing anything. The client automatically
 shares equal typed values across statements (including tenant and subject):
-`values` holds typed v1 cells and each query's `args` holds zero-based indexes.
+each query references entries in a shared binary dictionary. JSON here is
+SQL text input for `json_each`, not the HTTP format.
 Text and blobs remain distinct, as do integers and floats. Each reference
 still counts toward argument and expanded input limits.
 
@@ -54,10 +57,15 @@ still counts toward argument and expanded input limits.
   16,384 occurrences total.
 - 1 MiB per cell; 2 MiB total distinct text/blob payload; 16 MiB expanded
   argument payload counting repeats.
-- 17 MiB per encoded batch HTTP body, including JSON structure, escaping and
-  base64. This does not raise the logical input or result limits.
+- 3 MiB per request and 17 MiB per successful response, including binary
+  framing. These HTTP limits do not raise the logical input or result limits.
 - Shared result budget: 10,000 rows and 16 MiB including accounting overhead.
   The materializer has a 2-second timeout, not an end-to-end latency guarantee.
+
+For the 1,250-check typed fixture (2 MiB of distinct text/blob input),
+`TestExperimentalBatchRequestWireSize` measured 2,991,618 bytes with the
+previous JSON dictionary and 2,161,450 bytes with binary framing. These are
+request body sizes only, not latency measurements or a guaranteed reduction.
 
 The host performs strong admission, a linearizable barrier and catch-up, reads
 one SQLite snapshot, then checks durability through that slot and the live

@@ -163,13 +163,20 @@ func nextPreference(state uint64, index uint32) uint64 {
 }
 
 func (c *Client) call(ctx context.Context, endpoint, path string, body []byte) (Response, error) {
+	return c.callWithType(ctx, endpoint, path, body, "application/json")
+}
+
+func (c *Client) callWithType(ctx context.Context, endpoint, path string, body []byte, contentType string) (Response, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return Response{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
+	if contentType != "application/json" {
+		req.Header.Set("Accept", contentType)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return Response{}, err

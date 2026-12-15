@@ -20,7 +20,7 @@ func TestExperimentalQueryBatchReadOnlyAndAllOrError(t *testing.T) {
 	if err != nil || slot != 0 || len(result) != 2 || result[0].Rows[0][0] != int64(9007199254740993) || result[1].Rows[0][0] != int64(2) {
 		t.Fatalf("result=%+v slot=%d err=%v", result, slot, err)
 	}
-	for _, sql := range []string{"CREATE TEMP TABLE x(v)", "PRAGMA user_version=1", "COMMIT", "ATTACH DATABASE ':memory:' AS other", "DELETE FROM sqlite_schema", "SELECT 1; COMMIT"} {
+	for _, sql := range []string{"SELECT 1e999", "CREATE TEMP TABLE x(v)", "PRAGMA user_version=1", "COMMIT", "ATTACH DATABASE ':memory:' AS other", "DELETE FROM sqlite_schema", "SELECT 1; COMMIT"} {
 		got, _, err := m.ExperimentalQueryBatchAt(ctx, []ExperimentalBatchQuery{{SQL: "SELECT 1"}, {SQL: sql}})
 		if err == nil || got != nil {
 			t.Errorf("%q: got=%v err=%v", sql, got, err)

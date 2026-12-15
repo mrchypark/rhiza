@@ -1,12 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/client"
+	"github.com/mrchypark/rhiza/internal/batchwire"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -22,38 +22,40 @@ import (
 
 type batchFixture struct {
 	calls atomic.Int32
-	fail  bool
+	fail  atomic.Bool
+}
+
+func batchRequest(t *testing.T, queries ...network.QueryRequest) []byte {
+	t.Helper()
+	body, err := batchwire.EncodeRequest(t.Context(), queries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
 }
 
 func TestExperimentalBatchTotalReferences(t *testing.T) {
-	for _, n := range []int{materializer.ExperimentalBatchArgLimit, materializer.ExperimentalBatchArgLimit + 1} {
-		var queries []string
-		for left := n; left > 0; {
-			count := min(left, materializer.MaxSQLArgs)
-			queries = append(queries, "{\"sql\":\"SELECT 1 WHERE 1 IN ("+strings.Repeat("?,", count-1)+"?)\",\"args\":["+strings.Repeat("0,", count-1)+"0]}")
-			left -= count
-		}
-		body := "{\"values\":[{\"type\":\"null\"}],\"queries\":[" + strings.Join(queries, ",") + "]}"
-		got, err := decodeSQLBatch(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
-		if n > materializer.ExperimentalBatchArgLimit {
-			if err == nil {
-				t.Fatal("accepted excess argument occurrences")
-			}
-			continue
-		}
-		total := 0
-		for _, q := range got {
-			total += len(q.Args)
-		}
-		if err != nil || total != n {
-			t.Fatalf("args=%d err=%v", total, err)
-		}
+	var queries []network.QueryRequest
+	for left := materializer.ExperimentalBatchArgLimit; left > 0; {
+		n := min(left, materializer.MaxSQLArgs)
+		queries = append(queries, network.QueryRequest{SQL: "SELECT 1 WHERE 1 IN (" + strings.Repeat("?,", n-1) + "?)", Args: make([]any, n)})
+		left -= n
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(batchRequest(t, queries...)))
+	r.Header.Set("Content-Type", batchwire.ContentType)
+	got, err := decodeSQLBatch(httptest.NewRecorder(), r)
+	total := 0
+	for _, q := range got {
+		total += len(q.Args)
+	}
+	if err != nil || total != materializer.ExperimentalBatchArgLimit {
+		t.Fatalf("args=%d err=%v", total, err)
 	}
 }
 
 func (f *batchFixture) ExperimentalQueryBatch(_ context.Context, q []managedsql.ExperimentalBatchQuery) (managedsql.ExperimentalQueryBatchResponse, error) {
 	f.calls.Add(1)
-	if f.fail {
+	if f.fail.Load() {
 		return managedsql.ExperimentalQueryBatchResponse{Results: []managedsql.ExperimentalBatchResult{{Columns: []string{"leak"}}}}, errors.New("failed")
 	}
 	if len(q) != 2 || q[0].Args[0] != int64(9007199254740993) {
@@ -82,7 +84,7 @@ func TestExperimentalBatchHandlerSDK(t *testing.T) {
 		t.Fatalf("got=%+v err=%v", got, err)
 	}
 	// A single binary cell fits the input budget but exceeds the ordinary
-	// 1 MiB HTTP limit after base64 encoding. Exercise the real SDK transport.
+	// 1 MiB HTTP limit with framing. Exercise the real SDK transport.
 	large := make([]byte, materializer.MaxCellBytes)
 	if _, err := c.QueryBatch(t.Context(), []network.QueryRequest{
 		{SQL: "SELECT ?", Args: []any{int64(9007199254740993)}},
@@ -90,19 +92,30 @@ func TestExperimentalBatchHandlerSDK(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	fixture.fail = true
+	fixture.fail.Store(true)
 	if got, err := c.QueryBatch(context.Background(), []network.QueryRequest{{SQL: "SELECT ?", Args: []any{int64(9007199254740993)}}, {SQL: "SELECT 1"}}); err == nil || got != nil {
 		t.Fatalf("partial result=%v err=%v", got, err)
 	}
 }
 func TestExperimentalBatchHandlerStrictRequests(t *testing.T) {
 	f := &batchFixture{}
-	for _, body := range []string{`null`, `{"queries":[]}`, `{"queries":[{"SQL":"SELECT 1"}]}`, `{"queries":[{"sql":"SELECT 1","sql":"SELECT 2"}]}`, `{"queries":[{"sql":"SELECT 1","consistency":"local"}]}`, `{"queries":[{"sql":"SELECT ?","args":[{"type":"int64","value":"01"}]}]}`} {
-		r := httptest.NewRequest(http.MethodPost, "/v1/sql/query-batch", strings.NewReader(body))
+	valid := batchRequest(t, network.QueryRequest{SQL: "SELECT 1"})
+	for _, tc := range []struct {
+		media string
+		body  []byte
+	}{
+		{"", valid},
+		{"application/json", valid},
+		{batchwire.ContentType, []byte("{}")},
+		{batchwire.ContentType, valid[:len(valid)-1]},
+		{batchwire.ContentType, append(valid, 0)},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/sql/query-batch", bytes.NewReader(tc.body))
+		r.Header.Set("Content-Type", tc.media)
 		w := httptest.NewRecorder()
 		managedSQLBatchV1Handler(f)(w, r)
-		if w.Code != 400 {
-			t.Errorf("body=%s status=%d", body, w.Code)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("media=%s status=%d", tc.media, w.Code)
 		}
 	}
 	if f.calls.Load() != 0 {
@@ -119,85 +132,40 @@ func TestExperimentalBatchRealHostWithoutGuardFailsClosed(t *testing.T) {
 	host, _, _, _, _ := managedHTTPQuorum(t)
 	s := httptest.NewServer(managedSQLBatchV1Handler(host))
 	defer s.Close()
-	r, err := http.Post(s.URL, "application/json", strings.NewReader(`{"values":[],"queries":[{"sql":"SELECT 1","args":[]}]}`))
+	request := batchRequest(t, network.QueryRequest{SQL: "SELECT 1"})
+	r, err := http.Post(s.URL, batchwire.ContentType, bytes.NewReader(request))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Body.Close()
 	body, _ := io.ReadAll(r.Body)
-	if r.StatusCode != http.StatusServiceUnavailable || strings.Contains(string(body), "results") {
+	if r.StatusCode != http.StatusServiceUnavailable || r.Header.Get("Content-Type") == batchwire.ContentType || strings.Contains(string(body), "results") {
 		t.Fatalf("status=%d body=%s", r.StatusCode, body)
 	}
 }
 
-func batchBody(values, refs string) string {
-	return fmt.Sprintf("{\"values\":[%s],\"queries\":[{\"sql\":\"SELECT ?\",\"args\":[%s]}]}", values, refs)
-}
-
-func TestExperimentalBatchRejectsInvalidDictionary(t *testing.T) {
-	cell := "{\"type\":\"null\"}"
-	base := batchBody(cell, "0")
-	cases := []string{
-		strings.Replace(base, "\"args\":[0]", "\"args\":null", 1),
-		strings.Replace(base, ",\"args\":[0]", "", 1),
-		strings.Replace(base, "\"sql\":", "\"SQL\":", 1),
-		strings.Replace(base, "\"args\":", "\"args\":[0],\"args\":", 1),
-		strings.Replace(base, "\"type\":", "\"extra\":0,\"type\":", 1),
-		batchBody(cell+","+cell, "0,1"),
-		batchBody(cell+",{\"type\":\"bool\",\"value\":true}", "0"),
-		batchBody("{\"type\":\"int64\",\"value\":\"01\"}", "0"),
-		batchBody("null", "0"),
-		batchBody("", "0"),
-		batchBody(cell, strings.Repeat("0,", materializer.MaxSQLArgs)+"0"),
-		batchBody(strings.Repeat(cell+",", materializer.ExperimentalBatchArgLimit)+cell, "0"),
-	}
-	for _, ref := range []string{"null", "-1", "-0", "1", "65536", "0.0", "1e0", "\"0\"", "{}", "[]", "true", "0,null"} {
-		cases = append(cases, batchBody(cell, ref))
-	}
-	f := &batchFixture{}
-	for i, body := range cases {
-		w := httptest.NewRecorder()
-		managedSQLBatchV1Handler(f)(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("case %d: status %d", i, w.Code)
-		}
-	}
-	if f.calls.Load() != 0 {
-		t.Fatal("invalid dictionary reached host")
-	}
-}
-
-func TestExperimentalBatchRejectsArrayBeforeReadingTail(t *testing.T) {
-	// The array is far longer than the permitted count, but below the
-	// byte limit. A post-unmarshal length check would consume the tail.
-	body := strings.NewReader(batchBody("{\"type\":\"null\"}", strings.Repeat("0,", 1<<19)+"0"))
+func TestExperimentalBatchWireLimit(t *testing.T) {
+	const limit = batchwire.MaxRequestBytes
+	body := bytes.NewReader(make([]byte, limit+1024))
 	r := httptest.NewRequest(http.MethodPost, "/", body)
-	if _, err := decodeSQLBatch(httptest.NewRecorder(), r); err == nil || body.Len() < 1<<19 {
-		t.Fatalf("unbounded array read: remaining=%d err=%v", body.Len(), err)
+	r.ContentLength = -1
+	r.Header.Set("Content-Type", batchwire.ContentType)
+	_, err := decodeSQLBatch(httptest.NewRecorder(), r)
+	var tooLarge *http.MaxBytesError
+	if !errors.As(err, &tooLarge) || tooLarge.Limit != limit || body.Len() != 1023 {
+		t.Fatalf("remaining=%d error=%v", body.Len(), err)
 	}
 }
 
-func TestExperimentalBatchWireAndExpandedLimits(t *testing.T) {
-	decode := func(body string) ([]managedsql.ExperimentalBatchQuery, error) {
-		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
-		r.ContentLength = -1
-		return decodeSQLBatch(httptest.NewRecorder(), r)
+func TestExperimentalBatchRepeatedBlob(t *testing.T) {
+	blob := make([]byte, materializer.MaxCellBytes)
+	data := batchRequest(t, network.QueryRequest{SQL: "SELECT ?,?", Args: []any{blob, blob}})
+	if len(data) >= 2*len(blob) {
+		t.Fatal("blob not shared on wire")
 	}
-	const limit = materializer.ExperimentalBatchWireBytes
-	valid := batchBody("{\"type\":\"null\"}", "0")
-	body := valid + strings.Repeat(" ", limit-len(valid))
-	if _, err := decode(body); err != nil {
-		t.Fatalf("at limit: %v", err)
-	}
-	if _, err := decode(body + " "); err == nil {
-		t.Fatal("accepted oversized JSON")
-	}
-	blob := base64.StdEncoding.EncodeToString(make([]byte, materializer.MaxCellBytes))
-	cell := "{\"type\":\"bytes\",\"value\":\"" + blob + "\"}"
-	if _, err := decode(batchBody(cell, strings.Repeat("0,", materializer.MaxResultBytes/materializer.MaxCellBytes)+"0")); err == nil {
-		t.Fatal("accepted oversized expanded blobs")
-	}
-	got, err := decode(batchBody(cell, "0,0"))
+	r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(data))
+	r.Header.Set("Content-Type", batchwire.ContentType)
+	got, err := decodeSQLBatch(httptest.NewRecorder(), r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,14 +175,48 @@ func TestExperimentalBatchWireAndExpandedLimits(t *testing.T) {
 	}
 }
 
-func TestExperimentalBatchWireTypedDecode(t *testing.T) {
-	values := "{\"type\":\"float\",\"value\":-0},{\"type\":\"float\",\"value\":0},{\"type\":\"int64\",\"value\":\"0\"},{\"type\":\"bytes\",\"value\":\"MA==\"},{\"type\":\"text\",\"value\":\"0\"}"
-	got, err := decodeSQLBatch(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader(batchBody(values, "2,3,4,0,1"))))
+// The previous request used a typed JSON dictionary. For this fixture's
+// int64, text and blob values, sqlV1Rows emits exactly the old client cells.
+// Keep the comparison test-only: there is no legacy transport fallback.
+func TestExperimentalBatchRequestWireSize(t *testing.T) {
+	queries := sdkBoundaryQueries()
+	type oldQuery struct {
+		SQL  string `json:"sql"`
+		Args []int  `json:"args"`
+	}
+	var old struct {
+		Values  []json.RawMessage `json:"values"`
+		Queries []oldQuery        `json:"queries"`
+	}
+	indexes := make(map[string]int)
+	for _, q := range queries {
+		rows, err := sqlV1Rows([][]any{q.Args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := oldQuery{SQL: q.SQL, Args: make([]int, len(q.Args))}
+		for j, v := range rows[0] {
+			cell, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx, ok := indexes[string(cell)]
+			if !ok {
+				idx = len(old.Values)
+				indexes[string(cell)] = idx
+				old.Values = append(old.Values, cell)
+			}
+			item.Args[j] = idx
+		}
+		old.Queries = append(old.Queries, item)
+	}
+	previous, err := json.Marshal(old)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := got[0].Args
-	if a[0] != int64(0) || string(a[1].([]byte)) != "0" || a[2] != "0" || !math.Signbit(a[3].(float64)) || math.Signbit(a[4].(float64)) {
-		t.Fatalf("wrong types: %#v", a)
+	current := batchRequest(t, queries...)
+	t.Logf("request bytes: JSON=%d binary=%d", len(previous), len(current))
+	if len(current) >= len(previous) || len(current) > batchwire.MaxRequestBytes {
+		t.Fatal("expected smaller bounded binary fixture")
 	}
 }

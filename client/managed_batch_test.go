@@ -2,9 +2,7 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -15,22 +13,51 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/batchwire"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
 
+func readBatchRequest(t *testing.T, r *http.Request) []network.ExperimentalBatchQuery {
+	t.Helper()
+	if r.Header.Get("Content-Type") != batchwire.ContentType || r.Header.Get("Accept") != batchwire.ContentType {
+		t.Error("wrong batch media type")
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Error(err)
+		return nil
+	}
+	q, err := batchwire.DecodeRequest(r.Context(), body)
+	if err != nil {
+		t.Error(err)
+	}
+	return q
+}
+
+func encodedBatch(t *testing.T, results ...network.ExperimentalBatchResult) []byte {
+	t.Helper()
+	body, err := batchwire.EncodeResponse(t.Context(), network.ExperimentalQueryBatchResponse{Results: results, AppliedSlot: 17, ConsensusTip: 19})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
 func TestExperimentalQueryBatchSDKCodecAndStrong(t *testing.T) {
+	reply := encodedBatch(t, network.ExperimentalBatchResult{Columns: []string{"a", "b", "c"}, Rows: [][]any{{int64(9007199254740993), []byte{0, 255}, nil}}}, network.ExperimentalBatchResult{Columns: []string{"n"}})
 	var calls atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.URL.Path != "/v1/sql/query-batch" || r.Header.Get("Authorization") != "Bearer private" {
 			t.Errorf("wrong request")
 		}
-		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), `"9007199254740993"`) || !strings.Contains(string(body), `"type":"bytes"`) || strings.Contains(string(body), "consistency") {
-			t.Errorf("request=%s", body)
+		q := readBatchRequest(t, r)
+		if len(q) != 2 || !reflect.DeepEqual(q[0].Args, []any{int64(9007199254740993), []byte{0, 255}, nil}) {
+			t.Errorf("request=%v", q)
 		}
-		_, _ = io.WriteString(w, `{"results":[{"columns":["a","b","c"],"rows":[[{"type":"int64","value":"9007199254740993"},{"type":"bytes","value":"AP8="},{"type":"null"}]]},{"columns":["n"],"rows":null}],"applied_slot":17,"consensus_tip":19}`)
+		w.Header().Set("Content-Type", batchwire.ContentType)
+		_, _ = w.Write(reply)
 	}))
 	t.Cleanup(s.Close)
 	c, err := NewManagedBearer([]string{s.URL}, "private", nil, time.Second)
@@ -52,14 +79,19 @@ func TestExperimentalQueryBatchSDKCodecAndStrong(t *testing.T) {
 
 func TestExperimentalQueryBatchNoRetryAndMalformedResponses(t *testing.T) {
 	var first, second atomic.Int32
-	status := atomic.Int32{}
-	status.Store(503)
-	response := atomic.Value{}
-	response.Store(`{}`)
+	type response struct {
+		status int
+		media  string
+		body   []byte
+	}
+	var current atomic.Value
+	current.Store(response{503, "text/plain", nil})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		first.Add(1)
-		w.WriteHeader(int(status.Load()))
-		fmt.Fprint(w, response.Load().(string))
+		reply := current.Load().(response)
+		w.Header().Set("Content-Type", reply.media)
+		w.WriteHeader(reply.status)
+		_, _ = w.Write(reply.body)
 	}))
 	defer s.Close()
 	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { second.Add(1); w.WriteHeader(200) }))
@@ -75,17 +107,22 @@ func TestExperimentalQueryBatchNoRetryAndMalformedResponses(t *testing.T) {
 	if first.Load() != 1 || second.Load() != 0 {
 		t.Fatalf("requests %d %d", first.Load(), second.Load())
 	}
-	status.Store(200)
-	for _, body := range []string{
-		`{"results":[],"applied_slot":1,"consensus_tip":1}`,
-		`{"results":[{"columns":["x"],"rows":[[{"type":"int64","value":"1"},{"type":"null"}]]}],"applied_slot":1,"consensus_tip":1}`,
-		`{"results":[{"columns":["x"],"rows":null}],"applied_slot":1,"applied_slot":2,"consensus_tip":1}`,
-		`{"results":[{"columns":["x"],"rows":null}],"Applied_Slot":1,"consensus_tip":1}`,
-		`{"results":[{"columns":["x"]}],"applied_slot":1,"consensus_tip":1}`,
+	item := network.ExperimentalBatchResult{Columns: []string{"n"}}
+	valid := encodedBatch(t, item)
+	for _, reply := range []response{
+		{200, "application/json", valid},
+		{200, batchwire.ContentType, []byte("{}")},
+		{200, batchwire.ContentType, valid[:len(valid)-1]},
+		{200, batchwire.ContentType, append(valid, 0)},
+		{200, batchwire.ContentType, encodedBatch(t, item, item)},
+		{408, "text/plain", nil},
+		{403, "text/plain", nil},
 	} {
-		response.Store(body)
-		if result, err := c.QueryBatch(context.Background(), q); err == nil || result != nil {
-			t.Fatalf("accepted malformed %s: %v", body, err)
+		current.Store(reply)
+		before := first.Load()
+		result, err := c.QueryBatch(t.Context(), q)
+		if err == nil || result != nil || first.Load() != before+1 || reply.status == 408 && !errors.Is(err, ErrReadUnavailable) || reply.status == 403 && !errors.Is(err, ErrReadRejected) {
+			t.Fatalf("unexpected response handling: HTTP %d result=%v err=%v", reply.status, result, err)
 		}
 	}
 	if second.Load() != 0 {
@@ -94,22 +131,26 @@ func TestExperimentalQueryBatchNoRetryAndMalformedResponses(t *testing.T) {
 }
 
 func TestExperimentalQueryBatchMultipleNinetyCheckChunks(t *testing.T) {
+	args := make([]any, 90)
+	for i := range args {
+		args[i] = int64(i)
+	}
+	item := network.ExperimentalBatchResult{Columns: []string{"allowed"}, Rows: [][]any{{int64(1)}}}
+	reply := encodedBatch(t, item, item)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if strings.Count(string(body), `"type":"int64"`) != 90 {
-			t.Errorf("expected 90 distinct encoded values")
+		q := readBatchRequest(t, r)
+		if len(q) != 2 || !reflect.DeepEqual(q[0].Args, args) || !reflect.DeepEqual(q[1].Args, args) {
+			t.Error("lost shared arguments")
 		}
-		_, _ = io.WriteString(w, `{"results":[{"columns":["allowed"],"rows":[[{"type":"int64","value":"1"}]]},{"columns":["allowed"],"rows":[[{"type":"int64","value":"1"}]]}],"applied_slot":2,"consensus_tip":2}`)
+		w.Header().Set("Content-Type", batchwire.ContentType)
+		_, _ = w.Write(reply)
 	}))
 	defer s.Close()
 	c, err := New([]string{s.URL}, nil, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := make([]any, 90)
-	for i := range args {
-		args[i] = int64(i)
-	}
+	defer c.Close()
 	sql := "SELECT 1 WHERE 1 IN (" + strings.TrimRight(strings.Repeat("?,", 90), ",") + ")"
 	got, err := c.QueryBatch(context.Background(), []network.QueryRequest{{SQL: sql, Args: args}, {SQL: sql, Args: args}})
 	if err != nil || len(got) != 2 || got[0].AppliedSlot != got[1].AppliedSlot {
@@ -156,20 +197,16 @@ func TestExperimentalQueryBatchCancellationAndLimit(t *testing.T) {
 }
 
 func TestExperimentalQueryBatchTypedDictionary(t *testing.T) {
+	item := network.ExperimentalBatchResult{Columns: []string{"n"}}
+	reply := encodedBatch(t, item, item)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var wire struct {
-			Values  []v1Cell
-			Queries []struct{ Args []int }
+		q := readBatchRequest(t, r)
+		want := []any{int64(0), int64(0), int64(0), float64(0), math.Copysign(0, -1), "0", []byte("0"), []byte("0"), false, nil, ""}
+		if len(q) != 2 || !reflect.DeepEqual(q[0].Args, want) || !reflect.DeepEqual(q[1].Args, []any{[]byte("0"), "0", int64(0)}) || math.Signbit(q[0].Args[3].(float64)) || !math.Signbit(q[0].Args[4].(float64)) {
+			t.Errorf("wrong typed arguments: %#v", q)
 		}
-		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
-			t.Error(err)
-			return
-		}
-		want := []int{0, 0, 0, 1, 2, 3, 4, 4, 5, 6, 7}
-		if len(wire.Values) != 8 || len(wire.Queries) != 2 || !reflect.DeepEqual(wire.Queries[0].Args, want) || !reflect.DeepEqual(wire.Queries[1].Args, []int{4, 3, 0}) {
-			t.Errorf("dictionary=%+v", wire)
-		}
-		_, _ = io.WriteString(w, "{\"results\":[{\"columns\":[],\"rows\":null},{\"columns\":[],\"rows\":null}],\"applied_slot\":1,\"consensus_tip\":1}")
+		w.Header().Set("Content-Type", batchwire.ContentType)
+		_, _ = w.Write(reply)
 	}))
 	defer s.Close()
 	c, err := New([]string{s.URL}, nil, time.Second)

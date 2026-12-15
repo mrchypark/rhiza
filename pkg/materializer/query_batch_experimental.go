@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -119,17 +120,23 @@ func (m *Materializer) ExperimentalQueryBatchAt(ctx context.Context, queries []E
 		if err := errors.Join(readErr, closeErr); err != nil {
 			return nil, 0, err
 		}
+		for _, row := range result.Rows {
+			for _, cell := range row {
+				switch v := cell.(type) {
+				case nil, int64, bool, string, []byte:
+				case float64:
+					if math.IsNaN(v) || math.IsInf(v, 0) {
+						return nil, 0, errors.New("non-finite batch result")
+					}
+				default:
+					return nil, 0, fmt.Errorf("unsupported batch result %T", cell)
+				}
+			}
+		}
 		results = append(results, result)
 		if i == 0 && localtesthooks.Enabled {
 			localtesthooks.Hit("materializer:experimental-batch:after-first")
 		}
-	}
-	size, err := encodedJSONSize(results)
-	if err != nil {
-		return nil, 0, err
-	}
-	if size > MaxResultBytes {
-		return nil, 0, fmt.Errorf("batch result exceeds %d encoded bytes", MaxResultBytes)
 	}
 	if err := relay.ctx.Err(); err != nil {
 		return nil, 0, err
