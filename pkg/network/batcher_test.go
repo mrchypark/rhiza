@@ -82,6 +82,29 @@ func TestSQLBatcherCloseStopsPendingWork(t *testing.T) {
 	}
 }
 
+// Read the worker result directly: submit can otherwise select the shutdown
+// signal first and hide a misclassified worker cancellation.
+func TestSQLBatcherShutdownWorkerResult(t *testing.T) {
+	for _, slot := range []quepaxa.Slot{0, 7} {
+		started := make(chan struct{})
+		b := newSQLBatcher(func(ctx context.Context, _ []byte) (quepaxa.Slot, error) {
+			close(started)
+			<-ctx.Done()
+			return slot, ctx.Err()
+		}, nil)
+		item := &batchItem{requestID: "pending", result: make(chan batchResult, 1)}
+		b.inflight <- struct{}{}
+		b.jobs <- batchJob{items: []*batchItem{item}}
+		<-started
+		b.Close()
+		got := <-item.result
+		var unknown *CommitUnknownError
+		if !errors.Is(got.err, ErrNotReady) || !errors.As(got.err, &unknown) || unknown.RequestID != item.requestID || unknown.Slot != slot {
+			t.Fatalf("slot %d: error=%v, want shutdown with original request and slot", slot, got.err)
+		}
+	}
+}
+
 func TestSQLBatcherReportsCommitUnknownAfterProposalStarts(t *testing.T) {
 	b := newSQLBatcher(func(context.Context, []byte) (quepaxa.Slot, error) {
 		return 7, quepaxa.ErrQuorumUnavailable

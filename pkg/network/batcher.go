@@ -471,10 +471,17 @@ func (b *mutationBatcher[T]) execute(items []*batchItem, value []byte) {
 	if err == nil && b.apply != nil {
 		err = b.apply(ctx, slot)
 	}
+	// A dispatched job can win the submitter's select against b.ctx.Done().
+	// Report the same shutdown uncertainty on either path, keeping known slots.
+	shutdown := err == context.Canceled && b.ctx.Err() != nil
 	cancel()
 	for _, item := range items {
 		itemErr := err
-		if err != nil {
+		if shutdown && slot == 0 {
+			itemErr = &CommitUnknownError{RequestID: item.requestID, Cause: ErrNotReady}
+		} else if shutdown {
+			itemErr = commitUnknown(slot, item.requestID, ErrNotReady)
+		} else if err != nil {
 			itemErr = commitUnknown(slot, item.requestID, err)
 		}
 		item.finish(batchResult{slot: slot, err: itemErr})
