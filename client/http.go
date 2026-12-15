@@ -173,6 +173,12 @@ func (c *Client) callWithType(ctx context.Context, endpoint, path string, body [
 	if err != nil {
 		return Response{}, err
 	}
+	// HTTP/1 pools a 204 connection before delivering the response to
+	// RoundTrip. A concurrent failure's idle reset can otherwise discard
+	// a successful migration acknowledgement in that window.
+	if path == "/v1/sql/migrate" {
+		req.Close = true
+	}
 	req.Header.Set("Content-Type", contentType)
 	if contentType != "application/json" {
 		req.Header.Set("Accept", contentType)
