@@ -98,7 +98,7 @@ func (g *guardWriters) verifyActivationAccess(ctx context.Context) error {
 // API-server-authenticated, Pod-bound token for each target Pod. The operator's
 // own SSAR is not evidence about the target ServiceAccount.
 func (g *guardWriters) verifyTargetHostLiveAccess(ctx context.Context) error {
-	if g == nil || g.kube == nil || g.profile.GuardOnly == nil || g.profile.GuardOnly.SQLSecret == nil {
+	if g == nil || g.kube == nil || validateGuardProfile(g.profile) != nil {
 		return fmt.Errorf("missing target ServiceAccount binding")
 	}
 	pods, err := g.verifyWriters(ctx, g.target)
@@ -120,7 +120,7 @@ func (g *guardWriters) verifyTargetHostLiveAccess(ctx context.Context) error {
 			return fmt.Errorf("target Pod owner unavailable")
 		}
 		replicaSet := str(asObject(owners[0])["name"])
-		if err := reviewBoundGuardHost(ctx, g.kube, ref, g.profile.GuardOnly.SQLSecret.Name, sa.Metadata.UID, name, uid, replicaSet, g.target.Deployment); err != nil {
+		if err := reviewBoundGuardHost(ctx, g.kube, ref, g.profile, sa.Metadata.UID, name, uid, replicaSet, g.target.Deployment); err != nil {
 			return err
 		}
 	}
@@ -141,9 +141,9 @@ func (t guardTokenTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 
 // reviewBoundGuardHost authenticates a new Pod-bound token using the API
 // server's SelfSubjectReview before issuing the target principal's SSARs.
-func reviewBoundGuardHost(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, secretName, saUID, podName, podUID, replicaSet, deployment string) error {
+func reviewBoundGuardHost(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, saUID, podName, podUID, replicaSet, deployment string) error {
 	invalid := fmt.Errorf("target ServiceAccount authorization unavailable")
-	if k == nil || k.Namespace != ref.Namespace || !validNamespace(ref.Namespace) || !validV1Alpha2ProfileSecretName(ref.Name) || !validV1Alpha2ProfileSecretName(podName) || !validV1Alpha2ProfileSecretName(replicaSet) || !validV1Alpha2ProfileSecretName(deployment) || podUID == "" || saUID == "" || !validV1Alpha2ProfileSecretName(secretName) {
+	if k == nil || k.Namespace != ref.Namespace || !validNamespace(ref.Namespace) || !validV1Alpha2ProfileSecretName(ref.Name) || !validV1Alpha2ProfileSecretName(podName) || !validV1Alpha2ProfileSecretName(replicaSet) || !validV1Alpha2ProfileSecretName(deployment) || podUID == "" || saUID == "" || validateGuardProfile(profile) != nil || (!profile.EmbeddedRuntime && !guardRequiresSQLSecret(profile)) {
 		return invalid
 	}
 	var issued struct {
@@ -189,7 +189,11 @@ func reviewBoundGuardHost(ctx context.Context, k *Kubernetes, ref V1Alpha2Cluste
 	if u.Username != "system:serviceaccount:"+ref.Namespace+":"+V1Alpha2ManagedHostServiceAccount || u.UID != saUID || len(u.Extra["authentication.kubernetes.io/pod-name"]) != 1 || u.Extra["authentication.kubernetes.io/pod-name"][0] != podName || len(u.Extra["authentication.kubernetes.io/pod-uid"]) != 1 || u.Extra["authentication.kubernetes.io/pod-uid"][0] != podUID {
 		return invalid
 	}
-	if err := VerifyGuardHostAccess(ctx, &target, ref, secretName); err != nil {
+	if profile.EmbeddedRuntime {
+		if err := VerifyGuardPinAccess(ctx, &target, ref); err != nil {
+			return err
+		}
+	} else if err := VerifyGuardHostAccess(ctx, &target, ref, profile.GuardOnly.SQLSecret.Name); err != nil {
 		return err
 	}
 	// Startup validates Pod/ReplicaSet/Deployment ownership; ordinary managed

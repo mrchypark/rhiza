@@ -1,6 +1,6 @@
 # Guarded BeforeAck and Async recovery
 
-Use this only for a **new** managed v1alpha2 reference-host deployment in a
+Use this only for a **new** managed v1alpha2 reference-host or guarded embedded deployment in a
 dedicated namespace. A permanent archive HEAD compare-and-swap seal and
 writer admission checks replace physical shutdown **only on this path**.
 A live, healthy source quorum can lose authority. Do not retrofit a legacy
@@ -38,6 +38,44 @@ The storage backend must support conditional HEAD updates.
   }
 }
 ```
+
+### Select exactly one writer
+
+- **Reference BeforeAck**: add `GuardOnly.SQLSecret` with fields `Name`, `Key`,
+  `UID` and `SHA256` (lowercase hex digest of the decoded token bytes).
+  Use a separate immutable SQL Secret, not the profile or admin token.
+  Grant the operator and host get on that exact Secret. Omit this field for Async.
+  The reference host does not support custom commands, arguments or environment.
+- **Embedded**: use matching guard-aware operator, init and application builds.
+  Set top-level `"EmbeddedRuntime": true`, omit `GuardOnly.SQLSecret` in both
+  modes and use the exact **application** digest for `GuardOnly.WriterImage`
+  and the single container below. The app owns client authentication; never
+  use the admin bearer as a client credential. Use managed mode, leave
+  `RHIZA_GENERATION_GUARD` and identity variables to the operator, and open
+  only the managed runtime. An arbitrary binary is not made safe by pinning it.
+  Include the following under the app container:
+
+  ```yaml
+  ports:
+    - {name: http, containerPort: 8080, protocol: TCP}
+    - {name: peer-quic, containerPort: 9090, protocol: UDP}
+  readinessProbe:
+    httpGet: {path: /readyz, port: 8080}
+  ```
+
+  The app must also serve the authenticated nonce/HMAC `GET /recovery/probe`
+  on that HTTP port. Protect Pod traffic and restrict that route to the
+  operator: the probe sends the admin bearer over HTTP. The independent
+  Service must expose one TCP port targeting that port by number or name
+  `http`. A replacement uses the same app and its own cluster name, UID
+  and anchor. Traffic switches only after all replacement Pods are Ready
+  and authenticated probes confirm quorum and the applied, certified cut.
+  For automatic recovery, all original voters must first be Ready and pass
+  authenticated quorum checks. The operator records this on the Service
+  (`rhiza.mrchypark.dev/embedded-guard-armed`) and starts with no failure
+  clock. Never copy or edit this annotation. Missing probes at first startup
+  do not arm recovery. After arming, sustained probe failure can trigger
+  sealing; manual requests do not require prior arming.
 
 ### Async: explicit acceptance of lost acknowledgments
 
@@ -137,8 +175,8 @@ Restrict Service edits like recovery commands. Protect CR status, workloads,
 images, Secrets, anchor ConfigMaps and storage credentials. The controller
 checks the original Deployment revision, one owned ReplicaSet, bootstrap
 identities and guarded Pod templates. This cannot exclude out-of-band writers
-with stolen credentials. Mixed writers, ambiguous history, embedded runtimes,
-PVC workloads and custom writer commands or environment are unsupported.
+with stolen credentials. Mixed writers, ambiguous history, unguarded apps and
+PVC workloads are unsupported.
 
 ## Activation and failure handling
 

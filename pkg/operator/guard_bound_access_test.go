@@ -94,7 +94,7 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "one", UID: "new-uid"}
 	check := func(want bool) {
 		t.Helper()
-		err := reviewBoundGuardHost(context.Background(), k, ref, "sql-only", "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
+		err := reviewBoundGuardHost(context.Background(), k, ref, testGuardProfile(), "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
 		if (err == nil) != want {
 			t.Fatalf("allowed=%t err=%v", want, err)
 		}
@@ -102,6 +102,25 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 	check(true)
 	allowed = false
 	check(false)
+	// Embedded applications must prove the same Pod-bound pin and runtime
+	// permissions but must not depend on access to the reference SQL Secret.
+	embedded := testGuardProfile()
+	embedded.EmbeddedRuntime = true
+	embedded.GuardOnly.SQLSecret = nil
+	checkEmbedded := func(want bool) {
+		t.Helper()
+		err := reviewBoundGuardHost(t.Context(), k, ref, embedded, "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
+		if (err == nil) != want {
+			t.Fatalf("embedded allowed=%t err=%v", want, err)
+		}
+	}
+	checkEmbedded(true)
+	denyAnchor = true
+	checkEmbedded(false)
+	denyAnchor = false
+	deniedReview = "pods//get/target-pod"
+	checkEmbedded(false)
+	deniedReview = ""
 	allowed = true
 	wrongUID = true
 	check(false)
@@ -149,7 +168,7 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 	gateCalls := 0
 	checks := boundGateChecks{testBeforeAckGuards: func(context.Context, V1Alpha2GuardScope) error { return nil }, review: func(ctx context.Context) error {
 		gateCalls++
-		return reviewBoundGuardHost(ctx, k, ref, "sql-only", "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
+		return reviewBoundGuardHost(ctx, k, ref, testGuardProfile(), "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
 	}}
 	g := &guardIntent{version: GuardOnlyVersion, kube: control, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: checks}
 	if err := g.bind(service, source, nil); err != nil {

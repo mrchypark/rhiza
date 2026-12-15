@@ -337,18 +337,18 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		if err := validateGuardProfile(profile); err != nil {
 			return nil, err
 		}
-		if c.Image != profile.GuardOnly.WriterImage {
-			return nil, fmt.Errorf("guard-only writer image mismatch")
+		if err := validateGuardContainer(c, profile); err != nil {
+			return nil, err
 		}
 		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardOnly.Version})
-		if profile.GuardOnly.Version == GuardOnlyVersion {
+		if guardRequiresSQLSecret(profile) {
 			secret := profile.GuardOnly.SQLSecret
 			main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "mountPath": V1Alpha2GuardSQLSecretPath, "readOnly": true})
 			pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "secret": map[string]any{"secretName": secret.Name, "defaultMode": 0440, "items": []any{map[string]any{"key": secret.Key, "path": "token"}}}})
 		}
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")
-			if profile.GuardOnly.Version == GuardOnlyVersion {
+			if guardRequiresSQLSecret(profile) {
 				init[0]["args"] = append(init[0]["args"].([]string), "--guard-sql-secret", profile.GuardOnly.SQLSecret.Name)
 			}
 		}
@@ -523,7 +523,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
-		if profiles[0].GuardOnly != nil && profiles[0].GuardOnly.Version == GuardOnlyVersion {
+		if guardRequiresSQLSecret(profiles[0]) {
 			for _, raw := range vols {
 				if asObject(raw)["name"] == V1Alpha2GuardSQLSecretVolume {
 					expectedSQLSecretVolume, _ = json.Marshal(raw)

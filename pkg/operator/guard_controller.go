@@ -14,13 +14,17 @@ import (
 )
 
 const (
+	guardArmed   = "rhiza.mrchypark.dev/embedded-guard-armed"
 	guardManual  = "rhiza.mrchypark.dev/recover-source-uid"
 	guardSuspect = "rhiza.mrchypark.dev/quorum-lost-since"
 	guardSource  = "rhiza.mrchypark.dev/recovery-source"
 )
 
+// Direct Pod requests carry a bearer; never delegate routing to HTTP_PROXY.
+var guardTransport = &http.Transport{DisableKeepAlives: true}
+
 func guardHTTPClient() *http.Client {
-	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*storage.MeteredBucket, error) {
@@ -51,6 +55,67 @@ func guardSelector(svc object, uid string) bool {
 	return len(sel) == 2 && sel[guardClusterLabel] == uid && sel[guardGenerationLabel] == "0"
 }
 
+// Only the selector is changed at cutover. Verify the existing Service
+// routes to the application's HTTP listener, not a peer or management port.
+func validateEmbeddedGuardService(svc object, name string, app V1Alpha2Container) error {
+	ports := list(nested(svc, "spec", "ports"))
+	if nested(svc, "metadata", "name") != name || len(ports) != 1 || app.ReadinessProbe == nil || app.ReadinessProbe.HTTPGet == nil {
+		return fmt.Errorf("invalid guarded application Service")
+	}
+	port := asObject(ports[0])
+	if proto := port["protocol"]; proto != nil && proto != "TCP" {
+		return fmt.Errorf("guarded application Service must use TCP")
+	}
+	target := port["targetPort"]
+	if target == nil {
+		target = port["port"]
+	}
+	want := app.ReadinessProbe.HTTPGet.Port
+	if target == float64(want) {
+		return nil
+	}
+	if target == "http" {
+		for _, p := range app.Ports {
+			if p.Name == "http" && p.ContainerPort == want {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("guarded Service does not target application HTTP")
+}
+
+func embeddedGuardPodsReady(pods []object) bool {
+	for _, pod := range pods {
+		ready := false
+		for _, entry := range list(nested(pod, "status", "conditions")) {
+			condition := asObject(entry)
+			if condition["type"] == "Ready" {
+				if ready || condition["status"] != "True" {
+					return false
+				}
+				ready = true
+			}
+		}
+		if !ready {
+			return false
+		}
+	}
+	return len(pods) > 0
+}
+
+func armEmbeddedGuard(ctx context.Context, ann object, stamp string, pods []object, t V1Alpha2BeforeAckTarget, token string, probe V1Alpha2ProbeFunc) error {
+	if !embeddedGuardPodsReady(pods) {
+		return ErrV1Alpha2BootstrapPending
+	}
+	if err := checkGuardVoters(ctx, pods, t, token, 0, probe); err != nil {
+		return err
+	}
+	delete(ann, guardSource)
+	delete(ann, guardSuspect)
+	ann[guardArmed] = stamp
+	return nil
+}
+
 func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) (guardStage, error) {
 	init, err := parseV1Alpha2ApplicationInit(s)
 	if err != nil {
@@ -73,8 +138,10 @@ type guardChecks interface {
 // The reservation retains the original Service identity across reconciliation.
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
+	sourcePods []object
 	guardChecks
 	version                    string
+	embedded                   bool
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
@@ -174,6 +241,11 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	if p.EmbeddedRuntime {
+		if err := validateEmbeddedGuardService(svc, g.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+			return err
+		}
+	}
 	if !guardSelector(svc, ref.UID) {
 		if str(nested(svc, "metadata", "annotations", guardSource)) == ref.UID {
 			return nil
@@ -186,7 +258,11 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	writers := &guardWriters{kube: k, profile: p, source: source}
-	if _, err := writers.verifyWriters(ctx, source); err != nil {
+	sourcePods, err := writers.verifyWriters(ctx, source)
+	if err != nil {
+		if nested(svc, "metadata", "annotations", guardSuspect) != nil && nested(svc, "metadata", "annotations", guardSource) == ref.UID {
+			return errors.Join(err, clearGuardClock(ctx, k, path, svc))
+		}
 		return err
 	}
 	meta := asObject(svc["metadata"])
@@ -200,7 +276,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	intent := &guardIntent{version: g.Version, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, embedded: p.EmbeddedRuntime, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err
 	}
@@ -212,13 +288,27 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			return nil
 		}
+		if p.EmbeddedRuntime {
+			// A Service replacement, assignment change or new application template
+			// must demonstrate a healthy source before any failure clock can start.
+			stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
+			if annotations[guardArmed] != stamp {
+				if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
+					return err
+				}
+				return k.Put(ctx, path, svc, nil)
+			}
+		}
 		now := time.Now().UTC()
 		var since time.Time
 		if str(annotations[guardSource]) == ref.UID {
 			since, _ = time.Parse(time.RFC3339Nano, str(annotations[guardSuspect]))
 		}
-		h, err := AssessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, g.Policy, true, now, since, nil, defaultV1Alpha2RecoveryProbe(guardHTTPClient()))
+		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, g.Policy, true, now, since, nil, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
 		if err != nil {
+			if annotations[guardSuspect] != nil {
+				return errors.Join(err, clearGuardClock(ctx, k, path, svc))
+			}
 			return err
 		}
 		if h.Decision != AutoRecover {
@@ -250,7 +340,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
-	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, defaultV1Alpha2RecoveryProbe(guardHTTPClient()))
+	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, nil)
 	if auto != nil && errors.Is(err, errGuardObservationReset) {
 		return errors.Join(err, clearGuardClock(ctx, k, path, svc))
 	}
@@ -280,6 +370,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	if p.EmbeddedRuntime && !embeddedGuardPodsReady(pods) {
+		return ErrV1Alpha2BootstrapPending
+	}
 	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {
 		return err
 	}
@@ -296,6 +389,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	// Retain the original Service resourceVersion: a concurrent edit must win.
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: t.Ref.UID, guardGenerationLabel: "0"}
+	delete(annotations, guardArmed)
 	delete(annotations, guardManual)
 	delete(annotations, guardSuspect)
 	annotations[guardSource] = ref.UID

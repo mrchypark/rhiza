@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -21,6 +23,43 @@ type guardWriters struct {
 	kube           *Kubernetes
 	profile        V1Alpha2RuntimeProfile
 	source, target guardStage
+}
+
+// Revalidate the entire inventory before fan-out. Never send a bearer to
+// a second, label-only list or treat an unknown destination as a failed vote.
+func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSnapshot, boot V1Alpha2BootstrapPlan) ([]object, error) {
+	w, ok := g.guardChecks.(*guardWriters)
+	if !ok || s.ref != w.source.Target.Ref || s.Authority() != g.sourceAuthority || !reflect.DeepEqual(boot, w.source.Target.Bootstrap) {
+		return nil, fmt.Errorf("guard probe authority changed")
+	}
+	live, err := w.verifyWriters(ctx, w.source)
+	if err != nil {
+		return nil, err
+	}
+	if err := matchGuardProbePods(g.sourcePods, live); err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+func matchGuardProbePods(verified, live []object) error {
+	invalid := fmt.Errorf("guard probe inventory changed")
+	if len(live) < 3 || len(live) != len(verified) {
+		return invalid
+	}
+	expected := map[string]object{}
+	for _, pod := range verified {
+		expected[str(nested(pod, "metadata", "uid"))] = pod
+	}
+	for _, pod := range live {
+		uid := str(nested(pod, "metadata", "uid"))
+		old := expected[uid]
+		if uid == "" || old == nil || nested(old, "status", "podIP") != nested(pod, "status", "podIP") || podRecoveryProbePort(old) != podRecoveryProbePort(pod) || !reflect.DeepEqual(nested(old, "metadata", "ownerReferences"), nested(pod, "metadata", "ownerReferences")) {
+			return invalid
+		}
+		delete(expected, uid)
+	}
+	return nil
 }
 
 func (g *guardWriters) VerifyBeforeAckGuards(ctx context.Context, s V1Alpha2GuardScope) error {
@@ -66,7 +105,7 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err != nil || !secret.Immutable || secret.Metadata.Name != p.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(installed, p) {
 		return nil, fmt.Errorf("writer profile Secret changed")
 	}
-	if p.GuardOnly.Version == GuardOnlyVersion {
+	if guardRequiresSQLSecret(p) {
 		if err := verifyGuardedSQLSecret(ctx, k, *p.GuardOnly.SQLSecret, p.ProfileSecretName, p.Storage.AdminToken); err != nil {
 			return nil, err
 		}
@@ -123,13 +162,14 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if pods.Metadata.Continue != "" || len(pods.Items) != len(boot.Members) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
-	roster := map[string]bool{}
+	roster := map[string]string{}
 	for _, m := range boot.Members {
-		roster[m.PodUID] = true
+		roster[m.PodUID] = m.Member.PeerURL
 	}
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
-		if !roster[uid] || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
+		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
+		if ip == nil || !ip.IsGlobalUnicast() || roster[uid] != "quic://"+net.JoinHostPort(ip.String(), strconv.Itoa(p.PeerPort)) || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
 		delete(roster, uid)
@@ -193,7 +233,18 @@ func checkGuardPod(live, expected object) error {
 			if !sameJSON(mustMarshal(mounts), mustMarshal(w["volumeMounts"])) {
 				return fmt.Errorf("writer mounts changed")
 			}
+			if key == "containers" && !sameJSON(mustMarshal(c["ports"]), mustMarshal(w["ports"])) {
+				return fmt.Errorf("writer ports changed")
+			}
+			if key == "containers" && nested(w, "readinessProbe", "httpGet") != nil {
+				if !embeddedReadinessJSONEqual(mustMarshal(c["readinessProbe"]), mustMarshal(w["readinessProbe"])) {
+					return fmt.Errorf("writer application probe changed")
+				}
+			}
 			for _, field := range []string{"name", "image", "args", "command", "env"} {
+				if field == "env" && key == "containers" && nested(w, "readinessProbe", "httpGet") != nil && embeddedEnvironmentJSONEqual(mustMarshal(c[field]), mustMarshal(w[field])) {
+					continue
+				}
 				if !sameJSON(mustMarshal(c[field]), mustMarshal(w[field])) {
 					return fmt.Errorf("writer %s changed", field)
 				}
@@ -208,7 +259,14 @@ func guardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeAckTar
 }
 
 func checkGuardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64, probe V1Alpha2ProbeFunc) error {
-	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(t.Bootstrap.Members) || tip == 0 {
+	if tip == 0 {
+		return ErrV1Alpha2BootstrapPending
+	}
+	return checkGuardVoters(ctx, pods, t, token, tip, probe)
+}
+
+func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64, probe V1Alpha2ProbeFunc) error {
+	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(t.Bootstrap.Members) {
 		return ErrV1Alpha2BootstrapPending
 	}
 	for _, pod := range pods {
