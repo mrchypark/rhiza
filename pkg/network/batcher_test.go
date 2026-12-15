@@ -335,6 +335,37 @@ func BenchmarkSQLBatcherParallel(b *testing.B) {
 	}
 }
 
+func TestSQLFirstWaveOverlappingReceiptLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 2)
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			return 1, nil
+		}, nil)
+		defer b.Close()
+		b.participants.Add(2)
+		done := make(chan error, 2)
+		submit := func(id string) {
+			_, err := b.submit(t.Context(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			done <- err
+		}
+		go submit("first")
+		synctest.Wait()
+		if len(values) != 0 {
+			t.Fatal("first caller dispatched before concurrent receipt lookup could join")
+		}
+		go submit("second")
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cmds, ok, err := types.DecodeSQLBatch(<-values); !ok || err != nil || len(cmds) != 2 {
+			t.Fatalf("expected one two-command proposal: %v, %v", cmds, err)
+		}
+	})
+}
+
 func TestIdleMutationDispatchWithoutLinger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		propose := func(context.Context, []byte) (quepaxa.Slot, error) { return 1, nil }

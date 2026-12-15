@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -73,7 +74,8 @@ type mutationBatcher[T any] struct {
 	queuedN        int
 	queuedByte     int
 	inflightB      int
-	lastCompletion time.Time // protected by budgetMu
+	lastCompletion time.Time    // protected by budgetMu
+	participants   atomic.Int64 // SQL callers, including those still checking receipts
 }
 
 func (b *mutationBatcher[T]) encodedValueLimit() int {
@@ -331,7 +333,10 @@ func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst 
 		return true, nil
 	}
 	if b.inflightB == 0 {
-		return previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset, nil
+		// Concurrent callers may still be looking up their receipts. Give
+		// them the ordinary adaptive window even on the first wave. A hit
+		// or conflict need never enqueue, so never wait for a specific count.
+		return b.participants.Load() > 1 || (previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset), nil
 	}
 	// The collector is the sole receiver. Discard stale signals under the
 	// same lock as worker completion so the next wake cannot be lost.
