@@ -252,3 +252,34 @@ reached 5× throughput.
 The separate [withdrawn experiment](https://github.com/mrchypark/rhiza/actions/runs/49757389547)
 at `cb879211` showed −0.1% throughput and +3.2% workload HTTP requests for
 BeforeAck at 16 clients. Its samples are not included above.
+
+## Isolated KV write and strong read experiments
+
+[KV fingerprint reuse](https://github.com/mrchypark/rhiza/actions/runs/49760356015)
+was the only change from `5588cddd` (A) to `fe8f4c7b` (B). Each sample
+issued 1,024 writes with zero errors. Cells show the median of six adjacent
+paired percentage changes (B vs A; ABBA, BAAB, ABBA).
+
+| Durability | Clients | Throughput | p99 latency | Workload HTTP requests | Sampled CPU | Sampled peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BeforeAck | 1 | 0.0% | +3.3% | −0.1% | −0.4% | +0.4% |
+| BeforeAck | 16 | +1.7% | −5.9% | +5.2% | +6.1% | +0.6% |
+| Async | 1 | +0.4% | −4.6% | −1.6% | +0.2% | +0.2% |
+| Async | 16 | −0.7% | +5.3% | −11.6% | −6.3% | −0.2% |
+
+[Fresh ReadIndex coalescing](https://github.com/mrchypark/rhiza/actions/runs/49757389366)
+compared `cb879211` (A) with `088524b4` (B) in ABBA order. Each phase
+read ID 42 10,000 times with zero errors. Cells show percentage changes
+between B and A means for strong reads with eight clients.
+
+| Profile | Durability | Throughput | p99 latency | Sampled CPU |
+| --- | --- | ---: | ---: | ---: |
+| SQL | BeforeAck | −1.1% | −13.4% | −6.0% |
+| SQL | Async | +1.2% | −12.1% | −4.2% |
+| KV | BeforeAck | +0.6% | −1.1% | −5.3% |
+| KV | Async | +1.2% | −6.0% | +2.8% |
+| Graph | BeforeAck | +1.0% | −0.9% | −1.1% |
+| Graph | Async | −1.4% | −0.9% | +2.3% |
+
+SQL read p99 fell in both modes, but neither experiment showed a general
+throughput gain.
