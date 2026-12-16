@@ -85,6 +85,10 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	archiveCompression, err := parseConfigEnvBool("RHIZA_OBJSTORE_ARCHIVE_COMPRESSION")
+	if err != nil {
+		return Config{}, err
+	}
 	objStoreInsecure, err := parseConfigEnvBool("RHIZA_OBJSTORE_INSECURE")
 	if err != nil {
 		return Config{}, err
@@ -123,7 +127,8 @@ func ConfigFromEnv() (Config, error) {
 		ObjStoreAzureConnectionString: os.Getenv("RHIZA_OBJSTORE_AZURE_CONNECTION_STRING"), ObjStoreAzureUserAssignedID: os.Getenv("RHIZA_OBJSTORE_AZURE_USER_ASSIGNED_ID"),
 		ObjStoreDurability: ObjectStoreDurability(configEnvOrDefault("RHIZA_OBJSTORE_DURABILITY", string(durabilityDefault))), ObjStoreSyncInterval: objStoreSyncInterval,
 		ObjStoreBatchDelay: objStoreBatchDelay, ObjStoreGCInterval: objStoreGCInterval, ObjStoreGCGracePeriod: objStoreGCGracePeriod,
-		CheckpointInterval: checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
+		ObjStoreArchiveCompression: archiveCompression,
+		CheckpointInterval:         checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
 		MaxConcurrentReads: maxConcurrentReads, MaxLongPollReads: maxLongPollReads,
 	}, nil
 }

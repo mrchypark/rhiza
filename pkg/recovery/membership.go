@@ -18,10 +18,11 @@ const MembershipRecordVersion = 2
 // A mode change requires a new generation; an environment edit is not a
 // durability-history transition.
 type MembershipRecord struct {
-	Version    int    `json:"version"`
-	Cluster    string `json:"cluster"`
-	Membership string `json:"membership"`
-	Durability string `json:"durability"`
+	Version      int    `json:"version"`
+	Cluster      string `json:"cluster"`
+	Membership   string `json:"membership"`
+	Durability   string `json:"durability"`
+	ArchiveCodec string `json:"archive_codec,omitempty"`
 }
 
 func NewMembershipRecord(cluster string, members []quepaxa.Member, durability string) MembershipRecord {

@@ -40,6 +40,84 @@ func (b *archiveLoadHookBucket) Attributes(ctx context.Context, name string) (ob
 	return b.Bucket.Attributes(ctx, name)
 }
 
+func TestArchiveUnexpectedPublicationReadback(t *testing.T) {
+	for _, action := range []string{"stable", "remote-advance", "local-advance", "block-error"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, base, core, writer := newSealableArchive(t)
+			defer writer.Close()
+			appendOne := func() {
+				t.Helper()
+				if _, _, err := core.Propose(ctx, []byte(fmt.Sprint(core.Tip()+1))); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.SyncThrough(ctx, core, core.Tip()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reader := NewManager(base, "cluster", 1)
+			defer reader.Close()
+			if err := reader.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			prior := reader.headCAS
+			appendOne()
+			expected := writer.head
+			appendOne()
+
+			b := &countingBucket{Bucket: base}
+			hook := &archiveLoadHookBucket{Bucket: b, gets: map[string]int{}}
+			reader.bucket = hook
+			fault := errors.New("extent read failed")
+			hook.onGet = func(name string) error {
+				if !strings.Contains(name, "/archive/blocks/") {
+					return nil
+				}
+				hook.onGet = nil
+				switch action {
+				case "remote-advance":
+					appendOne()
+				case "local-advance":
+					// Simulate a concurrent refresh installing a newer local
+					// version during chain validation.
+					if err := reader.Load(ctx); err != nil {
+						t.Fatal(err)
+					}
+				case "block-error":
+					return fault
+				}
+				return nil
+			}
+			err := reader.installPublishedHead(ctx, expected, prior, publishedExtents{})
+			if action == "block-error" {
+				if !errors.Is(err, fault) || reader.Tip() != 1 {
+					t.Fatalf("bad extent accepted: tip=%d err=%v", reader.Tip(), err)
+				}
+				return
+			}
+			if err != nil || reader.Tip() != writer.Tip() || !sameObjectVersion(reader.headCAS, writer.headCAS) {
+				t.Fatalf("readback tip=%d want=%d err=%v", reader.Tip(), writer.Tip(), err)
+			}
+			if action == "remote-advance" {
+				if len(hook.gets) != 3 || b.blockGets.Load() != 3 {
+					t.Fatalf("remote retry: %d unique blocks, %d GETs; want 3 blocks read once each", len(hook.gets), b.blockGets.Load())
+				}
+			}
+			// Two readback attributes, three from the concurrent load, one
+			// final live check, then one reload after the local CAS mismatch.
+			if action == "local-advance" && b.archiveHeads.Load() != 7 {
+				t.Fatalf("local race: HEAD attributes=%d, want 7", b.archiveHeads.Load())
+			}
+			if action == "stable" {
+				// One stable fallback readback plus final live check, no
+				// duplicate GET or speculative publication.
+				if g, a, blocks, p := b.archiveHeadGets.Load(), b.archiveHeads.Load(), b.blockGets.Load(), b.puts.Load(); g != 1 || a != 3 || blocks != 2 || p != 0 {
+					t.Fatalf("HEAD GET/attrs, block GET, PUT = %d/%d/%d/%d, want 1/3/2/0", g, a, blocks, p)
+				}
+			}
+		})
+	}
+}
+
 func TestArchiveLoadRetriesHeadAppendWithoutRereadingExtents(t *testing.T) {
 	ctx, bucket, core, writer := newSealableArchive(t)
 	defer writer.Close()

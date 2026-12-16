@@ -29,7 +29,7 @@ func InstallModeCheckpoint(ctx context.Context, c *types.ExecutionConfig, files 
 	if c == nil || c.DataDir == "" || c.NodeID == "" || c.Learner != nil || c.EnableReconfiguration || c.MaxWALBytes < 0 || len(files) != 2 || tip == 0 || prefix == ([32]byte{}) {
 		return fmt.Errorf("invalid mode checkpoint target or cut")
 	}
-	if enabled, e := validateObjectStoreConfig(c); e != nil || enabled || c.ObjStoreAzureConnectionString != "" || c.ObjStoreDurability != "" && c.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
+	if enabled, e := validateObjectStoreConfig(c); e != nil || enabled || c.ObjStoreArchiveCompression || c.ObjStoreAzureConnectionString != "" || c.ObjStoreDurability != "" && c.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
 		return fmt.Errorf("mode checkpoint requires disk-only storage")
 	}
 	if err = validateReadAdmissionConfig(c); err != nil {

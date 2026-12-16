@@ -6,6 +6,26 @@ import (
 	"time"
 )
 
+func TestConfigFromEnvArchiveCompression(t *testing.T) {
+	const key = "RHIZA_OBJSTORE_ARCHIVE_COMPRESSION"
+	for _, value := range []string{"", "false", "true"} {
+		t.Setenv(key, value)
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = t.TempDir()
+		execution, err := executionConfig(cfg)
+		if err != nil || execution.ObjStoreArchiveCompression != (value == "true") {
+			t.Fatalf("compression=%q: %v", value, err)
+		}
+	}
+	t.Setenv(key, "maybe")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Fatalf("invalid compression accepted: %v", err)
+	}
+}
+
 func TestConfigFromEnvBatchDelay(t *testing.T) {
 	for _, tc := range []struct {
 		local, delay string

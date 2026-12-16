@@ -130,7 +130,10 @@ type Config struct {
 	ObjStoreAzureConnectionString  string
 	ObjStoreAzureUserAssignedID    string
 	ObjStoreDurability             ObjectStoreDurability
-	ObjStoreSyncInterval           time.Duration
+	// ObjStoreArchiveCompression opts a new direct, fixed-membership HA
+	// cluster into S2 archive blocks. Every voter must retain this setting.
+	ObjStoreArchiveCompression bool
+	ObjStoreSyncInterval       time.Duration
 	// ObjStoreBatchDelay adds a linger before archive publication. At zero,
 	// HA coalesces writes during admission without waiting on a timer.
 	// ConfigFromEnv defaults to zero for HA and 2ms for Local.
@@ -304,8 +307,9 @@ func executionConfig(config Config) (*types.ExecutionConfig, error) {
 		ObjStoreAzureStorageAccount: config.ObjStoreAzureStorageAccount, ObjStoreAzureStorageAccountKey: config.ObjStoreAzureStorageAccountKey,
 		ObjStoreAzureConnectionString: config.ObjStoreAzureConnectionString, ObjStoreAzureUserAssignedID: config.ObjStoreAzureUserAssignedID,
 		ObjStoreDurability: config.ObjStoreDurability, ObjStoreSyncInterval: config.ObjStoreSyncInterval,
-		ObjStoreBatchDelay: config.ObjStoreBatchDelay,
-		ObjStoreGCInterval: config.ObjStoreGCInterval, ObjStoreGCGracePeriod: config.ObjStoreGCGracePeriod,
+		ObjStoreArchiveCompression: config.ObjStoreArchiveCompression,
+		ObjStoreBatchDelay:         config.ObjStoreBatchDelay,
+		ObjStoreGCInterval:         config.ObjStoreGCInterval, ObjStoreGCGracePeriod: config.ObjStoreGCGracePeriod,
 		CheckpointInterval: config.CheckpointInterval, CheckpointTailBytes: config.CheckpointTailBytes, CheckpointRetainCount: config.CheckpointRetainCount, MaxWALBytes: config.MaxWALBytes,
 		MaxConcurrentReads: config.MaxConcurrentReads, MaxLongPollReads: config.MaxLongPollReads,
 		LocalGraphNodePropertyIndexes: slices.Clone(config.LocalGraphNodePropertyIndexes),

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -142,6 +143,7 @@ type extentObject struct {
 
 type Manager struct {
 	validateValue func([]byte) error
+	compression   atomic.Bool
 
 	requireExistingHead bool
 
@@ -194,6 +196,40 @@ func NewAppendOnlyManagerWithValueValidator(bucket objstore.Bucket, prefix strin
 	return m, nil
 }
 
+// EnableArchiveCompression opts future append-only publications into S2
+// blocks. Call after validating cluster policy, before starting publication.
+// Reading either format does not require opting into compressed writes.
+func (m *Manager) EnableArchiveCompression(ctx context.Context) error {
+	if !m.appendOnly {
+		return errors.New("archive compression requires an append-only manager")
+	}
+	// The node verifies the exact roster and durability. Independently
+	// require the canonical opt-in at this manager's own namespace.
+	key := m.key("voters/membership.json")
+	r, err := m.bucket.Get(ctx, key)
+	if err != nil {
+		return fmt.Errorf("read archive compression registration: %w", err)
+	}
+	data, err := readLimitedObject(r, key, 64<<10)
+	if err := errors.Join(err, r.Close(), ctx.Err()); err != nil {
+		return fmt.Errorf("read archive compression registration: %w", err)
+	}
+	var record MembershipRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return fmt.Errorf("decode archive compression registration: %w", err)
+	}
+	digest, err := hex.DecodeString(record.Membership)
+	if err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != record.Membership ||
+		record.Version != MembershipRecordVersion || record.Cluster != path.Base(m.prefix) ||
+		record.Cluster == "" || record.Cluster == "." || record.Cluster == ".." || record.Cluster == "/" ||
+		(record.Durability != "before-ack" && record.Durability != "async") ||
+		record.ArchiveCodec != "s2-v1" || !bytes.Equal(data, mustJSON(record)) {
+		return errors.New("archive compression requires matching immutable s2-v1 membership")
+	}
+	m.compression.Store(true)
+	return nil
+}
+
 // NewManager opens one archive namespace. configID is the immutable archive
 // identity, not Core.ConfigID(): certificates inside extents may span multiple
 // consensus configurations. Keep this identity stable during voter replacement.
@@ -224,10 +260,13 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) Load(ctx context.Context) error {
+	return m.loadWithRetries(ctx, make(map[extentObject]Extent), maxPublishRetries)
+}
+
+func (m *Manager) loadWithRetries(ctx context.Context, verified map[extentObject]Extent, attempts int) error {
 	// Keep validated immutable references across HEAD retries. A live writer
 	// must not force each retry to download the entire historical chain again.
-	verified := make(map[extentObject]Extent)
-	for range maxPublishRetries {
+	for range attempts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -244,7 +283,7 @@ func (m *Manager) loadLocked(ctx context.Context, verified map[extentObject]Exte
 
 func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent, fixed bool) error {
 	m.mu.Lock()
-	oldExtents, oldHead, oldCAS := m.extents, m.head, m.headCAS
+	oldHead, oldCAS := m.head, m.headCAS
 	m.mu.Unlock()
 	name := m.key("archive/head.bin")
 	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize, !fixed)
@@ -281,6 +320,20 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 	if err != nil {
 		return err
 	}
+	return m.validateLoadedHead(ctx, verified, fixed, head, attributes, oldCAS)
+}
+
+// Ordinary loads and publication readbacks both validate the chain against
+// the same local snapshot, then recheck live HEAD before installation.
+func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObject]Extent, fixed bool, head archiveHead, attributes objstore.ObjectAttributes, oldCAS *objstore.ObjectVersion) error {
+	m.mu.Lock()
+	oldExtents, oldHead := m.extents, m.head
+	unchanged := sameNullableObjectVersion(m.headCAS, oldCAS)
+	m.mu.Unlock()
+	if !unchanged {
+		return errArchiveStateChanged
+	}
+	var err error
 	if head.ConfigID != m.configID || head.Generation == 0 || head.Tip < head.Base || (head.Tip > head.Base) != (head.TailHash != [32]byte{}) {
 		return fmt.Errorf("invalid shared archive head")
 	}
@@ -372,7 +425,7 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 	}
 	finalAttributes := attributes
 	if !fixed {
-		finalAttributes, err = m.bucket.Attributes(ctx, name)
+		finalAttributes, err = m.bucket.Attributes(ctx, m.key("archive/head.bin"))
 	}
 	if err != nil || !fixed && !sameObjectVersion(attributes.Version, finalAttributes.Version) {
 		if err != nil {
@@ -612,7 +665,18 @@ func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead
 		return err
 	}
 	if !archiveHeadsEqual(head, expected) {
-		if err := m.Load(ctx); err != nil {
+		// A competing publisher won before readback. We already have its
+		// version-bound body. On either remote or local movement discard it
+		// and retry with an ordinary live load.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		verified := make(map[extentObject]Extent)
+		err := m.validateLoadedHead(ctx, verified, false, head, attributes, priorCAS)
+		if errors.Is(err, errArchiveStateChanged) {
+			err = m.loadWithRetries(ctx, verified, maxPublishRetries-1)
+		}
+		if err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -1308,6 +1372,12 @@ func (m *Manager) buildExtent(core source, from, through quepaxa.Slot, previous 
 	}
 	if len(data) > maxExtentSize {
 		return Extent{}, nil, tip, fmt.Errorf("archive extent exceeds %d bytes", maxExtentSize)
+	}
+	if m.compression.Load() {
+		data, err = compressArchiveExtent(data)
+		if err != nil {
+			return Extent{}, nil, tip, err
+		}
 	}
 	hash := sha256.Sum256(data)
 	extent.hash = hash
@@ -2655,6 +2725,10 @@ func (m *Manager) readExtent(ctx context.Context, expected [32]byte, object uint
 	}
 	if sha256.Sum256(data) != expected {
 		return Extent{}, fmt.Errorf("archive extent integrity mismatch")
+	}
+	data, err = decompressArchiveExtent(data)
+	if err != nil {
+		return Extent{}, fmt.Errorf("decompress archive extent: %w", err)
 	}
 	extent, err := decodeExtentWithValueValidator(data, m.validateValue)
 	if err != nil {

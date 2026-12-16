@@ -286,6 +286,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config == nil || n.config.NodeID == "" {
 		return fmt.Errorf("node ID is required")
 	}
+	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.config.EnableReconfiguration || n.config.Learner != nil || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
+		return fmt.Errorf("archive compression requires a new direct fixed-membership HA cluster")
+	}
 	preparedLearner := n.managedStartup != nil && (n.managedStartup.Prepared != nil || n.managedStartup.verifiedAdoption != nil) && n.config.Learner != nil && isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol)
 	preparedResume := preparedLearner && n.managedStartup.verifiedAdoption != nil
 	if n.opened.Load() {
@@ -348,6 +351,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && !objectStoreConfigured {
 		return fmt.Errorf("before-ack durability requires object storage")
+	}
+	if n.config.ObjStoreArchiveCompression && !objectStoreConfigured {
+		return fmt.Errorf("archive compression requires shared object storage")
 	}
 	diskOnly := len(n.config.Members) > 1 && !objectStoreConfigured
 	n.diskOnly = diskOnly
@@ -416,6 +422,15 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	localVoter, err := loadVoterIdentity(n.config)
 	if err != nil {
 		return err
+	}
+	if n.config.ObjStoreArchiveCompression && localVoter.identity == nil {
+		empty, err := managedMaterializerFilesAbsent(n.config.DataDir)
+		if err != nil {
+			return err
+		}
+		if !empty || localVoter.hadWAL {
+			return fmt.Errorf("%w: archive compression cannot adopt an existing database", ErrVoterStateLost)
+		}
 	}
 	if diskOnly && (localVoter.identity == nil || localVoter.identity.Nonce != string(n.config.NodeID)) {
 		return fmt.Errorf("%w: original persistent voter registration required", ErrVoterStateLost)
@@ -618,6 +633,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			n.archive, err = recovery.NewAppendOnlyManagerWithValueValidator(bucket, clusterPrefix, 1, validateValue)
 			if err != nil {
 				return err
+			}
+			if n.config.ObjStoreArchiveCompression {
+				if err := n.archive.EnableArchiveCompression(ctx); err != nil {
+					return fmt.Errorf("enable archive compression: %w", err)
+				}
 			}
 		}
 		openStage = "runtime_checkpoint_load"

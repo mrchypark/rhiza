@@ -1,0 +1,144 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/mrchypark/rhiza/pkg/recovery"
+	"github.com/thanos-io/objstore"
+)
+
+const compressionRegistrationKey = "cluster/voters/membership.json"
+
+func TestArchiveCompressionRegistration(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		c, b := voterTestConfig(t), objstore.NewInMemBucket()
+		c.ObjStoreArchiveCompression = enabled
+		for range 2 {
+			if err := registerTestVoter(t, c, b, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		original, err := readVoterRegistration(t.Context(), b, compressionRegistrationKey)
+		manager, openErr := recovery.NewAppendOnlyManager(b, "cluster", 1)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		enableErr := manager.EnableArchiveCompression(t.Context())
+		manager.Close()
+		if (enableErr == nil) != enabled {
+			t.Fatalf("enabled=%v: archive manager returned %v", enabled, enableErr)
+		}
+		if err != nil || bytes.Contains(original, []byte("\"archive_codec\":\"s2-v1\"")) != enabled {
+			t.Fatalf("unexpected registration: %s, %v", original, err)
+		}
+		c.ObjStoreArchiveCompression = !enabled
+		if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("local setting changed: %v", err)
+		}
+		c.NodeID, c.DataDir = "b", t.TempDir()
+		if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("mismatched voter joined: %v", err)
+		}
+		current, err := readVoterRegistration(t.Context(), b, compressionRegistrationKey)
+		if err != nil || !bytes.Equal(original, current) {
+			t.Fatalf("registration changed: %v", err)
+		}
+	}
+}
+
+type compressionBootstrapBucket struct {
+	objstore.Bucket
+	register func()
+}
+
+func (b *compressionBootstrapBucket) Iter(ctx context.Context, dir string, f func(string) error, opts ...objstore.IterOption) error {
+	b.register()
+	return b.Bucket.Iter(ctx, dir, f, opts...)
+}
+
+func TestArchiveCompressionConcurrentBootstrap(t *testing.T) {
+	for _, match := range []bool{true, false} {
+		c, peer := voterTestConfig(t), voterTestConfig(t)
+		c.ObjStoreArchiveCompression = true
+		peer.NodeID, peer.ObjStoreArchiveCompression = "b", match
+		base := objstore.NewInMemBucket()
+		b := &compressionBootstrapBucket{Bucket: base, register: func() {
+			if err := registerTestVoter(t, peer, base, false); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		err := registerTestVoter(t, c, b, false)
+		if match && err != nil || !match && !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("matching codec=%v: %v", match, err)
+		}
+	}
+}
+
+func TestArchiveCompressionRejectsExistingNamespace(t *testing.T) {
+	for _, key := range []string{"cluster/archive/head.bin", "cluster/voters/orphan.json"} {
+		c, b := voterTestConfig(t), objstore.NewInMemBucket()
+		c.ObjStoreArchiveCompression = true
+		if err := b.Upload(t.Context(), key, strings.NewReader("existing")); err != nil {
+			t.Fatal(err)
+		}
+		if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterEnrollmentRequired) {
+			t.Fatalf("adopted %s: %v", key, err)
+		}
+	}
+}
+
+func TestArchiveCompressionPendingRegistration(t *testing.T) {
+	c, b := voterTestConfig(t), objstore.NewInMemBucket()
+	c.ObjStoreArchiveCompression = true
+	if err := registerTestVoter(t, c, b, false); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadVoterIdentity(c)
+	if err != nil || state.identity == nil || state.identity.ArchiveCodec != "s2-v1" {
+		t.Fatalf("missing local binding: %v", err)
+	}
+	state.identity.Registered = false
+	if err := writeVoterIdentity(c.DataDir, *state.identity); err != nil {
+		t.Fatal(err)
+	}
+	c.ObjStoreArchiveCompression = false
+	if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+		t.Fatalf("pending codec changed: %v", err)
+	}
+	c.ObjStoreArchiveCompression = true
+	if err := registerTestVoter(t, c, b, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Delete(t.Context(), compressionRegistrationKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+		t.Fatalf("missing membership recreated: %v", err)
+	}
+}
+
+func TestArchiveCompressionUnsupportedStartup(t *testing.T) {
+	c := voterTestConfig(t)
+	c.ObjStoreArchiveCompression = true
+	n := New(c)
+	for _, err := range []error{
+		n.OpenManaged(t.Context(), ManagedStartupConfig{}),
+		n.OpenPrepared(t.Context(), PreparedStartupConfig{}),
+		n.EnrollExistingVoter(t.Context()),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "archive compression") {
+			t.Fatalf("unexpected startup result: %v", err)
+		}
+	}
+	c.Members = nil
+	for _, local := range []bool{true, false} {
+		c.Local = local
+		if err := New(c).Open(t.Context()); err == nil || !strings.Contains(err.Error(), "archive compression") {
+			t.Fatalf("local=%v: %v", local, err)
+		}
+	}
+}
