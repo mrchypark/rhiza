@@ -1,6 +1,7 @@
 package rhiza_test
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path"
@@ -48,8 +49,9 @@ func TestEmbeddedObjectStorageInlineArchiveLearner(t *testing.T) {
 	bucket := embeddedBucket(t, base)
 	defer bucket.Close()
 	prefix := path.Join(base.ObjStorePrefix, cluster)
-	if len(readInlineTail(t, ctx, bucket, prefix)) == 0 {
-		t.Fatal("expected a non-empty inline archive tail after the first write")
+	firstTail := readInlineTail(t, ctx, bucket, prefix)
+	if !bytes.HasPrefix(firstTail, []byte("RHZAES21")) {
+		t.Fatalf("expected compressed inline S2 tail after first write, got %d bytes", len(firstTail))
 	}
 	config := rhiza.ReplicaConfig{
 		ClusterID: cluster, ReplicaID: "learner", DataDir: t.TempDir(), AdminToken: "admin-token",
@@ -73,19 +75,36 @@ func TestEmbeddedObjectStorageInlineArchiveLearner(t *testing.T) {
 	if err := learner.Sync(ctx); err != nil {
 		t.Fatalf("learner initial sync: %v", err)
 	}
+	assertReplicaNames(t, learner, "first")
+	archiveConfig := config
+	archiveConfig.ReplicaID, archiveConfig.DataDir, archiveConfig.AdminToken = "archive", t.TempDir(), ""
+	archive, err := rhiza.OpenReadReplica(ctx, archiveConfig)
+	if err != nil {
+		t.Fatalf("open read replica from first inline tail: %v", err)
+	}
+	defer archive.Close()
+	if err := archive.Sync(ctx); err != nil {
+		t.Fatalf("read replica first sync: %v", err)
+	}
+	assertReplicaNames(t, archive, "first")
 	if _, _, err := executeRecoveryTest(ctx, voters, rhiza.ExecuteRequest{
 		RequestID: "inline-insert-2", SQL: "INSERT INTO items VALUES (2, 'second')",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(readInlineTail(t, ctx, bucket, prefix)) == 0 {
-		t.Fatal("expected an inline archive tail after the second write")
+	secondTail := readInlineTail(t, ctx, bucket, prefix)
+	if !bytes.HasPrefix(secondTail, []byte("RHZAES21")) || bytes.Equal(firstTail, secondTail) {
+		t.Fatalf("expected a replaced compressed inline tail, first=%d second=%d", len(firstTail), len(secondTail))
 	}
 	closeVoters()
 	if err := learner.Sync(ctx); err != nil {
 		t.Fatalf("learner archive fallback after voters closed: %v", err)
 	}
-	assertLearnerRows(t, learner)
+	assertReplicaNames(t, learner, "first", "second")
+	if err := archive.Sync(ctx); err != nil {
+		t.Fatalf("read replica catch-up after inline tail replacement: %v", err)
+	}
+	assertReplicaNames(t, archive, "first", "second")
 	if err := learner.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -98,24 +117,18 @@ func TestEmbeddedObjectStorageInlineArchiveLearner(t *testing.T) {
 	if err := reopened.Sync(ctx); err != nil {
 		t.Fatalf("reopened learner sync: %v", err)
 	}
-	assertLearnerRows(t, reopened)
-	archiveConfig := config
-	archiveConfig.ReplicaID, archiveConfig.DataDir, archiveConfig.AdminToken = "archive", t.TempDir(), ""
-	archive, err := rhiza.OpenReadReplica(ctx, archiveConfig)
-	if err != nil {
-		t.Fatalf("open read replica from inline archive: %v", err)
-	}
-	defer archive.Close()
-	if err := archive.Sync(ctx); err != nil {
-		t.Fatalf("read replica sync: %v", err)
-	}
-	assertLearnerRows(t, archive)
+	assertReplicaNames(t, reopened, "first", "second")
 }
 
-func assertLearnerRows(t *testing.T, replica *rhiza.ReadReplica) {
+func assertReplicaNames(t *testing.T, replica *rhiza.ReadReplica, want ...string) {
 	t.Helper()
 	rows, err := replica.Query(t.Context(), rhiza.QueryRequest{SQL: "SELECT name FROM items ORDER BY id"})
-	if err != nil || len(rows.Rows) != 2 || rows.Rows[0][0] != "first" || rows.Rows[1][0] != "second" {
+	if err != nil || len(rows.Rows) != len(want) {
 		t.Fatalf("rows=%#v err=%v", rows.Rows, err)
+	}
+	for i, name := range want {
+		if rows.Rows[i][0] != name {
+			t.Fatalf("row %d=%v want %q", i, rows.Rows[i], name)
+		}
 	}
 }

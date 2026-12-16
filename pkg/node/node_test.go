@@ -223,6 +223,28 @@ func TestCertifiedCheckpointPublicationWaitsForArchiveSync(t *testing.T) {
 	}
 }
 
+func TestCertifiedCheckpointPublicationSkipsUnpromotedLearner(t *testing.T) {
+	ctx := context.Background()
+	wal, err := qlog.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	core, err := quepaxa.NewLearner(quepaxa.Config{
+		NodeID: "learner", Cluster: quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "voter"}}}, WAL: wal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if core.IsVoter() {
+		t.Fatal("learner fixture unexpectedly has voting authority")
+	}
+	n := &Node{config: &types.ExecutionConfig{EnableReconfiguration: true}, core: core}
+	if err := n.publishCertifiedCheckpoint(ctx, nil); err != nil {
+		t.Fatalf("unpromoted learner publication: %v", err)
+	}
+}
+
 func TestStartupRecoveryPinProtectsSelectedRootFromGC(t *testing.T) {
 	ctx := context.Background()
 	manager := checkpoint.NewManager(objstore.NewInMemBucket(), "cluster", t.TempDir(), 1)

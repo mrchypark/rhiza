@@ -286,8 +286,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config == nil || n.config.NodeID == "" {
 		return fmt.Errorf("node ID is required")
 	}
-	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.config.EnableReconfiguration || n.config.Learner != nil || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
-		return fmt.Errorf("archive compression requires a new direct fixed-membership HA cluster")
+	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
+		return fmt.Errorf("archive compression requires a new direct HA cluster")
 	}
 	if err := validateArchiveClusterPath(n.config); err != nil {
 		return err

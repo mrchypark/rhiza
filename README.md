@@ -535,13 +535,18 @@ storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
 `cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
 startup. Start with empty data directories and a fresh archive prefix. The
 setting defaults to off and is fixed at registration. Keep it on restarts.
-Both durability modes are supported. The option is producer-only: do not enable
-it on existing clusters, Local or single-voter nodes, managed deployments,
-consensus learners (Config.Learner), or clusters with membership changes.
+Both durability modes are supported. The option is producer-only for a new
+direct HA cluster. Direct reconfiguration, consensus learner admission and
+promotion are supported when every voter and learner uses the same archive
+format and a matching decoder. Bootstrap Members are immutable; changing the
+codec, adopting an existing namespace, Local or single-voter use, managed or
+prepared startup, and operator generation seal/fork are unsupported.
+
 Read-only OpenLearner and OpenReadReplica readers automatically decode s2-v1
 and inline-s2-v1 archives when built with a matching decoder. They take no
-producer flag, remain read-only, and do not gain publication, promotion, or
-reconfiguration support.
+producer flag and do not publish archives or checkpoints, although they still
+create scoped recovery-pin metadata. They do not gain publication, promotion,
+or reconfiguration support.
 
 Rhiza uses S2 only when it saves space. This can reduce stored and transferred
 bytes, not the number of object requests. Readers verify the SHA-256 hash of
@@ -561,13 +566,15 @@ export RHIZA_OBJSTORE_ARCHIVE_INLINE=true
 In Go, set both `cfg.ObjStoreArchiveCompression = true` and
 `cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
 compression implicitly. The same new, direct, fixed multi-voter HA restrictions
-apply, and storage must support conditional writes. Local, single-voter,
-managed, consensus learner (Config.Learner) and reconfiguration paths are
-unsupported. Read-only OpenLearner and OpenReadReplica readers can consume
-inline-s2-v1 archives with a matching decoder; they stay read-only. Keep both settings
-on restart. Existing clusters, including S2 clusters, cannot switch formats.
-Do not mix or roll back to older binaries: even S2-only readers cannot decode
-the inline HEAD.
+apply, and storage must support conditional writes. Direct reconfiguration,
+consensus learner admission and promotion are supported with matching
+settings on every voter and learner. Local, single-voter, managed or prepared
+startup, and operator generation seal/fork remain unsupported. Read-only
+OpenLearner and OpenReadReplica readers consume inline-s2-v1 archives with a
+matching decoder without publishing archives or checkpoints. Keep both
+settings on restart. Existing clusters, including S2 clusters, cannot switch
+formats. Do not mix or roll back to older binaries: even S2-only readers
+cannot decode the inline HEAD.
 
 HEAD can hold a fresh encoded tail of up to 4 KiB, but the target for merging
 updates in HEAD is 1 KiB. Above that target, if each encoded input is at most

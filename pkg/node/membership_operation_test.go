@@ -346,6 +346,18 @@ func TestMembershipOperationRejectsLegacyRegistrationVersion(t *testing.T) {
 	assertNoMembershipOperation(t, ctx, n, bucket, 1)
 }
 
+func TestMembershipOperationRejectsCandidateArchiveCodecMismatch(t *testing.T) {
+	ctx := context.Background()
+	n, _, bucket, _ := newMembershipOperationNode(t)
+	n.config.ObjStoreArchiveCompression, n.config.ObjStoreArchiveInline = true, true
+	learner := registerMembershipLearner(t, bucket, "fresh")
+	add := network.MembershipChange{OperationID: "add-wrong-codec", ClusterID: "cluster", ExpectedConfigID: 1, Add: &learner}
+	if err := n.changeMembership(ctx, add); !errors.Is(err, network.ErrInvalidRequest) {
+		t.Fatalf("mismatched candidate codec error=%v, want invalid request", err)
+	}
+	assertNoMembershipOperation(t, ctx, n, bucket, 1)
+}
+
 func legacyRegistration(t *testing.T, ctx context.Context, n *Node, bucket *objectstore.MeteredBucket, id quepaxa.NodeID, nonce string) {
 	t.Helper()
 	record, err := json.Marshal(voterIdentity{Version: 1, Cluster: "cluster", Node: string(id), Nonce: nonce})
