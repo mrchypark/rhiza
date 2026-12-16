@@ -1508,7 +1508,7 @@ func (m *Materializer) enqueueNotification(notification pendingNotification) {
 	}
 }
 
-func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification, commands []types.SQLCommand) (applyErr error) {
+func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification, commands []types.SQLCommand) error {
 	if m.managedProtocol != "" {
 		application, err := managedApplicationValue(value)
 		if graphProtocol(m.managedProtocol) {
@@ -1663,15 +1663,6 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 		return sqlpolicy.ErrIncompatible
 	}
 	pendingStart := len(m.pendingSQLReceipts)
-	var policy sqlBatchPolicy
-	startPolicy := m.managedProtocol == "" && plainDMLBatch(commands)
-	if startPolicy {
-		defer func() {
-			if err := policy.close(); err != nil {
-				applyErr = errors.Join(applyErr, err)
-			}
-		}()
-	}
 	for commandIndex, command := range commands {
 		if err := ValidateSQLCommand(command); err != nil {
 			return fmt.Errorf("validate SQL request %q: %w", command.RequestID, err)
@@ -1711,26 +1702,16 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				}
 			}
 		}
-		if startPolicy {
-			startPolicy = false
-			policy.restore, err = installUserSQL(conn, command.SQL, true)
-			if err != nil {
-				return err
-			}
-		}
 		if _, err := execPrepared(ctx, tx, statements, "SAVEPOINT rhiza_command"); err != nil {
 			return err
 		}
 		var encodedResult []byte
-		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult, &policy)
+		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult)
 		if errors.Is(executeErr, errSQLPolicyState) {
 			return executeErr
 		}
 		receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted}
 		if executeErr != nil {
-			if err := policy.close(); err != nil {
-				return errors.Join(executeErr, err)
-			}
 			if command.RequestID == "" {
 				return executeErr
 			}
@@ -1768,9 +1749,6 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				return fmt.Errorf("SQL receipt envelope counter exceeds policy bounds")
 			}
 			if !m.sqlReceiptRetention.admits(uint64(len(encodedResult)), m.idempotencyWindow) {
-				if err := policy.close(); err != nil {
-					return err
-				}
 				if _, err := execPrepared(ctx, tx, statements, "ROLLBACK TO rhiza_command"); err != nil {
 					return err
 				}
@@ -1806,9 +1784,6 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 		if _, err := execPrepared(ctx, tx, statements, "RELEASE rhiza_command"); err != nil {
 			return err
 		}
-	}
-	if err := policy.close(); err != nil {
-		return err
 	}
 	slotValue := strconv.FormatUint(slot, 10)
 	hashValue := hex.EncodeToString(hash[:])

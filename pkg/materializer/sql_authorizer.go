@@ -133,12 +133,6 @@ var errSQLPolicyState = errors.New("cannot establish SQL authorizer policy")
 // preparation inside table-valued PRAGMAs. A failed transition discards the
 // physical connection and must never become a durable rejected receipt.
 func beginUserSQL(conn *sql.Conn, query string) (func() error, error) {
-	return installUserSQL(conn, query, false)
-}
-
-// A batch may keep the strict authorizer only while the real transaction's
-// catalog is reusable. A previous value may already have disabled it.
-func installUserSQL(conn *sql.Conn, query string, requireCatalog bool) (func() error, error) {
 	maintenance := singleSchemaMaintenanceSQL(query)
 	var set func(bool, bool) error
 	var cause error
@@ -151,9 +145,6 @@ func installUserSQL(conn *sql.Conn, query string, requireCatalog bool) (func() e
 			}
 			writer.mu.Unlock()
 		}
-		if requireCatalog && catalog == nil {
-			return nil
-		}
 		set, cause = authorizerWithCatalog(raw.(sqlite3driver.Conn).Raw(), true, false, catalog)
 		if cause == nil {
 			cause = set(true, maintenance)
@@ -162,9 +153,6 @@ func installUserSQL(conn *sql.Conn, query string, requireCatalog bool) (func() e
 	})
 	if err != nil {
 		return nil, errors.Join(errSQLPolicyState, cause, err)
-	}
-	if set == nil {
-		return nil, nil
 	}
 	return func() error {
 		var cause error
@@ -177,20 +165,4 @@ func installUserSQL(conn *sql.Conn, query string, requireCatalog bool) (func() e
 		}
 		return nil
 	}, nil
-}
-
-// Keeping the strict policy installed avoids expiring cached statements on
-// every command. Do not toggle permissions inside an installed callback:
-// SQLite must invalidate statements on every actual privilege transition.
-type sqlBatchPolicy struct {
-	restore func() error
-}
-
-func (p *sqlBatchPolicy) close() error {
-	if p.restore == nil {
-		return nil
-	}
-	restore := p.restore
-	p.restore = nil
-	return restore()
 }

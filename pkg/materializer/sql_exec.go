@@ -240,20 +240,7 @@ func validatePublicSQL(query string) error {
 	return nil
 }
 
-func plainDMLBatch(commands []types.SQLCommand) bool {
-	if len(commands) < 2 {
-		return false
-	}
-	var catalog applyCatalog
-	for _, command := range commands {
-		if command.Migration != nil || len(command.Statements) != 0 || catalog.forStatement(command.SQL) == nil {
-			return false
-		}
-	}
-	return true
-}
-
-func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared map[string]*sql.Stmt, command types.SQLCommand, encodedResult *[]byte, policy *sqlBatchPolicy) (types.SQLCommandResult, error) {
+func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared map[string]*sql.Stmt, command types.SQLCommand, encodedResult *[]byte) (types.SQLCommandResult, error) {
 	statements := command.Statements
 	if len(statements) == 0 {
 		statements = []types.SQLStatement{{SQL: command.SQL, Args: command.Args, WantRows: command.WantRows}}
@@ -333,21 +320,15 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 			args[ref.ArgIndex] = value
 		}
 		statementResult, err := func() (out types.SQLStatementResult, resultErr error) {
-			var restore func() error
-			if policy.restore == nil {
-				var err error
-				restore, err = beginUserSQL(conn, statement.SQL)
-				if err != nil {
-					return out, err
-				}
+			restore, err := beginUserSQL(conn, statement.SQL)
+			if err != nil {
+				return out, err
 			}
 			var finishRowID func() error
 			defer func() {
-				if restore != nil {
-					if err := restore(); err != nil {
-						out, resultErr = types.SQLStatementResult{}, errors.Join(resultErr, err)
-						return
-					}
+				if err := restore(); err != nil {
+					out, resultErr = types.SQLStatementResult{}, errors.Join(resultErr, err)
+					return
 				}
 				if finishRowID != nil {
 					if err := finishRowID(); err != nil {
@@ -378,7 +359,7 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 					return types.SQLStatementResult{}, err
 				}
 			}
-			finishRowID, err = watchRowID(ctx, conn, tx, policy)
+			finishRowID, err = watchRowID(ctx, conn, tx)
 			if err != nil {
 				return out, err
 			}
