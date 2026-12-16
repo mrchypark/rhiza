@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/ncruces/go-sqlite3"
@@ -1224,9 +1225,20 @@ func (m *Materializer) Apply(ctx context.Context, slot uint64, value []byte) err
 
 // ApplyBatch materializes a contiguous decision page with one SQLite commit.
 func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.DecidedValue) (applyErr error) {
-	for _, decision := range decisions {
-		if err := m.validateExecutionPolicy(decision.Value); err != nil {
+	// Keep at most one decoded batch, and only when no caller context hook
+	// can change the input between preflight and execution.
+	var decodedSQL []types.SQLCommand
+	if len(decisions) == 1 && m.managedProtocol == "" && safeapply.IsTrusted(ctx) {
+		var err error
+		decodedSQL, err = types.ValidateExecutionPolicyWithSQL(decisions[0].Value)
+		if err != nil {
 			return err
+		}
+	} else {
+		for _, decision := range decisions {
+			if err := m.validateExecutionPolicy(decision.Value); err != nil {
+				return err
+			}
 		}
 	}
 	if len(decisions) == 0 {
@@ -1365,7 +1377,7 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 			return fmt.Errorf("apply slot gap: have %d, got %d", m.tip, slot)
 		}
 		// oldTip is the last SQLite-durable tip; m.tip advances before this batch commits.
-		if err := m.applyValueLocked(ctx, conn, tx, statements, slot, decision.Value, hash, oldTip, &pending); err != nil {
+		if err := m.applyValueLocked(ctx, conn, tx, statements, slot, decision.Value, hash, oldTip, &pending, decodedSQL); err != nil {
 			m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
 			return err
 		}
@@ -1486,7 +1498,7 @@ func (m *Materializer) enqueueNotification(notification pendingNotification) {
 	}
 }
 
-func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification) error {
+func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification, commands []types.SQLCommand) error {
 	if m.managedProtocol != "" {
 		application, err := managedApplicationValue(value)
 		if graphProtocol(m.managedProtocol) {
@@ -1559,9 +1571,12 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 	if err != nil {
 		return fmt.Errorf("decode KV batch: %w", err)
 	}
-	commands, batched, err := types.DecodeSQLBatch(value)
-	if err != nil {
-		return fmt.Errorf("decode SQL batch: %w", err)
+	batched := commands != nil
+	if !batched {
+		commands, batched, err = types.DecodeSQLBatch(value)
+		if err != nil {
+			return fmt.Errorf("decode SQL batch: %w", err)
+		}
 	}
 	if barrier, err := types.DecodeReadBarrier(value); err != nil {
 		return fmt.Errorf("decode read barrier: %w", err)
