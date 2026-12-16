@@ -535,9 +535,13 @@ storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
 `cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
 startup. Start with empty data directories and a fresh archive prefix. The
 setting defaults to off and is fixed at registration. Keep it on restarts.
-Both durability modes are supported. Do not enable it on existing clusters,
-Local or single-voter nodes, managed deployments, learners, or clusters with
-membership changes.
+Both durability modes are supported. The option is producer-only: do not enable
+it on existing clusters, Local or single-voter nodes, managed deployments,
+consensus learners (Config.Learner), or clusters with membership changes.
+Read-only OpenLearner and OpenReadReplica readers automatically decode s2-v1
+and inline-s2-v1 archives when built with a matching decoder. They take no
+producer flag, remain read-only, and do not gain publication, promotion, or
+reconfiguration support.
 
 Rhiza uses S2 only when it saves space. This can reduce stored and transferred
 bytes, not the number of object requests. Readers verify the SHA-256 hash of
@@ -558,7 +562,9 @@ In Go, set both `cfg.ObjStoreArchiveCompression = true` and
 `cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
 compression implicitly. The same new, direct, fixed multi-voter HA restrictions
 apply, and storage must support conditional writes. Local, single-voter,
-managed, learner and reconfiguration paths are unsupported. Keep both settings
+managed, consensus learner (Config.Learner) and reconfiguration paths are
+unsupported. Read-only OpenLearner and OpenReadReplica readers can consume
+inline-s2-v1 archives with a matching decoder; they stay read-only. Keep both settings
 on restart. Existing clusters, including S2 clusters, cannot switch formats.
 Do not mix or roll back to older binaries: even S2-only readers cannot decode
 the inline HEAD.

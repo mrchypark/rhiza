@@ -68,7 +68,10 @@ and conditional writes. Set both `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true`
 and `RHIZA_OBJSTORE_ARCHIVE_INLINE=true` on every voter before first start
 and keep them on restart. Mixed settings can leave registration pending;
 do not switch formats or roll back to older readers. Local, single-voter,
-managed, learner and reconfiguration paths are unsupported. Automatic
+managed, consensus learner (Config.Learner) and reconfiguration paths are
+unsupported. Read-only OpenLearner and OpenReadReplica readers can consume
+inline-s2-v1 archives with a matching decoder, without publication or
+promotion support. Automatic
 archive GC is unavailable in this direct HA configuration; do not budget
 for reclamation based on these storage figures.
 
