@@ -531,11 +531,13 @@ on restart. Existing clusters, including S2 clusters, cannot switch formats.
 Do not mix or roll back to older binaries: even S2-only readers cannot decode
 the inline HEAD.
 
-The archive can store up to 4 KiB of encoded tail data in HEAD. Small updates
-can avoid separate block requests, but HEAD reads and writes transfer more
-bytes. When an update no longer fits, the previous tail spills to an immutable
-block; oversized extents still use external blocks. Request savings depend on
-the workload. Neither durability mode changes its acknowledgement contract.
+HEAD can hold a fresh encoded tail of up to 4 KiB, but the target for merging
+updates in HEAD is 1 KiB. Above that target, if each encoded input is at most
+1 KiB and merging saves bytes, Rhiza spills both together as one immutable
+block in the new publication generation. Otherwise it spills the previous
+tail byte-for-byte in that generation and stores the new extent separately,
+inline if eligible. Inlining can avoid block requests at the cost of larger
+HEAD transfers. Neither durability mode changes its acknowledgement contract.
 
 ## Server binary and deployment
 
