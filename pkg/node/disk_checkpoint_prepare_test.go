@@ -3,18 +3,31 @@ package node
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/peertest"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/quic-go/quic-go"
 )
 
 func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
 	t.Helper()
-	configs := persistentVoterConfigs(t)
+	// Keep the exact sockets advertised in the roster bound through shutdown.
+	var peers []*quic.Transport
+	configs := persistentVoterConfigsWithSockets(t, func(conn net.PacketConn) {
+		peer := &quic.Transport{Conn: conn}
+		peers = append(peers, peer)
+		t.Cleanup(func() {
+			if err := errors.Join(peer.Close(), conn.Close()); err != nil {
+				t.Error(err)
+			}
+		})
+	})
 	var voters []*Node
 	t.Cleanup(func() {
 		for _, n := range voters {
@@ -26,8 +39,10 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
 		}
 	})
 	for i := range configs {
-		n := New(&configs[i])
-		if err := n.Open(ctx); err != nil {
+		cfg := &configs[i]
+		n := New(cfg)
+		openCtx := peertest.WithTransport(ctx, string(cfg.ClusterID), string(cfg.NodeID), cfg.PeerAddr, peers[i])
+		if err := n.Open(openCtx); err != nil {
 			t.Fatal(err)
 		}
 		voters = append(voters, n)

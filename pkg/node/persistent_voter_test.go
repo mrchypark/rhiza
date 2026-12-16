@@ -41,6 +41,15 @@ func TestPersistentVoterAzureConnectionString(t *testing.T) {
 
 func persistentVoterConfigs(t *testing.T) []types.ExecutionConfig {
 	t.Helper()
+	return persistentVoterConfigsWithSockets(t, func(conn net.PacketConn) {
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func persistentVoterConfigsWithSockets(t *testing.T, own func(net.PacketConn)) []types.ExecutionConfig {
+	t.Helper()
 	members := make([]quepaxa.Member, 3)
 	configs := make([]types.ExecutionConfig, 3)
 	ids := make([]types.NodeID, 3)
@@ -58,9 +67,7 @@ func persistentVoterConfigs(t *testing.T) []types.ExecutionConfig {
 			t.Fatal(err)
 		}
 		addr := conn.LocalAddr().String()
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
+		own(conn)
 		ids[i] = id
 		configs[i].DataDir = dir
 		configs[i].PeerAddr = addr
