@@ -174,10 +174,6 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 		return KVMutationResponse{}, err
 	}
 	defer unlock()
-	if b := s.kvBatcher; !managed && b != nil && !b.localMode && b.publication != nil {
-		b.participants.Add(1)
-		defer b.participants.Add(-1)
-	}
 	var mixedFingerprint [32]byte
 	if managedKVExecutionPolicy(s.expectedPolicy) {
 		mixedFingerprint, err = types.ManagedKVFingerprint(intent)

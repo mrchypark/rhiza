@@ -95,8 +95,7 @@ type mutationBatcher[T any] struct {
 	queuedByte     int
 	inflightB      int
 	lastCompletion time.Time    // protected by budgetMu
-	participants   atomic.Int64 // callers, including those still checking receipts
-	waitForLookups bool         // only SQL can delay the first dispatch for concurrent lookups
+	participants   atomic.Int64 // SQL callers, including those still checking receipts
 	publication    *publicationHint
 }
 
@@ -147,9 +146,7 @@ func newMutationBatcherWithLimits[T any](propose func(context.Context, []byte) (
 }
 
 func newSQLBatcher(propose func(context.Context, []byte) (quepaxa.Slot, error), apply func(context.Context, quepaxa.Slot) error) *mutationBatcher[types.SQLCommand] {
-	b := newMutationBatcher(propose, apply, types.EncodeSQLBatchItem, types.AssembleSQLBatch, func(command types.SQLCommand) string { return command.RequestID })
-	b.waitForLookups = true
-	return b
+	return newMutationBatcher(propose, apply, types.EncodeSQLBatchItem, types.AssembleSQLBatch, func(command types.SQLCommand) string { return command.RequestID })
 }
 
 func newGraphBatcher(propose func(context.Context, []byte) (quepaxa.Slot, error), apply func(context.Context, quepaxa.Slot) error) *mutationBatcher[types.GraphCommand] {
@@ -305,8 +302,9 @@ func (b *mutationBatcher[T]) run() {
 				if !coalesce && len(items) == 1 {
 					break collect
 				}
-				// SQL and direct HA KV track participants across receipt lookup
-				// and submission. Skip only a complete BeforeAck wave's final linger.
+				// Only HA SQL tracks participants across receipt lookup and
+				// submission. Use this hint solely to skip the final linger
+				// of a substantial, fully collected BeforeAck wave.
 				if len(items) >= 16 && b.publication != nil && !b.localMode && len(b.inflight) == 0 &&
 					b.participants.Load() == int64(len(items)) && hasActive(items, len(items)) {
 					break collect
@@ -386,7 +384,7 @@ func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst 
 		// Concurrent callers may still be looking up their receipts. Give
 		// them the ordinary adaptive window even on the first wave. A hit
 		// or conflict need never enqueue, so never wait for a specific count.
-		return (b.waitForLookups && b.participants.Load() > 1) || (previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset), nil
+		return b.participants.Load() > 1 || (previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset), nil
 	}
 	// The collector is the sole receiver. Discard stale signals under the
 	// same lock as worker completion so the next wake cannot be lost.
