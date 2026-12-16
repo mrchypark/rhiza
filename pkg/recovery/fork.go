@@ -107,6 +107,12 @@ func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (For
 	if err := source.Load(ctx); err != nil {
 		return ForkResult{}, fmt.Errorf("load source archive: %w", err)
 	}
+	if source.head.InlineFormat {
+		return ForkResult{}, errInlineGeneration
+	}
+	if source.headCAS == nil {
+		return ForkResult{}, ErrArchiveHeadMissing
+	}
 	owner := "fork-" + shortHash(options.OperationID)
 	snapshot, err := source.BeginRecoverySnapshot(ctx, owner, forkLease)
 	if err != nil {
@@ -256,6 +262,12 @@ func forkAnchoredGeneration(ctx context.Context, bucket objstore.Bucket, options
 	defer source.Close()
 	if err := source.Load(ctx); err != nil {
 		return ForkResult{}, fmt.Errorf("load source archive: %w", err)
+	}
+	if source.head.InlineFormat {
+		return ForkResult{}, errInlineGeneration
+	}
+	if source.headCAS == nil {
+		return ForkResult{}, ErrArchiveHeadMissing
 	}
 	snapshot, err := source.BeginRecoverySnapshot(ctx, "fork-"+shortHash(options.OperationID), forkLease)
 	if err != nil {

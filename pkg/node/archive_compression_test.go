@@ -95,6 +95,58 @@ func TestArchiveCompressionOpenFailurePreservesWAL(t *testing.T) {
 	})
 }
 
+func TestArchiveInlineRegistration(t *testing.T) {
+	c := voterTestConfig(t)
+	c.ObjStoreArchiveInline = true
+	if err := New(c).Open(t.Context()); err == nil || !strings.Contains(err.Error(), "explicit archive compression") {
+		t.Fatalf("implicit compression: %v", err)
+	}
+	for _, inline := range []bool{false, true} {
+		c, b := voterTestConfig(t), objstore.NewInMemBucket()
+		defer b.Close()
+		c.ObjStoreArchiveCompression, c.ObjStoreArchiveInline = true, inline
+		for range 2 {
+			if err := registerTestVoter(t, c, b, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := "s2-v1"
+		if inline {
+			want = "inline-s2-v1"
+		}
+		local, err := loadVoterIdentity(c)
+		if err != nil || local.identity == nil || local.identity.ArchiveCodec != want {
+			t.Fatalf("local codec want %s: %v", want, err)
+		}
+		original, err := readVoterRegistration(t.Context(), b, compressionRegistrationKey)
+		if err != nil || !bytes.Contains(original, []byte("\"archive_codec\":\""+want+"\"")) {
+			t.Fatalf("remote codec want %s: %v", want, err)
+		}
+		manager, err := recovery.NewAppendOnlyManager(b, "cluster", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Close()
+		if err := manager.EnableArchiveInline(t.Context()); (err == nil) != inline {
+			t.Fatalf("inline on %s: %v", want, err)
+		}
+		if err := manager.EnableArchiveCompression(t.Context()); (err == nil) == inline {
+			t.Fatalf("S2 on %s: %v", want, err)
+		}
+		c.ObjStoreArchiveInline = !inline
+		if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("local codec changed: %v", err)
+		}
+		c.NodeID, c.DataDir = "b", t.TempDir()
+		if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("mismatched new voter: %v", err)
+		}
+		if got, err := readVoterRegistration(t.Context(), b, compressionRegistrationKey); err != nil || !bytes.Equal(original, got) {
+			t.Fatalf("registration changed: %v", err)
+		}
+	}
+}
+
 func TestArchiveCompressionRegistration(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		c, b := voterTestConfig(t), objstore.NewInMemBucket()

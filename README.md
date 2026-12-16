@@ -512,6 +512,31 @@ bytes, not the number of object requests. Readers verify the SHA-256 hash of
 the stored block before decompression, then validate the original extent.
 Older readers without S2 support cannot recover compressed blocks.
 
+### Optional inline HA archive tail
+
+To select `inline-s2-v1` instead of ordinary `s2-v1`, set **both** options
+on every voter before creating a new cluster:
+
+```sh
+export RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true
+export RHIZA_OBJSTORE_ARCHIVE_INLINE=true
+```
+
+In Go, set both `cfg.ObjStoreArchiveCompression = true` and
+`cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
+compression implicitly. The same new, direct, fixed multi-voter HA restrictions
+apply, and storage must support conditional writes. Local, single-voter,
+managed, learner and reconfiguration paths are unsupported. Keep both settings
+on restart. Existing clusters, including S2 clusters, cannot switch formats.
+Do not mix or roll back to older binaries: even S2-only readers cannot decode
+the inline HEAD.
+
+The archive can store up to 4 KiB of encoded tail data in HEAD. Small updates
+can avoid separate block requests, but HEAD reads and writes transfer more
+bytes. When an update no longer fits, the previous tail spills to an immutable
+block; oversized extents still use external blocks. Request savings depend on
+the workload. Neither durability mode changes its acknowledgement contract.
+
 ## Server binary and deployment
 
 `go run ./cmd/rhiza` starts the optional HTTP server. `RHIZA_ROLE` selects the

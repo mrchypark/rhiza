@@ -246,13 +246,21 @@ func loadVoterIdentity(config *types.ExecutionConfig) (localVoterState, error) {
 	return state, nil
 }
 
+func archiveCodec(config *types.ExecutionConfig) string {
+	if config.ObjStoreArchiveInline {
+		return recovery.ArchiveCodecInlineS2
+	}
+	if config.ObjStoreArchiveCompression {
+		return recovery.ArchiveCodecS2
+	}
+	return ""
+}
+
 func voterIdentityFor(config *types.ExecutionConfig) voterIdentity {
 	membership := recovery.NewMembershipRecord(string(config.ClusterID), config.Members, string(config.ObjStoreDurability))
 	store, _ := json.Marshal([]string{config.ObjStoreProvider, config.ObjStoreEndpoint, config.ObjStoreBucket, path.Clean(config.ObjStorePrefix), config.ObjStoreAzureStorageAccount})
 	identity := voterIdentity{Version: voterIdentityVersion, Cluster: string(config.ClusterID), Node: string(config.NodeID), Membership: membership.Membership, Store: fmt.Sprintf("%x", sha256.Sum256(store))}
-	if config.ObjStoreArchiveCompression {
-		identity.ArchiveCodec = "s2-v1"
-	}
+	identity.ArchiveCodec = archiveCodec(config)
 	if config.Learner != nil {
 		identity.LearnerPublicKey = fmt.Sprintf("%x", config.Learner.PublicKey[:])
 	}
@@ -294,6 +302,9 @@ func ensureVoterIdentityManaged(ctx context.Context, config *types.ExecutionConf
 }
 
 func validateArchiveClusterPath(config *types.ExecutionConfig) error {
+	if config.ObjStoreArchiveInline && !config.ObjStoreArchiveCompression {
+		return fmt.Errorf("inline archive requires explicit archive compression")
+	}
 	cluster := string(config.ClusterID)
 	if config.ObjStoreArchiveCompression && (cluster == "" || cluster == "." || cluster == ".." || cluster == "/" || path.Base(path.Join(config.ObjStorePrefix, cluster)) != cluster) {
 		return fmt.Errorf("archive compression requires a single cluster path component")

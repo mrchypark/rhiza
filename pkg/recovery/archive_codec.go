@@ -147,6 +147,16 @@ func decodeExtentWithValueValidator(data []byte, validateValue func([]byte) erro
 }
 
 func encodeHead(head archiveHead) ([]byte, error) {
+	if head.InlineFormat {
+		return encodeInlineHead(head)
+	}
+	if head.Inline != nil || head.Maintenance != nil {
+		return nil, fmt.Errorf("inline archive state requires inline head format")
+	}
+	return encodeExternalHead(head)
+}
+
+func encodeExternalHead(head archiveHead) ([]byte, error) {
 	if head.Tip < head.Base || (head.Tip > head.Base) != (head.TailHash != [32]byte{}) || (head.TailHash == ([32]byte{})) != (head.TailObject == 0) || head.TailObject > head.Generation || head.Tip == head.Base && head.Base > 0 && head.BasePrefix == ([32]byte{}) {
 		return nil, fmt.Errorf("invalid archive head range")
 	}
@@ -225,6 +235,13 @@ func encodeHead(head archiveHead) ([]byte, error) {
 }
 
 func decodeHead(data []byte) (archiveHead, error) {
+	if len(data) >= len(inlineHeadMagic) && string(data[:len(inlineHeadMagic)]) == inlineHeadMagic {
+		return decodeInlineHead(data)
+	}
+	return decodeExternalHead(data)
+}
+
+func decodeExternalHead(data []byte) (archiveHead, error) {
 	if len(data) < headHeaderSize+archiveCRCSize || len(data) > maxArchiveHeadSize || string(data[:8]) != string(headMagic[:]) || binary.BigEndian.Uint32(data[8:12]) != uint32(len(data)) {
 		return archiveHead{}, fmt.Errorf("invalid archive head header")
 	}

@@ -89,6 +89,13 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	archiveInline, err := parseConfigEnvBool("RHIZA_OBJSTORE_ARCHIVE_INLINE")
+	if err != nil {
+		return Config{}, err
+	}
+	if archiveInline && !archiveCompression {
+		return Config{}, errors.New("RHIZA_OBJSTORE_ARCHIVE_INLINE requires RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true")
+	}
 	objStoreInsecure, err := parseConfigEnvBool("RHIZA_OBJSTORE_INSECURE")
 	if err != nil {
 		return Config{}, err
@@ -128,6 +135,7 @@ func ConfigFromEnv() (Config, error) {
 		ObjStoreDurability: ObjectStoreDurability(configEnvOrDefault("RHIZA_OBJSTORE_DURABILITY", string(durabilityDefault))), ObjStoreSyncInterval: objStoreSyncInterval,
 		ObjStoreBatchDelay: objStoreBatchDelay, ObjStoreGCInterval: objStoreGCInterval, ObjStoreGCGracePeriod: objStoreGCGracePeriod,
 		ObjStoreArchiveCompression: archiveCompression,
+		ObjStoreArchiveInline:      archiveInline,
 		CheckpointInterval:         checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
 		MaxConcurrentReads: maxConcurrentReads, MaxLongPollReads: maxLongPollReads,
 	}, nil

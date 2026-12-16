@@ -74,9 +74,13 @@ type Extent struct {
 	hash           [32]byte
 	object         uint64
 	prefixes       [][32]byte
+	inline         []byte
 }
 
 type archiveHead struct {
+	InlineFormat  bool           `json:"-"`
+	Inline        []byte         `json:"-"`
+	Maintenance   *archiveGCLock `json:"-"`
 	ConfigID      uint `json:"config_id"`
 	Generation    uint64
 	Base          quepaxa.Slot            `json:"base"`
@@ -144,6 +148,7 @@ type extentObject struct {
 type Manager struct {
 	validateValue func([]byte) error
 	compression   atomic.Bool
+	inline        atomic.Bool
 
 	requireExistingHead bool
 
@@ -153,8 +158,8 @@ type Manager struct {
 	configID     uint
 	mu           sync.Mutex
 	transitionMu sync.Mutex
-	extents      []Extent // Immutable once installed: loadHead retains snapshots outside mu.
-	chainChecked bool     // Only validateLoadedHead checked every join back to BasePrefix.
+	extents      []Extent // Immutable external prefix; copy the replaceable inline tail under mu.
+	chainChecked bool     // Every join back to BasePrefix was checked.
 	cache        map[extentObject]Extent
 	cacheLRU     []extentObject
 	cacheMu      sync.Mutex
@@ -201,34 +206,7 @@ func NewAppendOnlyManagerWithValueValidator(bucket objstore.Bucket, prefix strin
 // blocks. Call after validating cluster policy, before starting publication.
 // Reading either format does not require opting into compressed writes.
 func (m *Manager) EnableArchiveCompression(ctx context.Context) error {
-	if !m.appendOnly {
-		return errors.New("archive compression requires an append-only manager")
-	}
-	// The node verifies the exact roster and durability. Independently
-	// require the canonical opt-in at this manager's own namespace.
-	key := m.key("voters/membership.json")
-	r, err := m.bucket.Get(ctx, key)
-	if err != nil {
-		return fmt.Errorf("read archive compression registration: %w", err)
-	}
-	data, err := readLimitedObject(r, key, 64<<10)
-	if err := errors.Join(err, r.Close(), ctx.Err()); err != nil {
-		return fmt.Errorf("read archive compression registration: %w", err)
-	}
-	var record MembershipRecord
-	if err := json.Unmarshal(data, &record); err != nil {
-		return fmt.Errorf("decode archive compression registration: %w", err)
-	}
-	digest, err := hex.DecodeString(record.Membership)
-	if err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != record.Membership ||
-		record.Version != MembershipRecordVersion || record.Cluster != path.Base(m.prefix) ||
-		record.Cluster == "" || record.Cluster == "." || record.Cluster == ".." || record.Cluster == "/" ||
-		(record.Durability != "before-ack" && record.Durability != "async") ||
-		record.ArchiveCodec != "s2-v1" || !bytes.Equal(data, mustJSON(record)) {
-		return errors.New("archive compression requires matching immutable s2-v1 membership")
-	}
-	m.compression.Store(true)
-	return nil
+	return m.enableArchiveCodec(ctx, ArchiveCodecS2)
 }
 
 // NewManager opens one archive namespace. configID is the immutable archive
@@ -286,8 +264,11 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 	m.mu.Lock()
 	oldHead, oldCAS := m.head, m.headCAS
 	m.mu.Unlock()
+	if m.inline.Load() && oldCAS != nil && !oldHead.InlineFormat {
+		return fmt.Errorf("inline archive requires an inline head")
+	}
 	name := m.key("archive/head.bin")
-	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxArchiveHeadSize, !fixed)
+	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxInlineHeadSize, !fixed)
 	if err != nil {
 		if fixed {
 			return fmt.Errorf("read required archive head: %w", err)
@@ -329,12 +310,16 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 // the same local snapshot, then recheck live HEAD before installation.
 func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObject]Extent, fixed bool, head archiveHead, attributes objstore.ObjectAttributes, oldCAS *objstore.ObjectVersion) error {
 	m.mu.Lock()
-	oldExtents, oldHead := slices.Clip(m.extents), m.head
+	oldExtents, oldTail := m.splitRefsLocked()
+	oldHead := m.head
 	chainChecked := m.chainChecked
 	unchanged := sameNullableObjectVersion(m.headCAS, oldCAS)
 	m.mu.Unlock()
 	if !unchanged {
 		return errArchiveStateChanged
+	}
+	if m.inline.Load() && !head.InlineFormat {
+		return fmt.Errorf("inline archive requires an inline head")
 	}
 	var err error
 	if head.ConfigID != m.configID || head.Generation == 0 || head.Tip < head.Base || (head.Tip > head.Base) != (head.TailHash != [32]byte{}) {
@@ -355,7 +340,26 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 	}
 	var known map[extentObject]int
 	var appendPrefix []Extent
+	// Inline tails are replaced, not appended to. Reuse only the verified
+	// external prefix; an old inline hash never proves an object exists.
+	overlapTip := oldHead.Tip
+	overlapHash, overlapObject := oldHead.TailHash, oldHead.TailObject
+	if len(oldTail.inline) != 0 {
+		overlapTip, overlapHash, overlapObject = oldTail.Start-1, oldTail.PreviousHash, oldTail.PreviousObject
+	}
 	hash, object, end := head.TailHash, head.TailObject, head.Tip
+	if len(head.Inline) != 0 {
+		tail, err := m.decodeStoredExtent(head.Inline, hash, object)
+		if err != nil {
+			return err
+		}
+		if tail.End != end || end <= head.Base {
+			return fmt.Errorf("invalid inline archive tail")
+		}
+		tail.inline = head.Inline
+		extents = append(extents, extentRef(tail))
+		hash, object, end = tail.PreviousHash, tail.PreviousObject, tail.Start-1
+	}
 	reused := false
 	for end > head.Base {
 		if fixed && len(extents) >= maxReadOnlyDecisions {
@@ -368,11 +372,11 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 		// append the first overlap is its exact immutable tail, so neither
 		// index nor copy the old chain. Trim and repacking still use the
 		// general overlap path below.
-		if end <= oldHead.Tip && len(oldExtents) != 0 && known == nil {
+		if end <= overlapTip && len(oldExtents) != 0 && known == nil {
 			tail := oldExtents[len(oldExtents)-1]
-			if chainChecked && !fixed && oldCAS != nil && head.Tip > oldHead.Tip && end == oldHead.Tip &&
+			if chainChecked && !fixed && oldCAS != nil && (head.Tip > oldHead.Tip || head.InlineFormat) && end == overlapTip &&
 				end == tail.End && hash == tail.hash && object == tail.object &&
-				hash == oldHead.TailHash && object == oldHead.TailObject && archiveBaseEqual(head, oldHead) {
+				hash == overlapHash && object == overlapObject && archiveBaseEqual(head, oldHead) {
 				appendPrefix = oldExtents
 				break
 			}
@@ -414,7 +418,7 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 		slices.Reverse(extents)
 	}
 	if len(extents) != 0 && extents[0].Start <= head.Base {
-		extent, err := m.readExtent(ctx, extents[0].hash, extents[0].object)
+		extent, err := m.readExtentRef(ctx, extents[0])
 		if err != nil {
 			return err
 		}
@@ -543,6 +547,9 @@ func (m *Manager) InitializeFencedGeneration(ctx context.Context, tip quepaxa.Sl
 	if tip == 0 || prefix == ([32]byte{}) || anchorHash == ([32]byte{}) || !m.cas {
 		return fmt.Errorf("invalid fenced generation archive base")
 	}
+	if m.inline.Load() {
+		return errInlineGeneration
+	}
 	return m.withPublicationLock(ctx, "archive-initialize", func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
@@ -634,6 +641,7 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 		}
 		if through == tip {
 			head.TailHash, head.TailObject = [32]byte{}, 0
+			head.Inline = nil
 		}
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
 			if m.cas {
@@ -665,6 +673,7 @@ func (m *Manager) refreshPublishedHead(ctx context.Context, expected archiveHead
 type publishedExtents struct {
 	prefix, suffix []Extent // exact metadata used for publication
 	candidates     []Extent // bounded cache input for ordinary appends
+	chainChecked   bool
 }
 
 // Called under mu after readback and version checks. Only the current chain
@@ -673,8 +682,10 @@ func (p publishedExtents) metadata(current []Extent) []Extent {
 	if len(p.suffix) == 0 {
 		return p.prefix
 	}
-	if len(current) > 0 && len(current) == len(p.prefix) && &current[0] == &p.prefix[0] {
-		return append(current, p.suffix...)
+	n := len(p.prefix)
+	if n > 0 && len(current) >= n && &current[0] == &p.prefix[0] &&
+		(len(current) == n || len(current) == n+1 && len(current[n].inline) != 0) {
+		return append(current[:n], p.suffix...)
 	}
 	return append(slices.Clip(p.prefix), p.suffix...)
 }
@@ -721,9 +732,8 @@ func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead
 		return errArchiveStateChanged
 	}
 	m.extents, m.head, m.tip, m.headCAS = publication.metadata(m.extents), head, head.Tip, attributes.Version
-	// A successful readback proves publication, not the source's prefix
-	// at the append boundary or a trim's new join to BasePrefix.
-	m.chainChecked = false
+	// Readback alone does not prove a trim's new join to BasePrefix.
+	m.chainChecked = publication.chainChecked
 	m.mu.Unlock()
 	for _, ref := range publication.candidates {
 		if len(ref.Decisions) != 0 {
@@ -741,7 +751,7 @@ func (m *Manager) readPublishedHead(ctx context.Context, name string) (objstore.
 		return objstore.ObjectAttributes{}, nil, err
 	}
 	if r != nil {
-		data, err := readLimitedObject(r, name, maxArchiveHeadSize)
+		data, err := readLimitedObject(r, name, maxInlineHeadSize)
 		if err = errors.Join(err, r.Close()); err != nil {
 			return objstore.ObjectAttributes{}, nil, err
 		}
@@ -750,7 +760,7 @@ func (m *Manager) readPublishedHead(ctx context.Context, name string) (objstore.
 			return after, data, err
 		}
 	}
-	attrs, data, _, err := m.readStableObject(ctx, name, nil, false, maxArchiveHeadSize)
+	attrs, data, _, err := m.readStableObject(ctx, name, nil, false, maxInlineHeadSize)
 	return attrs, data, err
 }
 
@@ -1136,7 +1146,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
-		if m.cas {
+		if m.cas && !m.inline.Load() {
 			type lockResult struct {
 				fast bool
 				err  error
@@ -1205,13 +1215,24 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 			return ErrArchiveHeadMissing
 		}
 		// Only the live slice under mu may reuse spare capacity after readback.
-		tip, head, refs, headCAS := m.tip, m.head, slices.Clip(m.extents), m.headCAS
+		tip, head, headCAS := m.tip, m.head, m.headCAS
+		refs, last := m.splitRefsLocked()
+		checked := m.chainChecked || len(m.extents) == 0 && head.Tip == head.Base
 		m.mu.Unlock()
 		if head.Sealed {
 			return ErrArchiveSealed
 		}
 		if tip >= through {
 			return nil
+		}
+		if head.Generation == 0 && headCAS == nil {
+			head.InlineFormat = m.inline.Load()
+		}
+		if head.InlineFormat != m.inline.Load() {
+			return fmt.Errorf("archive inline format does not match publication policy")
+		}
+		if err := checkInlineAdmission(ctx, head); err != nil {
+			return err
 		}
 		added := make([]Extent, 0, 1)
 		var cacheTail [2]Extent
@@ -1223,8 +1244,14 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		}
 		nextGeneration := head.Generation + 1
 		previous, previousObject := head.TailHash, head.TailObject
+		if len(head.Inline) != 0 {
+			// A spill is a new immutable object, above any earlier GC cut.
+			previousObject = nextGeneration
+		}
 		prefix := head.BasePrefix
-		if len(refs) != 0 {
+		if len(last.inline) != 0 {
+			prefix = last.EndPrefix
+		} else if len(refs) != 0 {
 			prefix = refs[len(refs)-1].EndPrefix
 		}
 		from := tip + 1
@@ -1237,7 +1264,26 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 				return fmt.Errorf("archive prefix mismatch before slot %d", from)
 			}
 			prefix = extent.EndPrefix
-			if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
+			if len(head.Inline) != 0 {
+				merged, encoded, err := m.mergeInlineExtent(ctx, last, extent, head.Inline)
+				if err != nil {
+					return err
+				}
+				if encoded != nil {
+					extent, data = merged, encoded
+				} else {
+					if err := m.uploadExtent(ctx, last.hash, head.Inline, nextGeneration); err != nil {
+						return err
+					}
+					last.inline, last.object = nil, nextGeneration
+					added = append(added, last)
+				}
+				head.Inline = nil
+			}
+			if head.InlineFormat && extent.End == through && len(data) <= maxInlineExtentSize {
+				head.Inline = slices.Clone(data)
+				extent.inline = head.Inline
+			} else if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
 				return err
 			}
 			extent.object = nextGeneration
@@ -1265,6 +1311,7 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		if err := m.publishHead(ctx, head, headCAS); err == nil {
 			return m.installPublishedHead(ctx, head, headCAS, publishedExtents{
 				prefix: refs, suffix: added, candidates: cacheTail[:cacheTailCount],
+				chainChecked: head.InlineFormat && checked,
 			})
 		} else if !m.cas {
 			return err
@@ -1282,6 +1329,12 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 }
 
 func (m *Manager) publishHead(ctx context.Context, head archiveHead, headCAS *objstore.ObjectVersion) error {
+	if head.InlineFormat != m.inline.Load() {
+		return fmt.Errorf("archive inline format does not match publication policy")
+	}
+	if err := checkInlineAdmission(ctx, head); err != nil {
+		return err
+	}
 	if _, optimistic := ctx.Value(optimisticSyncContextKey{}).(bool); !optimistic {
 		if err := m.confirmPublicationLease(ctx); err != nil {
 			return err
@@ -1291,8 +1344,8 @@ func (m *Manager) publishHead(ctx context.Context, head archiveHead, headCAS *ob
 	if err != nil {
 		return err
 	}
-	if len(data) > maxArchiveHeadSize {
-		return fmt.Errorf("archive head exceeds %d bytes", maxArchiveHeadSize)
+	if len(data) > maxInlineHeadSize {
+		return fmt.Errorf("archive head exceeds %d bytes", maxInlineHeadSize)
 	}
 	var options []objstore.ObjectUploadOption
 	if m.cas {
@@ -1546,6 +1599,9 @@ func (m *Manager) cleanup(ctx context.Context, grace time.Duration) error {
 	if priorHead.Sealed {
 		return ErrArchiveSealed
 	}
+	if priorHead.InlineFormat != m.inline.Load() {
+		return fmt.Errorf("archive inline format does not match cleanup policy")
+	}
 	var priorPacked []Extent
 	if err := archiveGCTrace(ctx, "compaction", func() error {
 		localtesthooks.HitArchiveGCPhase(ctx, "archive-gc:compaction-choice:full")
@@ -1634,6 +1690,7 @@ func (m *Manager) cleanupPublication(ctx context.Context, priorHead archiveHead,
 		// changes extent metadata below; the retained slice must stay pristine.
 		priorHead, priorRefs, priorPacked = snapshotHead, refs, slices.Clone(compacted)
 		head := snapshotHead
+		head.Inline = nil
 		if head.Generation == ^uint64(0) {
 			return fmt.Errorf("archive generation exhausted")
 		}
@@ -1643,6 +1700,7 @@ func (m *Manager) cleanupPublication(ctx context.Context, priorHead archiveHead,
 		localtesthooks.HitArchiveGCPhase(ctx, "archive-gc:extent-upload:begin")
 		for i := range compacted {
 			extent := &compacted[i]
+			extent.inline = nil
 			extent.PreviousHash, extent.PreviousObject = previous, previousObject
 			data, err := encodeExtentWithValueValidator(*extent, m.validateValue)
 			if err != nil {
@@ -2249,7 +2307,7 @@ func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrac
 	var releaseErr error
 	if gcTrace {
 		releaseErr = archiveGCTrace(ctx, "lock-release", release)
-	} else if err == nil && len(renewErr) == 0 && lock.version != nil && lock.version.Value != "" {
+	} else if !m.inline.Load() && err == nil && len(renewErr) == 0 && lock.version != nil && lock.version.Value != "" {
 		// Renewal has stopped. Use the last confirmed version without masking a
 		// failed or ambiguous conditional release with another attempt.
 		releaseErr = m.expireArchiveLock(releaseCtx, key, *lock)
@@ -2316,6 +2374,10 @@ func (m *Manager) acquireArchiveLock(ctx context.Context, key, owner string, lea
 		lock := archiveGCLock{OwnerID: owner, Generation: 1, LeaseUntilMS: now.Add(lease).UnixMilli()}
 		options := []objstore.ObjectUploadOption{objstore.WithIfNotExists()}
 		if err == nil {
+			if current.Generation == ^uint64(0) {
+				return nil, fmt.Errorf("archive lock generation exhausted")
+			}
+			lock.version = current.version
 			lock.Generation = current.Generation + 1
 			options = []objstore.ObjectUploadOption{objstore.WithIfMatch(current.version)}
 		}
@@ -2418,6 +2480,9 @@ func (m *Manager) readArchiveLock(ctx context.Context, key string) (*archiveGCLo
 }
 
 func (m *Manager) readArchiveLockVersion(ctx context.Context, key string, known *archiveGCLock) (*archiveGCLock, error) {
+	if m.inline.Load() && key == m.publicationLockKey() {
+		return m.readInlineLock(ctx)
+	}
 	var version *objstore.ObjectVersion
 	if known != nil {
 		version = known.version
@@ -2446,6 +2511,9 @@ func (m *Manager) writeGCLock(ctx context.Context, lock archiveGCLock, options .
 }
 
 func (m *Manager) writeArchiveLock(ctx context.Context, key string, lock archiveGCLock, options ...objstore.ObjectUploadOption) error {
+	if m.inline.Load() && key == m.publicationLockKey() {
+		return m.writeInlineLock(ctx, lock)
+	}
 	lock.version = nil
 	data, err := json.Marshal(lock)
 	if err != nil {
@@ -2668,7 +2736,8 @@ func canReuseCleanupUpload(hash [32]byte, saved Extent, currentGeneration uint64
 }
 
 func archiveHeadsEqual(a, b archiveHead) bool {
-	return a.ConfigID == b.ConfigID && a.Generation == b.Generation && a.Base == b.Base && a.BasePrefix == b.BasePrefix &&
+	return a.InlineFormat == b.InlineFormat && bytes.Equal(a.Inline, b.Inline) && reflect.DeepEqual(a.Maintenance, b.Maintenance) &&
+		a.ConfigID == b.ConfigID && a.Generation == b.Generation && a.Base == b.Base && a.BasePrefix == b.BasePrefix &&
 		checkpointSealsEqual(a.BaseSeal, b.BaseSeal) && archiveDecisionsEqual(a.BaseDecision, b.BaseDecision) &&
 		archiveAnchorsEqual(a.BaseAnchor, b.BaseAnchor) && archiveAnchorsEqual(a.LineageAnchor, b.LineageAnchor) &&
 		a.Tip == b.Tip && a.TailHash == b.TailHash && a.TailObject == b.TailObject && a.Sealed == b.Sealed && a.SealOwner == b.SealOwner
@@ -2700,7 +2769,7 @@ func (m *Manager) extentForRef(ctx context.Context, ref Extent) (Extent, error) 
 	m.cacheMu.Unlock()
 	if !ok {
 		var err error
-		extent, err = m.readExtent(ctx, ref.hash, ref.object)
+		extent, err = m.readExtentRef(ctx, ref)
 		if err != nil {
 			return Extent{}, err
 		}
@@ -2759,10 +2828,14 @@ func (m *Manager) readExtent(ctx context.Context, expected [32]byte, object uint
 	if err != nil {
 		return Extent{}, err
 	}
-	if sha256.Sum256(data) != expected {
+	return m.decodeStoredExtent(data, expected, object)
+}
+
+func (m *Manager) decodeStoredExtent(data []byte, expected [32]byte, object uint64) (Extent, error) {
+	if object == 0 || sha256.Sum256(data) != expected {
 		return Extent{}, fmt.Errorf("archive extent integrity mismatch")
 	}
-	data, err = decompressArchiveExtent(data)
+	data, err := decompressArchiveExtent(data)
 	if err != nil {
 		return Extent{}, fmt.Errorf("decompress archive extent: %w", err)
 	}

@@ -133,7 +133,10 @@ type Config struct {
 	// ObjStoreArchiveCompression opts a new direct, fixed-membership HA
 	// cluster into S2 archive blocks. Every voter must retain this setting.
 	ObjStoreArchiveCompression bool `json:",omitempty"`
-	ObjStoreSyncInterval       time.Duration
+	// ObjStoreArchiveInline selects inline-s2-v1 at cluster creation.
+	// Requires explicit ObjStoreArchiveCompression on every fixed HA voter.
+	ObjStoreArchiveInline bool `json:",omitempty"`
+	ObjStoreSyncInterval  time.Duration
 	// ObjStoreBatchDelay adds a linger before archive publication. At zero,
 	// HA coalesces writes during admission without waiting on a timer.
 	// ConfigFromEnv defaults to zero for HA and 2ms for Local.
@@ -281,6 +284,9 @@ func EnrollExistingVoter(ctx context.Context, config Config) error {
 }
 
 func executionConfig(config Config) (*types.ExecutionConfig, error) {
+	if config.ObjStoreArchiveInline && !config.ObjStoreArchiveCompression {
+		return nil, fmt.Errorf("ObjStoreArchiveInline requires ObjStoreArchiveCompression")
+	}
 	if config.DataDir == "" {
 		return nil, fmt.Errorf("data directory is required")
 	}
@@ -308,6 +314,7 @@ func executionConfig(config Config) (*types.ExecutionConfig, error) {
 		ObjStoreAzureConnectionString: config.ObjStoreAzureConnectionString, ObjStoreAzureUserAssignedID: config.ObjStoreAzureUserAssignedID,
 		ObjStoreDurability: config.ObjStoreDurability, ObjStoreSyncInterval: config.ObjStoreSyncInterval,
 		ObjStoreArchiveCompression: config.ObjStoreArchiveCompression,
+		ObjStoreArchiveInline:      config.ObjStoreArchiveInline,
 		ObjStoreBatchDelay:         config.ObjStoreBatchDelay,
 		ObjStoreGCInterval:         config.ObjStoreGCInterval, ObjStoreGCGracePeriod: config.ObjStoreGCGracePeriod,
 		CheckpointInterval: config.CheckpointInterval, CheckpointTailBytes: config.CheckpointTailBytes, CheckpointRetainCount: config.CheckpointRetainCount, MaxWALBytes: config.MaxWALBytes,

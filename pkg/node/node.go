@@ -426,7 +426,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if err != nil {
 		return err
 	}
-	if localVoter.identity != nil && (localVoter.identity.ArchiveCodec != "") != n.config.ObjStoreArchiveCompression {
+	if localVoter.identity != nil && localVoter.identity.ArchiveCodec != archiveCodec(n.config) {
 		return fmt.Errorf("%w: voter archive codec changed", ErrVoterStateLost)
 	}
 	if n.config.ObjStoreArchiveCompression && localVoter.identity == nil {
@@ -661,7 +661,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			if err != nil {
 				return err
 			}
-			if n.config.ObjStoreArchiveCompression {
+			if n.config.ObjStoreArchiveInline {
+				if err := n.archive.EnableArchiveInline(ctx); err != nil {
+					return fmt.Errorf("enable inline archive: %w", err)
+				}
+			} else if n.config.ObjStoreArchiveCompression {
 				if err := n.archive.EnableArchiveCompression(ctx); err != nil {
 					return fmt.Errorf("enable archive compression: %w", err)
 				}
