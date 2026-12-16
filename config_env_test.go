@@ -1,10 +1,20 @@
 package rhiza
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestArchiveCompressionConfigJSON(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		data, err := json.Marshal(Config{ObjStoreArchiveCompression: enabled})
+		if err != nil || strings.Contains(string(data), "ObjStoreArchiveCompression") != enabled {
+			t.Fatalf("compression=%v: unexpected JSON field presence: %v", enabled, err)
+		}
+	}
+}
 
 func TestConfigFromEnvArchiveCompression(t *testing.T) {
 	const key = "RHIZA_OBJSTORE_ARCHIVE_COMPRESSION"

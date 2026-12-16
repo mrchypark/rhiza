@@ -496,6 +496,22 @@ GCS uses service-account JSON. Azure supports its standard credentials and
 custom endpoint, but GCS endpoint overrides and insecure GCS/Azure transports
 are rejected rather than ignored.
 
+### Optional HA archive compression
+
+For a **new direct HA cluster** with multiple fixed voters and shared object
+storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
+`cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
+startup. Start with empty data directories and a fresh archive prefix. The
+setting defaults to off and is fixed at registration. Keep it on restarts.
+Both durability modes are supported. Do not enable it on existing clusters,
+Local or single-voter nodes, managed deployments, learners, or clusters with
+membership changes.
+
+Rhiza uses S2 only when it saves space. This can reduce stored and transferred
+bytes, not the number of object requests. Readers verify the SHA-256 hash of
+the stored block before decompression, then validate the original extent.
+Older readers without S2 support cannot recover compressed blocks.
+
 ## Server binary and deployment
 
 `go run ./cmd/rhiza` starts the optional HTTP server. `RHIZA_ROLE` selects the

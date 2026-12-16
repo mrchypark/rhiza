@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/thanos-io/objstore"
 )
@@ -118,6 +121,51 @@ func TestArchiveCompressionPendingRegistration(t *testing.T) {
 	}
 	if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
 		t.Fatalf("missing membership recreated: %v", err)
+	}
+}
+
+func TestArchiveCompressionPreservesPreparedVoter(t *testing.T) {
+	configs := persistentVoterConfigs(t)
+	b := objstore.NewInMemBucket()
+	if err := registerTestVoter(t, &configs[0], b, false); err != nil {
+		t.Fatal(err)
+	}
+	c := &configs[1]
+	marker := filepath.Join(c.DataDir, "qlog", "voter-identity.json")
+	before, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ObjStoreArchiveCompression = true
+	if err := registerTestVoter(t, c, b, false); !errors.Is(err, ErrVoterStateLost) {
+		t.Fatalf("prepared voter accepted: %v", err)
+	}
+	if after, err := os.ReadFile(marker); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("prepared marker changed: %v", err)
+	}
+	c.ObjStoreArchiveCompression = false
+	if err := registerTestVoter(t, c, b, false); err != nil {
+		t.Fatalf("raw retry: %v", err)
+	}
+}
+
+func TestArchiveCompressionRejectsClusterPathBeforeRegistration(t *testing.T) {
+	for _, id := range []string{"", ".", "..", "/", "a/b", "../cluster", "cluster/"} {
+		c, b := voterTestConfig(t), objstore.NewInMemBucket()
+		c.ClusterID, c.ObjStorePrefix = types.ClusterID(id), "test"
+		c.ObjStoreArchiveCompression = true
+		if err := registerTestVoter(t, c, b, false); err == nil || !strings.Contains(err.Error(), "cluster path") {
+			t.Fatalf("cluster %q: %v", id, err)
+		}
+		if _, err := os.Stat(filepath.Join(c.DataDir, "qlog", "voter-identity.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected marker for %q: %v", id, err)
+		}
+		if err := b.Iter(t.Context(), "", func(key string) error {
+			t.Fatalf("unexpected registration %q for %q", key, id)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

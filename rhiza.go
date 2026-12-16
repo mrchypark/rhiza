@@ -132,7 +132,7 @@ type Config struct {
 	ObjStoreDurability             ObjectStoreDurability
 	// ObjStoreArchiveCompression opts a new direct, fixed-membership HA
 	// cluster into S2 archive blocks. Every voter must retain this setting.
-	ObjStoreArchiveCompression bool
+	ObjStoreArchiveCompression bool `json:",omitempty"`
 	ObjStoreSyncInterval       time.Duration
 	// ObjStoreBatchDelay adds a linger before archive publication. At zero,
 	// HA coalesces writes during admission without waiting on a timer.

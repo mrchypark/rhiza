@@ -292,7 +292,18 @@ func ensureVoterIdentityManaged(ctx context.Context, config *types.ExecutionConf
 	return ensureVoterIdentityWithProfile(ctx, config, bucket, wal, local, enroll, preparedLearner, nil, beforeWrite...)
 }
 
+func validateArchiveClusterPath(config *types.ExecutionConfig) error {
+	cluster := string(config.ClusterID)
+	if config.ObjStoreArchiveCompression && (cluster == "" || cluster == "." || cluster == ".." || cluster == "/" || path.Base(path.Join(config.ObjStorePrefix, cluster)) != cluster) {
+		return fmt.Errorf("archive compression requires a single cluster path component")
+	}
+	return nil
+}
+
 func ensureVoterIdentityWithProfile(ctx context.Context, config *types.ExecutionConfig, bucket objstore.Bucket, wal *qlog.WAL, local localVoterState, enroll, preparedLearner bool, profile *managedVoterProfileBinding, beforeWrite ...func(context.Context, string) error) error {
+	if err := validateArchiveClusterPath(config); err != nil {
+		return err
+	}
 	want := voterIdentityForProfile(config, profile)
 	if config.ObjStoreArchiveCompression && (bucket == nil || profile != nil || preparedLearner || enroll || config.Local || len(config.Members) < 2 || config.EnableReconfiguration || config.Learner != nil) {
 		return fmt.Errorf("archive compression requires direct fixed-membership HA registration")
@@ -314,6 +325,9 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 	// full pending binding before publishing anything, just as on first Open.
 	if bucket != nil && profile == nil && !enroll && !preparedLearner && !config.EnableReconfiguration && config.Learner == nil &&
 		local.identity != nil && sameVoterIdentity(*local.identity, voterIdentity{Version: voterIdentityVersion, Node: want.Node, Nonce: want.Node}) {
+		if config.ObjStoreArchiveCompression {
+			return fmt.Errorf("%w: archive compression cannot adopt a prepared persistent voter", ErrVoterStateLost)
+		}
 		if !hasBinding || validatePersistentRoster(config) != nil {
 			return fmt.Errorf("%w: invalid persistent voter registration", ErrVoterStateLost)
 		}

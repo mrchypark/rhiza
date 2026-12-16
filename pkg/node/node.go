@@ -289,6 +289,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.config.EnableReconfiguration || n.config.Learner != nil || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
 		return fmt.Errorf("archive compression requires a new direct fixed-membership HA cluster")
 	}
+	if err := validateArchiveClusterPath(n.config); err != nil {
+		return err
+	}
 	preparedLearner := n.managedStartup != nil && (n.managedStartup.Prepared != nil || n.managedStartup.verifiedAdoption != nil) && n.config.Learner != nil && isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol)
 	preparedResume := preparedLearner && n.managedStartup.verifiedAdoption != nil
 	if n.opened.Load() {
