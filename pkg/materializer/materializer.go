@@ -2276,8 +2276,9 @@ func (m *Materializer) closeConnections() error {
 	// Caller owns m.mu exclusively, so no new checkpoint can register while
 	// retirement waits. Completion does not need m.mu or the whole worker.
 	m.walCheckpointIO.Wait()
+	var graphErr error
 	if m.graph != nil {
-		m.graph.close()
+		graphErr = m.graph.close()
 		m.graph = nil
 	}
 	closeReaders := func() {
@@ -2307,7 +2308,7 @@ func (m *Materializer) closeConnections() error {
 	if m.readers != nil {
 		closeReaders()
 	}
-	return nil
+	return graphErr
 }
 
 // Health check

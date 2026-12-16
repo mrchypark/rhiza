@@ -73,7 +73,8 @@ type graphState struct {
 	pending          *graphJournalEntry
 	commitUnknown    bool
 	afterCommitError func() error
-	// queryError and failureError are unexported fault-injection seams.
+	// Unexported fault-injection seams.
+	afterCloseError   func() error
 	queryError        func() error
 	failureError      func() error
 	idempotencyWindow uint64
@@ -152,7 +153,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 		Durability: latticedb.DurabilityStandard,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open native graph database: %w", err)
 	}
 	g := &graphState{db: db, idempotencyWindow: idempotencyWindow, streamWake: make(chan struct{}), originals: originals}
 	format := graphStoragePolicy
@@ -162,7 +163,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	encodedFormat, err := g.getMetadata(graphFormatKey)
 	if err != nil {
 		g.close()
-		return nil, err
+		return nil, fmt.Errorf("read graph storage policy: %w", err)
 	}
 	if encodedFormat == nil {
 		if existing || sqliteTip != 0 {
@@ -190,7 +191,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 			return tx.DeleteAppMetadata(graphPendingKey)
 		}); err != nil {
 			g.close()
-			return nil, err
+			return nil, fmt.Errorf("initialize graph metadata: %w", err)
 		}
 	} else if !bytes.Equal(encodedFormat, format) {
 		g.close()
@@ -199,7 +200,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	encodedTip, err := g.getMetadata(graphTipKey)
 	if err != nil {
 		g.close()
-		return nil, err
+		return nil, fmt.Errorf("read graph applied slot: %w", err)
 	}
 	if encodedTip == nil {
 		g.close()
@@ -214,7 +215,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	encodedJournal, err := g.getMetadata(graphJournalKey)
 	if err != nil {
 		g.close()
-		return nil, err
+		return nil, fmt.Errorf("read graph journal: %w", err)
 	}
 	journal, err := decodeGraphJournal(encodedJournal)
 	if err != nil {
@@ -224,7 +225,7 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	encodedPending, hasPending, err := g.getMetadataValue(graphPendingKey)
 	if err != nil {
 		g.close()
-		return nil, err
+		return nil, fmt.Errorf("read pending graph marker: %w", err)
 	}
 	if hasPending && len(encodedPending) == 0 {
 		g.close()
@@ -254,9 +255,11 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	g.tip = max(g.durableTip, sqliteTip)
 	if originals {
 		encoded, err := g.getMetadata(graphHistoryKey)
-		if err == nil {
-			g.history, err = decodeGraphHistory(encoded)
+		if err != nil {
+			g.close()
+			return nil, fmt.Errorf("read graph history: %w", err)
 		}
+		g.history, err = decodeGraphHistory(encoded)
 		if err != nil || g.history.LastGraphSlot != g.durableTip {
 			g.close()
 			return nil, fmt.Errorf("invalid native graph history")
@@ -265,14 +268,14 @@ func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, origin
 	if originals {
 		if err := g.validateOriginalAccounting(); err != nil {
 			g.close()
-			return nil, err
+			return nil, fmt.Errorf("validate graph original accounting: %w", err)
 		}
 	}
 	if err := db.Update(func(tx *latticedb.Tx) error {
 		return tx.PutAppMetadata(graphJournalKey, encodeGraphJournal(journal))
 	}); err != nil {
 		g.close()
-		return nil, err
+		return nil, fmt.Errorf("persist graph recovery journal: %w", err)
 	}
 	return g, nil
 }
@@ -432,18 +435,25 @@ func graphSlotKey(slot uint64) []byte {
 	return key
 }
 
-func (g *graphState) close() {
+func (g *graphState) close() error {
 	if g == nil {
-		return
+		return nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.readPins.Wait()
 	if g.db != nil {
 		close(g.streamWake)
-		_ = g.db.Close()
+		err := g.db.Close()
 		g.db = nil
+		if g.afterCloseError != nil {
+			err = errors.Join(err, g.afterCloseError())
+		}
+		if err != nil {
+			return fmt.Errorf("close native graph database: %w", err)
+		}
 	}
+	return nil
 }
 
 // update is the graph transaction boundary. afterCommitError is an unexported
