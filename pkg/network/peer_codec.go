@@ -21,7 +21,30 @@ func encodePeerRequest(request *peerfb.RequestT) []byte {
 }
 
 func encodePeerRequestFrame(request *peerfb.RequestT) []byte {
-	builder := flatbuffers.NewBuilder(512)
+	return packPeerRequestFrame(request, 512)
+}
+
+// encodeLearnedFrame borrows the proposal only for synchronous packing.
+// Fan-out goroutines receive only the builder-owned frame.
+func (t *Transport) encodeLearnedFrame(decision quepaxa.Decision) []byte {
+	request := t.request(peerfb.OperationLearned)
+	payload := decision.Proposal.Value
+	decision.Proposal.Value = nil
+	request.Decision = decisionToWire(decision)
+	if len(payload) != 0 { // match proposalToWire's empty-to-nil normalization
+		request.Decision.Proposal.Value = payload
+	}
+	size := 512
+	// Reserve room for ordinary quorum metadata on larger writes. This is
+	// only a capacity hint; the framed writer still checks the final size.
+	if n := len(payload); n >= 1024 && n <= maxPeerFrame-1024 {
+		size = (n + 1024 + 7) &^ 7
+	}
+	return packPeerRequestFrame(request, size)
+}
+
+func packPeerRequestFrame(request *peerfb.RequestT, size int) []byte {
+	builder := flatbuffers.NewBuilder(size)
 	request.Magic = peerWireMagic
 	offset := request.Pack(builder)
 	peerfb.FinishRequestBuffer(builder, offset)

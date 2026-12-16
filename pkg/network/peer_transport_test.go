@@ -85,12 +85,38 @@ func TestSendDecisionWithoutRemoteLearner(t *testing.T) {
 	}
 }
 
+func TestLearnedFrameMatchesDetachedPacking(t *testing.T) {
+	transport := &Transport{clusterID: "cluster", localID: "n1", configID: 1}
+	for _, size := range []int{0, 1, 512, 1023, 1024, 1025, 65535, 64 << 10, 128 << 10, maxPeerFrame} {
+		value := bytes.Repeat([]byte{0xab}, size)
+		proposal := quepaxa.Proposal{ProposerID: "n1", Hash: sha256.Sum256(value), Value: value}
+		d := quepaxa.Decision{Slot: 3, Step: 1, ConfigID: 1, Proposal: proposal, Summaries: []quepaxa.Summary{
+			{RecorderID: "n1", Step: 1, FirstCurrent: &proposal},
+			{RecorderID: "n2", Step: 1, FirstCurrent: &proposal, AggregatePrior: &proposal},
+		}}
+		req := transport.request(peerfb.OperationLearned)
+		req.Decision = decisionToWire(d)
+		got := transport.encodeLearnedFrame(d)
+		clear(value)
+		want := encodePeerRequestFrame(req)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Learned frame changed for %d bytes", size)
+		}
+		if size == maxPeerFrame {
+			var out bytes.Buffer
+			if err := writeFramedPeerMessage(&out, got); err == nil || out.Len() != 0 {
+				t.Fatal("oversized Learned frame reached writer")
+			}
+		}
+	}
+}
+
 func TestLearnedFrameIndependentOfDecision(t *testing.T) {
 	value := []byte("committed")
 	proposal := quepaxa.Proposal{ProposerID: "p", Hash: sha256.Sum256(value), Value: value}
 	summary := quepaxa.Summary{RecorderID: "r", Step: 4, FirstCurrent: &proposal, AggregatePrior: &proposal}
 	d := quepaxa.Decision{Slot: 1, Step: 4, Proposal: proposal, Summaries: []quepaxa.Summary{summary}}
-	frame := encodePeerRequestFrame(&peerfb.RequestT{Operation: peerfb.OperationLearned, Decision: decisionToWire(d)})
+	frame := (&Transport{}).encodeLearnedFrame(d)
 	record := summaryToWire(summary)
 	if string(record.FirstCurrent.Value) != "committed" || string(record.AggregatePrior.Value) != "committed" {
 		t.Fatal("learned encoding stripped recorder values")
