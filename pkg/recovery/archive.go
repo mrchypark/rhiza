@@ -1538,7 +1538,11 @@ func (m *Manager) buildExtent(core source, from, through quepaxa.Slot, previous 
 		return Extent{}, nil, tip, fmt.Errorf("archive extent exceeds %d bytes", maxExtentSize)
 	}
 	if m.compression.Load() {
-		data, err = compressArchiveExtent(data)
+		if m.inline.Load() && end == through {
+			data, err = compressArchiveExtentAtTarget(data, maxInlineExtentSize)
+		} else {
+			data, err = compressArchiveExtent(data)
+		}
 		if err != nil {
 			return Extent{}, nil, tip, err
 		}

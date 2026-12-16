@@ -12,6 +12,10 @@ import (
 const compressedExtentMagic = "RHZAES21"
 
 func compressArchiveExtent(raw []byte) ([]byte, error) {
+	return compressArchiveExtentAtTarget(raw, 0)
+}
+
+func compressArchiveExtentAtTarget(raw []byte, target int) ([]byte, error) {
 	if len(raw) > maxExtentSize {
 		return nil, errors.New("archive extent exceeds compression limit")
 	}
@@ -21,12 +25,25 @@ func compressArchiveExtent(raw []byte) ([]byte, error) {
 	const header = len(compressedExtentMagic)
 	stored := make([]byte, header+s2.MaxEncodedLen(len(raw)))
 	block := s2.Encode(stored[header:], raw)
+	// Only retry a near miss that can change inline placement. Keep the
+	// first encoding intact until the alternative actually fits the HEAD.
+	if inlineRetrySize(len(raw), header+len(block), target) {
+		better := s2.EncodeBetter(nil, raw)
+		if header+len(better) <= target && header+len(better) <= len(raw)*7/8 {
+			block = stored[header : header+len(better)]
+			copy(block, better)
+		}
+	}
 	// Require at least 1/8 savings including the envelope.
 	if header+len(block) > len(raw)*7/8 {
 		return raw, nil
 	}
 	copy(stored, compressedExtentMagic)
 	return stored[:header+len(block)], nil
+}
+
+func inlineRetrySize(raw, encoded, target int) bool {
+	return target > 0 && raw > target && raw <= 64<<10 && encoded > target && encoded <= target+target/8
 }
 
 func decompressArchiveExtent(stored []byte) ([]byte, error) {
