@@ -1308,21 +1308,8 @@ func (s *Server) proposeOnce(ctx context.Context, value []byte) (quepaxa.Slot, e
 	if migration != nil && !s.localMode {
 		return s.proposeMigration(ctx, value, *migration)
 	}
-	if !s.localMode {
-		return s.core.ProposeForApply(ctx, value, s.prepareApplyWAL)
-	}
 	slot, _, err := s.core.Propose(ctx, value)
 	return slot, err
-}
-
-// Only take idle apply capacity. applyDecisions still verifies the durable
-// frontier under this same lock after learner quorum, even when we skip.
-func (s *Server) prepareApplyWAL(ctx context.Context, slot quepaxa.Slot) error {
-	if !s.applyMu.TryLock() {
-		return nil
-	}
-	defer s.applyMu.Unlock()
-	return s.core.EnsureDurableThrough(ctx, slot)
 }
 
 func (s *Server) acceptFrom(ctx context.Context, source quepaxa.NodeID, decision quepaxa.DecidedValue) error {
