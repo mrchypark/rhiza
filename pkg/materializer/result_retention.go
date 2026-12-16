@@ -195,21 +195,20 @@ func (m *Materializer) persistSQLReceiptRetention(ctx context.Context, tx *sql.T
 	if !m.sqlReceiptRetention.valid(m.idempotencyWindow) {
 		return fmt.Errorf("SQL receipt retention counters exceed policy bounds")
 	}
-	for _, counter := range []struct{ key, value string }{
-		{"sql_receipt_result_bytes", strconv.FormatUint(m.sqlReceiptRetention.resultBytes, 10)},
-		{"sql_receipt_count", strconv.FormatUint(m.sqlReceiptRetention.receipts, 10)},
-	} {
-		result, err := tx.ExecContext(ctx, `UPDATE _rhiza_meta SET value = ? WHERE key = ?`, counter.value, counter.key)
-		if err != nil {
-			return fmt.Errorf("persist %s: %w", counter.key, err)
-		}
-		updated, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("verify %s update: %w", counter.key, err)
-		}
-		if updated != 1 {
-			return fmt.Errorf("missing SQL receipt retention counter %s", counter.key)
-		}
+	result, err := tx.ExecContext(ctx, "UPDATE _rhiza_meta SET value = CASE key "+
+		"WHEN 'sql_receipt_result_bytes' THEN ? WHEN 'sql_receipt_count' THEN ? END "+
+		"WHERE key IN ('sql_receipt_result_bytes', 'sql_receipt_count')",
+		strconv.FormatUint(m.sqlReceiptRetention.resultBytes, 10),
+		strconv.FormatUint(m.sqlReceiptRetention.receipts, 10))
+	if err != nil {
+		return fmt.Errorf("persist SQL receipt retention counters: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("verify SQL receipt retention counter updates: %w", err)
+	}
+	if updated != 2 {
+		return fmt.Errorf("missing SQL receipt retention counter: updated %d of 2", updated)
 	}
 	return nil
 }
