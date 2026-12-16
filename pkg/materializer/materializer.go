@@ -874,8 +874,10 @@ func (m *Materializer) receiptInTx(ctx context.Context, tx *sql.Tx, kind types.M
 	return record, err == nil, err
 }
 
+const insertMutationReceipt = "INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, X'')"
+
 func insertReceipt(ctx context.Context, tx *sql.Tx, kind types.MutationKind, requestID string, fingerprint [32]byte, receipt types.MutationReceipt) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, X'')`, kind, requestID, fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
+	_, err := tx.ExecContext(ctx, insertMutationReceipt, kind, requestID, fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
 	return err
 }
 
@@ -1834,6 +1836,17 @@ func execKV(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, quer
 	return execPrepared(ctx, tx, prepared, query, args...)
 }
 
+func queryKVRow(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, query string, args ...any) (*sql.Row, error) {
+	if prepared == nil {
+		return tx.QueryRowContext(ctx, query, args...), nil
+	}
+	stmt, err := preparedStatement(ctx, tx, prepared, query)
+	if err != nil {
+		return nil, err
+	}
+	return stmt.QueryRowContext(ctx, args...), nil
+}
+
 func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, slot uint64, command types.KVCommand, batchIndex uint32) error {
 	if command.RequestID == "" || len(command.RequestID) > types.MaxRequestIDBytes || command.Key == "" || len(command.Key) > 1024 || len(command.Value) > 16<<20 {
 		return fmt.Errorf("invalid KV command")
@@ -1852,15 +1865,44 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	if err != nil {
 		return err
 	}
-	if _, found, err := m.receiptInTx(ctx, tx, types.MutationKV, command.RequestID); err != nil {
-		return err
-	} else if found {
-		return nil
+	receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
+	writeReceipt := func(query string) (sql.Result, error) {
+		return execKV(ctx, tx, prepared, query, types.MutationKV, command.RequestID, fingerprint[:],
+			slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
+	}
+	// Only PUT has a known outcome before mutation. Its receipt rolls back
+	// with the mutation; conflicts still require validating the stored row.
+	claimed := false
+	if command.Operation == "put" {
+		result, err := writeReceipt(insertMutationReceipt + " ON CONFLICT(kind, request_id) DO NOTHING")
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 0 && n != 1 {
+			return fmt.Errorf("unexpected KV PUT receipt count: %d", n)
+		}
+		claimed = n == 1
+	}
+	if !claimed {
+		row, err := queryKVRow(ctx, tx, prepared, receiptQuery(), types.MutationKV, command.RequestID)
+		if err != nil {
+			return err
+		}
+		_, err = scanReceipt(row, m.idempotencyWindow)
+		if err != sql.ErrNoRows {
+			return err
+		}
+		if command.Operation == "put" {
+			return fmt.Errorf("KV PUT conflict without receipt")
+		}
 	}
 	if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE rowid IN (SELECT rowid FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ? LIMIT 256)`, command.ObservedAtUnixMS); err != nil {
 		return fmt.Errorf("prune expired KV entries: %w", err)
 	}
-	receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
 	const upsert = `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`
 	switch command.Operation {
 	case "put":
@@ -1869,13 +1911,18 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 		var affected sql.Result
 		affected, err = execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE key = ?`, command.Key)
 		if err == nil {
-			rows, _ := affected.RowsAffected()
+			var rows int64
+			rows, err = affected.RowsAffected()
 			receipt.Applied = rows > 0
 		}
 	case "cas":
 		var current []byte
 		var expires int64
-		lookupErr := tx.QueryRowContext(ctx, `SELECT value, expires_at_unix_ms FROM _rhiza_kv WHERE key = ?`, command.Key).Scan(&current, &expires)
+		row, queryErr := queryKVRow(ctx, tx, prepared, "SELECT value, expires_at_unix_ms FROM _rhiza_kv WHERE key = ?", command.Key)
+		if queryErr != nil {
+			return queryErr
+		}
+		lookupErr := row.Scan(&current, &expires)
 		exists := lookupErr == nil && (expires == 0 || expires > command.ObservedAtUnixMS)
 		if lookupErr != nil && lookupErr != sql.ErrNoRows {
 			return lookupErr
@@ -1888,8 +1935,10 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	if err != nil {
 		return err
 	}
-	if err := insertReceipt(ctx, tx, types.MutationKV, command.RequestID, fingerprint, receipt); err != nil {
-		return err
+	if !claimed {
+		if _, err := writeReceipt(insertMutationReceipt); err != nil {
+			return err
+		}
 	}
 	if originalsPolicy(m.materializationPolicy) {
 		item, err := types.EncodeManagedKVBatchItem(command)
