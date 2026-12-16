@@ -511,7 +511,15 @@ func (c *Core) ProposeCertified(ctx context.Context, value []byte) (Slot, []Rece
 }
 
 func (c *Core) propose(ctx context.Context, value []byte, complete bool) (Slot, []Receipt, error) {
-	return c.proposeOwned(ctx, value, complete, false, false, nil)
+	return c.proposeOwned(ctx, value, complete, false, false, nil, nil)
+}
+
+// ProposeForApply overlaps optional local WAL preparation with learner delivery
+// for the winning clustered value. prepare must not apply, publish, or submit
+// proposals. It may be skipped; the caller still checks durability before apply.
+func (c *Core) ProposeForApply(ctx context.Context, value []byte, prepare func(context.Context, Slot) error) (Slot, error) {
+	slot, _, err := c.proposeOwned(ctx, value, true, false, false, nil, prepare)
+	return slot, err
 }
 
 // ProposeAfterPrefix runs check against the certified prefix preceding each
@@ -521,11 +529,11 @@ func (c *Core) ProposeAfterPrefix(ctx context.Context, value []byte, check func(
 	if c.localMode || check == nil {
 		return 0, fmt.Errorf("prefix check requires a clustered proposal and callback")
 	}
-	slot, _, err := c.proposeOwned(ctx, value, true, false, false, check)
+	slot, _, err := c.proposeOwned(ctx, value, true, false, false, check, nil)
 	return slot, err
 }
 
-func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executionOwned, capacityPreflightDone bool, check func(context.Context, Slot) error) (Slot, []Receipt, error) {
+func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executionOwned, capacityPreflightDone bool, check, prepare func(context.Context, Slot) error) (Slot, []Receipt, error) {
 	if localtesthooks.Enabled {
 		localtesthooks.HitProposalEntry(value)
 	}
@@ -663,6 +671,7 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 			c.releaseSlot(slot)
 			return slot, nil, err
 		}
+		won := decision.Proposal.Hash == offeredHash && bytes.Equal(decision.Proposal.Value, value)
 		if complete {
 			if tip := c.Tip(); tip+1 < decision.Slot {
 				if err := c.recoverThroughOwnedAdmitted(ctx, decision.Slot-1); err != nil {
@@ -675,11 +684,15 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 			if c.reconfigEnabled {
 				cluster = c.clusterForSlot(decision.Slot)
 			}
-			if _, err := c.completeDecision(ctx, decision.Slot, len(cluster.Members) == 1); err != nil {
+			prep := prepare
+			if !won {
+				prep = nil
+			}
+			if _, err := c.completeWithPreparation(ctx, decision.Slot, len(cluster.Members) == 1, prep); err != nil {
 				return decision.Slot, nil, err
 			}
 		}
-		if decision.Proposal.Hash == offeredHash && bytes.Equal(decision.Proposal.Value, value) {
+		if won {
 			return proposalResult(decision)
 		}
 	}
@@ -3163,6 +3176,10 @@ func (c *Core) admitLocalCompletionOwned(slot Slot) error {
 }
 
 func (c *Core) completeDecision(ctx context.Context, slot Slot, syncLocal bool) (DecidedValue, error) {
+	return c.completeWithPreparation(ctx, slot, syncLocal, nil)
+}
+
+func (c *Core) completeWithPreparation(ctx context.Context, slot Slot, syncLocal bool, prepare func(context.Context, Slot) error) (DecidedValue, error) {
 	if c.observer {
 		return DecidedValue{}, ErrQuorumUnavailable
 	}
@@ -3229,8 +3246,27 @@ func (c *Core) completeDecision(ctx context.Context, slot Slot, syncLocal bool) 
 	if c.transport == nil {
 		return DecidedValue{}, ErrQuorumUnavailable
 	}
-	if err := c.transport.SendDecision(ctx, decision); err != nil {
-		return DecidedValue{}, fmt.Errorf("%w: learn decision: %v", ErrQuorumUnavailable, err)
+	// The certified prefix is contiguous and the record lock released. Never
+	// release the proposal pipeline until both delivery and preparation return.
+	var prepared chan error
+	if prepare != nil {
+		prepared = make(chan error, 1)
+		go func() { prepared <- prepare(ctx, slot) }()
+	}
+	err = c.transport.SendDecision(ctx, decision)
+	if err != nil {
+		err = fmt.Errorf("%w: learn decision: %v", ErrQuorumUnavailable, err)
+	}
+	if prepared != nil {
+		if prepErr := <-prepared; prepErr != nil {
+			if err == nil {
+				return DecidedValue{}, prepErr
+			}
+			return DecidedValue{}, errors.Join(err, prepErr)
+		}
+	}
+	if err != nil {
+		return DecidedValue{}, err
 	}
 	return value, nil
 }

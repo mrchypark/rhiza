@@ -277,7 +277,7 @@ func (c *Core) reclaimLocalCheckpoint(ctx context.Context, seal CheckpointSeal, 
 		}
 		slot = decidedSlot
 	} else {
-		slot, _, err = c.proposeOwned(ctx, value, true, true, true, nil)
+		slot, _, err = c.proposeOwned(ctx, value, true, true, true, nil, nil)
 		if err != nil {
 			return slot, err
 		}

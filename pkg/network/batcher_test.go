@@ -105,6 +105,27 @@ func TestSQLBatcherShutdownWorkerResult(t *testing.T) {
 	}
 }
 
+func TestPrepareApplyWALBusyOrCanceled(t *testing.T) {
+	s := &Server{core: &quepaxa.Core{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.applyMu.Lock()
+	err := s.prepareApplyWAL(ctx, 7)
+	s.applyMu.Unlock()
+	if err != nil {
+		t.Fatalf("busy apply should skip preparation: %v", err)
+	}
+	b := newSQLBatcher(func(context.Context, []byte) (quepaxa.Slot, error) {
+		return 7, s.prepareApplyWAL(ctx, 7)
+	}, nil)
+	defer b.Close()
+	_, err = b.submit(t.Context(), types.SQLCommand{RequestID: "wal", SQL: "INSERT INTO t VALUES (1)"})
+	var unknown *CommitUnknownError
+	if !errors.As(err, &unknown) || unknown.Slot != 7 || unknown.RequestID != "wal" || !errors.Is(unknown.Cause, context.Canceled) {
+		t.Fatalf("preparation failure lost commit uncertainty: %v", err)
+	}
+}
+
 func TestSQLBatcherReportsCommitUnknownAfterProposalStarts(t *testing.T) {
 	b := newSQLBatcher(func(context.Context, []byte) (quepaxa.Slot, error) {
 		return 7, quepaxa.ErrQuorumUnavailable
