@@ -18,7 +18,7 @@ the same Go API.
 
 ## Requirements and installation
 
-> **v0.40.0 is for new clusters and fresh Local stores only.** Start with an
+> **v0.41.0 is for new clusters and fresh Local stores only.** Start with an
 > empty data directory and a new archive prefix. Do not reuse an earlier
 > release's WAL, shared archive, or Local backup archive. Mixed-version peers
 > and rolling upgrades are not supported. Preserve the old installation and
@@ -117,7 +117,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.40.0"` in your Cargo dependencies.
+Use `rhizadb = "0.41.0"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer
@@ -336,8 +336,23 @@ no declarations. Use at most 64 entries before deduplication. An empty array
 declares none; it does not drop existing indexes. Indexes do not enforce
 uniqueness. They add build, storage and write maintenance costs. Different
 index sets can change whether a replicated mutation fits its work budget.
-This setting does not enable indexes for managed materialization or configure
-the standalone learner and object-store roles.
+This environment variable does not configure managed materialization or the
+standalone learner and object-store roles.
+
+For managed Graph (policy 10, `rhiza-managed-request-graph-append-only/v1`),
+declare indexes at genesis in the immutable `runtime.json` Secret. Merge this
+field into the existing `Storage` object:
+
+```json
+{"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]}
+```
+
+Use the same declaration list, including order, on all voters, restarts and
+GuardOnly replacements. The shared bootstrap and member digests bind the
+list, not the native index files. Omission and `[]` keep the unindexed
+profile unchanged. Changing an existing cluster's list in place is not
+supported. Policy 9 rejects nonempty lists.
+
 See the [three-voter point lookup comparison](docs/graph-index-performance.md)
 for read throughput, write overhead and memory usage with and without an index.
 

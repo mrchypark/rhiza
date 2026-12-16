@@ -125,9 +125,10 @@ func ManagedMemberConfigDigest(config ExecutionConfig, protocol string) (string,
 		Learner             *quepaxa.Member
 		Durability          string
 		Reconfiguration     bool
-		ApplicationProtocol string `json:",omitempty"`
-		IdempotencyWindow   uint64 `json:",omitempty"`
-	}{string(config.ClusterID), string(config.NodeID), config.Members, config.Learner, string(config.ObjStoreDurability), config.EnableReconfiguration, protocol, window})
+		ApplicationProtocol string                   `json:",omitempty"`
+		IdempotencyWindow   uint64                   `json:",omitempty"`
+		GraphIndexes        []GraphNodePropertyIndex `json:",omitempty"`
+	}{string(config.ClusterID), string(config.NodeID), config.Members, config.Learner, string(config.ObjStoreDurability), config.EnableReconfiguration, protocol, window, config.LocalGraphNodePropertyIndexes})
 	if err != nil {
 		return "", err
 	}

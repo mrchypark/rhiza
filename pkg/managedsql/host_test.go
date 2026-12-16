@@ -753,7 +753,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	return sqlClusterWithIdentity(t, protocol, voterCount, durability, enableReconfiguration, reserve, "", "")
 }
 
-func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string) ([]Config, *sqlStatusFixture) {
+func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string, indexes ...types.GraphNodePropertyIndex) ([]Config, *sqlStatusFixture) {
 	t.Helper()
 	uid := identityPrefix + "uid"
 	format := EvidenceFormat
@@ -792,6 +792,7 @@ func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durab
 	}
 	for i := range configs {
 		configs[i].Runtime.Members = members
+		configs[i].Runtime.LocalGraphNodePropertyIndexes = append([]types.GraphNodePropertyIndex(nil), indexes...)
 	}
 	_ = json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &f.obj)
 	f.obj["metadata"], _ = json.Marshal(map[string]string{"name": identityPrefix + "cluster", "namespace": "ns", "uid": uid, "resourceVersion": "1"})

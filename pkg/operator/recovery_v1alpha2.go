@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -294,6 +295,19 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
 	}
+	// This transition cannot carry an index policy to the next generation.
+	// Neither a bare protocol nor an archive without a checkpoint proves
+	// the source was unindexed. Check before scaling, fencing or sealing.
+	var graphProfile V1Alpha2RuntimeProfile
+	if sqlPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		graphProfile, err = LoadV1Alpha2ClusterRuntimeProfile(ctx, store.Kube, ref)
+		if err != nil || graphProfile.ApplicationProtocol != protocol {
+			return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery requires a verified Graph runtime profile")
+		}
+		if len(graphProfile.Storage.LocalGraphNodePropertyIndexes) != 0 {
+			return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery does not support indexed Graph; use GuardOnly recovery")
+		}
+	}
 	admission, err := LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, err
@@ -313,6 +327,13 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	}
 	if bootstrap.EvidenceFormat != "" && bootstrap.EvidenceFormat != protocol {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("recovery protocol %q differs from bootstrap evidence format %q", protocol, bootstrap.EvidenceFormat)
+	}
+	if sqlPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		auth := admission.Authority()
+		_, installed, err := BuildV1Alpha2RuntimePlan(ref, auth.Owner.LogicalID, auth.Binding.DeploymentUID, graphProfile, bootstrap.Members)
+		if err != nil || installed.PhysicalBinding != bootstrap.PhysicalBinding {
+			return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation Graph runtime profile differs from bootstrap binding")
+		}
 	}
 	if len(bootstrap.Members) < 3 {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery requires target quorum >= 3 voters, got %d", len(bootstrap.Members))

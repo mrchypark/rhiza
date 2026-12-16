@@ -53,6 +53,47 @@ var (
 	ErrGraphCommitUnknown  = errors.New("graph commit outcome is unknown; reopen before use")
 )
 
+var managedGraphIndexKey = []byte("rhiza/managed_graph_indexes/v1")
+
+func managedGraphIndexDigest(indexes []types.GraphNodePropertyIndex) ([]byte, error) {
+	if len(indexes) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(indexes)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(encoded)
+	return digest[:], nil
+}
+
+// Execution budgets can affect mutation receipts. Pin the ordered policy
+// before the first DDL so a partial build can only resume under the same
+// declaration. This local marker is not a substitute for profile authority.
+func (m *Materializer) bindManagedGraphIndexes(indexes []types.GraphNodePropertyIndex, allowGenesis bool) error {
+	g := m.graph
+	if g == nil || g.db == nil {
+		return errGraphNotOpen
+	}
+	stored, found, err := g.getMetadataValue(managedGraphIndexKey)
+	if err != nil {
+		return err
+	}
+	digest, err := managedGraphIndexDigest(indexes)
+	if err != nil {
+		return err
+	}
+	if found == (len(digest) != 0) && bytes.Equal(stored, digest) {
+		return nil
+	}
+	if found || !allowGenesis || m.tip != 0 || g.tip != 0 || g.durableTip != 0 || g.pending != nil || g.commitUnknown {
+		return fmt.Errorf("managed Graph index policy mismatch")
+	}
+	return g.db.Update(func(tx *latticedb.Tx) error {
+		return tx.PutAppMetadata(managedGraphIndexKey, digest)
+	})
+}
+
 func ensureGraphNodePropertyIndexes(graph *graphState, indexes []types.GraphNodePropertyIndex) error {
 	if graph == nil || graph.db == nil {
 		return fmt.Errorf("LatticeDB is not open")
@@ -1321,7 +1362,7 @@ func ValidateGraphReachableRequest(request types.GraphReachableRequest) error {
 
 var graphSelectorName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]{0,254}$")
 
-// Managed graphs have no node-local property indexes. Resolve the start in
+// Let the native planner choose an available index. Resolve the start in
 // the traversal's pinned snapshot, never via a second read or an index write.
 func managedGraphStarts(ctx context.Context, tx *latticedb.Tx, label, property string, value any, options latticedb.QueryOptions) ([]uint64, error) {
 	if !graphSelectorName.MatchString(label) || !graphSelectorName.MatchString(property) {

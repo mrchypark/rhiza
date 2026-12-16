@@ -89,6 +89,11 @@ func PrepareReadOnlyRestoreForPolicy(ctx context.Context, view *ReadOnlyView, ta
 			resultErr = errors.Join(resultErr, mat.Close())
 		}
 	}()
+	if expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		if err := mat.ConfigureLocalGraphNodePropertyIndexes(view.graphIndexes); err != nil {
+			return result, err
+		}
+	}
 	if len(files) > 0 {
 		restore := make([]materializer.CheckpointFile, 0, len(files))
 		for _, file := range files {

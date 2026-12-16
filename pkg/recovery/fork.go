@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
 	"github.com/mrchypark/rhiza/pkg/qlog"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -24,9 +26,10 @@ import (
 // ForkOptions identifies an offline, externally fenced source generation and
 // an empty target generation. Fork does not establish that fence itself.
 type ForkOptions struct {
-	SourcePrefix string
-	TargetPrefix string
-	Members      []quepaxa.Member
+	LocalGraphNodePropertyIndexes []types.GraphNodePropertyIndex
+	SourcePrefix                  string
+	TargetPrefix                  string
+	Members                       []quepaxa.Member
 	// SourceBootstrap is the independently supplied original source trust
 	// anchor. TargetMembers select anchored generation materialization.
 	SourceBootstrap     quepaxa.Cluster
@@ -44,6 +47,7 @@ type ForkResult struct {
 }
 
 type forkIntent struct {
+	GraphIndexHash       string   `json:"graph_index_hash,omitempty"`
 	Version              int      `json:"version"`
 	OperationID          string   `json:"operation_id"`
 	SourcePrefix         string   `json:"source_prefix"`
@@ -62,7 +66,7 @@ const forkLease = 10 * time.Minute
 // checkpoint into an isolated target prefix. The caller must fence every old
 // writer before calling it and must not start the target until it returns.
 func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (ForkResult, error) {
-	if options.ApplicationProtocol != "" || options.Reconfiguration {
+	if options.ApplicationProtocol != "" || options.Reconfiguration || len(options.LocalGraphNodePropertyIndexes) != 0 {
 		return forkManagedGeneration(ctx, bucket, options)
 	}
 	if len(options.SourceBootstrap.Members) != 0 || len(options.TargetMembers) != 0 {
@@ -621,6 +625,9 @@ func readForkIntent(ctx context.Context, bucket objstore.Bucket, prefix string) 
 	}
 	if (intent.Version == 3) != (intent.ApplicationProtocol != "") || intent.Version < 3 && intent.Reconfiguration {
 		return forkIntent{}, false, fmt.Errorf("invalid fork intent")
+	}
+	if intent.GraphIndexHash != "" && (intent.ApplicationProtocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol || !validForkHash(intent.GraphIndexHash)) {
+		return forkIntent{}, false, fmt.Errorf("invalid graph index binding in fork intent")
 	}
 	return intent, true, nil
 }

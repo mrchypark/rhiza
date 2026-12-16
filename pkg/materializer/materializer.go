@@ -218,22 +218,37 @@ func ValidateCleanRestoreState(dbPath string) error {
 // ConfigureLocalGraphNodePropertyIndexes declares node-local derived indexes.
 // The declaration is retained and reconciled after materializer replacement.
 func (m *Materializer) ConfigureLocalGraphNodePropertyIndexes(indexes []types.GraphNodePropertyIndex) error {
+	return m.configureGraphIndexes(indexes, true)
+}
+
+func (m *Materializer) configureGraphIndexes(indexes []types.GraphNodePropertyIndex, allowGenesis bool) error {
 	if m.managedProtocol != "" {
-		if len(indexes) != 0 {
-			return fmt.Errorf("mixed materialization does not support Graph indexes")
+		if err := types.ValidateManagedGraphIndexes(m.managedProtocol, indexes); err != nil {
+			return err
 		}
-		return nil
-	}
-	deduped, err := ValidateLocalGraphNodePropertyIndexes(indexes)
-	if err != nil {
-		return err
+		if !graphProtocol(m.managedProtocol) {
+			return nil
+		}
+		// The managed binding covers the original order and multiplicity.
+		indexes = slices.Clone(indexes)
+	} else {
+		var err error
+		indexes, err = ValidateLocalGraphNodePropertyIndexes(indexes)
+		if err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := ensureGraphNodePropertyIndexes(m.graph, deduped); err != nil {
+	if graphProtocol(m.managedProtocol) {
+		if err := m.bindManagedGraphIndexes(indexes, allowGenesis); err != nil {
+			return err
+		}
+	}
+	if err := ensureGraphNodePropertyIndexes(m.graph, indexes); err != nil {
 		return err
 	}
-	m.graphNodePropertyIndexes = deduped
+	m.graphNodePropertyIndexes = indexes
 	return nil
 }
 

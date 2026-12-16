@@ -655,7 +655,7 @@ func (n *Node) ManagedBootstrapPlanDigestForProtocol(physicalBinding, evidenceFo
 	if n == nil || n.config == nil || n.config.Local || physicalBinding == "" || evidenceFormat == "" {
 		return "", fmt.Errorf("invalid managed bootstrap binding")
 	}
-	source, _, err := n.preparedBindingDigests()
+	source, _, err := n.preparedBindingDigestsForProtocol(protocol)
 	if err != nil || source != physicalBinding {
 		return "", errors.Join(fmt.Errorf("physical binding differs from configured storage"), err)
 	}
@@ -980,10 +980,18 @@ func (n *Node) validateExecutionPolicy(value []byte) error {
 
 func (n *Node) openMaterializer(path string, readers int) (*materializer.Materializer, error) {
 	if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		open := materializer.OpenManagedSQLKVGraphWithOriginals
 		if n.managedApplicationProtocol() == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
-			return materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals(path, readers, n.receiptWindow())
+			open = materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals
 		}
-		return materializer.OpenManagedSQLKVGraphWithOriginals(path, readers, n.receiptWindow())
+		m, err := open(path, readers, n.receiptWindow())
+		if err != nil {
+			return nil, err
+		}
+		if err := m.ConfigureLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
+			return nil, errors.Join(err, m.Close())
+		}
+		return m, nil
 	}
 	if n.internalApplicationProfile() {
 		if n.managedApplicationProtocol() == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
@@ -2402,6 +2410,9 @@ func (n *Node) PreparedStartupBindingDigestsForProtocol(protocol string) (string
 }
 
 func (n *Node) preparedBindingDigestsForProtocol(protocol string) (string, string, error) {
+	if err := types.ValidateManagedGraphIndexes(protocol, n.config.LocalGraphNodePropertyIndexes); err != nil {
+		return "", "", err
+	}
 	source, err := types.ManagedStorageBinding(*n.config)
 	if err != nil {
 		return "", "", err

@@ -1,15 +1,15 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.40.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+대상은 운영자 이미지 v0.41.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)와 [RhizaRecovery](../deploy/operator/crd.yaml)는 네임스페이스 단위로 생성합니다. 둘 다 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.40.0으로 맞추세요.
+v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.41.0으로 맞추세요.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
 ### Rust 앱 연결
 
 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
-[Rust SDK](../sdk/rust/README.md) 0.40.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+[Rust SDK](../sdk/rust/README.md) 0.41.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
 관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
@@ -66,6 +66,10 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 
 - `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 `/usr/local/bin/rhiza-ha-init`이 있어야 합니다. 운영자, 초기화 이미지, 참조 호스트를 같은 검증 버전으로 맞추세요. 가능하면 다이제스트로 고정합니다. Kustomize 이미지 변경만으로 Secret이나 별도 CR의 이미지가 바뀌지 않습니다.
 - `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
+- 관리형 Graph(정책 10)는 최초 생성 전에 변경 불가능한 `runtime.json` Secret의 기존 `Storage` 객체에 `"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]`를 추가할 수 있습니다. 환경 변수로 덮어쓰지 않습니다. label과 property는 비어 있지 않은 UTF-8 문자열이며 중복 제거 전 최대 64개입니다. 정책 9에서는 비어 있지 않은 목록을 거부합니다.
+- 이 인덱스는 조회를 최적화할 뿐, 속성값의 중복을 막는 `UNIQUE` 제약이 아닙니다.
+- 모든 voter와 재시작·GuardOnly 복원 대상은 순서와 중복까지 같은 선언을 사용해야 합니다. 공통 부트스트랩과 멤버 설정 해시에 선언이 포함됩니다. 생략과 빈 배열은 기존 기본값을 유지합니다. 기존 세대의 인덱스 목록을 바꾸거나 교체 세대에서 추가·삭제하는 방식은 지원하지 않습니다.
+- 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 GuardOnly로 복구하세요.
 - `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
 - S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
 - `objstore_durability`를 생략하면 `before-ack`입니다. 이 설정은 응답 전에 해당 결정을 아카이브에 반영해야 합니다. `async`도 허용되지만 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.

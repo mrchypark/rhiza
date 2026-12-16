@@ -11,6 +11,7 @@ import (
 	"time"
 
 	storage "github.com/mrchypark/rhiza/internal/objstore"
+	"github.com/mrchypark/rhiza/internal/types"
 )
 
 const (
@@ -138,7 +139,8 @@ type guardChecks interface {
 // The reservation retains the original Service identity across reconciliation.
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
-	sourcePods []object
+	graphIndexes []types.GraphNodePropertyIndex
+	sourcePods   []object
 	guardChecks
 	version                    string
 	embedded                   bool
@@ -275,6 +277,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, embedded: p.EmbeddedRuntime, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err
 	}

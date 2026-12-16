@@ -126,6 +126,9 @@ func validateGuardContainer(c V1Alpha2Container, p V1Alpha2RuntimeProfile) error
 func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2RuntimeProfile) string {
 	g := p.GuardOnly
 	fields := []string{g.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service}
+	if indexes := p.Storage.LocalGraphNodePropertyIndexes; len(indexes) != 0 {
+		fields = append(fields, "graph-indexes-v1", hashJSON(indexes))
+	}
 	if p.EmbeddedRuntime {
 		fields = append(fields, "embedded-v1")
 	} else if guardRequiresSQLSecret(p) {

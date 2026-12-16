@@ -150,7 +150,7 @@ func (n *Node) CaptureManagedPreparedRepairSource(ctx context.Context, r Managed
 	bootstrap := quepaxa.Cluster{ConfigID: 1, Members: n.config.Members}
 	var view *recovery.ReadOnlyView
 	if isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration)
+		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration, n.config.LocalGraphNodePropertyIndexes...)
 	} else {
 		view, err = recovery.OpenReadOnlyViewForPolicyWithReconfiguration(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.config.EnableReconfiguration)
 	}
@@ -349,7 +349,7 @@ func (n *Node) captureManagedRepairSource(ctx context.Context, r ManagedMembersh
 	bootstrap := quepaxa.Cluster{ConfigID: 1, Members: n.config.Members}
 	var view *recovery.ReadOnlyView
 	if isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration)
+		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration, n.config.LocalGraphNodePropertyIndexes...)
 	} else {
 		view, err = recovery.OpenReadOnlyViewForPolicyWithReconfiguration(ctx, n.bucket, prefix, 1, bootstrap, n.materializationPolicy(), n.receiptWindow(), n.config.EnableReconfiguration)
 	}
@@ -357,7 +357,7 @@ func (n *Node) captureManagedRepairSource(ctx context.Context, r ManagedMembersh
 		return ManagedRepairSource{}, err
 	}
 	if isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		view, err = recovery.OpenReadOnlyViewAtHeadForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, view.CapturedHead(), n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration)
+		view, err = recovery.OpenReadOnlyViewAtHeadForApplicationProtocol(ctx, n.bucket, prefix, 1, bootstrap, view.CapturedHead(), n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration, n.config.LocalGraphNodePropertyIndexes...)
 	} else {
 		view, err = recovery.OpenReadOnlyViewAtHeadForPolicyWithReconfiguration(ctx, n.bucket, prefix, 1, bootstrap, view.CapturedHead(), n.materializationPolicy(), n.receiptWindow(), n.config.EnableReconfiguration)
 	}
@@ -532,7 +532,7 @@ func (n *Node) validateManagedMembership(ctx context.Context, change network.Mem
 		return network.ErrNotReady
 	}
 	i := n.managedStartup.Identity
-	source, _, err := n.preparedBindingDigests()
+	source, _, err := n.preparedBindingDigestsForProtocol(i.ApplicationProtocol)
 	if err != nil || source == "" || source != i.PhysicalBinding || source != i.Member.SourceBinding || i.Member.NodeID != string(n.config.NodeID) || i.Member.ClusterUID == "" || i.Member.DeploymentUID == "" || i.Member.Generation < 0 {
 		return fmt.Errorf("managed membership namespace/identity changed")
 	}
