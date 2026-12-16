@@ -9,8 +9,115 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
 )
+
+type splitHistorySource struct {
+	source
+	other    source
+	switched bool
+}
+
+func (s *splitHistorySource) DecisionsFromBounded(from quepaxa.Slot, count, limit int) ([]quepaxa.DecidedValue, quepaxa.Slot, error) {
+	s.switched = from > 1
+	if from == 1 {
+		return s.source.DecisionsFromBounded(from, 1, limit)
+	}
+	return s.other.DecisionsFromBounded(from, count, limit)
+}
+
+func (s *splitHistorySource) PrefixHash(slot quepaxa.Slot) ([32]byte, bool) {
+	if !s.switched {
+		return s.source.PrefixHash(slot)
+	}
+	return s.other.PrefixHash(slot)
+}
+
+func TestArchiveTailAppendRejectsSplitSourceBeforeSecondUpload(t *testing.T) {
+	first, err := newArchiveMemorySource(2, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newArchiveMemorySource(2, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := &countingBucket{Bucket: objstore.NewInMemBucket()}
+	defer probe.Close()
+	writer := NewManager(probe, "cluster", 1)
+	defer writer.Close()
+	src := &splitHistorySource{source: first, other: second}
+	if err := writer.SyncThrough(t.Context(), src, 2); err == nil || !strings.Contains(err.Error(), "archive prefix mismatch") {
+		t.Fatalf("split source: %v", err)
+	}
+	// The first valid block may remain unreferenced; the bad join and
+	// HEAD must never reach storage.
+	if probe.puts.Load() != 1 || probe.blockPuts.Load() != 1 || probe.archiveHeadPuts.Load() != 0 || writer.Tip() != 0 {
+		t.Fatalf("PUTs=%d blocks=%d HEADs=%d tip=%d", probe.puts.Load(), probe.blockPuts.Load(), probe.archiveHeadPuts.Load(), writer.Tip())
+	}
+}
+
+func TestArchiveTailAppendAtFencedBase(t *testing.T) {
+	ctx := t.Context()
+	src, err := newArchiveMemorySource(2, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newArchiveMemorySource(2, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &appendOnlyRecordingBucket{Bucket: objstore.NewInMemBucket()}
+	defer b.Close()
+	m := NewManager(b, "cluster", 1)
+	defer m.Close()
+	if err := m.InitializeFencedGeneration(ctx, 1, src.prefixes[1], [32]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	_, before := b.counts()
+	if err := m.SyncThrough(ctx, other, 2); err == nil || !strings.Contains(err.Error(), "archive prefix mismatch") {
+		t.Fatalf("divergent base: %v", err)
+	}
+	if _, after := b.counts(); after != before || m.Tip() != 1 {
+		t.Fatalf("changed fenced base: writes=%d tip=%d", after-before, m.Tip())
+	}
+	if err := m.SyncThrough(ctx, src, 2); err != nil || m.Tip() != 2 {
+		t.Fatalf("valid fenced append: tip=%d err=%v", m.Tip(), err)
+	}
+}
+
+func TestArchiveTailAppendRejectsDivergentSourceBeforeUpload(t *testing.T) {
+	ctx, bucket, _, initial := newSealableArchive(t)
+	defer initial.Close()
+	probe := &appendOnlyRecordingBucket{Bucket: bucket}
+	reader := NewManager(probe, "cluster", 1)
+	defer reader.Close()
+	if err := reader.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, divergent, _, _ := newArchiveSyncAdmissionManagers(t)
+	for _, value := range []string{"different first", "second"} {
+		if _, _, err := divergent.Propose(ctx, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reader.SyncThrough(ctx, divergent, 2); err == nil || !strings.Contains(err.Error(), "archive prefix mismatch") {
+		t.Fatalf("divergent append: %v", err)
+	}
+	if _, writes := probe.counts(); writes != 0 || reader.Tip() != 1 || !sameObjectVersion(reader.headCAS, initial.headCAS) {
+		t.Fatalf("changed bucket or HEAD: writes=%d tip=%d", writes, reader.Tip())
+	}
+	cold := NewManager(bucket, "cluster", 1)
+	defer cold.Close()
+	if err := cold.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, tip, err := cold.DecisionsFrom(ctx, 1, 2)
+	if err != nil || tip != 1 || len(page) != 1 || string(page[0].Value) != "sealed history" || !sameObjectVersion(cold.headCAS, initial.headCAS) {
+		t.Fatalf("changed cold history: tip=%d count=%d err=%v", tip, len(page), err)
+	}
+}
 
 func TestArchiveTailAppendDoesNotTrustOwnPublication(t *testing.T) {
 	ctx, bucket, _, initial := newSealableArchive(t)
@@ -28,7 +135,27 @@ func TestArchiveTailAppendDoesNotTrustOwnPublication(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := reader.SyncThrough(ctx, divergent, 2); err != nil {
+	// Inject the pre-fix publication explicitly; normal SyncThrough now
+	// rejects it before uploading the first byte.
+	bad := reader.head
+	bad.Generation++
+	second, encoded, _, err := reader.buildExtent(divergent, 2, 2, bad.TailHash, bad.TailObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.object = bad.Generation
+	if err := reader.uploadExtent(ctx, second.hash, encoded, second.object); err != nil {
+		t.Fatal(err)
+	}
+	bad.Tip, bad.TailHash, bad.TailObject = second.End, second.hash, second.object
+	badBody, err := encodeHead(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bucket.Upload(ctx, reader.key("archive/head.bin"), bytes.NewReader(badBody), objstore.WithIfMatch(reader.headCAS)); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.installPublishedHead(ctx, bad, reader.headCAS, publishedExtents{prefix: reader.extents, suffix: []Extent{extentRef(second)}}); err != nil {
 		t.Fatal(err)
 	}
 	if reader.extents[0].EndPrefix == reader.extents[1].StartPrefix {

@@ -1223,12 +1223,20 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		}
 		nextGeneration := head.Generation + 1
 		previous, previousObject := head.TailHash, head.TailObject
+		prefix := head.BasePrefix
+		if len(refs) != 0 {
+			prefix = refs[len(refs)-1].EndPrefix
+		}
 		from := tip + 1
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
 			if err != nil {
 				return err
 			}
+			if extent.StartPrefix != prefix {
+				return fmt.Errorf("archive prefix mismatch before slot %d", from)
+			}
+			prefix = extent.EndPrefix
 			if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
 				return err
 			}
