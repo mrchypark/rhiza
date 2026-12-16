@@ -154,6 +154,7 @@ type Manager struct {
 	mu           sync.Mutex
 	transitionMu sync.Mutex
 	extents      []Extent // Immutable once installed: loadHead retains snapshots outside mu.
+	chainChecked bool     // Only validateLoadedHead checked every join back to BasePrefix.
 	cache        map[extentObject]Extent
 	cacheLRU     []extentObject
 	cacheMu      sync.Mutex
@@ -310,6 +311,7 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 			return errArchiveStateChanged
 		}
 		m.extents, m.head, m.tip, m.headCAS = nil, archiveHead{ConfigID: m.configID}, 0, nil
+		m.chainChecked = false
 		m.mu.Unlock()
 		return nil
 	}
@@ -327,7 +329,8 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 // the same local snapshot, then recheck live HEAD before installation.
 func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObject]Extent, fixed bool, head archiveHead, attributes objstore.ObjectAttributes, oldCAS *objstore.ObjectVersion) error {
 	m.mu.Lock()
-	oldExtents, oldHead := m.extents, m.head
+	oldExtents, oldHead := slices.Clip(m.extents), m.head
+	chainChecked := m.chainChecked
 	unchanged := sameNullableObjectVersion(m.headCAS, oldCAS)
 	m.mu.Unlock()
 	if !unchanged {
@@ -350,12 +353,8 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 	if oldHead.Sealed && !archiveHeadsEqual(oldHead, head) || head.Generation < oldHead.Generation || head.Base < oldHead.Base || head.Tip < oldHead.Tip || oldHead.ConfigID != 0 && head.Base == oldHead.Base && !archiveBaseEqual(head, oldHead) {
 		return fmt.Errorf("shared archive head regressed or changed recovery base")
 	}
-	known := make(map[extentObject]int, len(oldExtents))
-	if head.Base >= oldHead.Base {
-		for i, ref := range oldExtents {
-			known[extentObject{hash: ref.hash, id: ref.object}] = i
-		}
-	}
+	var known map[extentObject]int
+	var appendPrefix []Extent
 	hash, object, end := head.TailHash, head.TailObject, head.Tip
 	reused := false
 	for end > head.Base {
@@ -364,6 +363,23 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 		}
 		if hash == ([32]byte{}) {
 			return fmt.Errorf("invalid shared archive block chain")
+		}
+		// No old reference can end beyond the validated tip. On a normal
+		// append the first overlap is its exact immutable tail, so neither
+		// index nor copy the old chain. Trim and repacking still use the
+		// general overlap path below.
+		if end <= oldHead.Tip && len(oldExtents) != 0 && known == nil {
+			tail := oldExtents[len(oldExtents)-1]
+			if chainChecked && !fixed && oldCAS != nil && head.Tip > oldHead.Tip && end == oldHead.Tip &&
+				end == tail.End && hash == tail.hash && object == tail.object &&
+				hash == oldHead.TailHash && object == oldHead.TailObject && archiveBaseEqual(head, oldHead) {
+				appendPrefix = oldExtents
+				break
+			}
+			known = make(map[extentObject]int, len(oldExtents))
+			for i, ref := range oldExtents {
+				known[extentObject{hash: ref.hash, id: ref.object}] = i
+			}
 		}
 		if index, ok := known[extentObject{hash: hash, id: object}]; ok && oldExtents[index].End == end {
 			prefix := make([]Extent, 0, index+1)
@@ -413,6 +429,10 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 		extents[0].StartPrefix = extent.StartPrefix
 	}
 	next, prefix := head.Base+1, head.BasePrefix
+	if appendPrefix != nil {
+		tail := appendPrefix[len(appendPrefix)-1]
+		next, prefix = tail.End+1, tail.EndPrefix
+	}
 	for i, extent := range extents {
 		if extent.Start != next || extent.StartPrefix != prefix {
 			return fmt.Errorf("invalid shared archive block chain")
@@ -438,7 +458,11 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 		m.mu.Unlock()
 		return errArchiveStateChanged
 	}
+	if appendPrefix != nil {
+		extents = (publishedExtents{prefix: appendPrefix, suffix: extents}).metadata(m.extents)
+	}
 	m.extents, m.head, m.tip, m.headCAS = extents, head, head.Tip, finalAttributes.Version
+	m.chainChecked = true
 	m.mu.Unlock()
 	return nil
 }
@@ -617,6 +641,7 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 			}
 			m.mu.Lock()
 			m.extents, m.head = extents, head
+			m.chainChecked = false
 			m.mu.Unlock()
 			return nil
 		} else if !m.cas {
@@ -696,6 +721,9 @@ func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead
 		return errArchiveStateChanged
 	}
 	m.extents, m.head, m.tip, m.headCAS = publication.metadata(m.extents), head, head.Tip, attributes.Version
+	// A successful readback proves publication, not the source's prefix
+	// at the append boundary or a trim's new join to BasePrefix.
+	m.chainChecked = false
 	m.mu.Unlock()
 	for _, ref := range publication.candidates {
 		if len(ref.Decisions) != 0 {
