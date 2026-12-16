@@ -636,6 +636,24 @@ func (s *Server) SetDurabilityBarrier(barrier func(context.Context, quepaxa.Slot
 	s.durability = barrier
 }
 
+// EnableFixedAsyncBatchOverlap allows one substantial follow-up per batcher
+// to settle adaptively. Only direct fixed-membership HA Async callers may
+// opt in, after configuring barriers and before publishing the server.
+func (s *Server) EnableFixedAsyncBatchOverlap() {
+	if s.localMode || s.managedProfile != nil || s.durability != nil || s.generationCheck != nil {
+		return
+	}
+	if s.sqlBatcher != nil {
+		s.sqlBatcher.asyncOverlap = true
+	}
+	if s.kvBatcher != nil {
+		s.kvBatcher.asyncOverlap = true
+	}
+	if s.graphBatcher != nil {
+		s.graphBatcher.asyncOverlap = true
+	}
+}
+
 // EnableBeforeAckBatchOverlap is only for HA archive barriers. Install it
 // before publishing the server, never for guarded Async or Local.
 func (s *Server) EnableBeforeAckBatchOverlap() {

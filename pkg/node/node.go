@@ -1204,6 +1204,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return err
 		})
 		server.EnableBeforeAckBatchOverlap()
+	} else if archive != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+		!n.config.Local && n.managedStartup == nil && !n.config.EnableReconfiguration && len(n.config.Members) > 1 {
+		server.EnableFixedAsyncBatchOverlap()
 	}
 	n.server = server
 	server.SetCompactedHandler(n.wakeCatchUp)

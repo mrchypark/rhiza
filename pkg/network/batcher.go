@@ -97,6 +97,7 @@ type mutationBatcher[T any] struct {
 	lastCompletion time.Time    // protected by budgetMu
 	participants   atomic.Int64 // SQL callers, including those still checking receipts
 	publication    *publicationHint
+	asyncOverlap   bool // Fixed HA Async only; configured before the first submission.
 }
 
 func (b *mutationBatcher[T]) enablePublicationHint() {
@@ -326,6 +327,10 @@ func (b *mutationBatcher[T]) run() {
 						} else {
 							publishing = h.wake
 						}
+					} else if b.asyncOverlap && h == nil && len(b.inflight) == 1 && hasActive(items, 4) {
+						// Keep draining available input, but don't wait for the
+						// first proposal to complete before dispatching a second.
+						wait = adaptiveWait(ewmaRate, encodedSize, age)
 					}
 				}
 				if wait <= 0 {
