@@ -283,3 +283,34 @@ between B and A means for strong reads with eight clients.
 
 SQL read p99 fell in both modes, but neither experiment showed a general
 throughput gain.
+
+## Larger KV values and variable-key reads
+
+Both runs used a 100 ms background sync interval, not the one-minute
+default. All samples quoted below reported zero errors. The comparisons
+do not establish what caused the differences.
+
+[16 KiB KV writes](https://github.com/mrchypark/rhiza/actions/runs/49762290241)
+compared `5588cddd` (A) with `fe8f4c7b` (B) using SHAKE256 values derived
+from each ID. Each condition ran 12 samples of 512 writes in ABBA, BAAB,
+ABBA order. Cells show the median of six adjacent paired changes (B vs A).
+
+| Durability | Clients | Throughput | p99 latency | Workload HTTP requests | Sampled CPU | Sampled peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BeforeAck | 1 | +1.2% | −2.7% | −0.2% | −1.4% | +0.3% |
+| BeforeAck | 16 | +6.2% | −10.1% | −11.5% | −3.2% | −1.2% |
+| Async | 1 | +0.1% | +16.4% | −7.9% | −0.2% | +0.4% |
+| Async | 16 | +4.7% | −5.5% | −8.4% | −2.4% | +0.2% |
+
+[Variable-key reads](https://github.com/mrchypark/rhiza/actions/runs/49759752771)
+compared `9b2f358b` (A) with `c56fdad8` (B) in ABBA order. Each phase
+cycled through 2,000 IDs five times. Only KV and SQL strong reads with
+eight clients are shown. Each revision's mean uses two samples; percentages
+compare B's mean with A's.
+
+| Profile | Durability | Reads/s (A → B) | p99 latency | Sampled CPU | Sampled peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| KV | BeforeAck | 9,009 → 16,612 | −39.4% | −58.3% | −0.8% |
+| KV | Async | 9,052 → 17,209 | −37.5% | −61.0% | −1.1% |
+| SQL | BeforeAck | 4,688 → 6,533 | −25.5% | −40.0% | −1.3% |
+| SQL | Async | 4,819 → 6,472 | −21.0% | −37.0% | +0.1% |
