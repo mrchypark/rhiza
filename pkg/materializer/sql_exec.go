@@ -577,7 +577,38 @@ func encodedJSONSize(value any) (int, error) {
 }
 
 func collectRows(rows *sql.Rows, limit int) (types.SQLStatementResult, error) {
-	return collectRowsWithBudget(rows, &resultBudget{rows: limit, bytes: MaxResultBytes - maxSQLStatementCharge, limit: MaxResultBytes}, nil)
+	budget := queryResultBudget(limit)
+	return collectRowsWithBudget(rows, &budget, nil)
+}
+
+func queryResultBudget(limit int) resultBudget {
+	return resultBudget{rows: limit, bytes: MaxResultBytes - maxSQLStatementCharge, limit: MaxResultBytes}
+}
+
+// Only for a single query collected with a fresh queryResultBudget. A string
+// byte (including invalid UTF-8) expands to at most six JSON bytes; base64
+// needs at most four. The fixed statement/column/row/cell charges cover field
+// names, separators, quotes and scalar spellings. Never bypass encoder errors
+// for non-finite floats or types with potentially custom JSON behavior.
+func queryJSONFits(result types.SQLStatementResult, budget resultBudget) bool {
+	if budget.limit != MaxResultBytes || budget.bytes > MaxResultBytes-maxSQLStatementCharge ||
+		budget.bytes < MaxResultBytes-MaxResultBytes/6 {
+		return false
+	}
+	for _, row := range result.Rows {
+		for _, cell := range row {
+			switch v := cell.(type) {
+			case nil, bool, int64, string, []byte:
+			case float64:
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func collectRowsWithBudget(rows *sql.Rows, budget *resultBudget, expectedRows *int64) (types.SQLStatementResult, error) {
