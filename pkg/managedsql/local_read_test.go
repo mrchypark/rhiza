@@ -14,7 +14,12 @@ import (
 )
 
 func TestManagedSQLLocalReadsRemainReadyWithoutQuorum(t *testing.T) {
-	configs, hosts, fixture := openSQLQuorum(t)
+	// An asynchronous checkpoint seal can advance the local recorder even
+	// without quorum. Defer candidate uploads before either publisher starts.
+	configs, hosts, fixture := openSQLQuorumWithSetup(t, func(f *sqlStatusFixture) {
+		f.source.deferCheckpoints.Store(true)
+	})
+	defer fixture.source.deferCheckpoints.Store(false)
 	h := hosts[0]
 	ctx := context.Background()
 	if _, err := h.Execute(ctx, ExecuteRequest{RequestID: "local-read-create", SQL: "CREATE TABLE local_read(value)"}); err != nil {
@@ -36,11 +41,21 @@ func TestManagedSQLLocalReadsRemainReadyWithoutQuorum(t *testing.T) {
 		}
 	}
 	checkLocal()
+	// Measure only local reads, before issuing any quorum-dependent requests.
+	beforeRead, err := h.node.ManagedState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLocal()
+	afterRead, err := h.node.ManagedState()
+	if err != nil || beforeRead != afterRead {
+		t.Fatalf("local snapshot reads changed runtime state: before=%+v after=%+v err=%v", beforeRead, afterRead, err)
+	}
 	if _, err := h.Query(ctx, QueryRequest{SQL: "SELECT 1", Consistency: "unknown"}); err == nil {
 		t.Fatal("unknown consistency downgraded to local")
 	}
 	linearCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	_, err := h.Query(linearCtx, QueryRequest{SQL: "SELECT 1", Consistency: "linearizable"})
+	_, err = h.Query(linearCtx, QueryRequest{SQL: "SELECT 1", Consistency: "linearizable"})
 	cancel()
 	if err == nil {
 		t.Fatal("linearizable read succeeded without quorum")
@@ -67,15 +82,6 @@ func TestManagedSQLLocalReadsRemainReadyWithoutQuorum(t *testing.T) {
 		if _, err := h.Query(ctx, QueryRequest{SQL: "SELECT 1", Consistency: "local"}); err == nil {
 			t.Fatalf("%s allowed local SQL", reason)
 		}
-	}
-	beforeRead, err := h.node.ManagedState()
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkLocal()
-	afterRead, err := h.node.ManagedState()
-	if err != nil || beforeRead != afterRead {
-		t.Fatalf("local snapshot reads changed runtime state: before=%+v after=%+v err=%v", beforeRead, afterRead, err)
 	}
 	fixture.mu.Lock()
 	original := append(json.RawMessage(nil), fixture.obj["status"]...)
