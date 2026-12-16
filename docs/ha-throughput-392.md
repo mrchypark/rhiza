@@ -200,3 +200,30 @@ not necessarily calls made by the reads themselves. The benchmark used a
 100 ms sync interval versus the one-minute default. Publishing less often
 to reduce polling costs can delay catch-up and leave more acknowledged Async
 writes unpublished. It does not remove the foreground BeforeAck barrier.
+
+## Default-setting CI comparison
+
+Changes below compare candidate `31099226` (B) with baseline `9b2f358b` (A).
+The [ABBA write run](https://github.com/mrchypark/rhiza/actions/runs/49747797017)
+reported zero errors across 48 samples of 1,024 operations each. At 16 clients,
+throughput rose for SQL (+14% BeforeAck, +4% Async), KV (+14%, +22%) and
+Graph (+31%, +51%). KV BeforeAck workload HTTP requests rose 3% at 16 clients.
+With one client, SQL BeforeAck throughput fell 1.8% and p99 latency rose 7.9%.
+
+The [SQL follow-up](https://github.com/mrchypark/rhiza/actions/runs/49749085964)
+reversed that single-client BeforeAck result. These are median paired changes
+across six pairs (ABBA, BAAB, ABBA), not changes in pooled samples.
+
+| Durability | Clients | Throughput | p99 latency | Workload HTTP requests |
+| --- | ---: | ---: | ---: | ---: |
+| BeforeAck | 1 | +7.32% | −14.65% | −15.39% |
+| BeforeAck | 16 | +18.85% | −19.44% | −21.77% |
+| Async | 1 | −1.63% | −0.30% | −12.09% |
+| Async | 16 | +2.87% | +3.72% | −7.29% |
+
+The [ABBA read run](https://github.com/mrchypark/rhiza/actions/runs/49747797229)
+repeated ID 42. SQL throughput rose 3–7% for local reads and 9–31% for strong
+reads. KV gains were 52–69% and 29–87%, respectively. Unindexed Graph reads
+changed by −1% to +1%. These short runs do not establish performance for
+diverse keys or sustained production traffic. The SQL follow-up did not
+replicate the KV or Graph comparisons.
