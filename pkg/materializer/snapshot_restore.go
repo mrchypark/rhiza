@@ -769,6 +769,7 @@ func (m *Materializer) reopen() error {
 func (m *Materializer) adopt(source *Materializer) {
 	source.stopSQLiteCheckpoints()
 	m.db, m.writer, m.readers, m.graph = source.db, source.writer, source.readers, source.graph
+	m.kvRead, source.kvRead = source.kvRead, nil
 	m.tip, m.stateTip, m.tipHash = source.tip, source.stateTip, source.tipHash
 	m.recentSQLReceipts = source.recentSQLReceipts
 	m.sqlReceipts = source.sqlReceipts

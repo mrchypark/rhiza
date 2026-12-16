@@ -75,6 +75,7 @@ type Materializer struct {
 	db                       *sql.DB
 	writer                   *sql.DB
 	readers                  []*sql.DB
+	kvRead                   *kvReadStatement
 	mu                       sync.RWMutex
 	tip                      uint64
 	stateTip                 uint64
@@ -380,6 +381,15 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 	if err := m.loadSQLReceiptBloom(); err != nil {
 		m.Close()
 		return nil, fmt.Errorf("load SQL receipts: %w", err)
+	}
+	if protocol == "" {
+		stmt, err := reader.Prepare(kvGetAtSQL)
+		if err != nil {
+			m.Close()
+			return nil, fmt.Errorf("prepare KV snapshot read: %w", err)
+		}
+		m.kvRead = &kvReadStatement{stmt: stmt}
+		m.kvRead.refs.Store(1)
 	}
 	if protocol == "" || graphProtocol(protocol) {
 		graph, err := openGraphForPolicy(filepath.Join(filepath.Dir(dbPath), "latticedb"), m.tip, window, graphProtocol(protocol))
@@ -1983,24 +1993,43 @@ func (m *Materializer) KVGet(ctx context.Context, key string, now time.Time) ([]
 	return value, err == nil, err
 }
 
+// The reader pool owns one reference. Queries borrow under m.mu, but run
+// unlocked. Do not block retirement on Stmt.Close while an active query
+// may be waiting for a pool connection or calling into a caller context.
+type kvReadStatement struct {
+	stmt *sql.Stmt
+	refs atomic.Int64
+}
+
+func (s *kvReadStatement) release() {
+	if s.refs.Add(-1) == 0 {
+		_ = s.stmt.Close()
+	}
+}
+
+const kvGetAtSQL = "SELECT meta.value, kv.key IS NOT NULL, kv.value " +
+	"FROM _rhiza_meta AS meta LEFT JOIN _rhiza_kv AS kv " +
+	"ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > ?) " +
+	"WHERE meta.key = 'applied_slot'"
+
 // KVGetAt reads a value and the applied slot from one SQLite snapshot.
 func (m *Materializer) KVGetAt(ctx context.Context, key string, now time.Time) ([]byte, bool, uint64, error) {
 	if m.managedProtocol != "" {
 		return m.managedKVGetAt(ctx, key, now)
 	}
-	reader, err := m.reader()
-	if err != nil {
-		return nil, false, 0, err
+	m.mu.RLock()
+	read := m.kvRead
+	if read == nil {
+		m.mu.RUnlock()
+		return nil, false, 0, sql.ErrConnDone
 	}
+	read.refs.Add(1)
+	m.mu.RUnlock()
+	defer read.release()
 	var slotText string
 	var found bool
 	var value []byte
-	err = reader.QueryRowContext(ctx, `
-		SELECT meta.value, kv.key IS NOT NULL, kv.value
-		FROM _rhiza_meta AS meta
-		LEFT JOIN _rhiza_kv AS kv
-		  ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > ?)
-		WHERE meta.key = 'applied_slot'`, key, now.UnixMilli()).Scan(&slotText, &found, &value)
+	err := read.stmt.QueryRowContext(ctx, key, now.UnixMilli()).Scan(&slotText, &found, &value)
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -2203,6 +2232,22 @@ func (m *Materializer) closeConnections() error {
 		m.graph.close()
 		m.graph = nil
 	}
+	closeReaders := func() {
+		for _, r := range m.readers {
+			if r != nil {
+				r.Close()
+			}
+		}
+		m.readers = nil
+	}
+	if m.kvRead != nil {
+		// Preparing the read opens a read-only connection. Retire it before
+		// the last writable handle so SQLite can checkpoint on close before
+		// restore moves the main file and removes its WAL sidecars.
+		m.kvRead.release()
+		m.kvRead = nil
+		closeReaders()
+	}
 	if m.db != nil {
 		m.db.Close()
 		m.db = nil
@@ -2211,12 +2256,9 @@ func (m *Materializer) closeConnections() error {
 		m.writer.Close()
 		m.writer = nil
 	}
-	for _, r := range m.readers {
-		if r != nil {
-			r.Close()
-		}
+	if m.readers != nil {
+		closeReaders()
 	}
-	m.readers = nil
 	return nil
 }
 
