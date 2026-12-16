@@ -96,6 +96,41 @@ func (m *Manager) readExtentRef(ctx context.Context, ref Extent) (Extent, error)
 // Limit repeated HEAD transfers without reducing the wire limit for a fresh tail.
 const inlineMergeTarget = 1024
 
+// trimInlineTail replaces only the inline suffix crossing the certified base.
+// Decode from the pinned HEAD, never from storage. Neither the old reference
+// nor its bytes may be changed: a failed CAS must leave both reusable.
+func (m *Manager) trimInlineTail(head *archiveHead, ref Extent) (Extent, error) {
+	if !head.InlineFormat || head.Tip != ref.End || head.TailHash != ref.hash ||
+		head.TailObject != ref.object || !bytes.Equal(head.Inline, ref.inline) {
+		return Extent{}, fmt.Errorf("invalid inline trim reference")
+	}
+	tail, err := m.decodeStoredExtent(head.Inline, head.TailHash, head.TailObject)
+	if err != nil {
+		return Extent{}, err
+	}
+	if tail.Start > head.Base || head.Base >= tail.End || tail.End != head.Tip || tail.EndPrefix != ref.EndPrefix ||
+		tail.PreviousHash != ref.PreviousHash || tail.PreviousObject != ref.PreviousObject ||
+		tail.prefixes[head.Base-tail.Start+1] != head.BasePrefix {
+		return Extent{}, fmt.Errorf("invalid inline trim boundary")
+	}
+	tail.Decisions = tail.Decisions[head.Base-tail.Start+1:]
+	tail.Start, tail.StartPrefix = head.Base+1, head.BasePrefix
+	raw, err := encodeExtentWithValueValidator(tail, m.validateValue)
+	if err != nil {
+		return Extent{}, err
+	}
+	stored, err := compressArchiveExtent(raw)
+	if err != nil {
+		return Extent{}, err
+	}
+	if len(stored) >= len(head.Inline) {
+		return ref, nil
+	}
+	head.Inline, head.TailHash, head.TailObject = stored, sha256.Sum256(stored), head.Generation
+	ref.inline, ref.hash, ref.object = stored, head.TailHash, head.TailObject
+	return ref, nil
+}
+
 // A nil encoding means spill the old tail unchanged. Never append into a
 // cached decision slice: snapshots may still use the previous publication.
 func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data []byte, nextSize int) (Extent, []byte, error) {

@@ -3,6 +3,7 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -507,10 +508,92 @@ func TestInlineArchiveMaintenance(t *testing.T) {
 	}
 }
 
+func TestInlineTrimRetainsSmallerOriginal(t *testing.T) {
+	// A short suffix below the compression minimum can exceed the entire
+	// compressed original. The reference still starts at the new base+1.
+	b := objstore.NewInMemBucket()
+	t.Cleanup(func() { b.Close() })
+	m := inlineTestManager(t, b)
+	value := make([]byte, 72)
+	tail := Extent{ConfigID: 1, Start: 1, End: 2}
+	for slot := quepaxa.Slot(1); slot <= 2; slot++ {
+		d := quepaxa.DecidedValue{Slot: slot, Value: value, Hash: sha256.Sum256(value), Certificate: []byte{1}}
+		tail.Decisions = append(tail.Decisions, d)
+		tail.EndPrefix = quepaxa.AdvancePrefixHash(tail.EndPrefix, slot, d.Hash)
+	}
+	raw, err := encodeExtent(tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail.inline, err = compressArchiveExtent(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail.hash, tail.object = sha256.Sum256(tail.inline), 1
+	ref := extentRef(tail)
+	ref.Start, ref.StartPrefix = 2, extentPrefixes(tail)[1]
+	head := archiveHead{InlineFormat: true, Inline: tail.inline, Generation: 2, Base: 1, BasePrefix: ref.StartPrefix, Tip: 2, TailHash: tail.hash, TailObject: 1}
+	before := head
+	got, err := m.trimInlineTail(&head, ref)
+	if err != nil || !archiveHeadsEqual(before, head) || got.hash != ref.hash || got.Start != 2 || got.object != 1 {
+		t.Fatalf("non-beneficial rewrite: %v", err)
+	}
+	head.BasePrefix[0] ^= 1
+	if _, err := m.trimInlineTail(&head, ref); err == nil {
+		t.Fatal("accepted mismatched trim prefix")
+	}
+}
+
+type inlineTrimConflictBucket struct {
+	*countingBucket
+	conflicted bool
+}
+
+func (b *inlineTrimConflictBucket) Upload(ctx context.Context, key string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
+	if !b.conflicted && strings.HasSuffix(key, "/archive/head.bin") {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(data)
+		head, err := decodeHead(data)
+		if err != nil {
+			return err
+		}
+		if head.Base != 0 {
+			// Change the live lease version after trim preparation, before CAS.
+			current, err := b.Get(ctx, key)
+			if err != nil {
+				return err
+			}
+			body, err := io.ReadAll(current)
+			if err = errors.Join(err, current.Close()); err != nil {
+				return err
+			}
+			old, err := decodeHead(body)
+			if err != nil {
+				return err
+			}
+			old.Maintenance.LeaseUntilMS++
+			renewed, err := encodeHead(old)
+			if err != nil {
+				return err
+			}
+			if err := b.countingBucket.Upload(ctx, key, bytes.NewReader(renewed), opts...); err != nil {
+				return err
+			}
+			err = b.countingBucket.Upload(ctx, key, r, opts...)
+			b.conflicted = b.IsConditionNotMetErr(err)
+			return err
+		}
+	}
+	return b.countingBucket.Upload(ctx, key, r, opts...)
+}
+
 func TestInlineArchiveTrimAndSnapshot(t *testing.T) {
 	ctx, _, core, initial := newSealableArchive(t)
 	defer initial.Close()
-	b := objstore.NewInMemBucket()
+	b := &inlineTrimConflictBucket{countingBucket: &countingBucket{Bucket: objstore.NewInMemBucket()}}
 	defer b.Close()
 	m := inlineTestManager(t, b)
 	prefix, ok := core.PrefixHash(1)
@@ -545,6 +628,12 @@ func TestInlineArchiveTrimAndSnapshot(t *testing.T) {
 	if err := m.TrimThrough(ctx, checkpoint, decision); !errors.Is(err, ErrActiveRecoveryPin) {
 		t.Fatalf("pinned trim: %v", err)
 	}
+	oldTail := m.extents[0]
+	before := bytes.Clone(oldTail.inline)
+	page, _, err := snapshot.DecisionsFrom(ctx, 1, 2)
+	if err != nil || len(page) != 2 {
+		t.Fatalf("snapshot read: %d %v", len(page), err)
+	}
 	if err := snapshot.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -554,6 +643,17 @@ func TestInlineArchiveTrimAndSnapshot(t *testing.T) {
 	cold := inlineTestManager(t, b)
 	if err := cold.Load(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if !b.conflicted || b.blockPuts.Load() != 0 || b.blockGets.Load() != 0 || len(cold.head.Inline) == 0 || len(cold.head.Inline) >= len(before) {
+		t.Fatalf("conflict=%t block PUT/GET=%d/%d inline bytes=%d -> %d", b.conflicted, b.blockPuts.Load(), b.blockGets.Load(), len(before), len(cold.head.Inline))
+	}
+	if !bytes.Equal(oldTail.inline, before) {
+		t.Fatal("mutated old inline bytes")
+	}
+	t.Logf("inline tail before=%d after=%d bytes", len(before), len(cold.head.Inline))
+	restored, err := cold.decodeStoredExtent(cold.head.Inline, cold.head.TailHash, cold.head.TailObject)
+	if err != nil || restored.Start != 2 || restored.StartPrefix != prefix || len(restored.Decisions) != 1 || !archiveDecisionsEqual(&restored.Decisions[0], &decision) {
+		t.Fatalf("cold trimmed suffix: start=%d count=%d err=%v", restored.Start, len(restored.Decisions), err)
 	}
 	if _, _, err := core.Propose(ctx, []byte("after trim")); err != nil {
 		t.Fatal(err)

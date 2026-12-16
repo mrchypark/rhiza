@@ -660,6 +660,13 @@ func (m *Manager) trimThrough(ctx context.Context, sealed quepaxa.SealedCheckpoi
 			if extent.Start <= through {
 				extent.Start = through + 1
 				extent.StartPrefix = prefix
+				if len(extent.inline) != 0 {
+					var err error
+					extent, err = m.trimInlineTail(&head, extent)
+					if err != nil {
+						return err
+					}
+				}
 			}
 			extents = append(extents, extentRef(extent))
 		}
