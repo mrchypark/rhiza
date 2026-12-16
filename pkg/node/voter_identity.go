@@ -317,8 +317,8 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 		return err
 	}
 	want := voterIdentityForProfile(config, profile)
-	if config.ObjStoreArchiveCompression && (bucket == nil || profile != nil || preparedLearner || enroll || config.Local || len(config.Members) < 2 || config.EnableReconfiguration || config.Learner != nil) {
-		return fmt.Errorf("archive compression requires direct fixed-membership HA registration")
+	if config.ObjStoreArchiveCompression && (bucket == nil || profile != nil || preparedLearner || enroll || config.Local || len(config.Members) < 2) {
+		return fmt.Errorf("archive compression requires direct HA registration")
 	}
 	if profile != nil && (profile.ApplicationProtocol == "" || profile.BootstrapPlanDigest == "" || profile.MemberConfigDigest == "" || profile.Generation < 0) {
 		return fmt.Errorf("invalid managed voter profile binding")

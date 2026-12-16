@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/thanos-io/objstore"
 )
@@ -181,6 +182,38 @@ func TestArchiveCompressionRegistration(t *testing.T) {
 		if err != nil || !bytes.Equal(original, current) {
 			t.Fatalf("registration changed: %v", err)
 		}
+	}
+}
+
+func TestArchiveCompressionLearnerRegistration(t *testing.T) {
+	for _, inline := range []bool{false, true} {
+		name := "s2"
+		if inline {
+			name = "inline"
+		}
+		t.Run(name, func(t *testing.T) {
+			bucket := objstore.NewInMemBucket()
+			defer bucket.Close()
+			voter := voterTestConfig(t)
+			voter.EnableReconfiguration = true
+			voter.ObjStoreArchiveCompression, voter.ObjStoreArchiveInline = true, inline
+			if err := registerTestVoter(t, voter, bucket, false); err != nil {
+				t.Fatalf("register reconfigurable voter: %v", err)
+			}
+			learner := voterTestConfig(t)
+			learner.NodeID = "learner"
+			learner.EnableReconfiguration = true
+			learner.Learner = &quepaxa.Member{ID: "learner", PublicKey: peerMember("cluster", "learner", "learner-token").PublicKey}
+			learner.ObjStoreArchiveCompression, learner.ObjStoreArchiveInline = true, inline
+			if err := registerTestVoter(t, learner, bucket, false); err != nil {
+				t.Fatalf("register learner: %v", err)
+			}
+			mismatch := *learner
+			mismatch.DataDir, mismatch.ObjStoreArchiveInline = t.TempDir(), !inline
+			if err := registerTestVoter(t, &mismatch, bucket, false); !errors.Is(err, ErrVoterStateLost) {
+				t.Fatalf("mismatched learner codec accepted: %v", err)
+			}
+		})
 	}
 }
 

@@ -130,11 +130,12 @@ type Config struct {
 	ObjStoreAzureConnectionString  string
 	ObjStoreAzureUserAssignedID    string
 	ObjStoreDurability             ObjectStoreDurability
-	// ObjStoreArchiveCompression opts a new direct, fixed-membership HA
-	// cluster into S2 archive blocks. Every voter must retain this setting.
+	// ObjStoreArchiveCompression opts a new direct HA cluster into S2 archive
+	// blocks. Every voter and consensus learner must retain this setting.
 	ObjStoreArchiveCompression bool `json:",omitempty"`
 	// ObjStoreArchiveInline selects inline-s2-v1 at cluster creation.
-	// Requires explicit ObjStoreArchiveCompression on every fixed HA voter.
+	// Requires explicit ObjStoreArchiveCompression on every HA voter and
+	// consensus learner, with a matching decoder for readers.
 	ObjStoreArchiveInline bool `json:",omitempty"`
 	ObjStoreSyncInterval  time.Duration
 	// ObjStoreBatchDelay adds a linger before archive publication. At zero,

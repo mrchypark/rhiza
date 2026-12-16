@@ -67,6 +67,11 @@ func TestMembershipVoterPeerReservation(t *testing.T) {
 
 func e2eVoters(t *testing.T, ctx context.Context, clusterID string, count int, durability ...rhiza.ObjectStoreDurability) ([]*rhiza.DB, []rhiza.Member) {
 	t.Helper()
+	return e2eVotersWithConfig(t, ctx, clusterID, count, nil, durability...)
+}
+
+func e2eVotersWithConfig(t *testing.T, ctx context.Context, clusterID string, count int, configure func(*rhiza.Config), durability ...rhiza.ObjectStoreDurability) ([]*rhiza.DB, []rhiza.Member) {
+	t.Helper()
 	names := []string{"voter-1", "voter-2", "voter-3"}
 	tokens := []string{"voter-token-1", "voter-token-2", "voter-token-3"}
 	members := make([]rhiza.Member, count)
@@ -85,6 +90,9 @@ func e2eVoters(t *testing.T, ctx context.Context, clusterID string, count int, d
 		config.PeerToken = tokens[i]
 		if len(durability) != 0 {
 			config.ObjStoreDurability = durability[0]
+		}
+		if configure != nil {
+			configure(&config)
 		}
 		db, err := rhiza.Open(peerContexts[i], config)
 		if err != nil {

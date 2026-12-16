@@ -120,6 +120,9 @@ func advanceArchiveFloor(current, base uint64, ok bool) (uint64, bool) {
 // decision archive has been made durable. Startup does not require compaction;
 // another recovering voter may still pin the retained history.
 func (n *Node) publishCertifiedCheckpoint(ctx context.Context, root *checkpoint.Checkpoint) error {
+	if n.config != nil && n.config.EnableReconfiguration && n.core != nil && !n.core.IsVoter() {
+		return nil
+	}
 	if n.archive != nil {
 		if err := n.archive.SyncThrough(ctx, n.core, n.core.Tip()); err != nil {
 			return err
