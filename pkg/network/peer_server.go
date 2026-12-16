@@ -307,13 +307,13 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	learned := false
 	data, err := readPeerFrame(stream)
 	s.diagnosticPhase("request-read", err)
+	var certificateKey ed25519.PublicKey
 	if err == nil {
 		// Voter authorization is bound to the handshake certificate, so a
 		// request is never accepted as replayable early data. Checked before
 		// decoding so unauthenticated bytes are not materialized.
-		if !conn.ConnectionState().TLS.HandshakeComplete {
-			err = fmt.Errorf("peer authentication requires a completed TLS handshake")
-		}
+		state := conn.ConnectionState().TLS
+		certificateKey, err = peerCertificateKey(&state)
 		s.diagnosticPhase("request-handshake-check", err)
 	}
 	if err == nil {
@@ -336,7 +336,7 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			if learned && s.trustStream {
 				ctx = safeapply.QUICStream(stream)
 			}
-			response, err = s.handle(ctx, peerCertificateKey(conn), request)
+			response, err = s.handle(ctx, certificateKey, request)
 			if learned && localtesthooks.Enabled {
 				message := ""
 				if err != nil {
@@ -384,19 +384,16 @@ func peerMember(config quepaxa.Cluster, id quepaxa.NodeID) (quepaxa.Member, bool
 // peerCertificateKey returns the Ed25519 public key of the certificate the
 // client presented during the TLS handshake. A client without a client
 // certificate yields nil and can only authenticate as a non-voter.
-func peerCertificateKey(conn *quic.Conn) ed25519.PublicKey {
-	if conn == nil || !conn.ConnectionState().TLS.HandshakeComplete {
-		return nil
+func peerCertificateKey(state *tls.ConnectionState) (ed25519.PublicKey, error) {
+	if !state.HandshakeComplete {
+		return nil, errors.New("peer authentication requires a completed TLS handshake")
 	}
-	certificates := conn.ConnectionState().TLS.PeerCertificates
+	certificates := state.PeerCertificates
 	if len(certificates) != 1 {
-		return nil
+		return nil, nil
 	}
-	key, ok := certificates[0].PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return nil
-	}
-	return key
+	key, _ := certificates[0].PublicKey.(ed25519.PublicKey)
+	return key, nil
 }
 
 // handle serves one authenticated request. certificateKey is the Ed25519 key
