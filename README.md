@@ -338,6 +338,8 @@ uniqueness. They add build, storage and write maintenance costs. Different
 index sets can change whether a replicated mutation fits its work budget.
 This setting does not enable indexes for managed materialization or configure
 the standalone learner and object-store roles.
+See the [three-voter point lookup comparison](docs/graph-index-performance.md)
+for read throughput, write overhead and memory usage with and without an index.
 
 The dependency owns the complete language contract. See the version-pinned
 [`Supported Cypher Subset`](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/docs/engine_conformance.md#supported-cypher-subset)
