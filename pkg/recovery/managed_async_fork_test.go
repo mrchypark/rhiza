@@ -14,14 +14,24 @@ import (
 )
 
 func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
+	testManagedPublishedPrefix(t, nil)
+}
+
+func TestManagedGuardOnlyIndexedForkAndReadOnlyRestore(t *testing.T) {
+	testManagedPublishedPrefix(t, []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}})
+}
+
+func testManagedPublishedPrefix(t *testing.T, indexes []types.GraphNodePropertyIndex) {
+	t.Helper()
 	ctx := t.Context()
 	const policy = sqlpolicy.ManagedGraphRequestMaterializationPolicy
 	for _, mode := range []string{"async", "before-ack"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newGraphPreparedFixtureForMembership(t, false)
+			f := newGraphPreparedFixtureForMembership(t, false, indexes...)
 			target := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "fresh", PublicKey: testPublicKey("fresh")}}}
 			o := ForkOptions{SourcePrefix: "mixed", TargetPrefix: "fresh", SourceBootstrap: f.bootstrap,
-				TargetMembers: target.Members, TargetMembership: NewMembershipRecord("fresh", target.Members, mode),
+				LocalGraphNodePropertyIndexes: indexes,
+				TargetMembers:                 target.Members, TargetMembership: NewMembershipRecord("fresh", target.Members, mode),
 				OperationID: "published-cut", ApplicationProtocol: preparedGraphApplicationProtocol}
 			if err := VerifyManagedForkSource(ctx, f.bucket, o); err == nil {
 				t.Fatal("accepted absent source registration")
@@ -70,11 +80,47 @@ func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
 			if err := f.archive.CheckUnsealed(ctx); err != nil {
 				t.Fatalf("preflight changed source seal: %v", err)
 			}
+			if len(indexes) != 0 {
+				// GuardOnly must discover a policy mismatch in rehearsal, before
+				// irreversible sealing. Keep a private copy in the captured view.
+				policyCopy := append([]types.GraphNodePropertyIndex(nil), indexes...)
+				source, err := OpenReadOnlyViewForApplicationProtocol(ctx, f.bucket, o.SourcePrefix, 1, f.bootstrap, policy, f.window, o.ApplicationProtocol, false, policyCopy...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				policyCopy[0].Property = "other"
+				if _, err := PrepareReadOnlyRestoreForPolicy(ctx, source, filepath.Join(t.TempDir(), "rehearsal"), policy, f.window); err != nil {
+					t.Fatal(err)
+				}
+				wrongView, err := OpenReadOnlyViewForApplicationProtocol(ctx, f.bucket, o.SourcePrefix, 1, f.bootstrap, policy, f.window, o.ApplicationProtocol, false, policyCopy...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := PrepareReadOnlyRestoreForPolicy(ctx, wrongView, filepath.Join(t.TempDir(), "mismatch"), policy, f.window); err == nil {
+					t.Fatal("rehearsal accepted a changed index policy")
+				}
+				if err := f.archive.CheckUnsealed(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := f.archive.SealForRecovery(ctx, o.OperationID); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Fork(ctx, f.bucket, wrong); err == nil {
 				t.Fatal("mixed durability fork accepted")
+			}
+			if len(indexes) != 0 {
+				bad := o
+				bad.LocalGraphNodePropertyIndexes = []types.GraphNodePropertyIndex{{Label: "Item", Property: "wrong"}}
+				if _, err := Fork(ctx, f.bucket, bad); err == nil {
+					t.Fatal("first fork accepted a different graph index policy")
+				}
+				if bound, err := f.bucket.Exists(ctx, forkKey(o.SourcePrefix, "archive/managed-recovery-target.json")); err != nil || bound {
+					t.Errorf("wrong policy reserved source: bound=%v err=%v", bound, err)
+				}
+				if err := ensureForkTargetEmpty(ctx, f.bucket, o.TargetPrefix); err != nil {
+					t.Errorf("wrong policy reserved target: %v", err)
+				}
 			}
 			cut, err := Fork(ctx, f.bucket, o)
 			if err != nil || cut.Tip != uint64(published) {
@@ -96,10 +142,20 @@ func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
 			if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, wrong.TargetMembership, pin, policy); err == nil {
 				t.Fatal("anchor accepted under different durability")
 			}
-			if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, o.TargetMembership, pin, policy); err != nil {
+			if len(indexes) > 0 {
+				missing := o
+				missing.LocalGraphNodePropertyIndexes = nil
+				if _, err := Fork(ctx, f.bucket, missing); err == nil {
+					t.Fatal("resumed indexed fork without policy")
+				}
+				if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, o.TargetMembership, pin, policy); err == nil {
+					t.Fatal("verified indexed generation without policy")
+				}
+			}
+			if _, err := VerifyGenerationAnchorForPolicy(ctx, f.bucket, o.TargetPrefix, o.TargetMembership, pin, policy, indexes...); err != nil {
 				t.Fatal(err)
 			}
-			view, err := OpenReadOnlyViewForApplicationProtocol(ctx, f.bucket, o.TargetPrefix, 1, target, policy, f.window, o.ApplicationProtocol, false)
+			view, err := OpenReadOnlyViewForApplicationProtocol(ctx, f.bucket, o.TargetPrefix, 1, target, policy, f.window, o.ApplicationProtocol, false, indexes...)
 			if err != nil || view.Tip() != published || view.Base() != published {
 				t.Fatalf("invalid restored view: %v", err)
 			}
@@ -112,6 +168,9 @@ func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer m.Close()
+			if err := m.ConfigureLocalGraphNodePropertyIndexes(indexes); err != nil {
+				t.Fatal(err)
+			}
 			if got, found, err := m.RetainedRequestOriginal(ctx, types.MutationGraph, "suffix"); err != nil || !found || !reflect.DeepEqual(got, original) {
 				t.Fatalf("published original or receipt changed: %v", err)
 			}

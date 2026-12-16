@@ -57,6 +57,7 @@ type rollbackWitnessConn struct {
 
 type rollbackWitnessTx struct {
 	driver.Tx
+	catalog         applyCatalog
 	owner           *rollbackWitnessConn
 	hasReset        bool
 	armed           bool
@@ -119,6 +120,15 @@ func (c *rollbackWitnessConn) CheckNamedValue(value *driver.NamedValue) error {
 }
 
 func (c *rollbackWitnessConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	// Both command rejection paths prepare this once per ApplyBatch.
+	// Disable reuse permanently, including later executions of the same stmt.
+	if query == "ROLLBACK TO rhiza_command" {
+		c.mu.Lock()
+		if c.tx != nil {
+			c.tx.catalog = applyCatalog{disabled: true}
+		}
+		c.mu.Unlock()
+	}
 	stmt, err := c.Conn.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err

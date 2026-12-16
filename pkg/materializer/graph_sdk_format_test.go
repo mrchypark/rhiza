@@ -171,8 +171,9 @@ func TestGraphSDKFormatContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer snapshot.Close()
-		if err := snapshot.Backup(filepath.Join(dir, "snapshot", "graph.ltdb")); err != nil {
+		// Release the native snapshot before the explicit materializer close below.
+		backupErr := snapshot.Backup(filepath.Join(dir, "snapshot", "graph.ltdb"))
+		if err := errors.Join(backupErr, snapshot.Close()); err != nil {
 			t.Fatal(err)
 		}
 	case "reopen":

@@ -2,6 +2,33 @@
 # Run the same Go API contract against three pinned, isolated emulators.
 set -eu
 
+# An explicit S3 matrix leg owns FFI qualification. Unsharded callers
+# (including focused read-only tests) retain their existing opt-in mode.
+select_providers() {
+ case "$ffi_required" in 0|1) ;; *) echo 'invalid FFI qualification mode' >&2; return 1 ;; esac
+ case "$retention_required" in 0|1) ;; *) echo 'invalid retention qualification mode' >&2; return 1 ;; esac
+ if [ "$retention_required" = 1 ]; then
+  [ "$ffi_required" = 0 ] || { echo 'retention qualification must run separately from FFI qualification' >&2; return 1; }
+  [ "${RHIZA_EMBEDDED_PROVIDER_SHARD-s3}" = s3 ] || { echo 'retention qualification requires S3' >&2; return 1; }
+  echo s3
+  return
+ fi
+ if [ "${RHIZA_EMBEDDED_PROVIDER_SHARD+x}" != x ]; then
+  echo 's3 gcs azure'
+  return
+ fi
+ case "$RHIZA_EMBEDDED_PROVIDER_SHARD" in
+  s3) [ "$ffi_required" = 1 ] || { echo 'S3 shard requires FFI qualification' >&2; return 1; } ;;
+  gcs|azure) [ "$ffi_required" = 0 ] || { echo 'FFI qualification requires S3' >&2; return 1; } ;;
+  *) echo 'invalid RHIZA_EMBEDDED_PROVIDER_SHARD: expected s3, gcs or azure' >&2; return 1 ;;
+ esac
+ echo "$RHIZA_EMBEDDED_PROVIDER_SHARD"
+}
+
+ffi_required=${RHIZA_EMBEDDED_FFI_REQUIRED:-0}
+retention_required=${RHIZA_EMBEDDED_RETENTION_REQUIRED:-0}
+providers=$(select_providers)
+
 ffi_verify_log() {
  awk '
  /^--- PASS: TestNotificationFFIThreeNode \(/ {s3++}
@@ -35,8 +62,6 @@ containers=""
 networks=""
 image_built=0
 result=1
-ffi_required=${RHIZA_EMBEDDED_FFI_REQUIRED:-0}
-retention_required=${RHIZA_EMBEDDED_RETENTION_REQUIRED:-0}
 ffi_child=''
 ffi_evidence=''
 ffi_wait() {
@@ -101,12 +126,6 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
-case "$ffi_required" in 0|1) ;; *) echo 'invalid FFI qualification mode' >&2; exit 1 ;; esac
-case "$retention_required" in 0|1) ;; *) echo 'invalid retention qualification mode' >&2; exit 1 ;; esac
-if [ "$retention_required" -eq 1 ] && [ "$ffi_required" -ne 0 ]; then
- echo 'retention qualification must run separately from FFI qualification' >&2
- exit 1
-fi
 case "$(docker info --format '{{.Architecture}}')" in aarch64|arm64) arch=arm64 ;; x86_64|amd64) arch=amd64 ;; *) echo "Unsupported Docker architecture" >&2; exit 1 ;; esac
 ffi_pattern='^(TestNotificationFFIThreeNode|TestManagedStartupBudgetKeepsRealCorePeerUntilClose)$'
 if [ "$ffi_required" -eq 1 ]; then
@@ -134,10 +153,8 @@ docker build --platform "linux/$arch" -t "$image" "$run_dir"
 image_built=1
 # Includes TestEmbeddedObjectStorageGC* after the real GC engine is integrated.
 pattern=${RHIZA_EMBEDDED_TEST_PATTERN:-'^TestEmbeddedObjectStorage'}
-providers='s3 gcs azure'
 if [ "$retention_required" -eq 1 ]; then
  pattern='^TestManagedRetentionThreeProcessesRestart$'
- providers='s3'
 fi
 list_id=$(docker create --label rhiza.embedded-test="$run_name" --network none "$image" -test.list "$pattern")
 containers="$containers $list_id"

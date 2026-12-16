@@ -365,7 +365,10 @@ func (n *Node) installManagedGraphStartup(ctx context.Context, core *quepaxa.Cor
 		localtesthooks.Hit("node:managed-graph-startup:pair_install")
 	}
 	stage = "install_verified_pair"
-	opened, err = materializer.OpenManagedGraphFromVerifiedPair(ctx, filepath.Join(n.config.DataDir, "sqlite.db"), 4, materializer.ManagedGraphInstall{ApplicationProtocol: n.managedGraphInstallProtocol(), Cut: projection.cut, Files: projection.files})
+	opened, err = materializer.OpenManagedGraphFromVerifiedPair(ctx, filepath.Join(n.config.DataDir, "sqlite.db"), 4, materializer.ManagedGraphInstall{
+		ApplicationProtocol: n.managedGraphInstallProtocol(), Cut: projection.cut, Files: projection.files,
+		LocalGraphNodePropertyIndexes: n.config.LocalGraphNodePropertyIndexes,
+	})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -499,7 +502,10 @@ func (n *Node) resumeManagedGraphStartupInstall(ctx context.Context, core *quepa
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("node:managed-graph-startup:pair_install")
 	}
-	opened, err = materializer.OpenManagedGraphFromVerifiedPair(ctx, dbPath, 4, materializer.ManagedGraphInstall{ApplicationProtocol: n.managedGraphInstallProtocol(), Cut: attempt.Cut, Files: current.InstallAttempt.Files})
+	opened, err = materializer.OpenManagedGraphFromVerifiedPair(ctx, dbPath, 4, materializer.ManagedGraphInstall{
+		ApplicationProtocol: n.managedGraphInstallProtocol(), Cut: attempt.Cut, Files: current.InstallAttempt.Files,
+		LocalGraphNodePropertyIndexes: n.config.LocalGraphNodePropertyIndexes,
+	})
 	if err != nil {
 		return nil, 0, err
 	}

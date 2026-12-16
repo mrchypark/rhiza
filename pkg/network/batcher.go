@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -34,6 +35,7 @@ type batchResult struct {
 }
 
 type batchItem struct {
+	singleton bool
 	ctx       context.Context
 	requestID string
 	encoded   []byte
@@ -48,12 +50,33 @@ type batchJob struct {
 	value []byte
 }
 
+// A publication hint belongs to one batcher, never to an individual ACK.
+// The proposal can outlive its submitter, so the barrier owns the counter.
+type publicationHint struct {
+	waiting atomic.Int32
+	wake    chan struct{}
+}
+
+type publishingBatchContext struct {
+	context.Context
+	hint *publicationHint
+}
+
+func (h *publicationHint) enter() {
+	h.waiting.Add(1)
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
 type mutationBatcher[T any] struct {
 	propose        func(context.Context, []byte) (quepaxa.Slot, error)
 	apply          func(context.Context, quepaxa.Slot) error
 	encodeItem     func(T) ([]byte, error)
 	assemble       func([][]byte) ([]byte, error)
 	requestID      func(T) string
+	singleton      func(T) bool
 	baseSize       int
 	valueLimit     int
 	batchLimit     int
@@ -71,7 +94,15 @@ type mutationBatcher[T any] struct {
 	queuedN        int
 	queuedByte     int
 	inflightB      int
-	lastCompletion time.Time // protected by budgetMu
+	lastCompletion time.Time    // protected by budgetMu
+	participants   atomic.Int64 // SQL callers, including those still checking receipts
+	publication    *publicationHint
+}
+
+func (b *mutationBatcher[T]) enablePublicationHint() {
+	if b != nil && b.publication == nil {
+		b.publication = &publicationHint{wake: make(chan struct{}, 1)}
+	}
 }
 
 func (b *mutationBatcher[T]) encodedValueLimit() int {
@@ -161,6 +192,9 @@ func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encod
 		ctx: ctx, requestID: b.requestID(command), encoded: encoded,
 		reserved: len(encoded) + batchItemOverhead, enqueued: time.Now(), result: make(chan batchResult, 1),
 	}
+	// A schema proposal may reuse a peer's receipt. Never skip unrelated SQL
+	// alongside it when its original is already in the certified prefix.
+	item.singleton = b.singleton != nil && b.singleton(command)
 	if len(leases) != 0 {
 		item.lease = leases[0]
 		if item.lease != nil && !item.lease.transfer() {
@@ -257,10 +291,10 @@ func (b *mutationBatcher[T]) run() {
 		coalesce, completion := b.collectionDemand(first.enqueued, !burstArrival.IsZero())
 		// A stalled worker is not evidence of continuing arrivals.
 		recentBurst := first.enqueued.Sub(burstArrival) < idleRateReset
-		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
+		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, first.enqueued, len(first.encoded))
 
 	collect:
-		for len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
+		for !first.singleton && len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
 			var next *batchItem
 			select {
 			case next = <-b.input:
@@ -268,14 +302,31 @@ func (b *mutationBatcher[T]) run() {
 				if !coalesce && len(items) == 1 {
 					break collect
 				}
+				// Only HA SQL tracks participants across receipt lookup and
+				// submission. Use this hint solely to skip the final linger
+				// of a substantial, fully collected BeforeAck wave.
+				if len(items) >= 16 && b.publication != nil && !b.localMode && len(b.inflight) == 0 &&
+					b.participants.Load() == int64(len(items)) && hasActive(items, len(items)) {
+					break collect
+				}
 				age := time.Since(first.enqueued)
 				wait := adaptiveWait(ewmaRate, encodedSize, age)
 				// Only sustained demand can wait for a worker. A lone
 				// overlapping request keeps its ordinary adaptive window.
 				var wake <-chan struct{}
-				if completion != nil && (recentBurst || hasActivePair(items)) {
+				var publishing <-chan struct{}
+				if completion != nil && (recentBurst || hasActive(items, 2)) {
 					wake = completion
 					wait = maxOldestQueueAge - age
+					// Allow just one substantial follow-up batch to overlap
+					// a remote barrier. Never release capacity or ACK early.
+					if h := b.publication; h != nil && len(b.inflight) == 1 && hasActive(items, 4) {
+						if h.waiting.Load() > 0 {
+							wait = adaptiveWait(ewmaRate, encodedSize, age)
+						} else {
+							publishing = h.wake
+						}
+					}
 				}
 				if wait <= 0 {
 					break collect
@@ -292,6 +343,9 @@ func (b *mutationBatcher[T]) run() {
 					timer.Stop()
 					completion = nil // Settle adaptively; never wait for a second worker.
 					continue collect
+				case <-publishing:
+					timer.Stop()
+					continue collect // Recheck demand; the barrier may already have ended.
 				case <-timer.C:
 					break collect
 				case <-b.ctx.Done():
@@ -302,11 +356,12 @@ func (b *mutationBatcher[T]) run() {
 				}
 			}
 			b.releaseQueue(next.reserved)
-			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(next.encoded))
-			if encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+			if next.singleton || encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+				// Observe the carry only as the first item of its own batch.
 				carry = next
 				break collect
 			}
+			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, next.enqueued, len(next.encoded))
 			items = append(items, next)
 			encoded = append(encoded, next.encoded)
 			encodedSize += 1 + len(next.encoded)
@@ -326,7 +381,10 @@ func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst 
 		return true, nil
 	}
 	if b.inflightB == 0 {
-		return previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset, nil
+		// Concurrent callers may still be looking up their receipts. Give
+		// them the ordinary adaptive window even on the first wave. A hit
+		// or conflict need never enqueue, so never wait for a specific count.
+		return b.participants.Load() > 1 || (previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset), nil
 	}
 	// The collector is the sole receiver. Discard stale signals under the
 	// same lock as worker completion so the next wake cannot be lost.
@@ -356,7 +414,8 @@ func observeArrivalRate(current float64, previous, now time.Time, bytes int) (fl
 	}
 	seconds := now.Sub(previous).Seconds()
 	if seconds <= 0 {
-		return current, now
+		// Concurrent submitters timestamp items before acquiring budgetMu.
+		return current, previous
 	}
 	rate := float64(bytes) / seconds
 	if current == 0 {
@@ -386,14 +445,16 @@ func adaptiveWait(rate float64, currentBytes int, age time.Duration) time.Durati
 	return wait
 }
 
-func hasActivePair(items []*batchItem) bool {
-	found := false
+func hasActive(items []*batchItem, need int) bool {
+	if len(items) < need {
+		return false
+	}
 	for _, item := range items {
 		if item.ctx.Err() == nil {
-			if found {
+			need--
+			if need == 0 {
 				return true
 			}
-			found = true
 		}
 	}
 	return false
@@ -467,14 +528,24 @@ func (b *mutationBatcher[T]) releaseInflight(size int) {
 
 func (b *mutationBatcher[T]) execute(items []*batchItem, value []byte) {
 	ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
+	if b.publication != nil {
+		ctx = publishingBatchContext{ctx, b.publication}
+	}
 	slot, err := b.propose(ctx, value)
 	if err == nil && b.apply != nil {
 		err = b.apply(ctx, slot)
 	}
+	// A dispatched job can win the submitter's select against b.ctx.Done().
+	// Report the same shutdown uncertainty on either path, keeping known slots.
+	shutdown := err == context.Canceled && b.ctx.Err() != nil
 	cancel()
 	for _, item := range items {
 		itemErr := err
-		if err != nil {
+		if shutdown && slot == 0 {
+			itemErr = &CommitUnknownError{RequestID: item.requestID, Cause: ErrNotReady}
+		} else if shutdown {
+			itemErr = commitUnknown(slot, item.requestID, ErrNotReady)
+		} else if err != nil {
 			itemErr = commitUnknown(slot, item.requestID, err)
 		}
 		item.finish(batchResult{slot: slot, err: itemErr})

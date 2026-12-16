@@ -499,6 +499,49 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 			}
 			return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
 		}
+		// A single original can arrive while applying the fixed prefix. Let
+		// consensus adopt it in place; never resubmit it or chase a moving tip.
+		if verifiedBarrier == 0 && binding.identity.ApplicationProtocol == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol &&
+			state.AppliedTip == uint64(through) && state.CertifiedTip == uint64(through) && through < ^quepaxa.Slot(0)-1 && state.RecorderTip == uint64(through)+1 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() {
+				return network.ErrNotReady
+			}
+			gap := through + 1
+			progress := n.core.RuntimeProgressSnapshot()
+			if !progress.SingleRecorderCandidate || progress.RecorderTip != gap {
+				return network.ErrNotReady
+			}
+			value, ok := n.core.Value(progress.RecorderHash)
+			if !ok || !singleManagedKVOriginal(value) || sha256.Sum256(value) != progress.RecorderHash {
+				return network.ErrNotReady
+			}
+			localtesthooks.Hit("node:managed-admission:late-kv-before-control")
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if binding.lifetime.Err() != nil || n.internalApplication.Load() != binding || !n.core.CanParticipateReadIndex() || n.core.RuntimeProgressSnapshot() != progress {
+				return network.ErrNotReady
+			}
+			verifiedBarrier, err = n.waitManagedControlAt(ctx, binding, gap+1)
+			if err != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_fixed_replay_control", err)
+			}
+			original, ok := n.core.CertifiedValue(gap)
+			if !ok || original.Hash != progress.RecorderHash || !bytes.Equal(original.Value, value) || verifiedBarrier != gap+1 {
+				return network.ErrNotReady
+			}
+			target = verifiedBarrier
+			state, err = n.checkInternalApplicationRuntimeOnce(ctx)
+			if err != nil {
+				return logManagedSQLQueryFailure(ctx, "admission_runtime_post", err)
+			}
+			if state.CertifiedTip != uint64(target) || state.RecorderTip != uint64(target) || state.AppliedTip != uint64(target) {
+				return network.ErrNotReady
+			}
+		}
 	}
 	historyIncomplete := state.CertifiedTip < uint64(target) || state.AppliedTip != state.CertifiedTip || state.RecorderTip > state.CertifiedTip
 	if verifiedBarrier != 0 {
@@ -521,6 +564,18 @@ func (n *Node) admitInternalApplication(ctx context.Context) error {
 		return logManagedSQLQueryFailure(ctx, "admission_unresolved_history", fmt.Errorf("internal application has unresolved certified history: target=%d recorded=%d certified=%d applied=%d", target, state.RecorderTip, state.CertifiedTip, state.AppliedTip))
 	}
 	return nil
+}
+
+// The network batcher also frames a single mutation as a batch.
+func singleManagedKVOriginal(value []byte) bool {
+	if len(value) == 0 || len(value) > quepaxa.MaxReplicatedValueBytes {
+		return false
+	}
+	if _, ok, err := types.DecodeManagedKVCommand(value); ok || err != nil {
+		return ok && err == nil
+	}
+	batch, ok, err := types.DecodeManagedKVBatch(value)
+	return ok && err == nil && len(batch) == 1
 }
 
 // ManagedStartupChecker is implemented by the private application host. Startup
@@ -600,7 +655,7 @@ func (n *Node) ManagedBootstrapPlanDigestForProtocol(physicalBinding, evidenceFo
 	if n == nil || n.config == nil || n.config.Local || physicalBinding == "" || evidenceFormat == "" {
 		return "", fmt.Errorf("invalid managed bootstrap binding")
 	}
-	source, _, err := n.preparedBindingDigests()
+	source, _, err := n.preparedBindingDigestsForProtocol(protocol)
 	if err != nil || source != physicalBinding {
 		return "", errors.Join(fmt.Errorf("physical binding differs from configured storage"), err)
 	}
@@ -642,6 +697,9 @@ func logManagedNodeOpenFailure(enabled bool, stage string, err error) error {
 // application admission stays closed. The caller must Shutdown even when the
 // later evidence CAS or admission fails.
 func (n *Node) OpenManaged(ctx context.Context, cfg ManagedStartupConfig) (resultErr error) {
+	if n != nil && n.config != nil && archiveCodec(n.config) != "" {
+		return fmt.Errorf("managed startup does not support archive compression")
+	}
 	openStage := "prepared_config"
 	defer func() {
 		logManagedNodeOpenFailure(isManagedAppendOnlyProtocol(cfg.Identity.ApplicationProtocol), openStage, resultErr)
@@ -922,10 +980,18 @@ func (n *Node) validateExecutionPolicy(value []byte) error {
 
 func (n *Node) openMaterializer(path string, readers int) (*materializer.Materializer, error) {
 	if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		open := materializer.OpenManagedSQLKVGraphWithOriginals
 		if n.managedApplicationProtocol() == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
-			return materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals(path, readers, n.receiptWindow())
+			open = materializer.OpenManagedSQLKVGraphWithAppendOnlyOriginals
 		}
-		return materializer.OpenManagedSQLKVGraphWithOriginals(path, readers, n.receiptWindow())
+		m, err := open(path, readers, n.receiptWindow())
+		if err != nil {
+			return nil, err
+		}
+		if err := m.ConfigureLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
+			return nil, errors.Join(err, m.Close())
+		}
+		return m, nil
 	}
 	if n.internalApplicationProfile() {
 		if n.managedApplicationProtocol() == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
@@ -1342,6 +1408,9 @@ func logManagedGraphHistoryRefused(route string, target uint64, state ManagedRun
 // OpenPrepared performs bounded local recovery but cannot serve until the
 // actual application mutation gate is wired.
 func (n *Node) OpenPrepared(ctx context.Context, cfg PreparedStartupConfig) error {
+	if n != nil && n.config != nil && archiveCodec(n.config) != "" {
+		return fmt.Errorf("prepared startup does not support archive compression")
+	}
 	if n == nil || n.opened.Load() || n.preparedStartup != nil || n.managedStartup != nil {
 		return fmt.Errorf("node already opened or configured")
 	}
@@ -2341,6 +2410,9 @@ func (n *Node) PreparedStartupBindingDigestsForProtocol(protocol string) (string
 }
 
 func (n *Node) preparedBindingDigestsForProtocol(protocol string) (string, string, error) {
+	if err := types.ValidateManagedGraphIndexes(protocol, n.config.LocalGraphNodePropertyIndexes); err != nil {
+		return "", "", err
+	}
 	source, err := types.ManagedStorageBinding(*n.config)
 	if err != nil {
 		return "", "", err

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	kitlog "github.com/go-kit/log"
 	"github.com/thanos-io/objstore"
@@ -118,6 +119,10 @@ func newBucket(cfg Config, observeReplay, supervised bool) (*MeteredBucket, erro
 			"rhiza", func(next http.RoundTripper) http.RoundTripper { return metrics.transport(next) })
 	case ProviderAzure:
 		providerConfig := azure.DefaultConfig
+		// SAS and endpoint query parameters are not eligible for the
+		// current-blob GET probe. Decide before issuing any request.
+		metrics.azureVersioned = !strings.Contains(cfg.AzureConnectionString, "SharedAccessSignature=") &&
+			!strings.Contains(cfg.AzureConnectionString, "?") && !strings.Contains(cfg.Endpoint, "?")
 		if supervised {
 			providerConfig.StorageCreateContainer = false
 		}

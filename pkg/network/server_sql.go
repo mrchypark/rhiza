@@ -295,6 +295,10 @@ func (s *Server) executeSQLCommand(ctx context.Context, command types.SQLCommand
 		return ExecuteResponse{}, err
 	}
 	defer unlock()
+	if b := s.sqlBatcher; b != nil && !b.localMode {
+		b.participants.Add(1)
+		defer b.participants.Add(-1)
+	}
 	receipt, sqlResult, found, matches, err := s.material.SQLRequestResultFingerprint(ctx, command.RequestID, fingerprint, wantRows)
 	if err != nil {
 		return ExecuteResponse{}, err
@@ -344,6 +348,47 @@ func (s *Server) executeSQLCommand(ctx context.Context, command types.SQLCommand
 		return ExecuteResponse{}, commitUnknown(submitSlot, command.RequestID, fmt.Errorf("SQL mutation receipt is unavailable"))
 	}
 	return ExecuteResponse{MutationReceipt: receipt, Statements: sqlResult.Statements}, nil
+}
+
+// A peer may certify this migration after both the receipt and DecidedSlot
+// lookups. Once a slot is reserved no earlier decision can change underneath
+// the prefix check. Reuse only a matching receipt; the ordinary proposal
+// completion path still applies its durability and generation checks.
+func (s *Server) proposeMigration(ctx context.Context, value []byte, command types.SQLCommand) (quepaxa.Slot, error) {
+	fp, err := types.SQLFingerprint(command)
+	if err != nil {
+		return 0, err
+	}
+	alreadyApplied := errors.New("migration already applied")
+	var prior quepaxa.Slot
+	slot, err := s.core.ProposeAfterPrefix(ctx, value, func(ctx context.Context, through quepaxa.Slot) error {
+		if err := s.applyDecisions(ctx, through); err != nil {
+			return err
+		}
+		receipt, _, found, matches, err := s.material.SQLRequestResultFingerprint(ctx, command.RequestID, fp, false)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return ErrRequestConflict
+		}
+		if !found {
+			return nil
+		}
+		prior = quepaxa.Slot(receipt.Slot)
+		return alreadyApplied
+	})
+	if err == alreadyApplied {
+		// Gap recovery can certify locally without installing the decision on
+		// a learner quorum. Complete it before ACK, just as for DecidedSlot.
+		// A compacted slot is already covered by the recovery floor and the
+		// matching retained receipt still goes through waitDurable.
+		if _, err := s.core.CompleteDecision(ctx, prior); err != nil && !errors.Is(err, quepaxa.ErrCompacted) {
+			return prior, err
+		}
+		return prior, nil
+	}
+	return slot, err
 }
 
 // QueryRequest is the request body for query.

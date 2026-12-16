@@ -15,10 +15,12 @@ const learnerFenceBudget = 5 * time.Second
 // One worker serializes fence reads with ordinary certified catch-up. Only
 // queued callers share a batch; no in-flight or completed proof is reusable.
 type learnerFences struct {
-	request func(context.Context, quepaxa.NodeID) (quepaxa.Slot, quepaxa.ValueHash, error)
-	mu      sync.Mutex
-	pending *learnerFenceBatch
-	wake    chan struct{}
+	// Under syncMu, remember only the voter index, never its proof.
+	preferred int
+	request   func(context.Context, quepaxa.NodeID) (quepaxa.Slot, quepaxa.ValueHash, error)
+	mu        sync.Mutex
+	pending   *learnerFenceBatch
+	wake      chan struct{}
 }
 
 type learnerFenceBatch struct {
@@ -118,7 +120,7 @@ func (r *ReadReplica) verifyLearnerFence(ctx context.Context) (quepaxa.Slot, err
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		index := (r.peerCursor + offset) % len(r.config.Members)
+		index := (r.fences.preferred + offset) % len(r.config.Members)
 		voter := r.config.Members[index].ID
 		deadline, _ := ctx.Deadline()
 		remaining := len(r.config.Members) - offset
@@ -170,7 +172,11 @@ func (r *ReadReplica) verifyLearnerFence(ctx context.Context) (quepaxa.Slot, err
 				return 0, r.rejectLearnerHistory(fmt.Errorf("%w: learner materialization: %w", ErrNotReady, err))
 			}
 		}
-		return slot, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return slot, err
+		}
+		r.fences.preferred = index
+		return slot, nil
 	}
 	return 0, quepaxa.ErrQuorumUnavailable
 }

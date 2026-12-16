@@ -14,14 +14,21 @@ import (
 // hashed the retired private peer token and is rejected on read.
 const MembershipRecordVersion = 2
 
+// Archive codecs are immutable for the lifetime of a voter registration.
+const (
+	ArchiveCodecS2       = "s2-v1"
+	ArchiveCodecInlineS2 = "inline-s2-v1"
+)
+
 // MembershipRecord binds a generation's voting authority and durability mode.
 // A mode change requires a new generation; an environment edit is not a
 // durability-history transition.
 type MembershipRecord struct {
-	Version    int    `json:"version"`
-	Cluster    string `json:"cluster"`
-	Membership string `json:"membership"`
-	Durability string `json:"durability"`
+	Version      int    `json:"version"`
+	Cluster      string `json:"cluster"`
+	Membership   string `json:"membership"`
+	Durability   string `json:"durability"`
+	ArchiveCodec string `json:"archive_codec,omitempty"`
 }
 
 func NewMembershipRecord(cluster string, members []quepaxa.Member, durability string) MembershipRecord {

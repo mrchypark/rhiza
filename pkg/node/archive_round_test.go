@@ -1,13 +1,104 @@
 package node
 
 import (
+	"context"
+	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
+	"github.com/thanos-io/objstore"
 )
+
+type roundProbeBucket struct {
+	objstore.Bucket
+	onHead      func()
+	heads, puts atomic.Int32
+}
+
+func (b *roundProbeBucket) Attributes(ctx context.Context, name string) (objstore.ObjectAttributes, error) {
+	if name == "publisher-interleaving/archive/head.bin" && b.heads.Add(1) == 1 {
+		b.onHead()
+	}
+	return b.Bucket.Attributes(ctx, name)
+}
+
+func (b *roundProbeBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
+	b.puts.Add(1)
+	return b.Bucket.Upload(ctx, name, r, opts...)
+}
+
+func TestArchiveRoundDecisionDuringRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode types.ObjectStoreDurability
+		seed bool
+	}{
+		{"before-ack-empty", types.ObjectStoreDurabilityBeforeAck, false},
+		{"before-ack-covered", types.ObjectStoreDurabilityBeforeAck, true},
+		{"async-zero-cut", types.ObjectStoreDurabilityAsync, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			n, _, _, bucket := newManagedPublisherInterleavingFixture(t, ctx)
+			n.config.ObjStoreDurability = tc.mode
+			propose := func(id, sql string) {
+				t.Helper()
+				value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: id, Statements: []types.SQLStatement{{SQL: sql}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := n.core.Propose(ctx, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.seed {
+				propose("seed", "CREATE TABLE seed (id INTEGER PRIMARY KEY)")
+				if err := n.archive.SyncThrough(ctx, n.core, n.core.Tip()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cut := n.core.Tip()
+			probe := &roundProbeBucket{Bucket: bucket, onHead: func() {
+				propose("late", "CREATE TABLE late (id INTEGER PRIMARY KEY)")
+			}}
+			archive, err := recovery.NewAppendOnlyManagerWithValueValidator(probe, "publisher-interleaving", 1, types.ValidateManagedGraphExecutionPolicy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer archive.Close()
+			n.archive = archive
+			if err := n.syncArchiveRound(ctx, 0); err != nil {
+				t.Fatal(err)
+			}
+			if probe.heads.Load() == 0 || n.core.Tip() <= cut {
+				t.Fatal("round did not refresh or observe a later decision")
+			}
+			if tc.mode == types.ObjectStoreDurabilityBeforeAck {
+				if archive.Tip() != cut || probe.puts.Load() != 0 {
+					t.Fatalf("covered cut %d chased new tip %d with %d PUTs", cut, archive.Tip(), probe.puts.Load())
+				}
+				// Without a foreground publisher the next round must take over.
+				if err := n.syncArchiveRound(ctx, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if archive.Tip() != n.core.Tip() || probe.puts.Load() != 2 {
+				t.Fatalf("tip=%d want=%d puts=%d want=2", archive.Tip(), n.core.Tip(), probe.puts.Load())
+			}
+			heads := probe.heads.Load()
+			if err := n.syncArchiveRound(ctx, 0); err != nil {
+				t.Fatal(err)
+			}
+			if delta := probe.heads.Load() - heads; delta != 1 || probe.puts.Load() != 2 {
+				t.Fatalf("idle round: HEAD delta=%d total PUTs=%d, want 1/2", delta, probe.puts.Load())
+			}
+		})
+	}
+}
 
 func TestArchiveRoundStaggersWithinSyncInterval(t *testing.T) {
 	members := []quepaxa.Member{{ID: "c"}, {ID: "a"}, {ID: "b"}}

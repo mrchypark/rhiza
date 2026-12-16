@@ -1,10 +1,73 @@
 package rhiza
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestArchiveCompressionConfigJSON(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		data, err := json.Marshal(Config{ObjStoreArchiveCompression: enabled})
+		if err != nil || strings.Contains(string(data), "ObjStoreArchiveCompression") != enabled {
+			t.Fatalf("compression=%v: unexpected JSON field presence: %v", enabled, err)
+		}
+	}
+}
+
+func TestConfigFromEnvArchiveInline(t *testing.T) {
+	const key = "RHIZA_OBJSTORE_ARCHIVE_INLINE"
+	t.Setenv("RHIZA_OBJSTORE_ARCHIVE_COMPRESSION", "false")
+	t.Setenv(key, "true")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Fatalf("implicit compression: %v", err)
+	}
+	if _, err := executionConfig(Config{DataDir: t.TempDir(), ObjStoreArchiveInline: true}); err == nil {
+		t.Fatal("Go config allowed implicit compression")
+	}
+	t.Setenv("RHIZA_OBJSTORE_ARCHIVE_COMPRESSION", "true")
+	for _, value := range []string{"", "false", "true"} {
+		t.Setenv(key, value)
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(cfg)
+		if err != nil || strings.Contains(string(data), "ObjStoreArchiveInline") != (value == "true") {
+			t.Fatalf("inline=%q: unexpected JSON field presence: %v", value, err)
+		}
+		cfg.DataDir = t.TempDir()
+		c, err := executionConfig(cfg)
+		if err != nil || c.ObjStoreArchiveInline != (value == "true") || !c.ObjStoreArchiveCompression {
+			t.Fatalf("inline=%q: %v", value, err)
+		}
+	}
+	t.Setenv(key, "invalid")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Fatalf("invalid inline accepted: %v", err)
+	}
+}
+
+func TestConfigFromEnvArchiveCompression(t *testing.T) {
+	const key = "RHIZA_OBJSTORE_ARCHIVE_COMPRESSION"
+	for _, value := range []string{"", "false", "true"} {
+		t.Setenv(key, value)
+		cfg, err := ConfigFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.DataDir = t.TempDir()
+		execution, err := executionConfig(cfg)
+		if err != nil || execution.ObjStoreArchiveCompression != (value == "true") {
+			t.Fatalf("compression=%q: %v", value, err)
+		}
+	}
+	t.Setenv(key, "maybe")
+	if _, err := ConfigFromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+		t.Fatalf("invalid compression accepted: %v", err)
+	}
+}
 
 func TestConfigFromEnvBatchDelay(t *testing.T) {
 	for _, tc := range []struct {

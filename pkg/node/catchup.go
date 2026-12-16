@@ -16,6 +16,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -43,28 +44,56 @@ func archiveRound(now time.Time, interval time.Duration, id quepaxa.NodeID, memb
 	return now.Truncate(period).Add(period).Sub(now), budget * time.Duration(rank) / time.Duration(len(members)-1)
 }
 
+// An overdue tick did not wait for a peer. The cut is a read hint only.
+func (n *Node) asyncArchiveHint(cut quepaxa.Slot, remaining time.Duration) quepaxa.Slot {
+	if remaining <= 0 || n.managedStartup != nil || n.config.Local || n.config.EnableReconfiguration ||
+		n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || len(n.config.Members) < 2 {
+		return 0
+	}
+	return cut
+}
+
+func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
+	return n.syncArchiveRoundWithHint(ctx, cut, 0)
+}
+
 // A busy Async voter captures its target before peers publish. If another
 // voter covered that cut, leave later decisions for the next round. Otherwise
 // the regular SyncThrough batch still picks up the entire decided suffix.
-func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
-	if err := n.catchUpArchive(ctx); err != nil {
+func (n *Node) syncArchiveRoundWithHint(ctx context.Context, cut, hint quepaxa.Slot) error {
+	// BeforeAck already publishes on the foreground path. Capture even an
+	// empty cut before refreshing so the fallback does not chase decisions
+	// arriving during catch-up. Async still samples an unset cut afterwards.
+	beforeAck := n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck
+	if beforeAck && cut == 0 {
+		cut = n.core.Tip()
+	}
+	if err := n.catchUpArchiveWithHint(ctx, hint); err != nil {
 		return fmt.Errorf("catch-up: %w", err)
 	}
 	// Catch-up itself can apply the terminal slot that removed this voter.
 	if n.config.EnableReconfiguration && !n.core.IsVoter() {
 		return nil
 	}
-	if cut == 0 {
+	if !beforeAck && cut == 0 {
 		cut = n.core.Tip()
 	}
 	return n.archive.SyncThrough(ctx, n.core, cut)
 }
 
 func (n *Node) catchUpArchive(ctx context.Context) error {
+	return n.catchUpArchiveWithHint(ctx, 0)
+}
+
+func (n *Node) catchUpArchiveWithHint(ctx context.Context, hint quepaxa.Slot) error {
 	if n.archive == nil || n.core == nil {
 		return nil
 	}
-	if err := n.archive.Load(ctx); err != nil {
+	// BeforeAck foreground publication can already cover the current tip.
+	if n.managedStartup == nil && n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && len(n.config.Members) > 1 {
+		hint = n.core.Tip()
+	}
+	if err := n.archive.LoadForCatchUp(ctx, hint); err != nil {
 		return err
 	}
 	if seal, _, ok := n.archive.RecoveryBase(); ok && archiveRecoveryRequired(n.core.Tip(), seal.Index) {

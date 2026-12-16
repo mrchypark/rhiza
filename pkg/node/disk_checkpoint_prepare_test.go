@@ -3,18 +3,31 @@ package node
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/peertest"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/quic-go/quic-go"
 )
 
-func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
+func openDiskCheckpointVoters(t *testing.T, ctx context.Context) ([]*Node, func(*Node) error) {
 	t.Helper()
-	configs := persistentVoterConfigs(t)
+	// Keep the exact sockets advertised in the roster bound through shutdown.
+	peers := make(map[string]*quic.Transport)
+	configs := persistentVoterConfigsWithSockets(t, func(conn net.PacketConn) {
+		peer := &quic.Transport{Conn: conn}
+		peers[conn.LocalAddr().String()] = peer
+		t.Cleanup(func() {
+			if err := errors.Join(peer.Close(), conn.Close()); err != nil {
+				t.Error(err)
+			}
+		})
+	})
 	var voters []*Node
 	t.Cleanup(func() {
 		for _, n := range voters {
@@ -25,9 +38,15 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
 			}
 		}
 	})
+	// Voters are reordered below. Reopen by endpoint, not slice position,
+	// and borrow the same transport rather than binding its socket again.
+	open := func(n *Node) error {
+		cfg := n.config
+		return n.Open(peertest.WithTransport(ctx, string(cfg.ClusterID), string(cfg.NodeID), cfg.PeerAddr, peers[cfg.PeerAddr]))
+	}
 	for i := range configs {
 		n := New(&configs[i])
-		if err := n.Open(ctx); err != nil {
+		if err := open(n); err != nil {
 			t.Fatal(err)
 		}
 		voters = append(voters, n)
@@ -46,7 +65,7 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) []*Node {
 			voters[i], voters[0] = voters[0], voters[i]
 		}
 	}
-	return voters
+	return voters, open
 }
 
 func stopDiskCheckpointFollowers(t *testing.T, voters []*Node) {
@@ -62,7 +81,7 @@ func stopDiskCheckpointFollowers(t *testing.T, voters []*Node) {
 func TestPersistentVoterDiskCheckpointMinorityCannotSeal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	voters := openDiskCheckpointVoters(t, ctx)
+	voters, _ := openDiskCheckpointVoters(t, ctx)
 	n := voters[0]
 	ack, err := n.server.KVPut(ctx, network.KVMutationRequest{Key: "minority", RequestID: "minority", Value: []byte("persist")})
 	if err != nil || ack.Slot == 0 {
@@ -90,7 +109,7 @@ func TestPersistentVoterDiskCheckpointMinorityCannotSeal(t *testing.T) {
 func TestPersistentVoterDiskCheckpointRevalidatesPreparedFiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	voters := openDiskCheckpointVoters(t, ctx)
+	voters, _ := openDiskCheckpointVoters(t, ctx)
 	n := voters[0]
 	var cut, last quepaxa.Slot
 	for _, key := range []string{"before", "after"} {

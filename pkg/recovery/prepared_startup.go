@@ -194,11 +194,11 @@ func LoadPreparedStartupForPolicyWithReconfiguration(ctx context.Context, bucket
 // LoadPreparedStartupForApplicationProtocol verifies the handoff and captured
 // source head against a trusted final append-only protocol before independent
 // reconstruction. The protocol is never inferred from files or manifest data.
-func LoadPreparedStartupForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, verifiedTargetDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool) (*VerifiedPreparedStartup, error) {
+func LoadPreparedStartupForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, verifiedTargetDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) (*VerifiedPreparedStartup, error) {
 	if err := validatePreparedProfile(expected, policy, window, applicationProtocol); err != nil {
 		return nil, err
 	}
-	return loadPreparedStartupForPolicy(ctx, bucket, prefix, configID, bootstrap, handoffDir, verifiedTargetDir, expected, policy, window, &reconfiguration, applicationProtocol)
+	return loadPreparedStartupForPolicy(ctx, bucket, prefix, configID, bootstrap, handoffDir, verifiedTargetDir, expected, policy, window, &reconfiguration, applicationProtocol, indexes...)
 }
 
 // LoadPreparedStartupForPolicyIntoStagingAndPromote verifies and reconstructs
@@ -206,8 +206,8 @@ func LoadPreparedStartupForApplicationProtocol(ctx context.Context, bucket objst
 // absent final directory. The returned verified object names the final path.
 // A failed reconstruction leaves staging for diagnosis; this function never
 // removes partial evidence or replaces an existing final directory.
-func LoadPreparedStartupForPolicyIntoStagingAndPromote(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, stagingDir, finalDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool) (*VerifiedPreparedStartup, error) {
-	prepared, err := loadPreparedStartupForPolicy(ctx, bucket, prefix, configID, bootstrap, handoffDir, stagingDir, expected, policy, window, &reconfiguration, applicationProtocol)
+func LoadPreparedStartupForPolicyIntoStagingAndPromote(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, stagingDir, finalDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) (*VerifiedPreparedStartup, error) {
+	prepared, err := loadPreparedStartupForPolicy(ctx, bucket, prefix, configID, bootstrap, handoffDir, stagingDir, expected, policy, window, &reconfiguration, applicationProtocol, indexes...)
 	if err != nil {
 		return nil, err
 	}
@@ -432,13 +432,13 @@ func VerifyRestoredPreparedStartupForPolicy(ctx context.Context, dataDir, handof
 	return &VerifiedPreparedStartup{dir: dataDir, view: view, identity: expected}, nil
 }
 
-func loadPreparedStartupForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, verifiedTargetDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, trustedReconfiguration *bool, applicationProtocol string) (*VerifiedPreparedStartup, error) {
+func loadPreparedStartupForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, handoffDir, verifiedTargetDir string, expected PreparedStartupIdentity, policy sqlpolicy.MaterializationPolicy, window uint64, trustedReconfiguration *bool, applicationProtocol string, indexes ...types.GraphNodePropertyIndex) (*VerifiedPreparedStartup, error) {
 	parsed, err := parsePreparedStartupDirectory(ctx, handoffDir, expected, policy, window, applicationProtocol)
 	if err != nil {
 		return nil, err
 	}
 	m := parsed.manifest
-	view, err := openReadOnlyViewAtHeadForPolicy(ctx, bucket, prefix, configID, bootstrap, m.Head, policy, window, m.GraphLocator, trustedReconfiguration, applicationProtocol)
+	view, err := openReadOnlyViewAtHeadForPolicy(ctx, bucket, prefix, configID, bootstrap, m.Head, policy, window, m.GraphLocator, trustedReconfiguration, applicationProtocol, indexes...)
 	if err != nil {
 		return nil, err
 	}

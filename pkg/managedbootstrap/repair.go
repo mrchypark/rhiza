@@ -697,7 +697,7 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 	protocol := cfg.Plan.ApplicationProtocol
 	var view *recovery.ReadOnlyView
 	if sqlpolicy.IsManagedAppendOnlyApplicationProtocol(protocol) {
-		view, err = recovery.OpenReadOnlyViewAtHeadForApplicationProtocol(ctx, readonly, capture.SourcePrefix, 1, trusted, capture.Head, policy, window, protocol, c.EnableReconfiguration)
+		view, err = recovery.OpenReadOnlyViewAtHeadForApplicationProtocol(ctx, readonly, capture.SourcePrefix, 1, trusted, capture.Head, policy, window, protocol, c.EnableReconfiguration, c.LocalGraphNodePropertyIndexes...)
 	} else {
 		view, err = recovery.OpenReadOnlyViewAtHeadForPolicyWithReconfiguration(ctx, readonly, capture.SourcePrefix, 1, trusted, capture.Head, policy, window, c.EnableReconfiguration)
 	}
@@ -746,7 +746,7 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 	if err := validateRepairPromotionPaths(stagingDir, cfg.Runtime.DataDir); err != nil {
 		return fail(repairPreparedVerificationFailed(err))
 	}
-	prepared, err := recovery.LoadPreparedStartupForPolicyIntoStagingAndPromote(ctx, readonly, capture.SourcePrefix, 1, trusted, preparedDir, stagingDir, cfg.Runtime.DataDir, expected, policy, window, protocol, c.EnableReconfiguration)
+	prepared, err := recovery.LoadPreparedStartupForPolicyIntoStagingAndPromote(ctx, readonly, capture.SourcePrefix, 1, trusted, preparedDir, stagingDir, cfg.Runtime.DataDir, expected, policy, window, protocol, c.EnableReconfiguration, c.LocalGraphNodePropertyIndexes...)
 	if err != nil {
 		return fail(repairPreparedVerificationFailed(err))
 	}

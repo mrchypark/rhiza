@@ -19,13 +19,21 @@ import (
 
 func TestManagedGraphCloseCancelsActiveBackgroundAdmissionResampling(t *testing.T) {
 	configs, fixture := sqlClusterForProtocol(t, sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol)
+	// A background checkpoint PUT can still be reading its body when Close
+	// cancels the Host. Only accept canceled short reads under our block path.
+	lifecycle := &sqlWireCloseLifecycle{}
+	lifecycle.observePUTFailuresUnder(t, fixture, "/bucket/"+fixture.source.finalPrefix+"/checkpoint/blocks/")
 	openCtx, openCancel := context.WithTimeout(context.Background(), 25*time.Second)
 	t.Cleanup(openCancel)
 	hosts := make([]*Host, len(configs))
 	for i, cfg := range configs {
 		h, err := fixture.open(openCtx, cfg)
 		if h != nil {
-			t.Cleanup(func() { _ = h.Close() })
+			t.Cleanup(func() {
+				if err := fixture.closeHost(h); err != nil {
+					t.Errorf("close Graph Host: %v", err)
+				}
+			})
 		}
 		if err != nil {
 			t.Fatalf("open Graph Host %d: %v", i, err)
@@ -159,7 +167,7 @@ func TestManagedGraphCloseCancelsActiveBackgroundAdmissionResampling(t *testing.
 	}
 
 	closed := make(chan error, 1)
-	go func() { closed <- hosts[0].Close() }()
+	go func() { closed <- fixture.closeHost(hosts[0]) }()
 	select {
 	case <-operationCtx.Done():
 	case <-time.After(10 * time.Second):

@@ -8,6 +8,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	latticedb "github.com/mrchypark/latticedb-go"
@@ -90,6 +91,35 @@ func TestManagedGraphOriginalNativeTransactionAndHistory(t *testing.T) {
 	}
 	if err := m.graph.validateOriginalAccounting(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestManagedGraphCloseReportsNativeError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sqlite.db")
+	m := graphOriginalMaterializer(t, path)
+	cause := errors.New("native close failed")
+	m.graph.afterCloseError = func() error { return cause }
+	if err := m.Close(); !errors.Is(err, cause) || !strings.Contains(err.Error(), "close native graph database") {
+		t.Fatalf("close error = %v", err)
+	}
+	if m.graph != nil || m.db != nil || m.writer != nil || m.readers != nil || m.kvRead != nil {
+		t.Fatal("native close error interrupted cleanup")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("repeated close: %v", err)
+	}
+}
+
+func TestManagedGraphOpenLabelsNativeLock(t *testing.T) {
+	dir := t.TempDir()
+	graphOriginalMaterializer(t, filepath.Join(dir, "sqlite.db"))
+	other, err := openGraphForPolicy(filepath.Join(dir, "latticedb"), 0, 1024, true)
+	if err == nil {
+		other.close()
+		t.Fatal("second writer opened a locked graph")
+	}
+	if !strings.Contains(err.Error(), "open native graph database:") {
+		t.Fatalf("open error = %v", err)
 	}
 }
 

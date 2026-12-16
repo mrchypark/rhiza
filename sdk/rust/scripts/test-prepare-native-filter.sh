@@ -64,6 +64,30 @@ if [ "${1-}" = --vendor-root-only ]; then
 fi
 
 cache_dir=$(go env GOMODCACHE)
+# Run the actual target union and post-prune checks on a tiny offline module.
+# The purego alternative and embedded .go file must survive default pruning.
+(
+    sdk_dir="$scratch/profiles"
+    native_dir="$sdk_dir/native"
+    fixture="$native_dir/vendor/example.com/dep"
+    mkdir -p "$fixture" "$native_dir/cmd/rhiza-ffi"
+    printf 'module example.com/test\n\ngo 1.23\nrequire example.com/dep v1.0.0\n' > "$native_dir/go.mod"
+    printf '# example.com/dep v1.0.0\n## explicit; go 1.23\nexample.com/dep\n' > "$native_dir/vendor/modules.txt"
+    printf 'package main\nimport _ "example.com/dep"\n' > "$native_dir/cmd/rhiza-ffi/main.go"
+    printf 'package dep\nimport _ "embed"\n//go:embed data_windows.go\nvar data string\n' > "$fixture/dep.go"
+    for tag in purego noasm race; do
+        printf '//go:build %s\n\npackage dep\n' "$tag" > "$fixture/$tag.go"
+    done
+    printf 'package dep\n' > "$fixture/data_windows.go"
+    printf 'package dep\n' > "$fixture/unused_windows.go"
+    sed -n '/^export GOENV=/p; /^filter_dir=$(mktemp/,/^after=$(hash_files/{ /^after=$(hash_files/!p; }' "$prepare_script" > "$scratch/profiles.sh"
+    export GOFLAGS=-invalid-packager-option
+    . "$scratch/profiles.sh"
+    for input in purego noasm race data_windows; do
+        [ -f "$fixture/$input.go" ] || { echo "FAIL lost $input.go" >&2; exit 1; }
+    done
+    [ ! -e "$fixture/unused_windows.go" ] || { echo 'FAIL ignored Windows source retained' >&2; exit 1; }
+)
 run_filter() (
     native_dir=$1
     . "$filter_block"
@@ -93,6 +117,7 @@ matching="$scratch/matching"
 match_doc="$matching/vendor/cloud.google.com/go/storage/doc.go"
 mkdir -p "$(dirname "$match_doc")" "$matching/vendor/docs" "$matching/vendor/embed" "$matching/vendor/golang.org/x/sys/unix"
 printf '%s\n' \
+    '# go.opentelemetry.io/otel v1.48.0' \
     '# cloud.google.com/go/storage v1.56.0' \
     '# github.com/Azure/azure-sdk-for-go/sdk/azcore v1.18.1' \
     '# github.com/prometheus/client_golang v1.17.0' \
@@ -103,6 +128,12 @@ printf '%s\n' \
     '# go.opentelemetry.io/otel/trace v1.45.0' \
     '# go.opentelemetry.io/otel/sdk/metric v1.45.0' > "$matching/vendor/modules.txt"
 add_candidate cloud.google.com/go/storage/doc.go cloud.google.com/go/storage@v1.56.0/doc.go
+generated=go.opentelemetry.io/otel/semconv/v1.45.0/attribute_group.go
+original=go.opentelemetry.io/otel@v1.48.0/semconv/v1.45.0/attribute_group.go
+add_candidate "$generated" "$original"
+schema="$matching/vendor/google.golang.org/api/storage/v1/storage-api.json"
+mkdir -p "$(dirname "$schema")"
+printf '{}\n' > "$schema"
 add_candidate github.com/Azure/azure-sdk-for-go/sdk/azcore/doc.go github.com/\!azure/azure-sdk-for-go/sdk/azcore@v1.18.1/doc.go
 add_candidate github.com/prometheus/client_golang/prometheus/doc.go github.com/prometheus/client_golang@v1.17.0/prometheus/doc.go
 add_candidate go.opentelemetry.io/otel/metric/doc.go go.opentelemetry.io/otel/metric@v1.45.0/doc.go
@@ -123,6 +154,10 @@ printf '{"Initial":"embedded"}\n' > "$matching/vendor/embed/session.replay"
 printf '#!/bin/sh\n' > "$matching/vendor/golang.org/x/sys/unix/mkerrors.sh"
 printf '#!/bin/sh\n' > "$matching/vendor/golang.org/x/sys/unix/mkerrors-neighbor.sh"
 run_filter "$matching"
+[ ! -e "$schema" ] || { echo 'FAIL unreferenced storage schema retained' >&2; exit 1; }
+assert_candidate "$generated" "$original" 'package semconv' 'Copyright The OpenTelemetry Authors'
+sed '/^package /,$ s|^[[:space:]]*// .*||' "$cache_dir/$original" > "$scratch/expected.go"
+cmp "$scratch/expected.go" "$matching/vendor/$generated"
 
 assert_candidate cloud.google.com/go/storage/doc.go cloud.google.com/go/storage@v1.56.0/doc.go 'package storage // import "cloud.google.com/go/storage"' 'Copyright 2016 Google LLC'
 assert_candidate github.com/Azure/azure-sdk-for-go/sdk/azcore/doc.go github.com/\!azure/azure-sdk-for-go/sdk/azcore@v1.18.1/doc.go 'package azcore' 'Copyright 2017 Microsoft Corporation'

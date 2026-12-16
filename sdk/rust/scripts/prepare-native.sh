@@ -4,6 +4,9 @@
 # resolves every module from the crate instead of the network.
 # Run from any directory; the output deliberately excludes Go tests and benchmarks.
 set -eu
+# Do not let a packager's GOFLAGS (including persisted go env defaults)
+# choose the sources available to downstream builds.
+export GOENV=off GOFLAGS=
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 sdk_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
@@ -100,6 +103,29 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
         package_line=0
         extra_lines=
         case "$source" in
+            # Reviewed generated files: standalone // prose after the package
+            # clause is never inside a string or block comment at these hashes.
+            "$NATIVE_VENDOR/go.opentelemetry.io/otel/semconv/v1.45.0/attribute_group.go")
+                expected_hash=481b4167c550a74772522aa584e1e5f7b98a91cbe2ee3aa6ba69f770c22dfc17
+                expected_module_version="go.opentelemetry.io/otel v1.48.0" ;;
+            "$NATIVE_VENDOR/go.opentelemetry.io/otel/semconv/v1.37.0/attribute_group.go")
+                expected_hash=38a6475feb50e348c81c3e09c4dbfc4b0cf1e99166450d28e2d366ef7042b4a6
+                expected_module_version="go.opentelemetry.io/otel v1.48.0" ;;
+            "$NATIVE_VENDOR/google.golang.org/api/storage/v1/storage-gen.go")
+                expected_hash=228e26d88479ec1b813a876da939d7ed2af95d1a1f7267b9478f2fd5210a326a
+                expected_module_version="google.golang.org/api v0.319.0" ;;
+            "$NATIVE_VENDOR/github.com/envoyproxy/go-control-plane/envoy/config/route/v3/route_components.pb.go")
+                expected_hash=ed902d9a09f732bb25df42193e73468462458cf1e14184312290296603e48e1a
+                expected_module_version="github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419" ;;
+            "$NATIVE_VENDOR/cloud.google.com/go/storage/internal/apiv2/storagepb/storage.pb.go")
+                expected_hash=e1e696cd225ff526b1d467fc4c754acb207a6532564edff79a282c623cbc4bc2
+                expected_module_version="cloud.google.com/go/storage v1.71.1" ;;
+            "$NATIVE_VENDOR/github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3/cluster.pb.go")
+                expected_hash=d674c0984ed9b093f1a8a0690f5f95a235df9d99de199ff1dbc3339a882e1012
+                expected_module_version="github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419" ;;
+            "$NATIVE_VENDOR/github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.go")
+                expected_hash=dea4b8421980c09f9f52812a754a8dc9df2e796b9fb8573c55cf0b1cdb4e2f43
+                expected_module_version="github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419" ;;
             "$NATIVE_VENDOR/cloud.google.com/go/storage/doc.go")
                 expected_hash=8b52b8b3c1f21aabacdd47b9bcd405d47f48503634d08e9e9ad184b8155145c5
                 expected_module_version="cloud.google.com/go/storage v1.56.0"
@@ -155,6 +181,12 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
             fi
             [ "$actual_hash" = "$expected_hash" ] || continue
             trimmed="$source.package-doc.$$"
+            if [ "$package_line" -eq 0 ]; then
+                # Leave blank lines so source locations remain unchanged.
+                sed "/^package /,\$ s|^[[:space:]]*// .*||" "$source" > "$trimmed"
+                mv "$trimmed" "$source"
+                continue
+            fi
             if [ "$legal_header_lines" -gt 0 ]; then
                 sed -n "1,${legal_header_lines}p" "$source" > "$trimmed"
             else
@@ -174,6 +206,7 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
         base=${source##*/}
         case "$source" in
             "$NATIVE_VENDOR/golang.org/x/sys/unix/mkerrors.sh") ;;
+            "$NATIVE_VENDOR/google.golang.org/api/storage/v1/storage-api.json") ;;
             *)
                 case "$base" in
                     *.[mM][dD]|*.replay) ;;
@@ -222,12 +255,30 @@ find "$native_dir/vendor" -type f -exec sh -eu -c '
 # END native-vendor compiler-unread input filter
 
 # Build the union of vendored package directories needed by every archive
-# target. The FFI archive is always built with cgo enabled and no extra tags.
+# target and native build profile, always with cgo enabled.
 filter_dir=$(mktemp -d "$sdk_dir/.native-vendor-filter.XXXXXX")
 case "$filter_dir" in
     "$sdk_dir"/.native-vendor-filter.*) ;;
     *) echo 'FAIL mktemp returned a filter path outside the owned temporary prefix' >&2; exit 1 ;;
 esac
+# Only omit Go files explicitly ignored by the compiler and never selected
+# (even as embedded data) on any supported target. Compare the complete
+# selected Go input lists before and after pruning, not just import paths.
+vendor_inputs() {
+    for tags in '' purego noasm purego,noasm race; do
+        inputs="$filter_dir/$target.$tags.inputs"
+        (
+            cd "$native_dir"
+            CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
+                go list -tags="$tags" -mod=vendor -deps -f '{{range .GoFiles}}keep{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .CgoFiles}}keep{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .EmbedFiles}}keep{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .IgnoredGoFiles}}omit{{"\t"}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' ./cmd/rhiza-ffi
+        ) > "$inputs"
+        grep '^keep' "$inputs" > "$1.raw"
+        LC_ALL=C sort "$1.raw" > "$1.$tags.files"
+        if [ "$1" = "$filter_dir/$target.after" ]; then
+            cmp "$filter_dir/$target.before.$tags.files" "$1.$tags.files"
+        fi
+    done
+}
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     case "$target" in
         linux-amd64) target_os=linux; target_arch=amd64 ;;
@@ -248,6 +299,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     cut -f 1 "$package_list" > "$filter_dir/$target.imports.raw"
     sort -u "$filter_dir/$target.imports.raw" > "$filter_dir/$target.imports"
     rm -f "$filter_dir/$target.imports.raw"
+    vendor_inputs "$filter_dir/$target.before"
 done
 
 expected_vendor_dir=$(CDPATH= cd -P -- "$native_dir/vendor" && pwd -P)
@@ -335,9 +387,32 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     awk -F '\t' -v prefix="$vendor_dir/" 'substr($1, 1, length(prefix)) == prefix { print $1 }' "$filter_dir/$target.dirs.raw" >> "$filter_dir/reachable-dirs.raw"
 done
 [ -s "$filter_dir/reachable-dirs.raw" ] || { echo 'FAIL no vendored Go package roots found in FFI closure' >&2; exit 1; }
+awk -F '\t' -v prefix="$vendor_dir/" '
+    $1 == "keep" && index($2, prefix) == 1 { sub("/[^/]+$", "", $2); print $2 }
+' "$filter_dir"/*.inputs >> "$filter_dir/reachable-dirs.raw"
 sort -u "$filter_dir/reachable-dirs.raw" > "$filter_dir/reachable-dirs"
 
 filter_unreachable_vendor_go "$vendor_dir" "$filter_dir/reachable-dirs"
+
+awk -F '\t' -v prefix="$vendor_dir/" '
+    NF == 0 { next }
+    NF != 2 || ($1 != "keep" && $1 != "omit") { bad=1; next }
+    index($2, prefix) == 1 {
+        if ($1 == "keep") keep[$2]=1
+        else if ($2 ~ /\.go$/) omit[$2]=1
+    }
+    END {
+        if (bad) exit 1
+        for (file in omit) if (!(file in keep)) print file
+    }
+' "$filter_dir"/*.inputs > "$filter_dir/ignored"
+while IFS= read -r source; do
+    case "$source" in
+        */../*) exit 1 ;;
+        "$vendor_dir"/*.go) rm -f "$source" ;;
+        *) exit 1 ;;
+    esac
+done < "$filter_dir/ignored"
 
 # Re-list all four actual FFI target closures after filtering. Any import
 # failure or package-set drift fails closed before the native tree is accepted.
@@ -349,6 +424,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
         darwin-arm64) target_os=darwin; target_arch=arm64 ;;
     esac
     package_list="$filter_dir/$target.after.tsv"
+    vendor_inputs "$filter_dir/$target.after"
     (
         cd "$native_dir"
         CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \

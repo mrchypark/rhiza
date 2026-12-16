@@ -479,6 +479,9 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 		return assignment, plan, fmt.Errorf("invalid managed profile Secret name")
 	}
 	config := profile.Storage
+	if err := types.ValidateManagedGraphIndexes(profile.ApplicationProtocol, config.LocalGraphNodePropertyIndexes); err != nil {
+		return assignment, plan, err
+	}
 	provider := objectstore.Provider(config.ObjStoreProvider)
 	if config.ObjStoreDir != "" || (provider != objectstore.ProviderS3 && provider != objectstore.ProviderGCS && provider != objectstore.ProviderAzure) {
 		return assignment, plan, fmt.Errorf("managed HA requires explicit shared S3, GCS, or Azure storage")

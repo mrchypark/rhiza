@@ -74,6 +74,8 @@ type ExecutionConfig struct {
 	ObjStoreDurability             ObjectStoreDurability `json:"objstore_durability"`
 	ObjStoreSyncInterval           time.Duration         `json:"objstore_sync_interval"`
 	ObjStoreBatchDelay             time.Duration         `json:"objstore_batch_delay"`
+	ObjStoreArchiveCompression     bool                  `json:"objstore_archive_compression,omitempty"`
+	ObjStoreArchiveInline          bool                  `json:"objstore_archive_inline,omitempty"`
 	// ObjStoreGCInterval controls Local backup GC. Non-Local HA managers remain
 	// append-only; positive values are accepted but do not reclaim HA data.
 	ObjStoreGCInterval    time.Duration `json:"objstore_gc_interval"`

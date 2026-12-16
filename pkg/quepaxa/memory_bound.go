@@ -396,7 +396,18 @@ func (c *Core) evictColdDecisionsLocked() {
 	}
 }
 
+// pruneDeadValuesLocked consumes the eviction's private candidate set. Keep
+// the full sweep's threshold check after candidate removal, as before.
 func (c *Core) pruneDeadValuesLocked(candidateDead map[ValueHash]struct{}) {
+	sweepThreshold := max(256, 2*max(c.maxRetainedSlots, 64))
+	if c.recovering || len(c.values) <= sweepThreshold {
+		c.excludeLiveCandidatesLocked(candidateDead)
+		for hash := range candidateDead {
+			delete(c.values, hash)
+			delete(c.valueDurable, hash)
+		}
+		return
+	}
 	live := make(map[ValueHash]struct{}, len(c.decided)+len(c.recorders))
 	for _, d := range c.decided {
 		live[d.Hash] = struct{}{}
@@ -420,12 +431,53 @@ func (c *Core) pruneDeadValuesLocked(candidateDead map[ValueHash]struct{}) {
 			delete(c.valueDurable, hash)
 		}
 	}
-	sweepThreshold := max(256, 2*max(c.maxRetainedSlots, 64))
-	if !c.recovering && len(c.values) > sweepThreshold {
+	if len(c.values) > sweepThreshold {
 		for hash := range c.values {
 			if _, ok := live[hash]; !ok {
 				delete(c.values, hash)
 				delete(c.valueDurable, hash)
+			}
+		}
+	}
+}
+
+// Most evictions retire a single slot. Subtract live references from that
+// small set instead of allocating an index over the entire resident window.
+func (c *Core) excludeLiveCandidatesLocked(candidates map[ValueHash]struct{}) {
+	for hash := range candidates {
+		if _, ok := c.pinnedValues[hash]; ok {
+			delete(candidates, hash)
+		} else if _, ok := c.recentStaged[hash]; ok {
+			delete(candidates, hash)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	// For one remaining candidate, avoid hashing every live reference on a miss.
+	single := len(candidates) == 1
+	var target ValueHash
+	if single {
+		for hash := range candidates {
+			target = hash
+		}
+	}
+	exclude := func(hash ValueHash) bool {
+		if single && hash != target {
+			return false
+		}
+		delete(candidates, hash)
+		return len(candidates) == 0
+	}
+	for _, d := range c.decided {
+		if exclude(d.Hash) {
+			return
+		}
+	}
+	for _, state := range c.recorders {
+		for _, p := range []*Proposal{state.FirstCurrent, state.AggregateCurrent, state.AggregatePrior} {
+			if p != nil && exclude(p.Hash) {
+				return
 			}
 		}
 	}

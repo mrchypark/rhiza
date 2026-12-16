@@ -18,7 +18,7 @@ the same Go API.
 
 ## Requirements and installation
 
-> **v0.39.1 is for new clusters and fresh Local stores only.** Start with an
+> **v0.41.0 is for new clusters and fresh Local stores only.** Start with an
 > empty data directory and a new archive prefix. Do not reuse an earlier
 > release's WAL, shared archive, or Local backup archive. Mixed-version peers
 > and rolling upgrades are not supported. Preserve the old installation and
@@ -117,7 +117,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.39.1"` in your Cargo dependencies.
+Use `rhizadb = "0.41.0"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer
@@ -324,6 +324,38 @@ These indexes are node-local derived state: they are not replicated, and Rhiza
 reconciles them when the node or replica opens or installs a checkpoint. Index
 labels and properties must be non-empty valid UTF-8.
 
+For ordinary `cmd/rhiza` voters, set the same JSON array on **every voter**
+before startup, including replacement voters. For example:
+
+```sh
+export RHIZA_LOCAL_GRAPH_NODE_PROPERTY_INDEXES='[{"label":"BenchmarkNode","property":"id"}]'
+```
+
+This is a node-local setting, not a switch to single-node mode. Unset means
+no declarations. Use at most 64 entries before deduplication. An empty array
+declares none; it does not drop existing indexes. Indexes do not enforce
+uniqueness. They add build, storage and write maintenance costs. Different
+index sets can change whether a replicated mutation fits its work budget.
+This environment variable does not configure managed materialization or the
+standalone learner and object-store roles.
+
+For managed Graph (policy 10, `rhiza-managed-request-graph-append-only/v1`),
+declare indexes at genesis in the immutable `runtime.json` Secret. Merge this
+field into the existing `Storage` object:
+
+```json
+{"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]}
+```
+
+Use the same declaration list, including order, on all voters, restarts and
+GuardOnly replacements. The shared bootstrap and member digests bind the
+list, not the native index files. Omission and `[]` keep the unindexed
+profile unchanged. Changing an existing cluster's list in place is not
+supported. Policy 9 rejects nonempty lists.
+
+See the [three-voter point lookup comparison](docs/graph-index-performance.md)
+for read throughput, write overhead and memory usage with and without an index.
+
 The dependency owns the complete language contract. See the version-pinned
 [`Supported Cypher Subset`](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/docs/engine_conformance.md#supported-cypher-subset)
 and [canonical EBNF grammar](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/internal/engine/testdata/query_grammar.ebnf).
@@ -495,6 +527,49 @@ the insecure option is explicitly enabled for a local-compatible store.
 GCS uses service-account JSON. Azure supports its standard credentials and
 custom endpoint, but GCS endpoint overrides and insecure GCS/Azure transports
 are rejected rather than ignored.
+
+### Optional HA archive compression
+
+For a **new direct HA cluster** with multiple fixed voters and shared object
+storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
+`cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
+startup. Start with empty data directories and a fresh archive prefix. The
+setting defaults to off and is fixed at registration. Keep it on restarts.
+Both durability modes are supported. Do not enable it on existing clusters,
+Local or single-voter nodes, managed deployments, learners, or clusters with
+membership changes.
+
+Rhiza uses S2 only when it saves space. This can reduce stored and transferred
+bytes, not the number of object requests. Readers verify the SHA-256 hash of
+the stored block before decompression, then validate the original extent.
+Older readers without S2 support cannot recover compressed blocks.
+
+### Optional inline HA archive tail
+
+To select `inline-s2-v1` instead of ordinary `s2-v1`, set **both** options
+on every voter before creating a new cluster:
+
+```sh
+export RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true
+export RHIZA_OBJSTORE_ARCHIVE_INLINE=true
+```
+
+In Go, set both `cfg.ObjStoreArchiveCompression = true` and
+`cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
+compression implicitly. The same new, direct, fixed multi-voter HA restrictions
+apply, and storage must support conditional writes. Local, single-voter,
+managed, learner and reconfiguration paths are unsupported. Keep both settings
+on restart. Existing clusters, including S2 clusters, cannot switch formats.
+Do not mix or roll back to older binaries: even S2-only readers cannot decode
+the inline HEAD.
+
+HEAD can hold a fresh encoded tail of up to 4 KiB, but the target for merging
+updates in HEAD is 1 KiB. Above that target, if each encoded input is at most
+1 KiB and merging saves bytes, Rhiza spills both together as one immutable
+block in the new publication generation. Otherwise it spills the previous
+tail byte-for-byte in that generation and stores the new extent separately,
+inline if eligible. Inlining can avoid block requests at the cost of larger
+HEAD transfers. Neither durability mode changes its acknowledgement contract.
 
 ## Server binary and deployment
 

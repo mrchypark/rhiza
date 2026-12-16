@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestExecutionPolicySQLCommandsDetached(t *testing.T) {
+	value, err := EncodeSQLBatch([]SQLCommand{{RequestID: "id", SQL: "SELECT ?", Args: []any{[]byte{1, 2, 3}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands, err := ValidateExecutionPolicyWithSQL(value)
+	if err != nil || len(commands) != 1 {
+		t.Fatalf("commands=%d err=%v", len(commands), err)
+	}
+	clear(value)
+	if commands[0].RequestID != "id" || commands[0].SQL != "SELECT ?" || !bytes.Equal(commands[0].Args[0].([]byte), []byte{1, 2, 3}) {
+		t.Fatal("decoded SQL retained input bytes")
+	}
+	if commands, err := ValidateExecutionPolicyWithSQL(EncodeReadBarrier([ReadBarrierNonceSize]byte{1})); err != nil || commands != nil {
+		t.Fatalf("read barrier: commands=%v err=%v", commands, err)
+	}
+}
+
 func TestTypedBatchDecodersRejectTrailingData(t *testing.T) {
 	sql, err := EncodeSQLBatch([]SQLCommand{{RequestID: "sql", SQL: "SELECT 1"}})
 	if err != nil {

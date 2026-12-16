@@ -388,6 +388,55 @@ func TestBeforeAckSealBindsTarget(t *testing.T) {
 	}
 }
 
+func TestBeforeAckSealRejectsRecreatedService(t *testing.T) {
+	ctx := t.Context()
+	store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)
+	source, err := LoadV1Alpha2Admission(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := stagedBeforeAckTarget(t, source.status)
+	request := func(uid string) beforeAckSealRequest {
+		t.Helper()
+		g := guardIntent{version: GuardOnlyVersion}
+		if err := g.bind(object{"metadata": object{"name": "client", "uid": uid}}, ref, nil); err != nil {
+			t.Fatal(err)
+		}
+		r, err := bindBeforeAckTarget(source, g.requestID(ref), prefix, "", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	head := func() [sha256.Size]byte {
+		t.Helper()
+		r, err := bucket.Get(ctx, prefix+"/archive/head.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		if err := errors.Join(err, r.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(data)
+	}
+	original := request("service-1")
+	if err := sealBeforeAckSource(ctx, bucket, original); err != nil {
+		t.Fatal(err)
+	}
+	sealed := head()
+	read := &readOnlyBeforeAckBucket{Bucket: bucket}
+	if err := sealBeforeAckSource(ctx, read, request("service-2")); !errors.Is(err, recovery.ErrArchiveSealed) {
+		t.Fatalf("recreated Service: %v", err)
+	}
+	if err := sealBeforeAckSource(ctx, read, original); err != nil {
+		t.Fatalf("original Service: %v", err)
+	}
+	if read.writes != 0 || head() != sealed {
+		t.Fatalf("seal recheck attempted %d writes or changed HEAD", read.writes)
+	}
+}
+
 func TestBeforeAckRecoveryPreflight(t *testing.T) {
 	ctx := t.Context()
 	store, ref, bucket, prefix, _, replicas := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)
@@ -742,6 +791,48 @@ func (v testBeforeAckGuards) VerifyBeforeAckGuards(ctx context.Context, s V1Alph
 func TestPrepareV1Alpha2WholeGenerationRecoveryContracts(t *testing.T) {
 	ctx := context.Background()
 	policy := AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 3, AllowDataLoss: false}
+
+	t.Run("rejects indexed Graph before scale fence or seal", func(t *testing.T) {
+		profile := phase9GraphRuntimeProfile()
+		profile.Storage.LocalGraphNodePropertyIndexes = []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}}
+		cluster := namespacedProfileCluster(t, "ns", "uid", "profile.json")
+		cluster["spec"].(map[string]any)["applicationProtocol"] = profile.ApplicationProtocol
+		body, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("unexpected mutation %s", r.Method)
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/rhizaclusters/cluster"):
+				_ = json.NewEncoder(w).Encode(cluster)
+			case strings.HasSuffix(r.URL.Path, "/secrets/runtime"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "v1", "kind": "Secret",
+					"metadata": map[string]any{"name": "runtime", "namespace": "ns", "uid": "secret", "resourceVersion": "1"},
+					"data":     map[string][]byte{"profile.json": body},
+				})
+			default:
+				t.Errorf("unexpected request %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		store := &V1Alpha2StatusStore{Kube: profileTestKube(t, server, "ns")}
+		bucket := thanosobjstore.NewInMemBucket()
+		defer bucket.Close()
+		fencer := &stubV1Alpha2Fencer{}
+		ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "cluster", UID: "uid"}
+		_, err = PrepareV1Alpha2WholeGenerationRecovery(ctx, store, ref, "indexed", policy, bucket, "source", profile.ApplicationProtocol, fencer)
+		if err == nil || !strings.Contains(err.Error(), "does not support indexed Graph") || fencer.seen != nil {
+			t.Fatalf("fence=%v err=%v", fencer.seen, err)
+		}
+		if err := emptyBeforeAckTarget(ctx, bucket, "source"); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("rejects async without AllowDataLoss", func(t *testing.T) {
 		store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityAsync)

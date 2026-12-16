@@ -239,11 +239,20 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 	if observation.DesiredReplicas == step.To {
 		return reportV1Alpha2ReplicaScale(ctx, store, admission, admission.Authority(), observation)
 	}
-	if observation.DesiredReplicas != step.From || step.DeploymentResourceVersion != observation.DeploymentResourceVersion || !step.ExpiresAt.After(time.Now()) {
-		return fmt.Errorf("replica step prior count, revision, or expiry changed")
+	if observation.DesiredReplicas != step.From {
+		return fmt.Errorf("replica step prior count changed: expected %d, observed %d", step.From, observation.DesiredReplicas)
+	}
+	if !step.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("replica step expired at %s", step.ExpiresAt.UTC())
 	}
 	if replicaStepBlocked(admission) {
 		return fmt.Errorf("replica mutation is blocked by authority work")
+	}
+	if step.DeploymentResourceVersion != observation.DeploymentResourceVersion {
+		admission, step, err = waitReplicaUpRenewal(ctx, store, admission, step, observation)
+		if err != nil {
+			return err
+		}
 	}
 	if err := applyV1Alpha2ReplicaScale(ctx, store, admission, step); err != nil {
 		return err
@@ -253,6 +262,68 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 		return err
 	}
 	return reportV1Alpha2ReplicaScale(ctx, store, admission, admission.Authority(), observation)
+}
+
+// A workload resourceVersion does not distinguish a status update from a
+// rollout. Never substitute the observed revision into an existing approval.
+// Only the Host can re-prove the roster and CAS a renewal for this revision.
+func waitReplicaUpRenewal(ctx context.Context, store *V1Alpha2StatusStore, initial V1Alpha2AdmissionSnapshot, pinned V1Alpha2ReplicaStep, observed V1Alpha2ReplicaObservation) (V1Alpha2AdmissionSnapshot, V1Alpha2ReplicaStep, error) {
+	revision := fmt.Errorf("replica step revision changed: expected %s, observed %s", pinned.DeploymentResourceVersion, observed.DeploymentResourceVersion)
+	if !replicaObservationStable(observed, pinned.From) {
+		return initial, pinned, fmt.Errorf("%w: workload is not stable", revision)
+	}
+	// The Host renews independently. Allow one poll for an in-flight CAS,
+	// then yield to the next reconciliation rather than blocking other CRs.
+	wait, cancel := context.WithTimeout(ctx, min(v1alpha2ReplicaCheckWait, time.Second))
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		current, err := LoadV1Alpha2Admission(wait, store, initial.status.ref)
+		if err != nil {
+			return initial, pinned, fmt.Errorf("%w: reload Host approval: %w", revision, err)
+		}
+		step, ok, err := current.ReplicaStep()
+		if err != nil || !ok || !sameV1Alpha2ReplicaStepIntent(step, pinned) || current.Authority() != initial.Authority() || replicaStepBlocked(current) {
+			return initial, pinned, fmt.Errorf("%w: replica intent or authority changed", revision)
+		}
+		if !step.ExpiresAt.After(time.Now()) {
+			return initial, pinned, fmt.Errorf("%w: replica step expired", revision)
+		}
+		if step.DeploymentResourceVersion != pinned.DeploymentResourceVersion {
+			if step.DeploymentResourceVersion != observed.DeploymentResourceVersion || current.status.resourceVersion == initial.status.resourceVersion {
+				return initial, pinned, fmt.Errorf("%w: Host approval does not match observed revision", revision)
+			}
+			final, err := observeV1Alpha2ReplicaDeployment(wait, store, current, initial.Authority())
+			if err != nil {
+				return initial, pinned, err
+			}
+			if final != observed {
+				return initial, pinned, fmt.Errorf("%w: workload changed during Host renewal", revision)
+			}
+			// A lost voter may have caused the Host to cancel the step while
+			// we re-read the workload. Recheck the approval, not unrelated
+			// CR status writes, before consuming the workload CAS.
+			latest, err := LoadV1Alpha2Admission(wait, store, initial.status.ref)
+			if err != nil {
+				return initial, pinned, err
+			}
+			approved, ok, err := latest.ReplicaStep()
+			if err != nil || !ok || approved != step || latest.Authority() != initial.Authority() || replicaStepBlocked(latest) {
+				return initial, pinned, fmt.Errorf("%w: Host approval changed before scale", revision)
+			}
+			if !approved.ExpiresAt.After(time.Now()) {
+				return initial, pinned, fmt.Errorf("%w: renewed replica step expired", revision)
+			}
+			return latest, approved, nil
+		}
+		if attempt != 0 {
+			return initial, pinned, fmt.Errorf("%w: awaiting Host renewal", revision)
+		}
+		select {
+		case <-wait.Done():
+			return initial, pinned, fmt.Errorf("%w: waiting for Host renewal: %w", revision, wait.Err())
+		case <-time.After(v1alpha2ReplicaCheckPoll):
+		}
+	}
 }
 
 func replicaStepBlocked(admission V1Alpha2AdmissionSnapshot) bool {
@@ -480,6 +551,9 @@ func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, 
 		"spec": map[string]any{"replicas": step.To},
 	}
 	var written v1alpha2ReplicaScale
+	if !step.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("replica step expired before scale")
+	}
 	if err := store.Kube.Put(ctx, path+"/scale", body, &written); err != nil {
 		return fmt.Errorf("apply replica step: %w", err)
 	}
