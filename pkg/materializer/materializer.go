@@ -2182,13 +2182,9 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 		return types.SQLStatementResult{}, 0, err
 	}
 	defer rows.Close()
-	budget := queryResultBudget(MaxReturningRows)
-	result, err := collectRowsWithBudget(rows, &budget, nil)
+	result, err := collectRows(rows, MaxReturningRows)
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
-	}
-	if queryJSONFits(result, budget) {
-		return result, snapshot.index, nil
 	}
 	encodedBytes, err := encodedJSONSize(result)
 	if err != nil {

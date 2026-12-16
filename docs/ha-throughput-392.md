@@ -39,6 +39,23 @@ sides. After 2,000 writes and drain, each phase read existing ID 42
 - Graph throughput without a declared property index changed by −1.5% to
   +1.6%. The [index comparison](graph-index-performance.md) is a separate run.
 
+## Separate follow-up comparisons
+
+These deltas use different baselines and are not part of the tables above.
+
+- [KV writes, run 49730908117](https://github.com/mrchypark/rhiza/actions/runs/49730908117)
+  (`a4dcece3` → `0ba98ec4`, prepared KV receipt lookup): medians of six
+  samples per side. At 16 clients, throughput rose 9.6% under BeforeAck
+  and 14.7% under Async. At one client, BeforeAck throughput fell 2.0%
+  and p99 latency rose 2.5%; Async throughput rose 2.9%.
+- [SQL reads, run 49732124915](https://github.com/mrchypark/rhiza/actions/runs/49732124915)
+  (`0ba98ec4` → `a5a8ab0d`, skipping the JSON size pass for small results):
+  at eight clients, local throughput fell 5.1% under Async and 5.0% under
+  BeforeAck, while p99 latency rose 13.1% and 3.9%, respectively.
+  Linearizable throughput changed by +2.9% and −0.5%, respectively.
+  We rejected the shortcut because local reads regressed under both
+  durability modes without a consistent linearizable throughput gain.
+
 ## Limits
 
 These short runs did not reach 5× throughput. CPU and RSS are sampled,
