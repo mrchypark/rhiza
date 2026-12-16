@@ -950,8 +950,16 @@ func setPendingGraphApply(tx *latticedb.Tx, slot uint64, hash [32]byte) error {
 		return err
 	}
 	want := graphJournalEntry{Slot: slot, Hash: hash}
-	if pending != nil && *pending != want {
-		return fmt.Errorf("pending graph apply marker conflicts with slot %d", slot)
+	if pending != nil {
+		if *pending != want {
+			return fmt.Errorf("pending graph apply marker conflicts with slot %d", slot)
+		}
+		// The same slot marker already covers this command, including
+		// when replay resumes after a committed ordered chunk.
+		return nil
+	}
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:pending-put")
 	}
 	return tx.PutAppMetadata(graphPendingKey, encodeGraphPending(want))
 }
@@ -967,7 +975,7 @@ func (g *graphState) poisonCommitOutcome() {
 }
 
 func advanceGraphMetadata(tx *latticedb.Tx, slot uint64, hash [32]byte, confirmedThrough uint64) error {
-	pendingData, _, err := tx.GetAppMetadata(graphPendingKey)
+	pendingData, found, err := tx.GetAppMetadata(graphPendingKey)
 	if err != nil {
 		return err
 	}
@@ -996,6 +1004,12 @@ func advanceGraphMetadata(tx *latticedb.Tx, slot uint64, hash [32]byte, confirme
 	}
 	if err := tx.PutAppMetadata(graphTipKey, encodeGraphTip(slot)); err != nil {
 		return err
+	}
+	if !found {
+		return nil
+	}
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:pending-delete")
 	}
 	return tx.DeleteAppMetadata(graphPendingKey)
 }
