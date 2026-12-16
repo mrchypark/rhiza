@@ -1199,6 +1199,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			}
 			return err
 		})
+		server.EnableBeforeAckBatchOverlap()
 	}
 	n.server = server
 	server.SetCompactedHandler(n.wakeCatchUp)

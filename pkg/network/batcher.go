@@ -50,6 +50,26 @@ type batchJob struct {
 	value []byte
 }
 
+// A publication hint belongs to one batcher, never to an individual ACK.
+// The proposal can outlive its submitter, so the barrier owns the counter.
+type publicationHint struct {
+	waiting atomic.Int32
+	wake    chan struct{}
+}
+
+type publishingBatchContext struct {
+	context.Context
+	hint *publicationHint
+}
+
+func (h *publicationHint) enter() {
+	h.waiting.Add(1)
+	select {
+	case h.wake <- struct{}{}:
+	default:
+	}
+}
+
 type mutationBatcher[T any] struct {
 	propose        func(context.Context, []byte) (quepaxa.Slot, error)
 	apply          func(context.Context, quepaxa.Slot) error
@@ -76,6 +96,13 @@ type mutationBatcher[T any] struct {
 	inflightB      int
 	lastCompletion time.Time    // protected by budgetMu
 	participants   atomic.Int64 // SQL callers, including those still checking receipts
+	publication    *publicationHint
+}
+
+func (b *mutationBatcher[T]) enablePublicationHint() {
+	if b != nil && b.publication == nil {
+		b.publication = &publicationHint{wake: make(chan struct{}, 1)}
+	}
 }
 
 func (b *mutationBatcher[T]) encodedValueLimit() int {
@@ -280,9 +307,19 @@ func (b *mutationBatcher[T]) run() {
 				// Only sustained demand can wait for a worker. A lone
 				// overlapping request keeps its ordinary adaptive window.
 				var wake <-chan struct{}
-				if completion != nil && (recentBurst || hasActivePair(items)) {
+				var publishing <-chan struct{}
+				if completion != nil && (recentBurst || hasActive(items, 2)) {
 					wake = completion
 					wait = maxOldestQueueAge - age
+					// Allow just one substantial follow-up batch to overlap
+					// a remote barrier. Never release capacity or ACK early.
+					if h := b.publication; h != nil && len(b.inflight) == 1 && hasActive(items, 4) {
+						if h.waiting.Load() > 0 {
+							wait = adaptiveWait(ewmaRate, encodedSize, age)
+						} else {
+							publishing = h.wake
+						}
+					}
 				}
 				if wait <= 0 {
 					break collect
@@ -299,6 +336,9 @@ func (b *mutationBatcher[T]) run() {
 					timer.Stop()
 					completion = nil // Settle adaptively; never wait for a second worker.
 					continue collect
+				case <-publishing:
+					timer.Stop()
+					continue collect // Recheck demand; the barrier may already have ended.
 				case <-timer.C:
 					break collect
 				case <-b.ctx.Done():
@@ -396,14 +436,16 @@ func adaptiveWait(rate float64, currentBytes int, age time.Duration) time.Durati
 	return wait
 }
 
-func hasActivePair(items []*batchItem) bool {
-	found := false
+func hasActive(items []*batchItem, need int) bool {
+	if len(items) < need {
+		return false
+	}
 	for _, item := range items {
 		if item.ctx.Err() == nil {
-			if found {
+			need--
+			if need == 0 {
 				return true
 			}
-			found = true
 		}
 	}
 	return false
@@ -477,6 +519,9 @@ func (b *mutationBatcher[T]) releaseInflight(size int) {
 
 func (b *mutationBatcher[T]) execute(items []*batchItem, value []byte) {
 	ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
+	if b.publication != nil {
+		ctx = publishingBatchContext{ctx, b.publication}
+	}
 	slot, err := b.propose(ctx, value)
 	if err == nil && b.apply != nil {
 		err = b.apply(ctx, slot)

@@ -536,6 +536,112 @@ func TestMutationAdmissionFullDoesNotBlock(t *testing.T) {
 	})
 }
 
+func TestBeforeAckBatchOverlap(t *testing.T) {
+	for _, mode := range []string{"waiting", "entering", "guarded-async", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{}
+				start := make(chan struct{})
+				release := make(chan struct{})
+				batches := make(chan []byte, 4)
+				var slots atomic.Uint64
+				b := newSQLBatcher(func(ctx context.Context, value []byte) (quepaxa.Slot, error) {
+					slot := quepaxa.Slot(slots.Add(1))
+					batches <- value
+					select {
+					case <-start:
+					case <-ctx.Done():
+						return slot, ctx.Err()
+					}
+					batch, _ := ctx.(publishingBatchContext)
+					return slot, s.waitBatchDurable(ctx, slot, batch.hint)
+				}, nil)
+				defer b.Close()
+				s.sqlBatcher = b
+				s.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
+					select {
+					case <-release:
+						if mode == "failure" && slot == 1 {
+							return errors.New("archive unavailable")
+						}
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				if mode != "guarded-async" {
+					s.EnableBeforeAckBatchOverlap()
+				}
+				done := make(chan error, 10)
+				submit := func(id string) {
+					go func() {
+						_, err := b.submit(t.Context(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+						done <- err
+					}()
+					synctest.Wait()
+				}
+				submit("first")
+				<-batches
+				if mode != "entering" {
+					close(start)
+				}
+				for _, id := range []string{"a", "b", "c"} {
+					submit(id)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(batches) != 0 {
+					t.Fatal("small follow-up dispatched")
+				}
+				submit("d")
+				if mode == "entering" {
+					close(start)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if mode == "guarded-async" {
+					if len(batches) != 0 {
+						t.Fatal("unrelated barrier enabled overlap")
+					}
+					close(release)
+					for range 5 {
+						if err := <-done; err != nil {
+							t.Fatal(err)
+						}
+					}
+					return
+				}
+				if len(batches) != 1 || len(b.inflight) != 2 {
+					t.Fatal("expected one overlapping proposal with both workers charged")
+				}
+				if cmds, ok, err := types.DecodeSQLBatch(<-batches); err != nil || !ok || len(cmds) != 4 {
+					t.Fatalf("second batch: %v, %v", cmds, err)
+				}
+				for _, id := range []string{"e", "f", "g", "h"} {
+					submit(id)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(batches) != 0 || len(done) != 0 {
+					t.Fatal("third wave accelerated or premature ACK")
+				}
+				close(release)
+				unknown := 0
+				for range 9 {
+					if err := <-done; errors.Is(err, ErrCommitUnknown) {
+						unknown++
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "failure" && unknown != 1 || mode != "failure" && unknown != 0 {
+					t.Fatalf("unexpected unknown count %d", unknown)
+				}
+			})
+		})
+	}
+}
+
 func TestMutationCompletionWait(t *testing.T) {
 	for _, scenario := range []string{"settle", "stalled", "shutdown", "canceled", "sustained"} {
 		t.Run(scenario, func(t *testing.T) {

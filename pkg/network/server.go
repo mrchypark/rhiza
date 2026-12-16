@@ -308,6 +308,7 @@ func (s *Server) lockRequest(ctx context.Context, id string) (func(), error) {
 }
 
 type proposalCall struct {
+	publication      *publicationHint
 	done             chan struct{}
 	slot             quepaxa.Slot
 	err              error
@@ -633,6 +634,24 @@ func finishRead[T any](ctx context.Context, s *Server, consistency string, appli
 // SetDurabilityBarrier installs the mutation ACK barrier before the server is exposed.
 func (s *Server) SetDurabilityBarrier(barrier func(context.Context, quepaxa.Slot) error) {
 	s.durability = barrier
+}
+
+// EnableBeforeAckBatchOverlap is only for HA archive barriers. Install it
+// before publishing the server, never for guarded Async or Local.
+func (s *Server) EnableBeforeAckBatchOverlap() {
+	if !s.localMode && s.durability != nil {
+		s.sqlBatcher.enablePublicationHint()
+		s.kvBatcher.enablePublicationHint()
+		s.graphBatcher.enablePublicationHint()
+	}
+}
+
+func (s *Server) waitBatchDurable(ctx context.Context, slot quepaxa.Slot, hint *publicationHint) error {
+	if hint != nil && !s.localMode && s.durability != nil {
+		hint.enter()
+		defer hint.waiting.Add(-1)
+	}
+	return s.waitDurable(ctx, slot)
 }
 
 func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
@@ -991,6 +1010,9 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			return 0, proposalAdmissionOverload{}
 		}
 		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl}
+		if batch, ok := ctx.(publishingBatchContext); ok {
+			call.publication = batch.hint
+		}
 		if !s.retainProposalLease(call, lease) {
 			<-s.operationCap
 			<-s.localCap
@@ -1105,7 +1127,7 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 		localtesthooks.Hit("network:retention-control:accepted")
 	}
 	var coreStarted, prewriteDenied bool
-	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value, call.retentionControl)
+	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalWithHint(ctx, value, call.retentionControl, call.publication)
 	if s.localMode && prewriteDenied {
 		s.releaseProposalAttempt()
 		s.proposeMu.Lock()
@@ -1164,6 +1186,10 @@ func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, conte
 }
 
 func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention bool) (quepaxa.Slot, error, bool, bool) {
+	return s.runProposalWithHint(ctx, value, retention, nil)
+}
+
+func (s *Server) runProposalWithHint(ctx context.Context, value []byte, retention bool, hint *publicationHint) (quepaxa.Slot, error, bool, bool) {
 	if s.localMode {
 		if err := s.validateExecutionPolicy(value); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrInvalidRequest, err), false, false
@@ -1180,7 +1206,7 @@ func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention
 		return slot, err, true, s.localMode && quepaxa.IsLocalAdmissionDenial(err)
 	}
 	if err = s.applyDecisions(ctx, slot); err == nil {
-		err = s.waitDurable(ctx, slot)
+		err = s.waitBatchDurable(ctx, slot, hint)
 		if retention && err != nil {
 			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "durability-error", Slot: uint64(slot), Err: err})
 		}
