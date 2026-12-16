@@ -18,7 +18,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Install pinned Kind
-        run: go install sigs.k8s.io/kind@v0.32.0
+        run: go install sigs.k8s.io/kind@v0.33.0
       - name: Prepare pinned controller inputs and tools
         shell: sh
         env:
@@ -152,7 +152,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Install kind
-        run: go install sigs.k8s.io/kind@v0.32.0
+        run: go install sigs.k8s.io/kind@v0.33.0
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
@@ -253,7 +253,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Install kind
-        run: go install sigs.k8s.io/kind@v0.32.0
+        run: go install sigs.k8s.io/kind@v0.33.0
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3

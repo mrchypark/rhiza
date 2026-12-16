@@ -61,7 +61,7 @@ jobs:
         env:
           GOBIN: ${{ runner.temp }}/graph-prune-bin
         shell: sh
-        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260825160852-19be9d8e6c70
+        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
       - name: Measure only Graph prune
         env:
           BASELINE_REF: ${{ inputs.baseline_ref || 'd4815dc419bd2c167fdd39467bb69b5805d07859' }}
