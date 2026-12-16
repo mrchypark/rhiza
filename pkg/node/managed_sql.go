@@ -337,7 +337,7 @@ func (n *Node) VerifyManagedSQLFreshSource(ctx context.Context, i ManagedStartup
 	}
 	var view *recovery.ReadOnlyView
 	if isManagedAppendOnlyProtocol(n.managedApplicationProtocol()) {
-		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, source, prefix, 1, *n.loadClusterConfig(), n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration)
+		view, err = recovery.OpenReadOnlyViewForApplicationProtocol(ctx, source, prefix, 1, *n.loadClusterConfig(), n.materializationPolicy(), n.receiptWindow(), n.managedApplicationProtocol(), n.config.EnableReconfiguration, n.config.LocalGraphNodePropertyIndexes...)
 	} else {
 		view, err = recovery.OpenReadOnlyViewForPolicyWithReconfiguration(ctx, source, prefix, 1, *n.loadClusterConfig(), n.materializationPolicy(), n.receiptWindow(), n.config.EnableReconfiguration)
 	}

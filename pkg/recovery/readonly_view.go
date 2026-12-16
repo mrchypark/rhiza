@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
@@ -27,6 +28,7 @@ const maxReadOnlyPayloadBytes = 256 << 20
 // ReadOnlyView is verified candidate data, not an activation or retention proof.
 // The source must remain append-only for the lifetime of the view.
 type ReadOnlyView struct {
+	graphIndexes         []types.GraphNodePropertyIndex
 	headHash, prefixHash [32]byte
 	headBytes            []byte
 	baseSeal             []byte
@@ -60,11 +62,11 @@ func OpenReadOnlyViewForPolicyWithReconfiguration(ctx context.Context, bucket ob
 // OpenReadOnlyViewForApplicationProtocol verifies final append-only profiles
 // using the protocol selected by trusted startup configuration. Legacy and
 // policy-8 callers keep their existing entrypoints and byte-for-byte behavior.
-func OpenReadOnlyViewForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expected sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool) (*ReadOnlyView, error) {
+func OpenReadOnlyViewForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expected sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) (*ReadOnlyView, error) {
 	if err := validateReadOnlyProfile(expected, window, applicationProtocol); err != nil {
 		return nil, err
 	}
-	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, applicationProtocol, true)
+	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, applicationProtocol, true, indexes...)
 }
 
 // OpenReadOnlyViewAtHead verifies the captured head and its immutable source
@@ -84,14 +86,14 @@ func OpenReadOnlyViewAtHeadForPolicyWithReconfiguration(ctx context.Context, buc
 
 // OpenReadOnlyViewAtHeadForApplicationProtocol revalidates an immutable
 // captured HEAD against the caller's trusted final application protocol.
-func OpenReadOnlyViewAtHeadForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, capturedHead []byte, expected sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool) (*ReadOnlyView, error) {
+func OpenReadOnlyViewAtHeadForApplicationProtocol(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, capturedHead []byte, expected sqlpolicy.MaterializationPolicy, window uint64, applicationProtocol string, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) (*ReadOnlyView, error) {
 	if err := validateReadOnlyProfile(expected, window, applicationProtocol); err != nil {
 		return nil, err
 	}
-	return openReadOnlyViewAtHeadForPolicy(ctx, bucket, prefix, configID, bootstrap, capturedHead, expected, window, nil, &reconfiguration, applicationProtocol)
+	return openReadOnlyViewAtHeadForPolicy(ctx, bucket, prefix, configID, bootstrap, capturedHead, expected, window, nil, &reconfiguration, applicationProtocol, indexes...)
 }
 
-func openReadOnlyViewAtHeadForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, capturedHead []byte, expected sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string) (*ReadOnlyView, error) {
+func openReadOnlyViewAtHeadForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, capturedHead []byte, expected sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string, indexes ...types.GraphNodePropertyIndex) (*ReadOnlyView, error) {
 	if err := validateReadOnlyProfile(expected, window, applicationProtocol); err != nil {
 		return nil, err
 	}
@@ -101,7 +103,7 @@ func openReadOnlyViewAtHeadForPolicy(ctx context.Context, bucket objstore.Bucket
 	// Discovery is bounded by capturedHead.Tip. A later CURRENT cannot move the
 	// selected base, while an older verified QCKP may still bound replay.
 	discoverLocator := expected == sqlpolicy.ManagedRequestMaterializationPolicy || expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy
-	return openReadOnlyView(ctx, &capturedHeadBucket{Bucket: bucket, name: path.Join(prefix, "archive/head.bin"), head: bytes.Clone(capturedHead)}, prefix, configID, bootstrap, expected, window, selected, trustedReconfiguration, applicationProtocol, discoverLocator)
+	return openReadOnlyView(ctx, &capturedHeadBucket{Bucket: bucket, name: path.Join(prefix, "archive/head.bin"), head: bytes.Clone(capturedHead)}, prefix, configID, bootstrap, expected, window, selected, trustedReconfiguration, applicationProtocol, discoverLocator, indexes...)
 }
 
 // Only the mutable HEAD is substituted. Every immutable object is fetched from
@@ -132,7 +134,10 @@ func (b *capturedHeadBucket) Get(ctx context.Context, name string) (io.ReadClose
 	return io.NopCloser(bytes.NewReader(b.head)), nil
 }
 
-func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expectedPolicy sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string, discoverLocator bool) (result *ReadOnlyView, resultErr error) {
+func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expectedPolicy sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string, discoverLocator bool, indexes ...types.GraphNodePropertyIndex) (result *ReadOnlyView, resultErr error) {
+	if err := types.ValidateManagedGraphIndexes(applicationProtocol, indexes); err != nil {
+		return nil, err
+	}
 	if err := validateReadOnlyProfile(expectedPolicy, window, applicationProtocol); err != nil {
 		return nil, err
 	}
@@ -158,7 +163,7 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 	if err != nil {
 		return nil, err
 	}
-	v := &ReadOnlyView{headHash: sha256.Sum256(encoded), headBytes: encoded, base: head.Base, tip: head.Tip, expectedPolicy: expectedPolicy, idempotencyWindow: window, applicationProtocol: applicationProtocol}
+	v := &ReadOnlyView{headHash: sha256.Sum256(encoded), headBytes: encoded, base: head.Base, tip: head.Tip, expectedPolicy: expectedPolicy, idempotencyWindow: window, graphIndexes: slices.Clone(indexes), applicationProtocol: applicationProtocol}
 	var cp *checkpoint.Manager
 	if expectedPolicy == sqlpolicy.ManagedRequestMaterializationPolicy || expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		cp, err = checkpoint.NewAppendOnlyManagerForPolicy(bucket, prefix, "", expectedPolicy, configID)
@@ -212,7 +217,7 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			return nil, fmt.Errorf("source anchored lineage does not match archive")
 		}
 		membership := NewMembershipRecord(stored.TargetMembership.Cluster, bootstrap.Members, stored.TargetMembership.Durability)
-		anchor, err = verifyGenerationAnchorForPolicy(ctx, bucket, prefix, membership, anchorHash, &head, expectedPolicy)
+		anchor, err = verifyGenerationAnchorForPolicy(ctx, bucket, prefix, membership, anchorHash, &head, expectedPolicy, indexes...)
 		if err != nil {
 			return nil, fmt.Errorf("verify source lineage: %w", err)
 		}

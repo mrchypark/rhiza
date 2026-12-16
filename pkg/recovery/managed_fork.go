@@ -63,6 +63,9 @@ func managedGenerationDurability(mode string) bool {
 
 func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (forkIntent, error) {
 	var zero forkIntent
+	if err := types.ValidateManagedGraphIndexes(o.ApplicationProtocol, o.LocalGraphNodePropertyIndexes); err != nil {
+		return zero, err
+	}
 	source, target, err := forkPrefixes(o.SourcePrefix, o.TargetPrefix)
 	if err != nil {
 		return zero, err
@@ -110,7 +113,16 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 	}
 	return forkIntent{Version: 3, OperationID: o.OperationID, SourcePrefix: source, TargetPrefix: target,
 		MemberIDs: forkMemberIDs(o.SourceBootstrap.Members), SourceBootstrapHash: sourceHash,
+		GraphIndexHash:       managedForkIndexHash(o.LocalGraphNodePropertyIndexes),
 		TargetMembershipHash: targetHash, ApplicationProtocol: o.ApplicationProtocol, Reconfiguration: o.Reconfiguration}, nil
+}
+
+func managedForkIndexHash(indexes []types.GraphNodePropertyIndex) string {
+	if len(indexes) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(mustJSON(indexes))
+	return hex.EncodeToString(sum[:])
 }
 
 func managedGenerationProtocol(protocol string) bool {
@@ -123,7 +135,7 @@ func managedGenerationProtocol(protocol string) bool {
 // or voter identity. The caller owns exclusive target startup and must bind
 // operationID to the source and fresh target assignments. For Async only
 // the sealed published prefix survives, not a locally durable suffix.
-func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (ForkResult, error) {
+func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (_ ForkResult, resultErr error) {
 	var zero ForkResult
 	intent, err := managedForkIntent(ctx, bucket, o)
 	if err != nil {
@@ -146,7 +158,7 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 	if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
 		return zero, err
 	}
-	view, err := OpenReadOnlyViewForApplicationProtocol(ctx, bucket, source, 1, o.SourceBootstrap, policy, window, o.ApplicationProtocol, o.Reconfiguration)
+	view, err := OpenReadOnlyViewForApplicationProtocol(ctx, bucket, source, 1, o.SourceBootstrap, policy, window, o.ApplicationProtocol, o.Reconfiguration, o.LocalGraphNodePropertyIndexes...)
 	if err != nil {
 		return zero, fmt.Errorf("verify managed source: %w", err)
 	}
@@ -161,12 +173,34 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 	if err != nil {
 		return zero, err
 	}
+	// A first-generation source has no anchor to authenticate the index
+	// policy. Restore its exact sealed checkpoint and suffix before either
+	// immutable election. Reuse the validated files for publication.
+	var dir string
+	var restored PreparedReadOnlyRestore
+	defer func() {
+		if dir != "" {
+			resultErr = errors.Join(resultErr, os.RemoveAll(dir))
+		}
+	}()
+	prepare := func() error {
+		var err error
+		dir, err = os.MkdirTemp("", "rhiza-managed-fork-*")
+		if err != nil {
+			return err
+		}
+		restored, err = PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(dir, "restored"), policy, window)
+		return err
+	}
 	if present {
 		if !bytes.Equal(mustJSON(existing), mustJSON(intent)) {
 			return zero, fmt.Errorf("managed target belongs to another operation")
 		}
 	} else {
 		if err := ensureForkTargetEmpty(ctx, bucket, target); err != nil {
+			return zero, err
+		}
+		if err := prepare(); err != nil {
 			return zero, err
 		}
 	}
@@ -185,7 +219,13 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 	}
 	anchor, hash, err := ReadGenerationAnchor(ctx, bucket, target)
 	if !completed && bucket.IsObjNotFoundErr(err) {
-		want.Checkpoint, err = createManagedGenerationRoot(ctx, bucket, target, view)
+		if present {
+			// Resume an interrupted election with no published root yet.
+			if err := prepare(); err != nil {
+				return zero, err
+			}
+		}
+		want.Checkpoint, err = createManagedGenerationRoot(ctx, bucket, target, view, restored)
 		if err != nil {
 			return zero, err
 		}
@@ -200,7 +240,7 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 		return zero, fmt.Errorf("managed generation anchor conflict")
 	}
 	if !completed {
-		if err := verifyManagedGenerationRoot(ctx, bucket, anchor); err != nil {
+		if err := verifyManagedGenerationRoot(ctx, bucket, anchor, o.LocalGraphNodePropertyIndexes...); err != nil {
 			return zero, err
 		}
 		if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
@@ -218,7 +258,7 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 			return zero, err
 		}
 	}
-	if _, err := VerifyGenerationAnchorForPolicy(ctx, bucket, target, o.TargetMembership, hash, policy); err != nil {
+	if _, err := VerifyGenerationAnchorForPolicy(ctx, bucket, target, o.TargetMembership, hash, policy, o.LocalGraphNodePropertyIndexes...); err != nil {
 		return zero, err
 	}
 	return result, nil
@@ -252,16 +292,7 @@ func bindManagedRecoveryTarget(ctx context.Context, bucket objstore.Bucket, inte
 	return nil
 }
 
-func createManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, target string, view *ReadOnlyView) (out GenerationCheckpoint, resultErr error) {
-	dir, err := os.MkdirTemp("", "rhiza-managed-fork-*")
-	if err != nil {
-		return out, err
-	}
-	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(dir)) }()
-	restored, err := PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(dir, "restored"), view.expectedPolicy, view.idempotencyWindow)
-	if err != nil {
-		return out, err
-	}
+func createManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, target string, view *ReadOnlyView, restored PreparedReadOnlyRestore) (out GenerationCheckpoint, resultErr error) {
 	open := materializer.OpenManagedSQLKVWithAppendOnlyOriginals
 	roles := []materializer.CheckpointRole{materializer.CheckpointSQLite}
 	if view.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
@@ -273,6 +304,9 @@ func createManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, ta
 		return out, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, mat.Close()) }()
+	if err := mat.ConfigureLocalGraphNodePropertyIndexes(view.graphIndexes); err != nil {
+		return out, err
+	}
 	files, cut, cleanup, err := mat.CheckpointFilesAt(ctx)
 	if err != nil {
 		return out, err
@@ -299,7 +333,7 @@ func createManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, ta
 	return GenerationCheckpoint{Index: cut, RootHash: hex.EncodeToString(root.RootHash[:]), StateHash: hex.EncodeToString(root.Hash[:])}, nil
 }
 
-func verifyManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, a GenerationAnchor) (resultErr error) {
+func verifyManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, a GenerationAnchor, indexes ...types.GraphNodePropertyIndex) (resultErr error) {
 	policy, window, err := types.ManagedApplicationPolicy(a.ApplicationProtocol)
 	if err != nil {
 		return err
@@ -318,14 +352,14 @@ func verifyManagedGenerationRoot(ctx context.Context, bucket objstore.Bucket, a 
 	}
 	defer func() { resultErr = errors.Join(resultErr, os.RemoveAll(dir)) }()
 	if policy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
-		return verifyManagedGraphGenerationPair(ctx, cp, root, dir, window)
+		return verifyManagedGraphGenerationPair(ctx, cp, root, dir, window, indexes...)
 	}
 	return verifyMixedReadOnlyCheckpointForPolicy(ctx, cp, root, quepaxa.Slot(a.SourceTip), window, filepath.Join(dir, "checkpoint"), policy, a.ApplicationProtocol)
 }
 
 // Block hashes alone cannot establish that the two databases describe the
 // same projection. Restore both into a private workspace and compare histories.
-func verifyManagedGraphGenerationPair(ctx context.Context, cp *checkpoint.Manager, root *checkpoint.Checkpoint, dir string, window uint64) (resultErr error) {
+func verifyManagedGraphGenerationPair(ctx context.Context, cp *checkpoint.Manager, root *checkpoint.Checkpoint, dir string, window uint64, indexes ...types.GraphNodePropertyIndex) (resultErr error) {
 	input := filepath.Join(dir, "checkpoint")
 	if err := os.Mkdir(input, 0700); err != nil {
 		return err
@@ -342,6 +376,9 @@ func verifyManagedGraphGenerationPair(ctx context.Context, cp *checkpoint.Manage
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, mat.Close()) }()
+	if err := mat.ConfigureLocalGraphNodePropertyIndexes(indexes); err != nil {
+		return err
+	}
 	if err := mat.RestoreCheckpoint(ctx, []materializer.CheckpointFile{
 		{Role: materializer.CheckpointSQLite, Path: files[0].Path},
 		{Role: materializer.CheckpointGraphData, Path: files[1].Path},

@@ -31,7 +31,7 @@ func newGraphPreparedFixture(t *testing.T) *mixedRecoveryFixture {
 	return newGraphPreparedFixtureForMembership(t, true)
 }
 
-func newGraphPreparedFixtureForMembership(t *testing.T, reconfiguration bool) *mixedRecoveryFixture {
+func newGraphPreparedFixtureForMembership(t *testing.T, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) *mixedRecoveryFixture {
 	t.Helper()
 	ctx := context.Background()
 	f := &mixedRecoveryFixture{ctx: ctx, bucket: objstore.NewInMemBucket(), window: preparedGraphWindow}
@@ -50,6 +50,9 @@ func newGraphPreparedFixtureForMembership(t *testing.T, reconfiguration bool) *m
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.state.Close() })
+	if err := f.state.ConfigureLocalGraphNodePropertyIndexes(indexes); err != nil {
+		t.Fatal(err)
+	}
 	f.archive, err = NewAppendOnlyManagerWithValueValidator(f.bucket, "mixed", 1, types.ValidateManagedGraphExecutionPolicy)
 	if err != nil {
 		t.Fatal(err)

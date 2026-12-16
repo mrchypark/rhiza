@@ -26,6 +26,7 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 // A request ID alone is not a seal owner. Bind both namespaces, bootstrap
 // rosters and assignments so that even a retry with rotated keys is distinct.
 type beforeAckSealRequest struct {
+	graphIndexes     []types.GraphNodePropertyIndex
 	guardVersion     string
 	RequestID        string
 	Source           V1Alpha2AuthorityView
@@ -57,7 +58,9 @@ func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (bef
 		if intent.version == AsyncGuardVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {
 			return beforeAckSealRequest{}, fmt.Errorf("invalid Async recovery intent")
 		}
-		return bindGuardedTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version)
+		bound, err := bindGuardedTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version)
+		bound.graphIndexes = slices.Clone(intent.graphIndexes)
+		return bound, err
 	}
 	return bindBeforeAckTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target)
 }
@@ -333,7 +336,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	}
 	source := quepaxa.Cluster{ConfigID: 1, Members: beforeAckMembers(r.SourceBootstrap)}
 	open := func() (*recovery.ReadOnlyView, error) {
-		return recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, source, policy, window, protocol, r.SourceBootstrap.Reconfiguration)
+		return recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, source, policy, window, protocol, r.SourceBootstrap.Reconfiguration, r.graphIndexes...)
 	}
 	if !sealed {
 		if err := emptyBeforeAckTarget(ctx, bucket, r.TargetPrefix); err != nil {
@@ -510,7 +513,7 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 		return err
 	}
 	cluster := quepaxa.Cluster{ConfigID: 1, Members: beforeAckMembers(r.SourceBootstrap)}
-	view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, cluster, policy, window, protocol, r.SourceBootstrap.Reconfiguration)
+	view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, cluster, policy, window, protocol, r.SourceBootstrap.Reconfiguration, r.graphIndexes...)
 	if err != nil {
 		return err
 	}
@@ -538,7 +541,7 @@ func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAck
 		return err
 	}
 	// Fork intent and result do not prove the target's checkpoint still exists.
-	anchor, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, r.TargetPrefix, options.TargetMembership, result.AnchorHash, view.MaterializationPolicy())
+	anchor, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, r.TargetPrefix, options.TargetMembership, result.AnchorHash, view.MaterializationPolicy(), r.graphIndexes...)
 	if err != nil {
 		return err
 	}
@@ -563,7 +566,8 @@ func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAck
 func (r beforeAckSealRequest) forkOptions(owner string) recovery.ForkOptions {
 	targetMembers := beforeAckMembers(r.TargetBootstrap)
 	return recovery.ForkOptions{
-		SourcePrefix: r.SourcePrefix, TargetPrefix: r.TargetPrefix, OperationID: owner,
+		LocalGraphNodePropertyIndexes: r.graphIndexes,
+		SourcePrefix:                  r.SourcePrefix, TargetPrefix: r.TargetPrefix, OperationID: owner,
 		SourceBootstrap:     quepaxa.Cluster{ConfigID: 1, Members: beforeAckMembers(r.SourceBootstrap)},
 		TargetMembers:       targetMembers,
 		TargetMembership:    recovery.NewMembershipRecord(string(r.TargetBootstrap.ClusterID), targetMembers, string(r.TargetBootstrap.Durability)),

@@ -93,6 +93,57 @@ stage() {
   printf 'guard phase=%s\n' "$phase" | tee -a "$logs/phases.txt"
 }
 stage setup
+# Never archive free-form log lines, events, termination messages (identity
+# reports), or kubectl stderr. Only emit known literals and line counts.
+summarize_guard_log() {
+  jq -Rn '
+    ["v1alpha2 bootstrap identities pending","bootstrap init not gated",
+     "invalid bootstrap report","invalid bootstrap public key","invalid managed pod",
+     "candidate members changed","deployment changed","managed candidate template or identity mismatch",
+     "guarded replacement requires a verified recovery cut","guarded target identity or spec mismatch",
+     "invalid guarded replacement","invalid public identity report","invalid managed profile",
+     "guard access not established","target ServiceAccount","unverified SQL credential Secret",
+     "guard probe inventory changed","guard probe authority changed","writer count differs from bootstrap",
+     "unverified writer deployment history","ambiguous writer ReplicaSet","invalid writer revision",
+     "replacement initialization plan mismatch","replacement reuses source member",
+     "managed authority is busy","automatic recovery not authorized","automatic recovery authority changed",
+     "verify managed guards","preflight immutable managed source","preflight managed source",
+     "rehearse managed restore","rehearsal differs from verified source","source changed during rehearsal",
+     "source changed before reservation","transition reservation not confirmed","restore sealed source",
+     "recovery anchor","checkpoint","node property index","graph index","digest mismatch",
+     "hash mismatch","corrupt","database is locked","context deadline exceeded","context canceled",
+     "kubernetes API returned HTTP 403","kubernetes API returned HTTP 404",
+     "kubernetes API returned HTTP 409","kubernetes API returned HTTP 422"] as $known |
+    [inputs | . as $line |
+      {scope:(if contains("/rhiza-dr-") then "target" elif contains("/source-") then "source" else "other" end),
+       matches:[$known[] as $label | select($line|contains($label)) | $label]}] |
+    {lines:length,last:.[-1],groups:(group_by([.scope,.matches])|map(.[0]+{count:length}))}'
+}
+guard_diagnostics() {
+  k --request-timeout=5s logs deployment/rhiza-operator -c operator --tail=300 --limit-bytes=131072 2>/dev/null |
+    summarize_guard_log > "$logs/operator-summary.json"
+  k get pods -l rhiza.mrchypark.dev/cluster-uid -o json | jq --arg old "${uid:-}" '
+    [.items[] | {pod:.metadata.name,uid:.metadata.uid,node:.spec.nodeName,
+      source:(.metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$old),
+      phase:.status.phase,conditions:[.status.conditions[]?|{type,status,reason}],
+      init:[.status.initContainerStatuses[]?|{name,restartCount,running:.state.running.startedAt,
+        waiting:.state.waiting.reason,reason:.state.terminated.reason,exit:.state.terminated.exitCode,
+        previousExit:.lastState.terminated.exitCode}]}]' > "$logs/voter-init.json"
+  k get events -o json | jq --slurpfile pods "$logs/voter-init.json" '
+    [.items[] | .involvedObject.uid as $uid | select(any($pods[0][]; .uid==$uid and (.source|not))) |
+      {pod:.involvedObject.name,reason,count,firstTimestamp,lastTimestamp,
+       hints:[.message as $m | ["anti-affinity","node affinity","Insufficient cpu","Insufficient memory",
+         "untolerated taint","FailedMount","image pull","Back-off"][] as $hint |
+         select(($m//"")|contains($hint)) | $hint]}]' > "$logs/target-events.json"
+  jq -r '.[]|select(.source|not)|.pod as $pod|.init[]|
+    select(.name=="rhiza-prepare-identity" or .name=="rhiza-await-bootstrap-plan") |
+    select(.restartCount>0 or (.exit//0)!=0 or .running!=null) |
+    [$pod,.name,(.restartCount>0)]|@tsv' "$logs/voter-init.json" | head -n6 |
+  while read -r pod container previous; do
+    k --request-timeout=3s logs "$pod" -c "$container" --previous="$previous" --tail=30 --limit-bytes=16384 2>/dev/null |
+      summarize_guard_log > "$logs/$pod-$container.json"
+  done
+}
 cleanup() {
   rc=$?
   trap - EXIT INT TERM HUP
@@ -104,6 +155,7 @@ cleanup() {
     k get rhizaclusters -o json | jq '[.items[]|{name:.metadata.name,uid:.metadata.uid,
       init:.status.applicationInit.phase,bootstrap:(.status.bootstrapPlan.members|length),
       transition:(.status.authority.transition!=null),anchor:(.status.authority.evidence.Anchor!=null)}]' > "$logs/clusters.json"
+    guard_diagnostics
   fi
   for fault in $faults; do
   if [ -f "$private/$fault.owned" ]; then
@@ -248,6 +300,7 @@ graph_write() {
 graph_rows() {
   http "$1" graph/query "$graph_query" 200 &&
     jq -e --argjson want "$2" '(.rows|sort)==$want' "$private/body" >/dev/null || return 1
+  # shellcheck disable=SC2016 # $key is a Cypher parameter.
   http "$1" graph/query '{"cypher":"MATCH (n:Item {key:$key}) RETURN n.key","args":{"key":"b"},"consistency":"linearizable"}' 200 &&
     jq -e '.rows==[["b"]]' "$private/body" >/dev/null
 }

@@ -168,15 +168,15 @@ func VerifyGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix 
 
 // VerifyGenerationAnchorForPolicy retains the same lineage/GC contract while
 // checking the selected root against the caller's trusted policy.
-func VerifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, expected sqlpolicy.MaterializationPolicy) (GenerationAnchor, error) {
-	return verifyGenerationAnchorForPolicy(ctx, bucket, prefix, expectedMembership, expectedAnchorHash, nil, expected)
+func VerifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, expected sqlpolicy.MaterializationPolicy, indexes ...types.GraphNodePropertyIndex) (GenerationAnchor, error) {
+	return verifyGenerationAnchorForPolicy(ctx, bucket, prefix, expectedMembership, expectedAnchorHash, nil, expected, indexes...)
 }
 
 func verifyGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead) (GenerationAnchor, error) {
 	return verifyGenerationAnchorForPolicy(ctx, bucket, prefix, expectedMembership, expectedAnchorHash, fixedHead, sqlpolicy.LegacyMaterializationPolicy)
 }
 
-func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead, expected sqlpolicy.MaterializationPolicy) (GenerationAnchor, error) {
+func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead, expected sqlpolicy.MaterializationPolicy, indexes ...types.GraphNodePropertyIndex) (GenerationAnchor, error) {
 	if err := expected.Validate(); err != nil {
 		return GenerationAnchor{}, err
 	}
@@ -198,7 +198,7 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 		}
 	}
 	intent, ok, err := readForkIntent(ctx, bucket, prefix)
-	if err != nil || !ok || intent.Version != anchor.Version+1 || intent.ApplicationProtocol != anchor.ApplicationProtocol || intent.Reconfiguration != anchor.Reconfiguration || intent.OperationID != anchor.OperationID || intent.SourcePrefix != anchor.SourcePrefix || intent.TargetPrefix != anchor.TargetPrefix || intent.ManifestHash != anchor.SourceManifest || intent.SourceBootstrapHash != anchor.SourceBootstrap {
+	if err != nil || !ok || intent.GraphIndexHash != managedForkIndexHash(indexes) || intent.Version != anchor.Version+1 || intent.ApplicationProtocol != anchor.ApplicationProtocol || intent.Reconfiguration != anchor.Reconfiguration || intent.OperationID != anchor.OperationID || intent.SourcePrefix != anchor.SourcePrefix || intent.TargetPrefix != anchor.TargetPrefix || intent.ManifestHash != anchor.SourceManifest || intent.SourceBootstrapHash != anchor.SourceBootstrap {
 		return GenerationAnchor{}, fmt.Errorf("generation anchor does not match fork intent")
 	}
 	membershipHash, err := membershipHash(expectedMembership)
@@ -252,7 +252,7 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 		}
 		if baseAnchor != nil {
 			if managed {
-				if err := verifyManagedGenerationRoot(ctx, bucket, anchor); err != nil {
+				if err := verifyManagedGenerationRoot(ctx, bucket, anchor, indexes...); err != nil {
 					return GenerationAnchor{}, err
 				}
 				return anchor, nil
