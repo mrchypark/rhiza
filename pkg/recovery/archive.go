@@ -716,18 +716,13 @@ func (p publishedExtents) metadata(current []Extent) []Extent {
 
 func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, publication publishedExtents) error {
 	name := m.key("archive/head.bin")
-	attributes, data, err := m.readPublishedHead(ctx, name)
-	if err != nil {
-		return err
-	}
-	head, err := decodeHead(data)
+	attributes, head, err := m.readPublishedHead(ctx, name, expected.Generation, priorCAS != nil)
 	if err != nil {
 		return err
 	}
 	if !archiveHeadsEqual(head, expected) {
 		// A competing publisher won before readback. We already have its
-		// version-bound body. On either remote or local movement discard it
-		// and retry with an ordinary live load.
+		// version-bound body. Never install it before the final live check.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -767,25 +762,37 @@ func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead
 	return nil
 }
 
-// A version returned with the GET replaces only the first Attributes call.
-// Keep the final check: another publisher can advance HEAD during readback.
-func (m *Manager) readPublishedHead(ctx context.Context, name string) (objstore.ObjectAttributes, []byte, error) {
+// A competing publication must pass validateLoadedHead, which performs its
+// own final live version check after chain validation. Only that path may
+// defer the Attributes call; never install a GET version alone.
+func (m *Manager) readPublishedHead(ctx context.Context, name string, generation uint64, warm bool) (objstore.ObjectAttributes, archiveHead, error) {
 	r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
 	if err != nil {
-		return objstore.ObjectAttributes{}, nil, err
+		return objstore.ObjectAttributes{}, archiveHead{}, err
 	}
 	if r != nil {
 		data, err := readLimitedObject(r, name, maxInlineHeadSize)
 		if err = errors.Join(err, r.Close()); err != nil {
-			return objstore.ObjectAttributes{}, nil, err
+			return objstore.ObjectAttributes{}, archiveHead{}, err
+		}
+		head, decodeErr := decodeHead(data)
+		if warm && decodeErr == nil && head.Generation > generation {
+			return objstore.ObjectAttributes{Version: version}, head, nil
 		}
 		after, err := m.bucket.Attributes(ctx, name)
-		if err != nil || sameObjectVersion(version, after.Version) {
-			return after, data, err
+		if err != nil {
+			return objstore.ObjectAttributes{}, archiveHead{}, err
+		}
+		if sameObjectVersion(version, after.Version) {
+			return after, head, decodeErr
 		}
 	}
 	attrs, data, _, err := m.readStableObject(ctx, name, nil, false, maxInlineHeadSize)
-	return attrs, data, err
+	if err != nil {
+		return objstore.ObjectAttributes{}, archiveHead{}, err
+	}
+	head, err := decodeHead(data)
+	return attrs, head, err
 }
 
 func extentRef(extent Extent) Extent {
