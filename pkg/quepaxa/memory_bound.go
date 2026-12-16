@@ -454,19 +454,30 @@ func (c *Core) excludeLiveCandidatesLocked(candidates map[ValueHash]struct{}) {
 	if len(candidates) == 0 {
 		return
 	}
+	// For one remaining candidate, avoid hashing every live reference on a miss.
+	single := len(candidates) == 1
+	var target ValueHash
+	if single {
+		for hash := range candidates {
+			target = hash
+		}
+	}
+	exclude := func(hash ValueHash) bool {
+		if single && hash != target {
+			return false
+		}
+		delete(candidates, hash)
+		return len(candidates) == 0
+	}
 	for _, d := range c.decided {
-		delete(candidates, d.Hash)
-		if len(candidates) == 0 {
+		if exclude(d.Hash) {
 			return
 		}
 	}
 	for _, state := range c.recorders {
 		for _, p := range []*Proposal{state.FirstCurrent, state.AggregateCurrent, state.AggregatePrior} {
-			if p != nil {
-				delete(candidates, p.Hash)
-				if len(candidates) == 0 {
-					return
-				}
+			if p != nil && exclude(p.Hash) {
+				return
 			}
 		}
 	}

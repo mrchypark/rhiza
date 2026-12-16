@@ -479,6 +479,39 @@ func TestCoreColdEvictionPrunesSupersededSealedRoots(t *testing.T) {
 	}
 }
 
+func TestExcludeLiveSingletonParity(t *testing.T) {
+	// Include the zero hash as a dead candidate and vary only the final byte.
+	var hashes [7]ValueHash
+	for i := range hashes {
+		hashes[i][31] = byte(i)
+	}
+	core := &Core{
+		decided: map[Slot]DecidedValue{1: {Hash: hashes[1]}},
+		recorders: map[Slot]ISR{2: {
+			FirstCurrent:     &Proposal{Hash: hashes[2]},
+			AggregateCurrent: &Proposal{Hash: hashes[3]},
+			AggregatePrior:   &Proposal{Hash: hashes[4]},
+		}},
+		pinnedValues: map[ValueHash]int{hashes[5]: 1},
+		recentStaged: map[ValueHash]struct{}{hashes[6]: {}},
+	}
+	for i, name := range []string{"dead", "decided", "first", "current", "prior", "pinned", "recent"} {
+		t.Run(name, func(t *testing.T) {
+			hash := hashes[i]
+			for _, candidates := range []map[ValueHash]struct{}{
+				{hash: {}},
+				{hash: {}, hashes[5]: {}, hashes[6]: {}},
+				{hash: {}, {1}: {}},
+			} {
+				core.excludeLiveCandidatesLocked(candidates)
+				if _, remains := candidates[hash]; remains != (i == 0) {
+					t.Fatalf("candidate remains = %t, want %t", remains, i == 0)
+				}
+			}
+		})
+	}
+}
+
 func TestPruneDeadValuesReferenceParity(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
