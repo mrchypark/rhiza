@@ -120,8 +120,9 @@ func (n *Node) managedVoterProfileFor(config *types.ExecutionConfig) (*managedVo
 }
 
 type localVoterState struct {
-	identity *voterIdentity
-	hadWAL   bool
+	identity            *voterIdentity
+	hadWAL              bool
+	openForRegistration func() (*qlog.WAL, error)
 }
 
 // PreparePersistentVoter creates a new disk identity, never a replacement for
@@ -426,6 +427,24 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 	// resolves concurrent first voters with different codec choices.
 	if config.ObjStoreArchiveCompression && clusterData != nil && !bytes.Equal(clusterData, clusterWant) {
 		return fmt.Errorf("%w: immutable voter registration differs", ErrVoterStateLost)
+	}
+	if local.openForRegistration != nil {
+		if registered != nil {
+			remote := *local.identity
+			remote.Registered = true
+			expected, _ := json.Marshal(remote)
+			if !bytes.Equal(registered, expected) {
+				return fmt.Errorf("%w: immutable voter registration differs", ErrVoterStateLost)
+			}
+		}
+		wal, err = local.openForRegistration()
+		if err != nil {
+			return err
+		}
+		current, ok := wal.Identity()
+		if ok != hasBinding || !bytes.Equal(current, bound) {
+			return fmt.Errorf("%w: WAL binding changed during registration", ErrVoterStateLost)
+		}
 	}
 	if local.identity == nil {
 		var nonce [32]byte

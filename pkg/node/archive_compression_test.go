@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -15,6 +18,82 @@ import (
 )
 
 const compressionRegistrationKey = "cluster/voters/membership.json"
+
+func TestArchiveCompressionOpenFailurePreservesWAL(t *testing.T) {
+	var available atomic.Bool
+	store := &managedTestObjectStore{objects: make(map[string][]byte)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if available.Load() {
+			store.serve(w, r)
+			return
+		}
+		http.Error(w, "registration unavailable", http.StatusForbidden)
+	}))
+	defer server.Close()
+	config := func() *types.ExecutionConfig {
+		c := voterTestConfig(t)
+		c.PeerToken = "a-token"
+		c.ObjStoreBucket, c.ObjStoreRegion = "prepared-target", "us-east-1"
+		c.ObjStoreEndpoint = strings.TrimPrefix(server.URL, "http://")
+		c.ObjStoreAccessKey, c.ObjStoreSecretKey, c.ObjStoreInsecure = "test", "test", true
+		return c
+	}
+	t.Run("raw mismatch", func(t *testing.T) {
+		c := config()
+		b := objstore.NewInMemBucket()
+		defer b.Close()
+		if err := registerTestVoter(t, c, b, false); err != nil {
+			t.Fatal(err)
+		}
+		// A mutable WAL open removes unreferenced segments.
+		leftover := filepath.Join(c.DataDir, "qlog", "seg_999.log")
+		if err := os.WriteFile(leftover, []byte("retain"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c.ObjStoreArchiveCompression = true
+		if err := New(c).Open(t.Context()); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("unexpected startup result: %v", err)
+		}
+		if data, err := os.ReadFile(leftover); err != nil || string(data) != "retain" {
+			t.Fatalf("rejected startup changed WAL: %v", err)
+		}
+	})
+	t.Run("retry registration", func(t *testing.T) {
+		c := config()
+		c.ObjStoreArchiveCompression = true
+		for i := range 2 {
+			err := New(c).Open(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "read voter registration") {
+				t.Fatalf("attempt %d did not reach registration: %v", i, err)
+			}
+		}
+		available.Store(true)
+		c.PeerAddr = "127.0.0.1:0"
+		for i := range c.Members {
+			c.Members[i].PeerURL = "quic://127.0.0.1:0"
+		}
+		for range 2 {
+			n := New(c)
+			if err := n.Open(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		leftover := filepath.Join(c.DataDir, "qlog", "seg_999.log")
+		if err := os.WriteFile(leftover, []byte("retain"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store.put(compressionRegistrationKey, []byte("{}"))
+		if err := New(c).Open(t.Context()); !errors.Is(err, ErrVoterStateLost) {
+			t.Fatalf("changed remote registration accepted: %v", err)
+		}
+		if data, err := os.ReadFile(leftover); err != nil || string(data) != "retain" {
+			t.Fatalf("remote mismatch changed WAL: %v", err)
+		}
+	})
+}
 
 func TestArchiveCompressionRegistration(t *testing.T) {
 	for _, enabled := range []bool{false, true} {

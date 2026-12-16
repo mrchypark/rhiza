@@ -426,6 +426,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if err != nil {
 		return err
 	}
+	if localVoter.identity != nil && (localVoter.identity.ArchiveCodec != "") != n.config.ObjStoreArchiveCompression {
+		return fmt.Errorf("%w: voter archive codec changed", ErrVoterStateLost)
+	}
 	if n.config.ObjStoreArchiveCompression && localVoter.identity == nil {
 		empty, err := managedMaterializerFilesAbsent(n.config.DataDir)
 		if err != nil {
@@ -535,9 +538,34 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 
 	// 2. Open WAL
+	maxWALBytes := n.config.MaxWALBytes
+	if maxWALBytes == 0 {
+		maxWALBytes = 4 << 30
+	}
 	var wal *qlog.WAL
 	if n.config.Local {
 		wal, err = qlog.OpenLocalDeferredCleanup(n.config.DataDir + "/qlog")
+	} else if n.config.ObjStoreArchiveCompression {
+		// Keep the directory lock across inspection and mutable open. A
+		// failed registration read must neither repair an existing WAL nor
+		// create an unregistered manifest that blocks a fresh retry.
+		dir := filepath.Join(n.config.DataDir, "qlog")
+		wal, err = qlog.OpenReadOnly(dir)
+		localVoter.openForRegistration = func() (*qlog.WAL, error) {
+			n.wal = nil
+			if err := wal.Close(); err != nil {
+				return nil, err
+			}
+			writable, err := qlog.Open(dir)
+			if err != nil {
+				return nil, err
+			}
+			wal, n.wal = writable, writable
+			if err := wal.SetMaxBytes(maxWALBytes); err != nil {
+				return nil, err
+			}
+			return writable, nil
+		}
 	} else {
 		openStage = "runtime_wal_open"
 		wal, err = qlog.Open(n.config.DataDir + "/qlog")
@@ -546,11 +574,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		return fmt.Errorf("open WAL: %w", err)
 	}
 	n.wal = wal
-	maxWALBytes := n.config.MaxWALBytes
-	if maxWALBytes == 0 {
-		maxWALBytes = 4 << 30
-	}
-	if maxWALBytes > 0 {
+	if maxWALBytes > 0 && !n.config.ObjStoreArchiveCompression {
 		if err := wal.SetMaxBytes(maxWALBytes); err != nil {
 			return err
 		}
