@@ -10,6 +10,69 @@ import (
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
+func TestManagedGraphIndexResumePartialDDL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sqlite.db")
+	indexes := []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}, {Label: "Item", Property: "code"}}
+	withOpen := func(run func(*Materializer)) {
+		t.Helper()
+		m, err := OpenManagedSQLKVGraphWithAppendOnlyOriginals(path, 1, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		run(m)
+	}
+	// Persist the state between the first and second DDL, before any replay.
+	withOpen(func(m *Materializer) {
+		if err := m.bindManagedGraphIndexes(indexes, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureGraphNodePropertyIndexes(m.graph, indexes[:1]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	withOpen(func(m *Materializer) {
+		if err := m.ConfigureLocalGraphNodePropertyIndexes(indexes[:1]); err == nil {
+			t.Fatal("accepted the physical subset instead of the bound declaration at tip zero")
+		}
+	})
+	withOpen(func(m *Materializer) {
+		if err := m.ConfigureLocalGraphNodePropertyIndexes(indexes); err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		for i := range 256 {
+			value := graphOriginalValue(t, types.GraphCommand{RequestID: fmt.Sprint(i), Cypher: fmt.Sprintf("CREATE (:Item {id: %d, code: %d})", i, 255-i)})
+			if err := m.Apply(ctx, uint64(i+1), value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// A scan exceeds this budget. Both indexes must find the same node.
+		options := graphQueryOptions()
+		options.MaxWork = 128
+		if err := m.graph.db.View(func(tx *latticedb.Tx) error {
+			var node uint64
+			for i, index := range indexes {
+				starts, err := managedGraphStarts(ctx, tx, index.Label, index.Property, []int64{42, 213}[i], options)
+				if err != nil {
+					return fmt.Errorf("lookup by %s: %w", index.Property, err)
+				}
+				if len(starts) != 1 || i > 0 && starts[0] != node {
+					return fmt.Errorf("unexpected starts by %s: %v", index.Property, starts)
+				}
+				node = starts[0]
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestManagedGraphIndexPlanAndRestore(t *testing.T) {
 	ctx := t.Context()
 	indexes := []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}, {Label: "Item", Property: "name"}}
