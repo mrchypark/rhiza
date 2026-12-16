@@ -100,6 +100,7 @@ type Core struct {
 	frozenRecoveryMu        sync.Mutex
 	frozenRecoveryAt        time.Time
 	readRounds              readIndexRounds
+	readPeer                atomic.Pointer[readPeerHint]
 	priority                func() (Priority, error)
 	recordBeforeAppend      func()
 
@@ -977,6 +978,17 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 	}
 	readCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Only fixed three-voter rounds need a single remote success. A hint
+	// changes send order only; every counted response belongs to this round.
+	prefer := followMembership && excluded == "" && !c.reconfigEnabled && !c.learner && len(members) == 3
+	var standby NodeID
+	if prefer {
+		standby = c.readStandby(ctx, configID, members)
+	}
+	send := func(id NodeID) {
+		tip, err := transport.ReadTip(readCtx, id)
+		results <- readIndexResult{tip: tip, id: id, err: err}
+	}
 	for _, member := range members {
 		if member.ID == excluded {
 			results <- readIndexResult{id: member.ID, err: ErrQuorumUnavailable}
@@ -986,10 +998,23 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 			results <- readIndexResult{tip: c.Tip(), id: c.nodeID}
 			continue
 		}
-		go func(id NodeID) {
-			tip, err := transport.ReadTip(readCtx, id)
-			results <- readIndexResult{tip: tip, id: id, err: err}
-		}(member.ID)
+		if member.ID != standby {
+			go send(member.ID)
+		}
+	}
+	var hedge <-chan time.Time
+	if standby != "" {
+		timer := time.NewTimer(readPeerHedge)
+		defer timer.Stop()
+		hedge = timer.C
+	}
+	fallback := func() {
+		if hedge != nil {
+			hedge = nil
+			if readCtx.Err() == nil {
+				go send(standby)
+			}
+		}
 	}
 	cluster := Cluster{ConfigID: configID, Members: members}
 	var best readIndexResult
@@ -1013,6 +1038,8 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 	}
 	for responses := 0; responses < len(members); {
 		select {
+		case <-hedge:
+			fallback()
 		case <-ctx.Done():
 			logFailure("context")
 			return 0, "", false, false, ctx.Err()
@@ -1038,6 +1065,9 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 				return 0, "", false, false, ErrQuorumUnavailable
 			}
 			changed = nextChanged
+			if item.err != nil {
+				fallback()
+			}
 			if followMembership {
 				var lag configurationLag
 				if errors.As(item.err, &lag) && lag.ConfigurationLag() {
@@ -1053,6 +1083,9 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 				best = item
 			}
 			if successes == cluster.QuorumSize() {
+				if prefer {
+					c.rememberReadPeer(configID, observed)
+				}
 				return best.tip, best.id, false, false, nil
 			}
 		}
