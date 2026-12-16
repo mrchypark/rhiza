@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path"
 	"strings"
@@ -72,9 +71,12 @@ func TestS3MembershipGenerationForkE2E(t *testing.T) {
 	}()
 
 	targetMembers := make([]rhiza.Member, 3)
+	targetContexts := make([]context.Context, len(targetMembers))
 	for i := range targetMembers {
 		id := fmt.Sprintf("target-%d", i+1)
-		targetMembers[i] = rhiza.Member{ID: quepaxa.NodeID(id), PeerURL: "quic://" + freeUDPAddr(t), PublicKey: rhiza.PeerPublicKey(targetID, id, fmt.Sprintf("target-token-%d", i+1))}
+		peerCtx, addr := e2eVoterPeer(t, ctx, targetID, quepaxa.NodeID(id))
+		targetContexts[i] = peerCtx
+		targetMembers[i] = rhiza.Member{ID: quepaxa.NodeID(id), PeerURL: "quic://" + addr, PublicKey: rhiza.PeerPublicKey(targetID, id, fmt.Sprintf("target-token-%d", i+1))}
 	}
 	sourcePrefix, targetPrefix := sourceID, targetID
 	operationID := generation + "-fork"
@@ -109,19 +111,13 @@ func TestS3MembershipGenerationForkE2E(t *testing.T) {
 	// anchored target membership registered.
 	wrong.PeerToken = "wrong-target-token"
 	wrong.Members[0].PublicKey = rhiza.PeerPublicKey(targetID, string(wrong.Members[0].ID), wrong.PeerToken)
-	blocker, err := net.ListenPacket("udp", wrong.PeerAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The target reservation is the blocker. Do not lend it to this Open:
+	// reaching peer bind would fail with EADDRINUSE, not ErrVoterStateLost.
 	if reopened, err := rhiza.Open(ctx, wrong); reopened != nil || !errors.Is(err, rhiza.ErrVoterStateLost) {
 		if reopened != nil {
 			_ = reopened.Close()
 		}
-		_ = blocker.Close()
 		t.Fatalf("wrong target credentials started or reached peer bind: err=%v", err)
-	}
-	if err := blocker.Close(); err != nil {
-		t.Fatal(err)
 	}
 
 	target := make([]*rhiza.DB, len(targetMembers))
@@ -130,7 +126,7 @@ func TestS3MembershipGenerationForkE2E(t *testing.T) {
 		configs[i] = e2eS3Config(t, targetID, string(member.ID), strings.TrimPrefix(member.PeerURL, "quic://"), targetMembers)
 		configs[i].PeerToken = fmt.Sprintf("target-token-%d", i+1)
 		configs[i].ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
-		target[i], err = rhiza.Open(ctx, configs[i])
+		target[i], err = rhiza.Open(targetContexts[i], configs[i])
 		if err != nil {
 			closeAll(t, target[:i]...)
 			t.Fatalf("open target voter %s: %v", member.ID, err)
@@ -154,7 +150,7 @@ func TestS3MembershipGenerationForkE2E(t *testing.T) {
 	if err := target[0].Close(); err != nil {
 		t.Fatal(err)
 	}
-	restarted, err := rhiza.Open(ctx, configs[0])
+	restarted, err := rhiza.Open(targetContexts[0], configs[0])
 	if err != nil {
 		t.Fatalf("restart target preserves anchored lineage: %v", err)
 	}

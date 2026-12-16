@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -33,14 +36,46 @@ func e2eS3Config(t *testing.T, clusterID, nodeID, peerAddr string, members []rhi
 	}
 }
 
+// Keep the socket bound while the roster is assembled and earlier voters dial.
+// Open borrows this same transport, including on a same-identity restart.
+func e2eVoterPeer(t *testing.T, ctx context.Context, clusterID string, id rhiza.NodeID) (context.Context, string) {
+	t.Helper()
+	return mixedProviderPeer(t, ctx, types.ClusterID(clusterID), id)
+}
+
+func TestMembershipVoterPeerReservation(t *testing.T) {
+	const cluster, id, token = "membership-reservation", "voter-3", "test-token"
+	ctx, addr := e2eVoterPeer(t, t.Context(), cluster, id)
+	cfg := rhiza.Config{ClusterID: cluster, NodeID: id, DataDir: t.TempDir(), PeerAddr: addr, PeerToken: token,
+		Members: []rhiza.Member{{ID: id, PeerURL: "quic://" + addr, PublicKey: rhiza.PeerPublicKey(cluster, id, token)}}}
+	for range 2 {
+		if other, err := net.ListenPacket("udp", addr); err == nil {
+			_ = other.Close()
+			t.Fatal("voter address was available to another listener before Open")
+		} else if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+		db, err := rhiza.Open(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func e2eVoters(t *testing.T, ctx context.Context, clusterID string, count int, durability ...rhiza.ObjectStoreDurability) ([]*rhiza.DB, []rhiza.Member) {
 	t.Helper()
 	names := []string{"voter-1", "voter-2", "voter-3"}
 	tokens := []string{"voter-token-1", "voter-token-2", "voter-token-3"}
 	members := make([]rhiza.Member, count)
+	peerContexts := make([]context.Context, count)
 	for i := range members {
+		peerCtx, addr := e2eVoterPeer(t, ctx, clusterID, quepaxa.NodeID(names[i]))
+		peerContexts[i] = peerCtx
 		members[i] = rhiza.Member{
-			ID: quepaxa.NodeID(names[i]), PeerURL: "quic://" + freeUDPAddr(t),
+			ID: quepaxa.NodeID(names[i]), PeerURL: "quic://" + addr,
 			PublicKey: rhiza.PeerPublicKey(clusterID, names[i], tokens[i]),
 		}
 	}
@@ -51,7 +86,7 @@ func e2eVoters(t *testing.T, ctx context.Context, clusterID string, count int, d
 		if len(durability) != 0 {
 			config.ObjStoreDurability = durability[0]
 		}
-		db, err := rhiza.Open(ctx, config)
+		db, err := rhiza.Open(peerContexts[i], config)
 		if err != nil {
 			t.Fatalf("open voter %s: %v", m.ID, err)
 		}
