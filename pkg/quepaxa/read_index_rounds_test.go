@@ -126,6 +126,64 @@ func (p *readRoundPeer) ReadTip(ctx context.Context, to NodeID) (Slot, error) {
 	return Slot(call), nil
 }
 
+func TestReadIndexBoundedAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		fixed, prior, joined, cancel bool
+		arrivals, wantYields         int
+	}{
+		{name: "idle", fixed: true},
+		{name: "stalled prior", fixed: true, prior: true, wantYields: 1},
+		{name: "no progress", fixed: true, joined: true, arrivals: 2, wantYields: 3},
+		{name: "continuous", fixed: true, prior: true, arrivals: 10, wantYields: 4},
+		{name: "cancel", fixed: true, prior: true, arrivals: 10, cancel: true, wantYields: 1},
+		{name: "other roster", prior: true, arrivals: 10, wantYields: 1},
+		{name: "other roster no prior", joined: true, arrivals: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r readIndexRounds
+			if tc.prior {
+				r.enter(t.Context())
+				r.seal(tc.fixed)
+				defer r.finish() // Prior RPC remains stalled until after the test.
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r.enter(ctx)
+			defer r.finish()
+			var shared *readIndexBatch
+			join := func() {
+				b, _ := r.enter(t.Context())
+				if b == nil || shared != nil && shared != b {
+					t.Fatal("admission split before seal")
+				}
+				shared = b
+			}
+			if tc.joined {
+				join()
+			}
+			yields := 0
+			got := r.sealWithYield(tc.fixed, func() {
+				yields++
+				if yields <= tc.arrivals {
+					join()
+				}
+				if tc.cancel {
+					cancel()
+				}
+			})
+			if got != shared || yields != tc.wantYields {
+				t.Fatalf("shared=%v yields=%d want %d", got == shared, yields, tc.wantYields)
+			}
+			if late, _ := r.enter(t.Context()); late != nil {
+				t.Fatal("late reader reused sealed observations")
+			}
+			r.seal(tc.fixed)
+			r.finish()
+		})
+	}
+}
+
 func TestReadIndexSharesOnlyBeforeFirstObservation(t *testing.T) {
 	for _, mode := range []string{"late", "cancel-owner", "cancel-waiter", "exclude"} {
 		t.Run(mode, func(t *testing.T) {
@@ -220,7 +278,7 @@ func TestReadIndexWaiterRechecksVoterBeforeSharingSuccess(t *testing.T) {
 		result <- err
 	}()
 	waitReadRoundJoin(t, ctx, c)
-	b := c.readRounds.seal()
+	b := c.readRounds.seal(false)
 	b.configID, b.tip, b.source, b.ok = configID, 99, "n2", true
 	c.mu.Lock()
 	c.observer = true

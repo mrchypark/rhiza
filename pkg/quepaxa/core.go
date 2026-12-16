@@ -963,10 +963,11 @@ func (c *Core) readIndexRound(ctx context.Context, transport Transport, configID
 func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, configID uint, members []Member, excluded NodeID, changed <-chan struct{}, followMembership, grouped bool) (tip Slot, source NodeID, transition, lagging bool, err error) {
 	results := make(chan readIndexResult, len(members))
 	observed := make([]readIndexResult, 0, len(members))
+	prefer := followMembership && excluded == "" && !c.reconfigEnabled && !c.learner && len(members) == 3
 	if grouped {
 		// Seal before observing any tip or calling into the context again:
 		// WithCancel can invoke a custom Done method that reenters ReadIndex.
-		batch := c.readRounds.seal()
+		batch := c.readRounds.seal(prefer)
 		defer func() {
 			if batch != nil {
 				batch.configID, batch.tip, batch.source = configID, tip, source
@@ -980,7 +981,6 @@ func (c *Core) collectReadIndexRound(ctx context.Context, transport Transport, c
 	defer cancel()
 	// Only fixed three-voter rounds need a single remote success. A hint
 	// changes send order only; every counted response belongs to this round.
-	prefer := followMembership && excluded == "" && !c.reconfigEnabled && !c.learner && len(members) == 3
 	var standby NodeID
 	if prefer {
 		standby = c.readStandby(ctx, configID, members)
