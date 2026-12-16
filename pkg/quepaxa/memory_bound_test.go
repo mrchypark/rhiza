@@ -479,6 +479,58 @@ func TestCoreColdEvictionPrunesSupersededSealedRoots(t *testing.T) {
 	}
 }
 
+func TestPruneDeadValuesReferenceParity(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		size              int
+		recovering, sweep bool
+	}{
+		{"small", 8, false, false},
+		{"threshold-after-delete", 257, false, false},
+		{"full-sweep", 258, false, true},
+		{"recovering", 258, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := &Core{
+				values:           make(map[ValueHash][]byte),
+				valueDurable:     make(map[ValueHash]bool),
+				recovering:       tc.recovering,
+				maxRetainedSlots: 8,
+			}
+			candidates := make(map[ValueHash]struct{})
+			hashes := make([]ValueHash, tc.size)
+			for i := range hashes {
+				value := numberedTestPayload(i, 16)
+				hashes[i] = sha256.Sum256(value)
+				core.values[hashes[i]] = value
+				core.valueDurable[hashes[i]] = true
+				if i < 7 {
+					candidates[hashes[i]] = struct{}{}
+				}
+			}
+			// The evicted hash can still occur in another slot, even when
+			// byHash no longer indexes it, or only in an older proposal.
+			core.decided = map[Slot]DecidedValue{9: {Hash: hashes[0]}}
+			core.recorders = map[Slot]ISR{10: {
+				FirstCurrent:     &Proposal{Hash: hashes[1]},
+				AggregateCurrent: &Proposal{Hash: hashes[2]},
+				AggregatePrior:   &Proposal{Hash: hashes[3]},
+			}}
+			core.pinnedValues = map[ValueHash]int{hashes[4]: 2}
+			core.recentStaged = map[ValueHash]struct{}{hashes[5]: {}}
+			core.pruneDeadValuesLocked(candidates)
+			for i, hash := range hashes {
+				want := i < 6 || (i > 6 && !tc.sweep)
+				_, present := core.values[hash]
+				durable, tracked := core.valueDurable[hash]
+				if present != want || tracked != want || durable != want {
+					t.Fatalf("index %d: present=%t tracked=%t durable=%t want=%t", i, present, tracked, durable, want)
+				}
+			}
+		})
+	}
+}
+
 func TestPruneDeadValuesPreservesRecentStagedAndPinned(t *testing.T) {
 	wal, err := qlog.Open(t.TempDir())
 	if err != nil {
