@@ -11,6 +11,17 @@ import (
 
 func TestS3MembershipInlineArchiveLearnerPromotion(t *testing.T) {
 	_, _ = requireS3E2E(t)
+	for _, durability := range []rhiza.ObjectStoreDurability{
+		rhiza.ObjectStoreDurabilityBeforeAck,
+		rhiza.ObjectStoreDurabilityAsync,
+	} {
+		t.Run(string(durability), func(t *testing.T) {
+			testS3MembershipInlineArchiveLearnerPromotion(t, durability)
+		})
+	}
+}
+
+func testS3MembershipInlineArchiveLearnerPromotion(t *testing.T, durability rhiza.ObjectStoreDurability) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	clusterID := fmt.Sprintf("membership-inline-%d", time.Now().UnixNano())
@@ -18,7 +29,7 @@ func TestS3MembershipInlineArchiveLearnerPromotion(t *testing.T) {
 		config.ObjStoreArchiveCompression = true
 		config.ObjStoreArchiveInline = true
 	}
-	voters, members := e2eVotersWithConfig(t, ctx, clusterID, 3, inline, rhiza.ObjectStoreDurabilityBeforeAck)
+	voters, members := e2eVotersWithConfig(t, ctx, clusterID, 3, inline, durability)
 	defer closeAll(t, voters...)
 	if _, err := voters[0].Execute(ctx, rhiza.ExecuteRequest{
 		RequestID: "inline-schema", SQL: "CREATE TABLE inline_membership (id INTEGER PRIMARY KEY, name TEXT)",
@@ -48,7 +59,7 @@ func TestS3MembershipInlineArchiveLearnerPromotion(t *testing.T) {
 		t.Fatalf("remove inline voter: %v", err)
 	}
 	config := learnerS3Config(t, clusterID, freeUDPAddr(t), members, "inline-learner-token")
-	config.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	config.ObjStoreDurability = durability
 	inline(&config)
 	learner, err := rhiza.Open(ctx, config)
 	if err != nil {
