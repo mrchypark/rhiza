@@ -28,6 +28,11 @@ func managedGraphInstallFixture(t *testing.T) ManagedGraphInstall {
 
 func managedGraphInstallFixtureForProtocol(t *testing.T, protocol string) ManagedGraphInstall {
 	t.Helper()
+	return managedGraphIndexedInstallFixture(t, protocol, nil)
+}
+
+func managedGraphIndexedInstallFixture(t *testing.T, protocol string, indexes []types.GraphNodePropertyIndex) ManagedGraphInstall {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "sqlite.db")
 	var m *Materializer
 	var err error
@@ -44,6 +49,9 @@ func managedGraphInstallFixtureForProtocol(t *testing.T, protocol string) Manage
 			t.Error(err)
 		}
 	})
+	if err := m.ConfigureLocalGraphNodePropertyIndexes(indexes); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.Apply(context.Background(), 1, graphOriginalValue(t, types.GraphCommand{RequestID: "verified", Cypher: `CREATE (:Item {id: 'verified'})`})); err != nil {
 		t.Fatal(err)
 	}
@@ -66,9 +74,32 @@ func managedGraphInstallFixtureForProtocol(t *testing.T, protocol string) Manage
 	// This is an installer unit boundary, not a Core certificate fixture.
 	// Node authenticates the cut in its separate public startup qualification.
 	h := sha256.Sum256([]byte("unit-owner-authenticated-cut"))
-	return ManagedGraphInstall{ApplicationProtocol: protocol, Cut: ManagedGraphInstallCut{BindingHash: h, WALBindingHash: h, ConfigID: 1,
+	return ManagedGraphInstall{ApplicationProtocol: protocol, LocalGraphNodePropertyIndexes: indexes, Cut: ManagedGraphInstallCut{BindingHash: h, WALBindingHash: h, ConfigID: 1,
 		CheckpointSlot: tip, CheckpointRoot: h, CheckpointStateHash: h, CheckpointPrefixHash: h,
 		CertifiedTip: tip, CertifiedPrefixHash: h, ExpectedGraphHistory: history, IdempotencyWindow: 1024}, Files: files}
+}
+
+func TestManagedGraphIndexedPairInstall(t *testing.T) {
+	protocol := sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol
+	input := managedGraphIndexedInstallFixture(t, protocol, []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}})
+	path := filepath.Join(t.TempDir(), "sqlite.db")
+	wrong := input
+	wrong.LocalGraphNodePropertyIndexes = nil
+	if m, err := OpenManagedGraphFromVerifiedPair(t.Context(), path, 1, wrong); err == nil {
+		m.Close()
+		t.Fatal("installed indexed pair without matching profile")
+	}
+	m, err := OpenManagedGraphFromVerifiedPair(t.Context(), path, 1, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if !reflect.DeepEqual(m.graphNodePropertyIndexes, input.LocalGraphNodePropertyIndexes) {
+		t.Fatal("installed materializer lost the configured indexes")
+	}
+	if history, err := m.ManagedGraphHistory(t.Context()); err != nil || history != input.Cut.ExpectedGraphHistory {
+		t.Fatalf("history=%+v err=%v", history, err)
+	}
 }
 
 func TestManagedAppendOnlyGraphInstallAndInspection(t *testing.T) {

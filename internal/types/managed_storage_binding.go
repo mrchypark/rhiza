@@ -8,7 +8,27 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 )
+
+// ValidateManagedGraphIndexes rejects invalid declarations before genesis or
+// host admission. Exact declaration order is part of the immutable profile.
+func ValidateManagedGraphIndexes(protocol string, indexes []GraphNodePropertyIndex) error {
+	if len(indexes) == 0 {
+		return nil
+	}
+	if protocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol || len(indexes) > 64 {
+		return fmt.Errorf("managed Graph indexes require policy 10 and at most 64 declarations")
+	}
+	for _, index := range indexes {
+		if index.Label == "" || index.Property == "" || !utf8.ValidString(index.Label) || !utf8.ValidString(index.Property) {
+			return fmt.Errorf("managed Graph index needs a non-empty UTF-8 label and property")
+		}
+	}
+	return nil
+}
 
 // ManagedStorageBinding preserves the prepared-startup physical source digest.
 // Pass the actual scoped ObjStorePrefix and generation ClusterID. This performs
@@ -58,9 +78,12 @@ func ManagedStorageBinding(c ExecutionConfig) (string, error) {
 			return "", fmt.Errorf("invalid storage endpoint")
 		}
 	}
+	// The common bootstrap digest already binds this value on every voter.
+	// Preserve the exact unindexed bytes, including for an empty JSON array.
 	source, _ := json.Marshal(struct {
 		Provider, Endpoint, Bucket, Prefix, Account, FilesystemDir, Cluster, Region string
 		Insecure                                                                    bool
-	}{provider, endpoint, c.ObjStoreBucket, path.Clean(c.ObjStorePrefix), account, fsDir, string(c.ClusterID), c.ObjStoreRegion, c.ObjStoreInsecure})
+		GraphIndexes                                                                []GraphNodePropertyIndex `json:",omitempty"`
+	}{provider, endpoint, c.ObjStoreBucket, path.Clean(c.ObjStorePrefix), account, fsDir, string(c.ClusterID), c.ObjStoreRegion, c.ObjStoreInsecure, c.LocalGraphNodePropertyIndexes})
 	return fmt.Sprintf("%x", sha256.Sum256(source)), nil
 }

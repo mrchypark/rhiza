@@ -2,12 +2,102 @@ package materializer
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
 	latticedb "github.com/mrchypark/latticedb-go"
 	"github.com/mrchypark/rhiza/internal/types"
 )
+
+func TestManagedGraphIndexPlanAndRestore(t *testing.T) {
+	ctx := t.Context()
+	indexes := []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}, {Label: "Item", Property: "name"}}
+	open := func(path string, policy []types.GraphNodePropertyIndex) *Materializer {
+		t.Helper()
+		m, err := OpenManagedSQLKVGraphWithAppendOnlyOriginals(path, 1, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ConfigureLocalGraphNodePropertyIndexes(policy); err != nil {
+			t.Fatal(errors.Join(err, m.Close()))
+		}
+		return m
+	}
+	check := func(m *Materializer, indexed bool) GraphHistory {
+		t.Helper()
+		history, err := m.ManagedGraphHistory(ctx)
+		if err != nil || history.LastGraphSlot != 256 {
+			t.Fatalf("history=%+v err=%v", history, err)
+		}
+		options := graphQueryOptions()
+		options.MaxWork = 128
+		err = m.graph.db.View(func(tx *latticedb.Tx) error {
+			starts, err := managedGraphStarts(ctx, tx, "Item", "id", int64(42), options)
+			if err == nil && len(starts) != 2 {
+				return fmt.Errorf("got %d starts, want both matches", len(starts))
+			}
+			return err
+		})
+		if indexed && err != nil || !indexed && !errors.Is(err, ErrGraphResourceLimit) {
+			t.Fatalf("indexed=%t err=%v", indexed, err)
+		}
+		return history
+	}
+	path := filepath.Join(t.TempDir(), "sqlite.db")
+	source := open(path, indexes)
+	control := open(filepath.Join(t.TempDir(), "sqlite.db"), nil)
+	defer control.Close()
+	for i := range 256 {
+		id := i
+		if i == 255 {
+			id = 42
+		}
+		value := graphOriginalValue(t, types.GraphCommand{RequestID: fmt.Sprint(i), Cypher: fmt.Sprintf("CREATE (:Item {id: %d})", id)})
+		for _, m := range []*Materializer{source, control} {
+			if err := m.Apply(ctx, uint64(i+1), value); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	history := check(source, true)
+	if check(control, false) != history {
+		t.Fatal("index DDL changed authenticated history")
+	}
+	if err := control.ConfigureLocalGraphNodePropertyIndexes(indexes); err == nil {
+		t.Fatal("enabled indexes after unindexed replay")
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := open(path, indexes)
+	defer reopened.Close()
+	for _, changed := range [][]types.GraphNodePropertyIndex{nil, indexes[:1], {indexes[1], indexes[0]}, {indexes[0], indexes[0], indexes[1]}} {
+		if err := reopened.ConfigureLocalGraphNodePropertyIndexes(changed); err == nil {
+			t.Fatalf("accepted changed policy %v", changed)
+		}
+	}
+	if check(reopened, true) != history {
+		t.Fatal("reopen changed history")
+	}
+	files, _, cleanup, err := reopened.CheckpointFilesAt(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := control.RestoreCheckpoint(ctx, files); err == nil {
+		t.Fatal("accepted indexed checkpoint without policy")
+	}
+	check(control, false)
+	restored := open(filepath.Join(t.TempDir(), "sqlite.db"), indexes)
+	defer restored.Close()
+	if err := restored.RestoreCheckpoint(ctx, files); err != nil {
+		t.Fatal(err)
+	}
+	if check(restored, true) != history {
+		t.Fatal("restore changed history")
+	}
+}
 
 func TestGraphIndexedDuplicateLookupAfterReopen(t *testing.T) {
 	ctx := t.Context()

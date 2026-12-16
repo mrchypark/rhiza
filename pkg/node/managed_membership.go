@@ -532,7 +532,7 @@ func (n *Node) validateManagedMembership(ctx context.Context, change network.Mem
 		return network.ErrNotReady
 	}
 	i := n.managedStartup.Identity
-	source, _, err := n.preparedBindingDigests()
+	source, _, err := n.preparedBindingDigestsForProtocol(i.ApplicationProtocol)
 	if err != nil || source == "" || source != i.PhysicalBinding || source != i.Member.SourceBinding || i.Member.NodeID != string(n.config.NodeID) || i.Member.ClusterUID == "" || i.Member.DeploymentUID == "" || i.Member.Generation < 0 {
 		return fmt.Errorf("managed membership namespace/identity changed")
 	}

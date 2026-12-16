@@ -104,6 +104,9 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	if err := operator.ValidateV1Alpha2ApplicationProfile(cfg.Plan.ApplicationProtocol, cfg.Plan.EvidenceFormat); err != nil {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("unsupported managed startup profile: %w", err))
 	}
+	if err := types.ValidateManagedGraphIndexes(cfg.Plan.ApplicationProtocol, cfg.Runtime.LocalGraphNodePropertyIndexes); err != nil {
+		return nil, logManagedHostOpenFailure(openStage, err)
+	}
 	if cfg.Store == nil || cfg.PodUID == "" {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("exact SQL initialization plan, store, and Pod UID required"))
 	}

@@ -375,8 +375,10 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if err := validateReadAdmissionConfig(n.config); err != nil {
 		return err
 	}
-	if _, err := materializer.ValidateLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
-		return err
+	if n.managedStartup == nil {
+		if _, err := materializer.ValidateLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
+			return err
+		}
 	}
 	if !n.opened.CompareAndSwap(false, true) {
 		return fmt.Errorf("node is already open")
@@ -769,9 +771,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 				return fmt.Errorf("rebuild materializer: %w", err)
 			}
 		}
-		if err := material.ConfigureLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
-			_ = material.Close()
-			return fmt.Errorf("configure local graph indexes: %w", err)
+		if n.materializationPolicy() != sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+			if err := material.ConfigureLocalGraphNodePropertyIndexes(n.config.LocalGraphNodePropertyIndexes); err != nil {
+				_ = material.Close()
+				return fmt.Errorf("configure local graph indexes: %w", err)
+			}
 		}
 		n.material = material
 	}

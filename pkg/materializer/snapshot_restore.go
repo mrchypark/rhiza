@@ -755,9 +755,8 @@ func (m *Materializer) restoreParts(ctx context.Context, parts snapshotParts) er
 	if err == nil && (m.managedProtocol == "" || graphProtocol(m.managedProtocol)) {
 		err = restored.validateRestoredSnapshot()
 	}
-	if err == nil && m.managedProtocol == "" {
-		err = ensureGraphNodePropertyIndexes(restored.graph, m.graphNodePropertyIndexes)
-		restored.graphNodePropertyIndexes = slices.Clone(m.graphNodePropertyIndexes)
+	if err == nil {
+		err = restored.configureGraphIndexes(m.graphNodePropertyIndexes, false)
 	}
 	if err != nil {
 		if restored != nil {
@@ -795,13 +794,10 @@ func (m *Materializer) reopen() error {
 	if err != nil {
 		return err
 	}
-	if m.managedProtocol == "" {
-		if err := ensureGraphNodePropertyIndexes(reopened.graph, m.graphNodePropertyIndexes); err != nil {
-			_ = reopened.Close()
-			return err
-		}
+	if err := reopened.configureGraphIndexes(m.graphNodePropertyIndexes, false); err != nil {
+		_ = reopened.Close()
+		return err
 	}
-	reopened.graphNodePropertyIndexes = slices.Clone(m.graphNodePropertyIndexes)
 	m.adopt(reopened)
 	return nil
 }
