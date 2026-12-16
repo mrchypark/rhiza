@@ -2968,9 +2968,13 @@ func (m *Manager) readObject(ctx context.Context, name string, limit int64) ([]b
 }
 
 func readLimitedObject(r io.Reader, name string, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+	data, buffered := objmetrics.TakeBufferedObject(r)
+	if !buffered {
+		var err error
+		data, err = io.ReadAll(io.LimitReader(r, limit+1))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("object %s exceeds size limit", name)
