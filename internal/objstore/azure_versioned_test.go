@@ -158,11 +158,16 @@ type azureCloseError struct{ io.ReadCloser }
 func (azureCloseError) Close() error { return io.ErrClosedPipe }
 
 func TestAzureVersionedFallback(t *testing.T) {
-	for _, mode := range []string{"missing", "weak", "duplicate", "range", "retry", "resume", "short", "close", "failure", "mismatch", "encoded"} {
+	for _, mode := range []string{"missing", "weak", "duplicate", "range", "retry", "resume", "short", "close", "failure", "transient", "mismatch", "encoded"} {
 		t.Run(mode, func(t *testing.T) {
 			var n atomic.Int32
 			b := azureVersionBucket(t, func(r *http.Request) (*http.Response, error) {
 				res := azureVersionResponse(r, "data")
+				// azblob retries a closed pipe. Keep failing every body to
+				// exercise exhaustion, and separately test a successful retry.
+				if mode == "failure" {
+					res.Body = io.NopCloser(iotest.ErrReader(io.ErrClosedPipe))
+				}
 				if n.Add(1) > 1 {
 					if mode == "resume" {
 						if r.Header.Get("If-Match") != strconv.Quote("data") || strings.Join(r.Header["x-ms-range"], ",") != "bytes=2-" {
@@ -196,7 +201,7 @@ func TestAzureVersionedFallback(t *testing.T) {
 					res.Body = io.NopCloser(strings.NewReader("da"))
 				case "close":
 					res.Body = azureCloseError{res.Body}
-				case "failure":
+				case "transient":
 					res.Body = io.NopCloser(iotest.ErrReader(io.ErrClosedPipe))
 				}
 				return res, nil
@@ -213,7 +218,9 @@ func TestAzureVersionedFallback(t *testing.T) {
 				t.Fatalf("version=%v err=%v want %v", v, err, want)
 			}
 			count := int32(1)
-			if mode == "retry" || mode == "resume" {
+			if mode == "failure" {
+				count += 3 // azblob's default body retries
+			} else if mode == "retry" || mode == "resume" || mode == "transient" {
 				count++
 			}
 			if n.Load() != count {

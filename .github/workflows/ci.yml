@@ -506,7 +506,7 @@ jobs:
           -count=1 -timeout=60s
       - name: Vulnerability scan
         if: matrix.lane == 'vulnerability'
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   # Keep the required check red if either matrix fails, is skipped or is cancelled.
   go:
