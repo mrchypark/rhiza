@@ -1,4 +1,4 @@
-# Build your application with Rhiza v0.41.0 and replace the placeholder image.
+# Build your application with Rhiza v0.41.1 and replace the placeholder image.
 # In runtime.json, set "EmbeddedRuntime": true, ProfileSecretName to orders-runtime
 # and InitImage to the matching operator image from profile.example.json.
 # Supply private storage credentials and an admin token; do not commit secrets.
