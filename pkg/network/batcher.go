@@ -302,11 +302,7 @@ func (b *mutationBatcher[T]) run() {
 				if !coalesce && len(items) == 1 {
 					break collect
 				}
-				// Only HA SQL tracks participants across receipt lookup and
-				// submission. Use this hint solely to skip the final linger
-				// of a substantial, fully collected BeforeAck wave.
-				if len(items) >= 16 && b.publication != nil && !b.localMode && len(b.inflight) == 0 &&
-					b.participants.Load() == int64(len(items)) && hasActive(items, len(items)) {
+				if b.completeBeforeAckWave(items) {
 					break collect
 				}
 				age := time.Since(first.enqueued)
@@ -443,6 +439,13 @@ func adaptiveWait(rate float64, currentBytes int, age time.Duration) time.Durati
 		wait = remainingAge
 	}
 	return wait
+}
+
+// Only HA SQL tracks participants across receipt lookup and submission.
+// Use this hint solely to skip the final linger of a fully collected wave.
+func (b *mutationBatcher[T]) completeBeforeAckWave(items []*batchItem) bool {
+	return len(items) >= 4 && b.publication != nil && !b.localMode && len(b.inflight) == 0 &&
+		b.participants.Load() == int64(len(items)) && hasActive(items, len(items))
 }
 
 func hasActive(items []*batchItem, need int) bool {
