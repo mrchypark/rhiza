@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	latticedb "github.com/mrchypark/latticedb-go"
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
@@ -48,8 +49,28 @@ func waitGraphHostPublicReady(t *testing.T, ctx context.Context, h *Host) {
 	}
 }
 
-func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, protocol string) {
-	configs, fixture := sqlClusterForProtocol(t, protocol)
+func TestManagedGraphIndexedRestart(t *testing.T) {
+	testManagedGraphPublicPublisherWithProtocol(t, true, sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol,
+		types.GraphNodePropertyIndex{Label: "PublishedGraph", Property: "id"})
+}
+
+func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, protocol string, indexes ...types.GraphNodePropertyIndex) {
+	configs, fixture := sqlClusterWithIdentity(t, protocol, 3, types.ObjectStoreDurabilityBeforeAck, false, func(f *sqlStatusFixture, id types.NodeID, _ int) string {
+		return f.reservePeer(t, id)
+	}, "", "", indexes...)
+	if len(indexes) > 0 {
+		for _, cfg := range configs {
+			cfg.Runtime.LocalGraphNodePropertyIndexes = nil
+			h, err := Open(t.Context(), cfg)
+			if h != nil {
+				_ = fixture.closeHost(h)
+				t.Fatal("opened an unbound voter")
+			}
+			if err == nil || !strings.Contains(err.Error(), "installed runtime differs from initialization plan") {
+				t.Fatalf("voter omitted required indexes: %v", err)
+			}
+		}
+	}
 	currentStored := make(chan struct{}, 1)
 	fixture.source.currentStored = currentStored
 	var holdNewRoots atomic.Bool
@@ -241,6 +262,31 @@ func testManagedGraphPublicPublisherWithProtocol(t *testing.T, restart bool, pro
 		rows, err := reopened.GraphQuery(ctx, network.GraphQueryRequest{Cypher: "MATCH (n:PublishedGraph) RETURN n.id", Consistency: "local"})
 		if err != nil || len(rows.Rows) != 2 || rows.AppliedSlot < later.Slot {
 			t.Fatal("public installed pair omitted nonempty certified suffix", rows, err)
+		}
+		if len(indexes) != 0 {
+			for _, id := range []string{"first", "suffix"} {
+				result, err := reopened.GraphQuery(ctx, network.GraphQueryRequest{Cypher: "MATCH (n:PublishedGraph {id: $id}) RETURN n.id", Args: map[string]any{"id": id}, Consistency: "local"})
+				if err != nil || len(result.Rows) != 1 || len(result.Rows[0]) != 1 || result.Rows[0][0] != id {
+					t.Fatalf("restored Graph point query for %q: %+v, %v", id, result, err)
+				}
+			}
+			// A scan can also satisfy these reads. Check the installed native
+			// index after closing the sole writer of this disposable replica.
+			if err := fixture.closeHost(reopened); err != nil {
+				t.Fatal(err)
+			}
+			db, err := latticedb.Open(filepath.Join(cfg.DataDir, "latticedb", "graph.ltdb"), latticedb.OpenOptions{Durability: latticedb.DurabilityStandard})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, index := range indexes {
+				if err := db.CreateNodePropertyIndex(index.Label, index.Property); !errors.Is(err, latticedb.ErrAlreadyExists) {
+					t.Errorf("restored Graph index missing: expected ErrAlreadyExists, got %v", err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		t.Logf("actual public restart installed fresh sqlite inode at original dbPath; paired C=%d certified suffix ACK=%d applied=%d", locator.Index, later.Slot, rows.AppliedSlot)
 	}

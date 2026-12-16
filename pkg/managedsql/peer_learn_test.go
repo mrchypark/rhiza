@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,11 +33,18 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 			defer cancel()
 			configs, fixture := sqlClusterForProtocol(t, protocol)
 			var checkpointRootPUT <-chan string
+			owners := peerLearnOwners{}
+			hosts := make([]*Host, 2)
 			if protocol == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol {
 				// Hold every SQL candidate before it can certify a checkpoint seal.
 				// BeforeAck archives and the Graph first-root publisher stay live.
 				release := make(chan struct{})
-				checkpointRootPUT = gatePeerLearnRoots(t, fixture, release)
+				for i := range hosts {
+					key := "fixture-" + string(configs[i].Runtime.NodeID)
+					configs[i].Runtime.ObjStoreAccessKey = key
+					owners[key] = &sqlWireCloseLifecycle{}
+				}
+				checkpointRootPUT = gatePeerLearnRoots(t, fixture, release, owners)
 				// Hosts close and cancel the blocked requests before this cleanup.
 				t.Cleanup(func() { close(release) })
 			}
@@ -51,12 +61,17 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 				return base.RoundTrip(r)
 			})
 			configs[0].Store.Kube.Client = &client
-			hosts := make([]*Host, 2)
+			closeOwned := func(h *Host) error {
+				if owner := owners[h.cfg.Runtime.ObjStoreAccessKey]; owner != nil {
+					owner.closing.Store(true)
+				}
+				return fixture.closeHost(h)
+			}
 			for i := range hosts {
 				h, err := fixture.open(ctx, configs[i])
 				if h != nil {
 					t.Cleanup(func() {
-						if err := fixture.closeHost(h); err != nil {
+						if err := closeOwned(h); err != nil {
 							t.Error(err)
 						}
 					})
@@ -230,7 +245,7 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 			}
 			before, applied := readWAL(), readApplied()
 			closeStarted = true
-			go func() { closeDone <- fixture.closeHost(hosts[1]) }()
+			go func() { closeDone <- closeOwned(hosts[1]) }()
 			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
 			for {
@@ -261,19 +276,135 @@ func TestActualManagedPeerLearnRequiresRuntimeBinding(t *testing.T) {
 	}
 }
 
-func gatePeerLearnRoots(t *testing.T, fixture *sqlStatusFixture, release chan struct{}) <-chan string {
+// Frozen before opening either Host. Keep each terminal flag through wire
+// shutdown because gated handlers can outlive their own Host.Close.
+type peerLearnOwners map[string]*sqlWireCloseLifecycle
+
+func (owners peerLearnOwners) expected(prefix string, r *http.Request, err error) bool {
+	for key, owner := range owners {
+		if key != "" && strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential="+key+"/") {
+			return owner.expectedCanceledPUT(prefix+"roots/", r, err) || peerLearnCanceledBlock(owner, prefix+"blocks/", r, err)
+		}
+	}
+	return false
+}
+
+func gatePeerLearnRoots(t *testing.T, fixture *sqlStatusFixture, release chan struct{}, owners peerLearnOwners) <-chan string {
 	t.Helper()
 	entered := make(chan string)
-	rootPrefix := "/bucket/" + fixture.source.finalPrefix + "/checkpoint/roots/"
-	// The handler may not read the body until cleanup releases the gate,
-	// after closeHost has returned and its in-progress counter is zero.
-	(&sqlWireCloseLifecycle{}).observePUTFailuresUnder(t, fixture, rootPrefix)
+	prefix := "/bucket/" + fixture.source.finalPrefix + "/checkpoint/"
+	rootPrefix := prefix + "roots/"
+	// Another publisher may still be uploading blocks when Close cancels
+	// the gated publisher. Never release a root early to drain that upload.
+	fixture.source.putReadFailure = func(r *http.Request, err error) {
+		if owners.expected(prefix, r, err) {
+			t.Logf("expected canceled checkpoint PUT path=%s", r.URL.Path)
+			return
+		}
+		t.Errorf("unexpected PUT read failure method=%s path=%s context=%v: %v", r.Method, r.URL.Path, r.Context().Err(), err)
+	}
 	fixture.source.putReady, fixture.source.putRelease = entered, release
 	fixture.source.putPrefix, fixture.source.putSuffix = rootPrefix, ".json"
 	fixture.source.putGate = func(_ context.Context, path string) bool {
 		return strings.HasPrefix(path, rootPrefix)
 	}
 	return entered
+}
+
+// checkpoint.blockKey and its conditional collision fallback blockGenerationKey.
+var peerLearnBlockName = regexp.MustCompile("^[0-9a-f]{64}(?:_([0-9]{20}))?[.]block$")
+
+func peerLearnCanceledBlock(l *sqlWireCloseLifecycle, prefix string, r *http.Request, err error) bool {
+	if !l.expectedCanceledPUT(prefix, r, err) {
+		return false
+	}
+	match := peerLearnBlockName.FindStringSubmatch(strings.TrimPrefix(r.URL.Path, prefix))
+	if match == nil {
+		return false
+	}
+	if match[1] == "" {
+		return true
+	}
+	generation, err := strconv.ParseUint(match[1], 10, 64)
+	return err == nil && generation != 0
+}
+
+func TestPeerLearnBlockCloseScope(t *testing.T) {
+	const prefix = "/bucket/peer-learn/checkpoint/blocks/"
+	name := strings.Repeat("a", 64) + ".block"
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	l := &sqlWireCloseLifecycle{}
+	req := httptest.NewRequestWithContext(ctx, http.MethodPut, prefix+name, nil)
+	if peerLearnCanceledBlock(l, prefix, req, io.ErrUnexpectedEOF) {
+		t.Fatal("accepted cancellation before close")
+	}
+	l.closing.Store(true)
+	if peerLearnCanceledBlock(l, prefix, req.WithContext(t.Context()), io.ErrUnexpectedEOF) ||
+		peerLearnCanceledBlock(l, prefix, req, io.ErrClosedPipe) {
+		t.Fatal("accepted live request or unrelated read error")
+	}
+	if !peerLearnCanceledBlock(l, prefix, req, io.ErrUnexpectedEOF) {
+		t.Fatal("rejected canonical unsuffixed block")
+	}
+	base := prefix + strings.TrimSuffix(name, ".block")
+	for _, path := range []string{
+		"/bucket/other/checkpoint/blocks/" + name, prefix + "nested/" + name,
+		prefix + "invalid.block", prefix + name + ".tmp",
+		base + "_1.block", base + "_00000000000000000000.block",
+		base + "_18446744073709551616.block", base + "_00000000000000000001.block.tmp",
+	} {
+		if peerLearnCanceledBlock(l, prefix, httptest.NewRequestWithContext(ctx, http.MethodPut, path, nil), io.ErrUnexpectedEOF) {
+			t.Fatalf("accepted unrelated PUT %s", path)
+		}
+	}
+}
+
+func TestPeerLearnCloseOnlyAcceptsOwnPublisher(t *testing.T) {
+	const prefix = "/bucket/peer-learn/checkpoint/"
+	owners := peerLearnOwners{"fixture-A": {}, "fixture-B": {}}
+	owners["fixture-B"].closing.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, path := range []string{"roots/delayed.json", "blocks/" + strings.Repeat("a", 64) + "_00000000000000000001.block"} {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPut, prefix+path, nil)
+		for _, key := range []string{"", "fixture-A", "fixture-B-other", "fixture-B"} {
+			req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+key+"/scope")
+			if owners.expected(prefix, req, io.ErrUnexpectedEOF) != (key == "fixture-B") {
+				t.Fatalf("wrong cancellation scope for %s with owner %q", path, key)
+			}
+		}
+	}
+}
+
+func TestPeerLearnCheckpointBlockCanceledDuringClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, control := sqlWireStore(t)
+	control.finalPrefix = "peer-learn"
+	fixture := &sqlStatusFixture{source: control}
+	release := make(chan struct{})
+	defer close(release)
+	owners := peerLearnOwners{"fixture-B": {}}
+	gatePeerLearnRoots(t, fixture, release, owners)
+	path := "/bucket/peer-learn/checkpoint/blocks/c1f69b7f846df9fc70415f2bcbbce30a8f9bb4b5cd0914559795dbcfc7fa6fde_00000000000000000001.block"
+	control.putReadStarted = func(r *http.Request) {
+		if r.URL.Path == path {
+			r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=fixture-B/scope")
+			owners["fixture-B"].closing.Store(true)
+		}
+	}
+	if status, _ := sendTruncatedPut(t, ctx, server, path, []byte("partial"), 96); status != http.StatusBadRequest {
+		t.Fatalf("incomplete block PUT status=%d, want 400", status)
+	}
+	resp, err := server.Client().Head(server.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("partial block HEAD status=%d, want 404", resp.StatusCode)
+	}
 }
 
 func TestPeerLearnDelayedCheckpointBodyAfterClose(t *testing.T) {
@@ -283,7 +414,11 @@ func TestPeerLearnDelayedCheckpointBodyAfterClose(t *testing.T) {
 	control.finalPrefix = "peer-learn"
 	fixture := &sqlStatusFixture{source: control}
 	release := make(chan struct{})
-	entered := gatePeerLearnRoots(t, fixture, release)
+	owners := peerLearnOwners{"fixture-B": {}}
+	entered := gatePeerLearnRoots(t, fixture, release, owners)
+	control.putReadStarted = func(r *http.Request) {
+		r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=fixture-B/scope")
+	}
 	path := "/bucket/peer-learn/checkpoint/roots/delayed.json"
 	// Cancellation at the gate must not fall through to an implicit 200.
 	stopped, stop := context.WithCancel(ctx)
@@ -300,7 +435,7 @@ func TestPeerLearnDelayedCheckpointBodyAfterClose(t *testing.T) {
 		defer close(release)
 		select {
 		case <-entered:
-			fixture.closeLifecycle.closing.Store(true)
+			owners["fixture-B"].closing.Store(true)
 		case <-ctx.Done():
 		}
 	}()

@@ -19,8 +19,34 @@ func setSQLAuthorizer(conn *sqlite3.Conn, writer, readOnly, allowMainMaintenance
 // Catalog discovery runs only under the normal policy. The returned setter
 // changes callbacks without SQL, so it can also restore a strict user scope.
 func sqlAuthorizer(conn *sqlite3.Conn, writer, readOnly bool) (func(bool, bool) error, error) {
-	unsupported := map[string]bool{}
-	if writer {
+	return authorizerWithCatalog(conn, writer, readOnly, nil)
+}
+
+// Only a prefix of plain DML can share catalog discovery. Never re-enable
+// after uncertain SQL: a later savepoint rollback could undo earlier DDL.
+type applyCatalog struct {
+	unsupported map[string]bool
+	disabled    bool
+}
+
+func (c *applyCatalog) forStatement(query string) *applyCatalog {
+	if !c.disabled && !strings.ContainsAny(query, ";\x00") {
+		switch firstSQLKeyword(query) {
+		case "INSERT", "UPDATE", "DELETE", "REPLACE":
+			return c
+		}
+	}
+	*c = applyCatalog{disabled: true}
+	return nil
+}
+
+func authorizerWithCatalog(conn *sqlite3.Conn, writer, readOnly bool, catalog *applyCatalog) (func(bool, bool) error, error) {
+	var unsupported map[string]bool
+	if catalog != nil {
+		unsupported = catalog.unsupported
+	}
+	if writer && unsupported == nil {
+		unsupported = map[string]bool{}
 		query, _, err := conn.Prepare(`PRAGMA main.table_list`)
 		if err != nil {
 			return nil, err
@@ -37,6 +63,9 @@ func sqlAuthorizer(conn *sqlite3.Conn, writer, readOnly bool) (func(bool, bool) 
 		}
 		if closeErr != nil {
 			return nil, closeErr
+		}
+		if catalog != nil {
+			catalog.unsupported = unsupported
 		}
 	}
 	return func(user, allowMainMaintenance bool) error {
@@ -103,11 +132,20 @@ var errSQLPolicyState = errors.New("cannot establish SQL authorizer policy")
 // Native transitions expire cached statements as well as governing runtime
 // preparation inside table-valued PRAGMAs. A failed transition discards the
 // physical connection and must never become a durable rejected receipt.
-func beginUserSQL(conn *sql.Conn, maintenance bool) (func() error, error) {
+func beginUserSQL(conn *sql.Conn, query string) (func() error, error) {
+	maintenance := singleSchemaMaintenanceSQL(query)
 	var set func(bool, bool) error
 	var cause error
 	err := conn.Raw(func(raw any) error {
-		set, cause = sqlAuthorizer(raw.(sqlite3driver.Conn).Raw(), true, false)
+		var catalog *applyCatalog
+		if writer, ok := raw.(*rollbackWitnessConn); ok {
+			writer.mu.Lock()
+			if writer.tx != nil {
+				catalog = writer.tx.catalog.forStatement(query)
+			}
+			writer.mu.Unlock()
+		}
+		set, cause = authorizerWithCatalog(raw.(sqlite3driver.Conn).Raw(), true, false, catalog)
 		if cause == nil {
 			cause = set(true, maintenance)
 		}

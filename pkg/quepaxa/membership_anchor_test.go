@@ -15,6 +15,50 @@ import (
 	"github.com/mrchypark/rhiza/pkg/qlog"
 )
 
+// SendDecision returns at quorum. This harness has no background catch-up,
+// and WaitTip only observes progress, so explicitly learn any missing prefix.
+func catchUpAnchorPrefix(t *testing.T, ctx context.Context, leader, target *Core, cut Slot) {
+	t.Helper()
+	for tip := target.Tip(); tip < cut; tip = target.Tip() {
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("anchor catch-up %s tip=%d cut=%d: %v", target.NodeID(), tip, cut, err)
+		}
+		page, sourceTip, err := leader.DecisionsFrom(tip+1, int(min(64, cut-tip)))
+		if err != nil || len(page) == 0 {
+			t.Fatalf("anchor source for %s tip=%d cut=%d sourceTip=%d count=%d err=%v", target.NodeID(), tip, cut, sourceTip, len(page), err)
+		}
+		if err := target.AcceptCertifiedValues(page); err != nil {
+			t.Fatalf("anchor accept on %s tip=%d cut=%d: %v", target.NodeID(), tip, cut, err)
+		}
+		if got := target.Tip(); got < page[len(page)-1].Slot {
+			t.Fatalf("anchor gap on %s tip=%d pageEnd=%d cut=%d", target.NodeID(), got, page[len(page)-1].Slot, cut)
+		}
+	}
+	if err := target.WaitTip(ctx, cut); err != nil {
+		t.Fatalf("anchor wait on %s tip=%d cut=%d: %v", target.NodeID(), target.Tip(), cut, err)
+	}
+}
+
+func TestMembershipAnchorCatchesUpMissedFinalDecision(t *testing.T) {
+	cores, transport := newTestCluster(t)
+	leader, lagging := cores["n1"], cores["n3"]
+	transport.mu.Lock()
+	transport.dropDecision[lagging.NodeID()] = true
+	transport.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cut, _, err := leader.Propose(ctx, []byte("final-before-anchor"))
+	if err != nil || cut != 1 || lagging.Tip() != 0 {
+		t.Fatalf("expected quorum with missing final decision: cut=%d tip=%d err=%v", cut, lagging.Tip(), err)
+	}
+	catchUpAnchorPrefix(t, ctx, leader, lagging, cut)
+	want, ok := leader.PrefixHash(cut)
+	got, learned := lagging.PrefixHash(cut)
+	if !ok || !learned || got != want {
+		t.Fatalf("certified prefix mismatch at cut %d", cut)
+	}
+}
+
 func TestMembershipAnchorCompactsLongLivedRotationsAndRestoresBase(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -101,22 +145,7 @@ func TestMembershipAnchorCompactsLongLivedRotationsAndRestoresBase(t *testing.T)
 			WALIdentity: strings.Repeat(fmt.Sprintf("%02x", round+0x40), 32),
 		}
 		c := addNode(repl, false)
-		for nextSlot := Slot(1); nextSlot <= leader.Tip(); {
-			decs, tip, err := leader.DecisionsFrom(nextSlot, 64)
-			if err != nil {
-				t.Fatalf("round %d learner catchup: %v", round, err)
-			}
-			if len(decs) == 0 {
-				break
-			}
-			if err := c.AcceptCertifiedValues(decs); err != nil {
-				t.Fatalf("round %d learner catchup accept: %v", round, err)
-			}
-			nextSlot = decs[len(decs)-1].Slot + 1
-			if nextSlot > tip {
-				break
-			}
-		}
+		catchUpAnchorPrefix(t, ctx, leader, c, leader.Tip())
 		cfgID++
 		addTarget := Cluster{ConfigID: cfgID, Members: append(append([]Member(nil), active...), repl)}
 		if _, err := leader.BeginReconfiguration(ctx, addTarget); err != nil {
@@ -198,9 +227,7 @@ func TestMembershipAnchorCompactsLongLivedRotationsAndRestoresBase(t *testing.T)
 		t.Fatalf("anchored CheckpointSeal size=%d B, expected < 16 KiB", len(encodedSeal))
 	}
 	for _, m := range active {
-		if err := cores[m.ID].WaitTip(ctx, cut); err != nil {
-			t.Fatal(err)
-		}
+		catchUpAnchorPrefix(t, ctx, leader, cores[m.ID], cut)
 		if err := cores[m.ID].PrepareCheckpoint(ctx, seal); err != nil {
 			t.Fatalf("PrepareCheckpoint on %s: %v", m.ID, err)
 		}

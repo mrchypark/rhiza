@@ -40,6 +40,7 @@ type voterIdentity struct {
 	Cluster             string `json:"cluster"`
 	Node                string `json:"node"`
 	Membership          string `json:"membership"`
+	ArchiveCodec        string `json:"archive_codec,omitempty"`
 	Store               string `json:"store"`
 	ApplicationProtocol string `json:"application_protocol,omitempty"`
 	BootstrapPlanDigest string `json:"bootstrap_plan_digest,omitempty"`
@@ -119,8 +120,9 @@ func (n *Node) managedVoterProfileFor(config *types.ExecutionConfig) (*managedVo
 }
 
 type localVoterState struct {
-	identity *voterIdentity
-	hadWAL   bool
+	identity            *voterIdentity
+	hadWAL              bool
+	openForRegistration func() (*qlog.WAL, error)
 }
 
 // PreparePersistentVoter creates a new disk identity, never a replacement for
@@ -244,10 +246,21 @@ func loadVoterIdentity(config *types.ExecutionConfig) (localVoterState, error) {
 	return state, nil
 }
 
+func archiveCodec(config *types.ExecutionConfig) string {
+	if config.ObjStoreArchiveInline {
+		return recovery.ArchiveCodecInlineS2
+	}
+	if config.ObjStoreArchiveCompression {
+		return recovery.ArchiveCodecS2
+	}
+	return ""
+}
+
 func voterIdentityFor(config *types.ExecutionConfig) voterIdentity {
 	membership := recovery.NewMembershipRecord(string(config.ClusterID), config.Members, string(config.ObjStoreDurability))
 	store, _ := json.Marshal([]string{config.ObjStoreProvider, config.ObjStoreEndpoint, config.ObjStoreBucket, path.Clean(config.ObjStorePrefix), config.ObjStoreAzureStorageAccount})
 	identity := voterIdentity{Version: voterIdentityVersion, Cluster: string(config.ClusterID), Node: string(config.NodeID), Membership: membership.Membership, Store: fmt.Sprintf("%x", sha256.Sum256(store))}
+	identity.ArchiveCodec = archiveCodec(config)
 	if config.Learner != nil {
 		identity.LearnerPublicKey = fmt.Sprintf("%x", config.Learner.PublicKey[:])
 	}
@@ -288,8 +301,25 @@ func ensureVoterIdentityManaged(ctx context.Context, config *types.ExecutionConf
 	return ensureVoterIdentityWithProfile(ctx, config, bucket, wal, local, enroll, preparedLearner, nil, beforeWrite...)
 }
 
+func validateArchiveClusterPath(config *types.ExecutionConfig) error {
+	if config.ObjStoreArchiveInline && !config.ObjStoreArchiveCompression {
+		return fmt.Errorf("inline archive requires explicit archive compression")
+	}
+	cluster := string(config.ClusterID)
+	if config.ObjStoreArchiveCompression && (cluster == "" || cluster == "." || cluster == ".." || cluster == "/" || path.Base(path.Join(config.ObjStorePrefix, cluster)) != cluster) {
+		return fmt.Errorf("archive compression requires a single cluster path component")
+	}
+	return nil
+}
+
 func ensureVoterIdentityWithProfile(ctx context.Context, config *types.ExecutionConfig, bucket objstore.Bucket, wal *qlog.WAL, local localVoterState, enroll, preparedLearner bool, profile *managedVoterProfileBinding, beforeWrite ...func(context.Context, string) error) error {
+	if err := validateArchiveClusterPath(config); err != nil {
+		return err
+	}
 	want := voterIdentityForProfile(config, profile)
+	if config.ObjStoreArchiveCompression && (bucket == nil || profile != nil || preparedLearner || enroll || config.Local || len(config.Members) < 2 || config.EnableReconfiguration || config.Learner != nil) {
+		return fmt.Errorf("archive compression requires direct fixed-membership HA registration")
+	}
 	if profile != nil && (profile.ApplicationProtocol == "" || profile.BootstrapPlanDigest == "" || profile.MemberConfigDigest == "" || profile.Generation < 0) {
 		return fmt.Errorf("invalid managed voter profile binding")
 	}
@@ -307,6 +337,9 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 	// full pending binding before publishing anything, just as on first Open.
 	if bucket != nil && profile == nil && !enroll && !preparedLearner && !config.EnableReconfiguration && config.Learner == nil &&
 		local.identity != nil && sameVoterIdentity(*local.identity, voterIdentity{Version: voterIdentityVersion, Node: want.Node, Nonce: want.Node}) {
+		if config.ObjStoreArchiveCompression {
+			return fmt.Errorf("%w: archive compression cannot adopt a prepared persistent voter", ErrVoterStateLost)
+		}
 		if !hasBinding || validatePersistentRoster(config) != nil {
 			return fmt.Errorf("%w: invalid persistent voter registration", ErrVoterStateLost)
 		}
@@ -372,7 +405,12 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 	}
 	if clusterData == nil && !enroll {
 		// A namespace containing older database state cannot be auto-adopted.
+		occupied := false
 		if err := bucket.Iter(ctx, path.Join(config.ObjStorePrefix, string(config.ClusterID))+"/", func(key string) error {
+			if config.ObjStoreArchiveCompression {
+				occupied = true
+				return nil
+			}
 			if !strings.HasPrefix(key, prefix+"/") {
 				return ErrVoterEnrollmentRequired
 			}
@@ -380,8 +418,45 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 		}); err != nil {
 			return err
 		}
+		if occupied {
+			// A peer may have registered between our GET and Iter. Only
+			// its exact immutable record can admit this voter.
+			clusterData, err = readVoterRegistration(ctx, bucket, clusterKey)
+			if err != nil {
+				return err
+			}
+			if clusterData == nil {
+				return ErrVoterEnrollmentRequired
+			}
+		}
 	}
-	clusterWant, _ := json.Marshal(recovery.NewMembershipRecord(want.Cluster, config.Members, string(config.ObjStoreDurability)))
+	record := recovery.NewMembershipRecord(want.Cluster, config.Members, string(config.ObjStoreDurability))
+	record.ArchiveCodec = want.ArchiveCodec
+	clusterWant, _ := json.Marshal(record)
+	// Reject an incompatible existing generation before writing even a
+	// pending local registration. The conditional create below still
+	// resolves concurrent first voters with different codec choices.
+	if config.ObjStoreArchiveCompression && clusterData != nil && !bytes.Equal(clusterData, clusterWant) {
+		return fmt.Errorf("%w: immutable voter registration differs", ErrVoterStateLost)
+	}
+	if local.openForRegistration != nil {
+		if registered != nil {
+			remote := *local.identity
+			remote.Registered = true
+			expected, _ := json.Marshal(remote)
+			if !bytes.Equal(registered, expected) {
+				return fmt.Errorf("%w: immutable voter registration differs", ErrVoterStateLost)
+			}
+		}
+		wal, err = local.openForRegistration()
+		if err != nil {
+			return err
+		}
+		current, ok := wal.Identity()
+		if ok != hasBinding || !bytes.Equal(current, bound) {
+			return fmt.Errorf("%w: WAL binding changed during registration", ErrVoterStateLost)
+		}
+	}
 	if local.identity == nil {
 		var nonce [32]byte
 		if _, err := rand.Read(nonce[:]); err != nil {

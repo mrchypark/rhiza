@@ -162,19 +162,16 @@ func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]
 		return nil, 0, nil, err
 	}
 	defer snapshot.Close()
-	file, err := os.CreateTemp(filepath.Dir(m.dbPath), ".rhiza-checkpoint-sqlite-*")
+	// An abandoned upload copy is not an interrupted restore. Keep it on
+	// the same filesystem but outside the live directory's evidence namespace.
+	dir, err := os.MkdirTemp(filepath.Dir(m.dbPath), "rhiza-managed-snapshot-*")
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	path := file.Name()
-	cleanup := func() { _ = os.Remove(path) }
-	if err := file.Close(); err != nil {
-		cleanup()
-		return nil, 0, nil, err
-	}
-	if err := os.Remove(path); err != nil {
-		cleanup()
-		return nil, 0, nil, err
+	path := filepath.Join(dir, ".rhiza-checkpoint-sqlite-copy")
+	cleanup := func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir) // Never recursively delete unexpected evidence.
 	}
 	if err := snapshot.Backup(path); err != nil {
 		cleanup()
@@ -224,6 +221,15 @@ type ManagedApplicationState struct {
 // OpenManagedSQLKV selects a creation-time policy, never an in-place migration.
 func OpenManagedSQLKV(dbPath string, readerCount int, idempotencyWindow ...uint64) (*Materializer, error) {
 	return openWithProtocol(dbPath, readerCount, types.ManagedApplicationProtocolSQLKV, idempotencyWindow...)
+}
+
+// KVRequestStatusByIntentHash is the direct-only KVRequestStatus lookup with
+// a precomputed types.KVFingerprint. It does not certify history or durability.
+func (m *Materializer) KVRequestStatusByIntentHash(ctx context.Context, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
+	if m.managedProtocol != "" {
+		return types.MutationReceipt{}, false, false, fmt.Errorf("direct KV receipt lookup unavailable for managed protocol")
+	}
+	return m.requestStatus(ctx, types.MutationKV, requestID, fingerprint)
 }
 
 // KVRequestStatusFingerprint observes a receipt, fingerprint and logical retry

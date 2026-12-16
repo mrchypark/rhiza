@@ -3,6 +3,7 @@ package rhiza
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -10,6 +11,45 @@ import (
 
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestLearnerFencePrefersVerifiedVoterButRequestsFreshProof(t *testing.T) {
+	dir := t.TempDir()
+	source := newLearnerCheckpointSource(t, dir)
+	r := openTestLearner(t, learnerReplicaConfig(t.TempDir(), dir, "reader"), source)
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	// Exercise voter selection at the empty prefix without changing the
+	// certified history or invoking a real transport.
+	members := r.config.Members
+	defer func() { r.config.Members = members }()
+	r.config.Members = []ReplicaMember{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	var calls []quepaxa.NodeID
+	var available quepaxa.NodeID
+	r.fences.request = func(_ context.Context, id quepaxa.NodeID) (quepaxa.Slot, quepaxa.ValueHash, error) {
+		calls = append(calls, id)
+		if id != available {
+			return 0, quepaxa.ValueHash{}, ErrQuorumUnavailable
+		}
+		return 0, quepaxa.ValueHash{}, nil
+	}
+	for _, tc := range []struct {
+		voter quepaxa.NodeID
+		want  []quepaxa.NodeID
+	}{
+		{"b", []quepaxa.NodeID{"a", "b"}},
+		{"b", []quepaxa.NodeID{"b"}},
+		{"a", []quepaxa.NodeID{"b", "c", "a"}},
+		{"a", []quepaxa.NodeID{"a"}},
+	} {
+		available, calls = tc.voter, nil
+		ctx, cancel := context.WithTimeout(t.Context(), learnerFenceBudget)
+		_, err := r.verifyLearnerFence(ctx)
+		cancel()
+		if err != nil || !slices.Equal(calls, tc.want) {
+			t.Fatalf("calls=%v want=%v err=%v", calls, tc.want, err)
+		}
+	}
+}
 
 func TestLearnerFenceSharesOneTimeoutAcrossVoters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

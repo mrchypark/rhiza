@@ -26,6 +26,39 @@ for ref in "$s3_ref" "$gcs_ref" "$azure_ref"; do
  check_floci_ref "$bucket" "$ref"
 done
 check_floci_ref "$k8s" "$s3_ref"
+eval "$(sed -n '/^select_providers() {/,/^}/p' "$driver")"
+check_selection() (
+ unset RHIZA_EMBEDDED_PROVIDER_SHARD
+ if [ "$1" != unset ]; then RHIZA_EMBEDDED_PROVIDER_SHARD=$1; fi
+ ffi_required=$2
+ retention_required=$3
+ if selected=$(select_providers 2>"$scratch/selection-error"); then
+  [ "$4" != reject ] && [ "$selected" = "$4" ] || {
+   echo "unexpected providers for $1/$2/$3: $selected" >&2
+   exit 1
+  }
+ else
+  [ "$4" = reject ] || { cat "$scratch/selection-error" >&2; exit 1; }
+ fi
+)
+check_selection unset 0 0 's3 gcs azure'
+check_selection unset 1 0 's3 gcs azure'
+check_selection s3 1 0 s3
+check_selection s3 0 0 reject
+for shard in gcs azure; do
+ check_selection "$shard" 0 0 "$shard"
+ check_selection "$shard" 1 0 reject
+ check_selection "$shard" 0 1 reject
+done
+for shard in unset s3; do
+ check_selection "$shard" 0 1 s3
+ check_selection "$shard" 1 1 reject
+done
+for shard in '' S3 az 's3 gcs' '*'; do
+ check_selection "$shard" 0 0 reject
+done
+check_selection unset bad 0 reject
+check_selection unset 0 bad reject
 eval "$(sed -n '/^ffi_verify_log() {/,/^}/p' "$driver")"
 eval "$(sed -n '/^retention_verify_log() {/,/^}/p' "$driver")"
 eval "$(sed -n '/^ffi_owned_endpoint() {/,/^}/p' "$driver")"

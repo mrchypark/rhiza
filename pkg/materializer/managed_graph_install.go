@@ -22,6 +22,7 @@ import (
 	latticedb "github.com/mrchypark/latticedb-go"
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 )
 
 // ManagedGraphInstallCut is authenticated by Node, not by the installer. Node
@@ -45,9 +46,10 @@ type ManagedGraphInstallCut struct {
 type ManagedGraphInstall struct {
 	// ApplicationProtocol is exact profile evidence selected by the trusted
 	// caller. Empty preserves the existing request-Graph protocol.
-	ApplicationProtocol string
-	Cut                 ManagedGraphInstallCut
-	Files               []CheckpointFile
+	ApplicationProtocol           string
+	Cut                           ManagedGraphInstallCut
+	Files                         []CheckpointFile
+	LocalGraphNodePropertyIndexes []types.GraphNodePropertyIndex
 }
 
 func managedGraphInstallProtocol(input ManagedGraphInstall) (string, error) {
@@ -109,7 +111,7 @@ func OpenManagedGraphFromVerifiedPair(ctx context.Context, dbPath string, reader
 	if err := ValidateNoLocalRestore(path); err != nil {
 		return nil, err
 	}
-	if err := validateManagedGraphInstallTarget(ctx, path, input.Cut.IdempotencyWindow, protocol); err != nil {
+	if err := validateManagedGraphInstallTarget(ctx, path, input.Cut.IdempotencyWindow, protocol, input.LocalGraphNodePropertyIndexes...); err != nil {
 		return nil, err
 	}
 	files, descriptors, err := managedGraphInstallSources(path, input.Files)
@@ -218,7 +220,7 @@ func runManagedGraphInstall(ctx context.Context, path string, readers int, input
 	if err != nil {
 		return rollback(err)
 	}
-	err = validateManagedGraphInstalled(ctx, check, input.Cut, j.ManagedGraph.Protocol)
+	err = validateManagedGraphInstalled(ctx, check, input, j.ManagedGraph.Protocol)
 	err = errors.Join(err, check.Close())
 	if err != nil {
 		return rollback(err)
@@ -288,7 +290,7 @@ func runManagedGraphInstall(ctx context.Context, path string, readers int, input
 	}
 	opened, err := openMaterializerPolicy(path, readers, j.ManagedGraph.Protocol, input.Cut.IdempotencyWindow)
 	if err == nil {
-		err = validateManagedGraphInstalled(ctx, opened, input.Cut, j.ManagedGraph.Protocol)
+		err = validateManagedGraphInstalled(ctx, opened, input, j.ManagedGraph.Protocol)
 	}
 	if err != nil {
 		if opened != nil {
@@ -370,7 +372,7 @@ func finishManagedGraphInstall(ctx context.Context, path string, readers int, in
 	}
 	opened, err := openMaterializerPolicy(path, readers, j.ManagedGraph.Protocol, input.Cut.IdempotencyWindow)
 	if err == nil {
-		err = validateManagedGraphInstalled(ctx, opened, input.Cut, j.ManagedGraph.Protocol)
+		err = validateManagedGraphInstalled(ctx, opened, input, j.ManagedGraph.Protocol)
 	}
 	if err != nil {
 		if opened != nil {
@@ -430,7 +432,8 @@ func validateManagedGraphInstall(cut ManagedGraphInstallCut, readers int) error 
 	return nil
 }
 
-func validateManagedGraphInstalled(ctx context.Context, m *Materializer, cut ManagedGraphInstallCut, protocol string) error {
+func validateManagedGraphInstalled(ctx context.Context, m *Materializer, input ManagedGraphInstall, protocol string) error {
+	cut := input.Cut
 	if m.Tip() != cut.CertifiedTip || m.idempotencyWindow != cut.IdempotencyWindow || m.managedProtocol != protocol || !graphProtocol(protocol) {
 		return fmt.Errorf("installed Graph cut does not match certified tip/profile/window")
 	}
@@ -441,7 +444,7 @@ func validateManagedGraphInstalled(ctx context.Context, m *Materializer, cut Man
 	if err != nil || history != cut.ExpectedGraphHistory {
 		return fmt.Errorf("installed Graph history differs from certified reconstruction")
 	}
-	return nil
+	return m.configureGraphIndexes(input.LocalGraphNodePropertyIndexes, false)
 }
 
 func managedGraphInstallSources(dbPath string, input []CheckpointFile) ([]CheckpointFile, []localRestoreFile, error) {
@@ -543,7 +546,7 @@ func verifyManagedGraphOriginals(path string, j localRestoreJournal) error {
 
 // Validate only recovery markers in the old pair. It is never the provenance
 // source and is not opened writable or silently healed by this installer.
-func validateManagedGraphInstallTarget(ctx context.Context, path string, window uint64, protocol string) error {
+func validateManagedGraphInstallTarget(ctx context.Context, path string, window uint64, protocol string, indexes ...types.GraphNodePropertyIndex) error {
 	state, err := InspectManagedGraphInstallTarget(ctx, path, window, protocol)
 	if err != nil {
 		return err
@@ -553,6 +556,16 @@ func validateManagedGraphInstallTarget(ctx context.Context, path string, window 
 	}
 	if len(state.Replay) != 0 {
 		return fmt.Errorf("%w: existing native state needs authenticated same-slot replay", ErrGraphApplyPending)
+	}
+	if err := types.ValidateManagedGraphIndexes(protocol, indexes); err != nil {
+		return err
+	}
+	digest, err := managedGraphIndexDigest(indexes)
+	if err != nil {
+		return err
+	}
+	if !state.Absent && !bytes.Equal(state.indexDigest, digest) {
+		return fmt.Errorf("previous managed Graph index policy mismatch")
 	}
 	return nil
 }
@@ -565,6 +578,7 @@ type ManagedGraphReplayRecord struct {
 }
 
 type ManagedGraphTargetState struct {
+	indexDigest   []byte
 	Absent        bool
 	SQLiteTip     uint64
 	CommonTip     uint64
@@ -713,6 +727,11 @@ func inspectManagedGraphInstallTarget(ctx context.Context, path string, window u
 		if err != nil || !bytes.Equal(format, graphOriginalStoragePolicy) {
 			return fmt.Errorf("previous Graph policy is not recognised")
 		}
+		digest, found, err := tx.GetAppMetadata(managedGraphIndexKey)
+		if err != nil || found && len(digest) != sha256.Size {
+			return fmt.Errorf("previous Graph index policy is malformed")
+		}
+		state.indexDigest = bytes.Clone(digest)
 		pendingData, found, err := tx.GetAppMetadata(graphPendingKey)
 		if err != nil || found && len(pendingData) == 0 {
 			return fmt.Errorf("previous Graph publication marker is malformed")
@@ -1250,7 +1269,7 @@ func verifyManagedGraphPhaseProjection(ctx context.Context, path string, readers
 		if err != nil {
 			return err
 		}
-		if err := validateManagedGraphInstalled(ctx, opened, input.Cut, protocol); err != nil {
+		if err := validateManagedGraphInstalled(ctx, opened, input, protocol); err != nil {
 			return err
 		}
 		if i+1 == cycles && live {

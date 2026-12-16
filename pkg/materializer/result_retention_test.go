@@ -4,12 +4,49 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestSQLReceiptRetentionUpdateRollback(t *testing.T) {
+	value, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "retained", SQL: "CREATE TABLE retained(id INTEGER)"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, setup, want string }{
+		{"missing-bytes", "DELETE FROM _rhiza_meta WHERE key='sql_receipt_result_bytes'", "missing SQL receipt retention counter"},
+		{"missing-count", "DELETE FROM _rhiza_meta WHERE key='sql_receipt_count'", "missing SQL receipt retention counter"},
+		{"database-error", "CREATE TRIGGER fail_counter BEFORE UPDATE ON _rhiza_meta WHEN OLD.key='sql_receipt_count' BEGIN SELECT RAISE(ABORT, 'counter update failed'); END", "counter update failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Open(filepath.Join(t.TempDir(), "apply.db"), 1, 1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			if _, err := m.db.Exec(tc.setup); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(context.Background(), 1, value); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("apply error = %v, want %q", err, tc.want)
+			}
+			if m.Tip() != 0 || m.sqlReceiptRetention != (sqlReceiptRetentionUsage{}) {
+				t.Fatalf("tip=%d retention=%+v after rollback", m.Tip(), m.sqlReceiptRetention)
+			}
+			var changes int
+			err = m.db.QueryRow("SELECT (SELECT COUNT(*) FROM sqlite_master WHERE name='retained') + " +
+				"(SELECT COUNT(*) FROM _rhiza_idempotency) + " +
+				"(SELECT COUNT(*) FROM _rhiza_meta WHERE key IN ('applied_slot','state_slot','sql_receipt_count','sql_receipt_result_bytes') AND value <> '0')").Scan(&changes)
+			if err != nil || changes != 0 {
+				t.Fatalf("persisted changes=%d err=%v", changes, err)
+			}
+		})
+	}
+}
 
 func TestSQLReceiptRetentionUsageBounds(t *testing.T) {
 	var usage sqlReceiptRetentionUsage

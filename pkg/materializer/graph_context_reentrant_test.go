@@ -331,9 +331,14 @@ func TestSQLiteSnapshotReentrantContext(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "read":
+			ctx.match = "beginPreparedSnapshot"
 			snapshot, err := m.beginSQLiteReadSnapshot(ctx)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if snapshot.tx == nil {
+				_ = snapshot.Close()
+				t.Fatal("expected prepared read snapshot")
 			}
 			_ = snapshot.Close()
 		case "plain":
@@ -510,6 +515,16 @@ func TestCheckpointCancellationRelayConcurrentClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// This raw writer bypasses the materializer lock. Pin its database until
+	// rollback, just as a snapshot user would, so Close cannot retire it.
+	graph := m.graph
+	graph.readPins.Add(1)
+	release := func() {
+		defer graph.readPins.Done()
+		if err := writer.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	checkpoint := make(chan error, 1)
@@ -524,6 +539,7 @@ func TestCheckpointCancellationRelayConcurrentClose(t *testing.T) {
 	for m.mu.TryRLock() {
 		m.mu.RUnlock()
 		if time.Now().After(deadline) {
+			release()
 			t.Fatal("checkpoint did not acquire lock")
 		}
 		runtime.Gosched()
@@ -531,14 +547,21 @@ func TestCheckpointCancellationRelayConcurrentClose(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- m.Close() }()
 	cancel()
+	// Close signals under m.mu, after cancellation has released the
+	// checkpoint lock. The checkpoint may still need m.mu to map its error,
+	// so release the writer before waiting for the checkpoint to return.
+	select {
+	case <-m.notifyStop:
+		release()
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("close did not acquire checkpoint lock")
+	}
 	var checkpointErr error
 	select {
 	case checkpointErr = <-checkpoint:
 	case <-time.After(5 * time.Second):
 		t.Fatal("checkpoint did not cancel")
-	}
-	if err := writer.Rollback(); err != nil {
-		t.Fatal(err)
 	}
 	select {
 	case err := <-closed:

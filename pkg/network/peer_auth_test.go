@@ -3,12 +3,39 @@ package network
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"strings"
 	"testing"
 
 	"github.com/mrchypark/rhiza/pkg/network/peerfb"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestPeerCertificateKey(t *testing.T) {
+	key := PeerPublicKey("cluster", "b", "b-token")
+	cert := &x509.Certificate{PublicKey: key}
+	for _, tc := range []struct {
+		name     string
+		complete bool
+		certs    []*x509.Certificate
+		wantKey  bool
+	}{
+		{"early voter", false, []*x509.Certificate{cert}, false},
+		{"early learner", false, nil, false},
+		{"learner", true, nil, false},
+		{"voter", true, []*x509.Certificate{cert}, true},
+		{"multiple certificates", true, []*x509.Certificate{cert, cert}, false},
+		{"wrong key type", true, []*x509.Certificate{{PublicKey: []byte(key)}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := peerCertificateKey(&tls.ConnectionState{HandshakeComplete: tc.complete, PeerCertificates: tc.certs})
+			if (err == nil) != tc.complete || (got != nil) != tc.wantKey || tc.wantKey && !key.Equal(got) {
+				t.Fatalf("key present=%t err=%v", got != nil, err)
+			}
+		})
+	}
+}
 
 func TestPeerAuthenticationMatrix(t *testing.T) {
 	members := []quepaxa.Member{testMember("cluster", "a", "a-token"), testMember("cluster", "b", "b-token")}

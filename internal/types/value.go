@@ -339,9 +339,20 @@ type Receipt = quepaxa.Receipt
 
 // ValidateExecutionPolicy rejects unsupported history before any engine changes.
 func ValidateExecutionPolicy(value []byte) error {
-	if _, ok, err := DecodeSQLBatch(value); ok || err != nil {
-		return err
+	_, err := ValidateExecutionPolicyWithSQL(value)
+	return err
+}
+
+// ValidateExecutionPolicyWithSQL returns the decoded commands for a valid SQL
+// batch, or nil for other accepted history. It does not authorize execution.
+func ValidateExecutionPolicyWithSQL(value []byte) ([]SQLCommand, error) {
+	if commands, ok, err := DecodeSQLBatch(value); ok || err != nil {
+		return commands, err
 	}
+	return nil, validateNonSQLExecutionPolicy(value)
+}
+
+func validateNonSQLExecutionPolicy(value []byte) error {
 	if _, ok, err := DecodeGraphBatch(value); ok || err != nil {
 		return err
 	}

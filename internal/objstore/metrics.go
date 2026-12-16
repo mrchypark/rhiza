@@ -15,6 +15,7 @@ import (
 	"cloud.google.com/go/storage"
 	minio "github.com/minio/minio-go/v7"
 	thanosobjstore "github.com/thanos-io/objstore"
+	"github.com/thanos-io/objstore/providers/azure"
 	"github.com/thanos-io/objstore/providers/gcs"
 	"github.com/thanos-io/objstore/providers/s3"
 )
@@ -71,6 +72,8 @@ type Stats struct {
 }
 
 type bucketMetrics struct {
+	azureVersioned bool
+
 	mutations                                                       mutationDrain
 	uploads, gets, lists, heads, deletes                            atomic.Uint64
 	failures                                                        atomic.Uint64
@@ -373,6 +376,8 @@ func OpenVersioned(ctx context.Context, bucket thanosobjstore.Bucket, name strin
 		raw = ns.Bucket
 	}
 	switch raw.(type) {
+	case *azure.Bucket:
+		return b.openAzureVersioned(ctx, name)
 	case *s3.Bucket, *gcs.Bucket:
 	default:
 		return nil, nil, nil
@@ -543,6 +548,11 @@ func (m *bucketMetrics) transport(next http.RoundTripper) http.RoundTripper {
 			request.Body = &countingReadCloser{ReadCloser: request.Body, count: &m.httpRequestBodyBytes}
 		}
 		response, err := next.RoundTrip(request)
+		if m.azureVersioned && request.Method == http.MethodGet {
+			if probe, ok := request.Context().Value(azureGetKey{}).(*azureGet); ok {
+				probe.observe(request, response, err)
+			}
+		}
 		if err != nil {
 			if mutating {
 				m.mutations.end(false)

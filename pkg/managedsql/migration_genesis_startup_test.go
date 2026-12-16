@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -135,6 +137,50 @@ func runGenesisCatchupMigration(t *testing.T, peerHistory bool) {
 	}
 	if after := hostApplicationDecisionCount(t, ctx, configs[0]); after != before {
 		t.Fatalf("repeat changed application original count: before=%d after=%d", before, after)
+	}
+}
+
+func TestManagedMigratePeerWinsBeforeSlotReservation(t *testing.T) {
+	configs, fixture := sqlClusterForProtocol(t, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol)
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	hosts := openGenesisStartupHosts(t, ctx, configs, fixture)
+	for _, h := range hosts {
+		awaitPublicInternalReady(t, ctx, h)
+	}
+	plan := []Migration{{Version: 1, Name: "race", Statements: []types.SQLStatement{{SQL: "CREATE TABLE raced(id INTEGER PRIMARY KEY)"}}}}
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(proceed) })
+	restore := localtesthooks.SetProposalEntry(func(value []byte) {
+		if commands, ok, _ := types.DecodeSQLBatch(value); ok && len(commands) == 1 && commands[0].Migration != nil {
+			close(entered)
+			<-proceed
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- hosts[0].Migrate(ctx, plan) }()
+	defer release()
+	select {
+	case <-entered:
+		restore()
+	case <-ctx.Done():
+		restore()
+		t.Fatal(ctx.Err())
+	}
+	// The first voter has missed the receipt and the decided-value lookup.
+	// Install the peer's certified result locally before allowing it to reserve.
+	if err := hosts[1].Migrate(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hosts[0].Query(ctx, network.QueryRequest{SQL: "SELECT id FROM raced", Consistency: "linearizable"}); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if originals := hostApplicationDecisionSnapshot(t, ctx, configs[0]); len(originals) != 1 {
+		t.Fatalf("expected one certified migration original: %+v", originals)
 	}
 }
 

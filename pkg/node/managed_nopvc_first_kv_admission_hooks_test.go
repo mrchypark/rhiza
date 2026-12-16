@@ -3,7 +3,9 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"path/filepath"
@@ -32,6 +34,35 @@ type managedNoPVCFirstKVCase struct {
 	cancel      bool
 	binding     bool
 	nodeClose   bool
+	lateKV      bool
+	lateControl bool
+	lateGrowth  bool
+}
+
+func TestManagedAdmissionSQLKVFixedReplayLateOriginalRequiresOwnProof(t *testing.T) {
+	testManagedNoPVCFirstKVAdmissionFixedPrefix(t, managedNoPVCFirstKVCase{lateKV: true})
+}
+
+func TestSingleManagedKVOriginal(t *testing.T) {
+	item, err := types.EncodeManagedKVBatchItem(types.KVCommand{RequestID: "id", Operation: "put", Key: "key", Value: []byte("value")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := types.AssembleManagedKVBatch([][]byte{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := types.AssembleManagedKVBatch([][]byte{item, item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := types.EncodeManagedGraphExecution(types.GraphCommand{RequestID: "graph", Cypher: "CREATE (:A)"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !singleManagedKVOriginal(one) || singleManagedKVOriginal(two) || singleManagedKVOriginal(graph) || singleManagedKVOriginal(one[:len(one)-1]) {
+		t.Fatal("expected only a complete single-item KV batch")
+	}
 }
 
 func TestManagedNoPVCFirstKVAdmissionReplaysFixedCertifiedPrefix(t *testing.T) {
@@ -41,6 +72,9 @@ func TestManagedNoPVCFirstKVAdmissionReplaysFixedCertifiedPrefix(t *testing.T) {
 		{name: "certified-application", application: true},
 		{name: "reject-growth-after-fixed-prefix", advance: true},
 		{name: "reject-new-ordinary-recorder-gap", pending: true},
+		{name: "reject-late-control", lateControl: true},
+		{name: "cancel-before-late-control", lateKV: true, cancel: true},
+		{name: "reject-late-growth", lateKV: true, lateGrowth: true},
 		{name: "caller-cancel-after-fixed-prefix", cancel: true},
 		{name: "binding-close-after-fixed-prefix", binding: true},
 		{name: "node-close-after-fixed-prefix", nodeClose: true},
@@ -155,6 +189,24 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 	}
 	n.server = server
 	t.Cleanup(server.Close)
+	var lateOwner atomic.Pointer[managedGraphControlOperation]
+	var lateValue []byte
+	if test.lateKV || test.lateControl {
+		lateValue, err = types.EncodeManagedKVCommand(types.KVCommand{RequestID: "late-original", Operation: "put", Key: "late-key", Value: []byte("late-value")})
+		if test.lateControl {
+			lateValue = types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{42})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(localtesthooks.SetProposalEntry(func(value []byte) {
+			n.managedGraphControlMu.Lock()
+			defer n.managedGraphControlMu.Unlock()
+			if op := n.managedGraphControl; op != nil && op.binding == binding && bytes.Equal(op.value, value) {
+				lateOwner.Store(op)
+			}
+		}))
+	}
 	if test.callerScope {
 		marker := &struct{}{}
 		type markerKey struct{}
@@ -176,14 +228,42 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 
 	entered, resume := make(chan struct{}), make(chan struct{})
 	var stateCalls atomic.Int32
+	var lateRecorded atomic.Bool
 	closeDone := make(chan error, 1)
 	restore := localtesthooks.Set(func(event string) {
+		if event == "node:managed-admission:late-kv-before-control" {
+			if test.cancel {
+				cancel()
+			}
+			if test.lateGrowth {
+				value := types.EncodeReadBarrier([types.ReadBarrierNonceSize]byte{99})
+				proposal := quepaxa.Proposal{ProposerID: "n2", Hash: sha256.Sum256(value), Value: value}
+				if _, err := n.core.Record(ctx, quepaxa.RecordRequest{Slot: 3, Step: 5, ConfigID: 1, Proposal: proposal}); err != nil {
+					t.Errorf("record growth: %v", err)
+				}
+			}
+		}
 		if event == "node:managed-runtime-state:after-certified-tip" && stateCalls.Add(1) == 2 {
 			close(entered)
 			<-resume
 		}
 		if event == "node:replay-local-decisions-through:applied" {
 			switch {
+			case (test.lateKV || test.lateControl) && lateRecorded.CompareAndSwap(false, true):
+				if n.core.Tip() != 1 || mat.Tip() != 1 {
+					t.Error("late KV injection missed the fixed replay cut")
+					return
+				}
+				proposal := quepaxa.Proposal{ProposerID: "n2", Hash: sha256.Sum256(lateValue), Value: lateValue}
+				for _, id := range []quepaxa.NodeID{"n1", "n2"} {
+					if _, err := transport.peers[id].Record(ctx, quepaxa.RecordRequest{Slot: 2, Step: 5, ConfigID: 1, Proposal: proposal}); err != nil {
+						t.Errorf("record late KV on %s: %v", id, err)
+						return
+					}
+				}
+				if n.core.Tip() != 1 || n.core.RecorderTip() != 2 {
+					t.Error("late KV did not create the expected recorder gap")
+				}
 			case test.advance:
 				var next [types.ReadBarrierNonceSize]byte
 				for i := range next {
@@ -267,7 +347,8 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 			t.Fatal("admission did not finish after certified-prefix interleaving", ctx.Err())
 		}
 	}
-	if test.advance || test.pending || test.cancel || test.binding || test.nodeClose {
+	rejectLate := test.lateControl || test.lateGrowth || test.lateKV && test.cancel
+	if test.advance || test.pending || test.cancel || test.binding || test.nodeClose || rejectLate {
 		if admissionErr == nil {
 			t.Fatal("admission accepted cancellation, binding drift, or progress beyond the single fixed certified prefix")
 		}
@@ -288,6 +369,44 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 		}
 	}
 	wantCertified, wantRecorded := quepaxa.Slot(1), quepaxa.Slot(1)
+	wantApplied := uint64(1)
+	if rejectLate {
+		wantRecorded = 2
+		if test.lateGrowth {
+			wantRecorded = 3
+		}
+		if !lateRecorded.Load() || lateOwner.Load() != nil || (!test.cancel && !errors.Is(admissionErr, network.ErrNotReady)) {
+			t.Fatalf("late rejection must not propose a barrier: %v", admissionErr)
+		}
+	} else if test.lateKV {
+		wantCertified, wantRecorded, wantApplied = 3, 3, 3
+		original, ok := n.core.CertifiedValue(2)
+		if !lateRecorded.Load() || !ok || !bytes.Equal(original.Value, lateValue) || len(original.Certificate) == 0 || n.core.ValidateCertifiedValue(ctx, original) != nil {
+			t.Fatal("late KV lacks its original slot-2 certificate")
+		}
+		op := lateOwner.Load()
+		proof, ok := n.core.CertifiedValue(3)
+		if op == nil || op.binding != binding || op.slot != 3 || !ok || !managedGraphControlCertificateMatches(n.core, op, proof) || len(proof.Certificate) == 0 || bytes.Equal(proof.Value, lateValue) {
+			t.Fatal("late KV recovery lacks a distinct owned slot-3 barrier")
+		}
+		retained, found, err := n.RetainedRequest(ctx, "kv", "late-original")
+		if err != nil || !found || retained.Slot != 2 || retained.Receipt.Status != types.MutationCommitted {
+			t.Fatalf("missing committed slot-2 KV receipt: found=%t err=%v", found, err)
+		}
+		decisions, _, err := n.core.DecisionsFrom(1, 3)
+		if err != nil || len(decisions) != 3 {
+			t.Fatalf("expected all three decisions: count=%d err=%v", len(decisions), err)
+		}
+		count := 0
+		for _, d := range decisions {
+			if bytes.Equal(d.Value, lateValue) {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("late KV original appeared %d times, want once", count)
+		}
+	}
 	if test.advance {
 		wantCertified = 2
 		wantRecorded = 2
@@ -296,10 +415,10 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 		wantRecorded = 2
 	}
 	progress := n.core.RuntimeProgressSnapshot()
-	if progress.CertifiedTip != wantCertified || progress.RecorderTip != wantRecorded || (!test.nodeClose && mat.Tip() != 1) {
+	if progress.CertifiedTip != wantCertified || progress.RecorderTip != wantRecorded || (!test.nodeClose && mat.Tip() != wantApplied) {
 		t.Fatalf("fixed replay changed the certified/apply prefix unexpectedly: progress=%+v applied=%d want_certified=%d want_recorded=%d", progress, mat.Tip(), wantCertified, wantRecorded)
 	}
-	if !test.advance {
+	if !test.advance && !test.lateKV {
 		if _, exists := n.core.CertifiedValue(2); exists {
 			t.Fatal("admission submitted an application decision beyond the fixed prefix")
 		}
@@ -311,7 +430,7 @@ func testManagedNoPVCFirstKVAdmissionFixedPrefix(t *testing.T, test managedNoPVC
 			t.Fatalf("certified original request changed during bounded replay: decision=%+v status=%+v error=%v", original, status, statusErr)
 		}
 	}
-	if !test.advance && !test.pending && !test.cancel && !test.binding && !test.nodeClose {
+	if !test.advance && !test.pending && !test.cancel && !test.binding && !test.nodeClose && !test.lateKV && !test.lateControl {
 		response, err := server.KVPut(ctx, network.KVMutationRequest{RequestID: "first-kv-after-certified-prefix", Key: "first-key", Value: []byte("first-value")})
 		if err != nil || response.Status != types.MutationCommitted || !response.Applied || response.Slot != 2 {
 			t.Fatalf("first KV did not commit after admission: response=%+v error=%v", response, err)

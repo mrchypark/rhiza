@@ -73,6 +73,25 @@ func TestQueryResultAtPreparationPreservesActualInterruption(t *testing.T) {
 	// This focused fixture shares one pool while keeping the expensive reader
 	// view needed to trigger a real interruption during snapshot preparation.
 	m := &Materializer{db: db, readers: []*sql.DB{db}}
+	t.Run("plain", func(t *testing.T) { checkSlotInterrupt(t, m) })
+	db.SetMaxOpenConns(1)
+	slot, err := db.Prepare(snapshotSlotSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slot.Close()
+	m.kvRead = &kvReadStatement{slot: slot}
+	t.Run("prepared", func(t *testing.T) { checkSlotInterrupt(t, m) })
+	if _, err := db.Exec("DROP VIEW _rhiza_meta; CREATE VIEW _rhiza_meta AS SELECT 'applied_slot' AS key, '42' AS value"); err != nil {
+		t.Fatal(err)
+	}
+	if _, got, err := m.QueryResultAt(t.Context(), "SELECT 1", nil); err != nil || got != 42 {
+		t.Fatalf("after interruption: slot=%d err=%v", got, err)
+	}
+}
+
+func checkSlotInterrupt(t *testing.T, m *Materializer) {
+	t.Helper()
 	for _, canceled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%t", canceled), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

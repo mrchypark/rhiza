@@ -48,6 +48,70 @@ func TestSQLBatcherIdleRequestUsesBoundedMicrobatchWindow(t *testing.T) {
 	}
 }
 
+func TestObserveArrivalRateKeepsNewestTimestamp(t *testing.T) {
+	start := time.Unix(1, 0)
+	rate, last := observeArrivalRate(0, start, start.Add(time.Millisecond), 100)
+	if rate != 100000 {
+		t.Fatalf("initial rate=%v", rate)
+	}
+	for _, stamp := range []time.Time{last, start} {
+		got, next := observeArrivalRate(rate, last, stamp, 500)
+		if got != rate || !next.Equal(last) {
+			t.Fatalf("non-increasing timestamp changed rate or baseline: %v %v", got, next)
+		}
+	}
+	if got, _ := observeArrivalRate(rate, last, last.Add(idleRateReset-time.Nanosecond), 100); got == 0 {
+		t.Fatal("reset before idle boundary")
+	}
+	idle := last.Add(idleRateReset)
+	if got, next := observeArrivalRate(rate, last, idle, 100); got != 0 || !next.Equal(idle) {
+		t.Fatalf("idle reset: %v %v", got, next)
+	}
+}
+
+func TestSQLBatcherUsesEnqueueIntervalAcrossCarry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newSQLBatcher(func(context.Context, []byte) (quepaxa.Slot, error) {
+			return 1, nil
+		}, nil)
+		defer b.Close()
+		b.localMode = true // Always use the adaptive window, independent of worker completion.
+		start := time.Now()
+		var items []*batchItem
+		for i, id := range []string{"a", "b"} {
+			encoded, err := types.EncodeSQLBatchItem(types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				b.valueLimit = b.baseSize + len(encoded) // The second command must carry.
+			}
+			item := &batchItem{
+				ctx: t.Context(), requestID: id, encoded: encoded, reserved: len(encoded) + batchItemOverhead,
+				enqueued: start.Add(-time.Millisecond + time.Duration(i)*time.Nanosecond), result: make(chan batchResult, 1),
+			}
+			if err := b.enqueue(item); err != nil {
+				t.Fatal(err)
+			}
+			items = append(items, item)
+		}
+		// Both commands dequeue at the same virtual time, but their original
+		// timestamps are distinct. The carry must retain its arrival interval.
+		synctest.Wait()
+		if len(items[0].result) != 1 || len(items[1].result) != 0 {
+			t.Fatal("expected only the first command to dispatch immediately")
+		}
+		for _, item := range items {
+			if result := <-item.result; result.err != nil {
+				t.Fatal(result.err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed != minAdaptiveLinger {
+			t.Fatalf("carry linger=%v, want %v", elapsed, minAdaptiveLinger)
+		}
+	})
+}
+
 func TestAdaptiveWaitBounds(t *testing.T) {
 	if got := adaptiveWait(1<<40, 1, 0); got != minAdaptiveLinger {
 		t.Fatalf("minimum wait=%v", got)
@@ -79,6 +143,29 @@ func TestSQLBatcherCloseStopsPendingWork(t *testing.T) {
 	}
 	if _, err := b.submit(context.Background(), types.SQLCommand{RequestID: "closed", SQL: "SELECT 1"}); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("closed submit error=%v, want ErrNotReady", err)
+	}
+}
+
+// Read the worker result directly: submit can otherwise select the shutdown
+// signal first and hide a misclassified worker cancellation.
+func TestSQLBatcherShutdownWorkerResult(t *testing.T) {
+	for _, slot := range []quepaxa.Slot{0, 7} {
+		started := make(chan struct{})
+		b := newSQLBatcher(func(ctx context.Context, _ []byte) (quepaxa.Slot, error) {
+			close(started)
+			<-ctx.Done()
+			return slot, ctx.Err()
+		}, nil)
+		item := &batchItem{requestID: "pending", result: make(chan batchResult, 1)}
+		b.inflight <- struct{}{}
+		b.jobs <- batchJob{items: []*batchItem{item}}
+		<-started
+		b.Close()
+		got := <-item.result
+		var unknown *CommitUnknownError
+		if !errors.Is(got.err, ErrNotReady) || !errors.As(got.err, &unknown) || unknown.RequestID != item.requestID || unknown.Slot != slot {
+			t.Fatalf("slot %d: error=%v, want shutdown with original request and slot", slot, got.err)
+		}
 	}
 }
 
@@ -312,6 +399,37 @@ func BenchmarkSQLBatcherParallel(b *testing.B) {
 	}
 }
 
+func TestSQLFirstWaveOverlappingReceiptLookups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		values := make(chan []byte, 2)
+		b := newSQLBatcher(func(_ context.Context, v []byte) (quepaxa.Slot, error) {
+			values <- v
+			return 1, nil
+		}, nil)
+		defer b.Close()
+		b.participants.Add(2)
+		done := make(chan error, 2)
+		submit := func(id string) {
+			_, err := b.submit(t.Context(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+			done <- err
+		}
+		go submit("first")
+		synctest.Wait()
+		if len(values) != 0 {
+			t.Fatal("first caller dispatched before concurrent receipt lookup could join")
+		}
+		go submit("second")
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cmds, ok, err := types.DecodeSQLBatch(<-values); !ok || err != nil || len(cmds) != 2 {
+			t.Fatalf("expected one two-command proposal: %v, %v", cmds, err)
+		}
+	})
+}
+
 func TestIdleMutationDispatchWithoutLinger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		propose := func(context.Context, []byte) (quepaxa.Slot, error) { return 1, nil }
@@ -480,6 +598,112 @@ func TestMutationAdmissionFullDoesNotBlock(t *testing.T) {
 			t.Fatalf("full admission: err=%v queued=%d bytes=%d", err, b.queuedN, b.queuedByte)
 		}
 	})
+}
+
+func TestBeforeAckBatchOverlap(t *testing.T) {
+	for _, mode := range []string{"waiting", "entering", "guarded-async", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{}
+				start := make(chan struct{})
+				release := make(chan struct{})
+				batches := make(chan []byte, 4)
+				var slots atomic.Uint64
+				b := newSQLBatcher(func(ctx context.Context, value []byte) (quepaxa.Slot, error) {
+					slot := quepaxa.Slot(slots.Add(1))
+					batches <- value
+					select {
+					case <-start:
+					case <-ctx.Done():
+						return slot, ctx.Err()
+					}
+					batch, _ := ctx.(publishingBatchContext)
+					return slot, s.waitBatchDurable(ctx, slot, batch.hint)
+				}, nil)
+				defer b.Close()
+				s.sqlBatcher = b
+				s.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
+					select {
+					case <-release:
+						if mode == "failure" && slot == 1 {
+							return errors.New("archive unavailable")
+						}
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				if mode != "guarded-async" {
+					s.EnableBeforeAckBatchOverlap()
+				}
+				done := make(chan error, 10)
+				submit := func(id string) {
+					go func() {
+						_, err := b.submit(t.Context(), types.SQLCommand{RequestID: id, SQL: "SELECT 1"})
+						done <- err
+					}()
+					synctest.Wait()
+				}
+				submit("first")
+				<-batches
+				if mode != "entering" {
+					close(start)
+				}
+				for _, id := range []string{"a", "b", "c"} {
+					submit(id)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(batches) != 0 {
+					t.Fatal("small follow-up dispatched")
+				}
+				submit("d")
+				if mode == "entering" {
+					close(start)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if mode == "guarded-async" {
+					if len(batches) != 0 {
+						t.Fatal("unrelated barrier enabled overlap")
+					}
+					close(release)
+					for range 5 {
+						if err := <-done; err != nil {
+							t.Fatal(err)
+						}
+					}
+					return
+				}
+				if len(batches) != 1 || len(b.inflight) != 2 {
+					t.Fatal("expected one overlapping proposal with both workers charged")
+				}
+				if cmds, ok, err := types.DecodeSQLBatch(<-batches); err != nil || !ok || len(cmds) != 4 {
+					t.Fatalf("second batch: %v, %v", cmds, err)
+				}
+				for _, id := range []string{"e", "f", "g", "h"} {
+					submit(id)
+				}
+				time.Sleep(2 * maxAdaptiveLinger)
+				synctest.Wait()
+				if len(batches) != 0 || len(done) != 0 {
+					t.Fatal("third wave accelerated or premature ACK")
+				}
+				close(release)
+				unknown := 0
+				for range 9 {
+					if err := <-done; errors.Is(err, ErrCommitUnknown) {
+						unknown++
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "failure" && unknown != 1 || mode != "failure" && unknown != 0 {
+					t.Fatalf("unexpected unknown count %d", unknown)
+				}
+			})
+		})
+	}
 }
 
 func TestMutationCompletionWait(t *testing.T) {

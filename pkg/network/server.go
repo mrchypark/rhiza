@@ -308,6 +308,7 @@ func (s *Server) lockRequest(ctx context.Context, id string) (func(), error) {
 }
 
 type proposalCall struct {
+	publication      *publicationHint
 	done             chan struct{}
 	slot             quepaxa.Slot
 	err              error
@@ -403,6 +404,7 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 		s.graphBatcher = newGraphBatcher(s.proposeInternalBatch, nil)
 	}
 	if managedKVExecutionPolicy(expected) {
+		s.sqlBatcher.singleton = func(command types.SQLCommand) bool { return command.Migration != nil }
 		s.kvBatcher = newManagedKVBatcher(s.proposeInternalBatch, nil)
 	} else {
 		s.kvBatcher = newKVBatcher(s.proposeInternalBatch, nil)
@@ -632,6 +634,24 @@ func finishRead[T any](ctx context.Context, s *Server, consistency string, appli
 // SetDurabilityBarrier installs the mutation ACK barrier before the server is exposed.
 func (s *Server) SetDurabilityBarrier(barrier func(context.Context, quepaxa.Slot) error) {
 	s.durability = barrier
+}
+
+// EnableBeforeAckBatchOverlap is only for HA archive barriers. Install it
+// before publishing the server, never for guarded Async or Local.
+func (s *Server) EnableBeforeAckBatchOverlap() {
+	if !s.localMode && s.durability != nil {
+		s.sqlBatcher.enablePublicationHint()
+		s.kvBatcher.enablePublicationHint()
+		s.graphBatcher.enablePublicationHint()
+	}
+}
+
+func (s *Server) waitBatchDurable(ctx context.Context, slot quepaxa.Slot, hint *publicationHint) error {
+	if hint != nil && !s.localMode && s.durability != nil {
+		hint.enter()
+		defer hint.waiting.Add(-1)
+	}
+	return s.waitDurable(ctx, slot)
 }
 
 func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
@@ -990,6 +1010,9 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			return 0, proposalAdmissionOverload{}
 		}
 		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl}
+		if batch, ok := ctx.(publishingBatchContext); ok {
+			call.publication = batch.hint
+		}
 		if !s.retainProposalLease(call, lease) {
 			<-s.operationCap
 			<-s.localCap
@@ -1104,7 +1127,7 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 		localtesthooks.Hit("network:retention-control:accepted")
 	}
 	var coreStarted, prewriteDenied bool
-	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value, call.retentionControl)
+	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalWithHint(ctx, value, call.retentionControl, call.publication)
 	if s.localMode && prewriteDenied {
 		s.releaseProposalAttempt()
 		s.proposeMu.Lock()
@@ -1163,6 +1186,10 @@ func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, conte
 }
 
 func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention bool) (quepaxa.Slot, error, bool, bool) {
+	return s.runProposalWithHint(ctx, value, retention, nil)
+}
+
+func (s *Server) runProposalWithHint(ctx context.Context, value []byte, retention bool, hint *publicationHint) (quepaxa.Slot, error, bool, bool) {
 	if s.localMode {
 		if err := s.validateExecutionPolicy(value); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrInvalidRequest, err), false, false
@@ -1179,7 +1206,7 @@ func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention
 		return slot, err, true, s.localMode && quepaxa.IsLocalAdmissionDenial(err)
 	}
 	if err = s.applyDecisions(ctx, slot); err == nil {
-		err = s.waitDurable(ctx, slot)
+		err = s.waitBatchDurable(ctx, slot, hint)
 		if retention && err != nil {
 			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "durability-error", Slot: uint64(slot), Err: err})
 		}
@@ -1289,7 +1316,12 @@ func (s *Server) finishLocalLifecycle(err error) {
 	s.proposalWG.Done()
 }
 func (s *Server) proposeOnce(ctx context.Context, value []byte) (quepaxa.Slot, error) {
-	if err := s.validateExecutionPolicy(value); err != nil {
+	var migration *types.SQLCommand
+	if managedKVExecutionPolicy(s.expectedPolicy) {
+		if err := s.validateMutationAndCaptureMigration(value, &migration); err != nil {
+			return 0, err
+		}
+	} else if err := s.validateExecutionPolicy(value); err != nil {
 		return 0, err
 	}
 	if slot, ok := s.core.DecidedSlot(value); ok {
@@ -1298,6 +1330,9 @@ func (s *Server) proposeOnce(ctx context.Context, value []byte) (quepaxa.Slot, e
 		} else if !errors.Is(err, quepaxa.ErrCompacted) {
 			return slot, err
 		}
+	}
+	if migration != nil && !s.localMode {
+		return s.proposeMigration(ctx, value, *migration)
 	}
 	slot, _, err := s.core.Propose(ctx, value)
 	return slot, err
@@ -1539,6 +1574,10 @@ func (s *Server) validateExecutionPolicy(value []byte) error {
 }
 
 func (s *Server) validateReplicatedMutation(value []byte) error {
+	return s.validateMutationAndCaptureMigration(value, nil)
+}
+
+func (s *Server) validateMutationAndCaptureMigration(value []byte, migration **types.SQLCommand) error {
 	if s.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		if err := types.ValidateManagedGraphExecutionPolicy(value); err != nil {
 			return err
@@ -1564,6 +1603,9 @@ func (s *Server) validateReplicatedMutation(value []byte) error {
 			if err := materializer.ValidateSQLCommand(command); err != nil {
 				return err
 			}
+		}
+		if migration != nil && len(commands) == 1 && commands[0].Migration != nil {
+			*migration = &commands[0]
 		}
 		return nil
 	}
@@ -1689,6 +1731,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error {
+	// A learned decision can arrive ahead of its prefix. Archive restore
+	// needs Quiesce (and therefore applyMu) to install a compacted gap.
+	// Wait without the lock, then recheck the prefix under it as usual.
+	if !s.localMode && s.core.Tip() < through {
+		if err := s.core.WaitTip(ctx, through); err != nil {
+			return err
+		}
+	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
@@ -1701,31 +1751,27 @@ func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error
 			return nil
 		}
 		from := applied + 1
-		decisions, _, err := s.core.DecisionsFrom(from, 256)
+		// Bound the load itself: DecisionsFrom reads cold WAL entries and
+		// copies each value and certificate before returning the page.
+		decisions, _, err := s.core.DecisionsFrom(from, int(min(through-applied, 256)))
 		if err != nil {
 			return err
 		}
 		if len(decisions) == 0 {
 			return errors.New("decision gap")
 		}
-		end := len(decisions)
-		for i, decision := range decisions {
-			if decision.Slot > through {
-				end = i
-				break
-			}
-		}
+		last := decisions[len(decisions)-1]
 		// HA certified hints need WAL persistence before application. Local
 		// owns its durability pipeline and cannot accept external hints.
-		if !s.core.LocalMode() && end > 0 {
-			if err := s.core.EnsureDurableThrough(ctx, decisions[end-1].Slot); err != nil {
+		if !s.core.LocalMode() {
+			if err := s.core.EnsureDurableThrough(ctx, last.Slot); err != nil {
 				return err
 			}
 		}
-		if err := s.material.ApplyBatch(ctx, decisions[:end]); err != nil {
-			return fmt.Errorf("certified replay apply first_slot=%d last_slot=%d last_hash=%x ctx_canceled=%t: %w", decisions[0].Slot, decisions[end-1].Slot, decisions[end-1].Hash, ctx.Err() != nil, err)
+		if err := s.material.ApplyBatch(ctx, decisions); err != nil {
+			return fmt.Errorf("certified replay apply first_slot=%d last_slot=%d last_hash=%x ctx_canceled=%t: %w", decisions[0].Slot, last.Slot, last.Hash, ctx.Err() != nil, err)
 		}
-		if end < len(decisions) {
+		if last.Slot == through {
 			return nil
 		}
 	}

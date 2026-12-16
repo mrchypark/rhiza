@@ -96,6 +96,53 @@ func newSealableArchive(t *testing.T) (context.Context, objstore.Bucket, *quepax
 	return ctx, bucket, core, archive
 }
 
+func TestInlineSealAndForkRejectBeforeMutation(t *testing.T) {
+	ctx := t.Context()
+	b := &appendOnlyRecordingBucket{Bucket: objstore.NewInMemBucket()}
+	defer b.Close()
+	members := []quepaxa.Member{{ID: "a"}, {ID: "b"}}
+	reg := NewMembershipRecord("ha", members, "before-ack")
+	reg.ArchiveCodec = ArchiveCodecInlineS2
+	if err := b.Upload(ctx, "ha/voters/membership.json", bytes.NewReader(mustJSON(reg))); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewAppendOnlyManager(b, "ha", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if err := m.EnableArchiveInline(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src, err := newArchiveMemorySource(1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SyncThrough(ctx, src, 1); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string, run func() error) {
+		t.Helper()
+		_, before := b.counts()
+		if err := run(); !errors.Is(err, errInlineGeneration) {
+			t.Errorf("%s: got %v", name, err)
+		}
+		if _, after := b.counts(); after != before {
+			t.Errorf("%s attempted %d mutations", name, after-before)
+		}
+	}
+	check("seal", func() error { return Seal(ctx, b, "ha", "op") })
+	check("managed seal", func() error { return m.SealForRecovery(ctx, "op") })
+	opts := ForkOptions{SourcePrefix: "ha", TargetPrefix: "target", OperationID: "op", Members: members}
+	fork := func() error { _, err := Fork(ctx, b, opts); return err }
+	check("fork", fork)
+	opts.Members = nil
+	opts.SourceBootstrap = quepaxa.Cluster{ConfigID: 1, Members: members}
+	opts.TargetMembers = members
+	opts.TargetMembership = NewMembershipRecord("target", members, "before-ack")
+	check("anchored fork", fork)
+}
+
 func TestSealStopsPublicationAndKeepsSnapshotReadable(t *testing.T) {
 	ctx, bucket, core, _ := newSealableArchive(t)
 	if err := Seal(ctx, bucket, "cluster", "recovery-1"); err != nil {

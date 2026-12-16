@@ -70,6 +70,9 @@ type sqlWireControl struct {
 	// Install before requests; one observer re-reads CURRENT after coalesced commits.
 	currentStored chan struct{}
 	ownedClose    atomic.Int64
+	// A fork target has a distinct fixture but shares this server. Set only
+	// at terminal cleanup, since handlers can outlive the last Host.Close.
+	closingForkTarget atomic.Pointer[sqlWireControl]
 	// Opt-in: this fixture owns putRelease until the wire server drains.
 	drainGateOnClose bool
 	drainingGate     atomic.Bool
@@ -132,9 +135,53 @@ func (control *sqlWireControl) closeWire(closeServer func()) {
 }
 
 func expectedOwnedClosePUTReadFailure(control *sqlWireControl, r *http.Request, err error, gated bool) bool {
+	if r.Method != http.MethodPut || !errors.Is(r.Context().Err(), context.Canceled) || !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	if target := control.closingForkTarget.Load(); target != nil && target.finalPrefix != "" &&
+		r.URL.Path == "/bucket/"+target.finalPrefix+"/checkpoint/CURRENT" {
+		return true
+	}
 	prefix := "/bucket/" + control.finalPrefix + "/"
 	closing := control.ownedClose.Load() > 0 || (gated && control.drainingGate.Load())
-	return closing && r.Method == http.MethodPut && errors.Is(r.Context().Err(), context.Canceled) && errors.Is(err, io.ErrUnexpectedEOF) && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
+	return closing && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
+}
+
+func TestGraphCloseCheckpointPUTScope(t *testing.T) {
+	const prefix = "/bucket/owned/checkpoint/blocks/"
+	block := prefix + strings.Repeat("a", 64) + ".block"
+	lifecycle := &sqlWireCloseLifecycle{}
+	request := func(method, path string, canceled bool) *http.Request {
+		r := httptest.NewRequest(method, path, nil)
+		if canceled {
+			ctx, cancel := context.WithCancel(r.Context())
+			cancel()
+			return r.WithContext(ctx)
+		}
+		return r
+	}
+	put := request(http.MethodPut, block, true)
+	if lifecycle.expectedCanceledPUT(prefix, put, io.ErrUnexpectedEOF) {
+		t.Fatal("accepted a short read before close")
+	}
+	lifecycle.closing.Store(true)
+	if !lifecycle.expectedCanceledPUT(prefix, put, io.ErrUnexpectedEOF) {
+		t.Fatal("rejected canceled checkpoint block upload during close")
+	}
+	for _, r := range []*http.Request{
+		request(http.MethodPut, block, false),
+		request(http.MethodPost, block, true),
+		request(http.MethodPut, "/bucket/owned/checkpoint/CURRENT", true),
+		request(http.MethodPut, "/bucket/other/checkpoint/blocks/a.block", true),
+		request(http.MethodPut, prefix, true),
+	} {
+		if lifecycle.expectedCanceledPUT(prefix, r, io.ErrUnexpectedEOF) {
+			t.Fatal("accepted unrelated short read")
+		}
+	}
+	if lifecycle.expectedCanceledPUT(prefix, put, io.ErrClosedPipe) {
+		t.Fatal("accepted unrelated body read error")
+	}
 }
 
 func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
@@ -149,6 +196,27 @@ func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 		return r
 	}
 	path := "/bucket/owned/checkpoint/CURRENT"
+	target := &sqlWireControl{finalPrefix: "restored"}
+	current := "/bucket/restored/checkpoint/CURRENT"
+	control.ownedClose.Store(1)
+	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("source close covered a live fork target")
+	}
+	control.ownedClose.Store(0)
+	control.closingForkTarget.Store(target)
+	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("shared wire missed fork target CURRENT cancellation during terminal cleanup")
+	}
+	for _, other := range []string{path, "/bucket/restored/archive/head.bin", current + ".tmp"} {
+		if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, other, true), io.ErrUnexpectedEOF, false) {
+			t.Fatalf("fork target cleanup covered unrelated path %s", other)
+		}
+	}
+	if expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, false), io.ErrUnexpectedEOF, false) ||
+		expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, current, true), io.EOF, false) ||
+		expectedOwnedClosePUTReadFailure(control, request(http.MethodPost, current, true), io.ErrUnexpectedEOF, false) {
+		t.Fatal("fork cleanup masked a non-cancellation failure")
+	}
 	control.ownedClose.Store(1)
 	if !expectedOwnedClosePUTReadFailure(control, request(http.MethodPut, path, true), io.ErrUnexpectedEOF, false) {
 		t.Fatal("owned close cancellation was not recognized")
@@ -685,7 +753,7 @@ func sqlClusterWithPeerReservationAndDurability(t *testing.T, protocol string, v
 	return sqlClusterWithIdentity(t, protocol, voterCount, durability, enableReconfiguration, reserve, "", "")
 }
 
-func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string) ([]Config, *sqlStatusFixture) {
+func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durability types.ObjectStoreDurability, enableReconfiguration bool, reserve func(*sqlStatusFixture, types.NodeID, int) string, identityPrefix, endpoint string, indexes ...types.GraphNodePropertyIndex) ([]Config, *sqlStatusFixture) {
 	t.Helper()
 	uid := identityPrefix + "uid"
 	format := EvidenceFormat
@@ -724,6 +792,7 @@ func sqlClusterWithIdentity(t *testing.T, protocol string, voterCount int, durab
 	}
 	for i := range configs {
 		configs[i].Runtime.Members = members
+		configs[i].Runtime.LocalGraphNodePropertyIndexes = append([]types.GraphNodePropertyIndex(nil), indexes...)
 	}
 	_ = json.Unmarshal([]byte(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"logical","genesisIntent":"Create","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{}}`), &f.obj)
 	f.obj["metadata"], _ = json.Marshal(map[string]string{"name": identityPrefix + "cluster", "namespace": "ns", "uid": uid, "resourceVersion": "1"})

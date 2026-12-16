@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // Only a round preparing its RPCs is joinable. There is no cache, queue behind
@@ -13,9 +14,13 @@ type readIndexRounds struct {
 	active  int
 	open    bool
 	pending *readIndexBatch
+	// Only the open owner with at least two earlier rounds can wait.
+	wake      chan struct{}
+	ownerDone <-chan struct{}
 }
 
 type readIndexBatch struct {
+	waiters  int
 	done     chan struct{}
 	configID uint
 	tip      Slot
@@ -33,17 +38,48 @@ func (r *readIndexRounds) enter(ctx context.Context) (*readIndexBatch, <-chan st
 	if !r.open {
 		r.active++
 		r.open = true
+		if r.active >= 3 {
+			r.wake = make(chan struct{}, 1)
+			r.ownerDone = done
+		}
 		return nil, done
 	}
 	if r.pending == nil {
 		r.pending = &readIndexBatch{done: make(chan struct{})}
 	}
+	if r.wake != nil {
+		r.pending.waiters++
+		if r.pending.waiters == 3 { // owner plus three waiters
+			r.signal()
+		}
+	}
 	return r.pending, done
+}
+
+// Called with mu held. Completion is only a scheduling hint, never evidence
+// for the open round. Coalesce hints even if the owner hasn't reached seal.
+func (r *readIndexRounds) signal() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (r *readIndexRounds) seal() *readIndexBatch {
 	r.mu.Lock()
-	if r.active > 1 {
+	if r.wake != nil {
+		wake, done := r.wake, r.ownerDone
+		r.mu.Unlock()
+		timer := time.NewTimer(75 * time.Microsecond)
+		select {
+		case <-wake:
+		case <-done:
+		case <-timer.C:
+		}
+		timer.Stop()
+		r.mu.Lock()
+		r.wake, r.ownerDone = nil, nil
+	} else if r.active > 1 {
 		// Under contention, let already-runnable readers join this round.
 		r.mu.Unlock()
 		runtime.Gosched()
@@ -58,5 +94,8 @@ func (r *readIndexRounds) seal() *readIndexBatch {
 func (r *readIndexRounds) finish() {
 	r.mu.Lock()
 	r.active--
+	if r.wake != nil {
+		r.signal()
+	}
 	r.mu.Unlock()
 }
