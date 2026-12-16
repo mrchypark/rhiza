@@ -2449,7 +2449,26 @@ func (m *Manager) acquireArchiveLock(ctx context.Context, key, owner string, lea
 			}
 			return nil, err
 		}
-		return m.confirmArchiveLock(ctx, key, lock, false)
+		confirmed, err := m.confirmArchiveLock(ctx, key, lock, false)
+		if canceled := ctx.Err(); canceled != nil && (err == nil || errors.Is(err, canceled)) {
+			// The conditional PUT succeeded, but the caller cannot enter work.
+			// Require the exact live lease (including expiry) and expire only
+			// its observed version. Never clean up an ambiguous acquisition PUT.
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			releaseCtx = localtesthooks.CarryArchiveBusyObserver(releaseCtx, ctx)
+			if confirmed == nil {
+				confirmed, err = m.confirmArchiveLock(releaseCtx, key, lock, false)
+			}
+			if err == nil && confirmed.version != nil && confirmed.version.Value != "" {
+				err = m.expireArchiveLock(releaseCtx, key, *confirmed)
+			}
+			if err != nil {
+				return nil, errors.Join(canceled, err)
+			}
+			return nil, canceled
+		}
+		return confirmed, err
 	}
 	m.traceArchiveBusy(ctx, owner, key, "conditional_exhausted", "site", false)
 	return nil, ErrArchiveBusy
