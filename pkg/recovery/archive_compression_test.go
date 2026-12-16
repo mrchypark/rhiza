@@ -80,8 +80,13 @@ func TestArchiveCompressionOptInAndColdRead(t *testing.T) {
 	if err := reader.EnableArchiveCompression(ctx); err == nil {
 		t.Fatal("non-append-only manager enabled compression")
 	}
-	for i, compressed := range []bool{false, true, false} {
-		value := bytes.Repeat([]byte{byte(i + 1)}, 4096)
+	cases := []struct {
+		size       int
+		compressed bool
+	}{{4096, false}, {4096, true}, {4096, false}, {160, true}}
+	for i, tc := range cases {
+		compressed := tc.compressed
+		value := bytes.Repeat([]byte{byte(i + 1)}, tc.size)
 		slot, _, err := core.Propose(ctx, value)
 		if err != nil {
 			t.Fatal(err)
@@ -104,12 +109,19 @@ func TestArchiveCompressionOptInAndColdRead(t *testing.T) {
 		if err != nil || sha256.Sum256(stored) != head.TailHash || bytes.HasPrefix(stored, []byte(compressedExtentMagic)) != compressed {
 			t.Fatalf("slot %d: wrong stored format or hash: %v", slot, err)
 		}
+		if tc.size < 1024 {
+			raw, err := decompressArchiveExtent(stored)
+			if err != nil || len(raw) < 256 || len(raw) >= 1024 || len(stored) > len(raw)*7/8 {
+				t.Fatalf("small certified extent: raw=%d stored=%d err=%v", len(raw), len(stored), err)
+			}
+			t.Logf("small certified extent: raw=%d stored=%d", len(raw), len(stored))
+		}
 	}
 	if err := reader.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
-	page, tip, err := reader.DecisionsFrom(ctx, 1, 3)
-	if err != nil || len(page) != 3 || tip != 3 {
+	page, tip, err := reader.DecisionsFrom(ctx, 1, len(cases))
+	if err != nil || len(page) != len(cases) || tip != quepaxa.Slot(len(cases)) {
 		t.Fatalf("cold read: %d decisions, tip %d, err %v", len(page), tip, err)
 	}
 	for i, d := range page {
@@ -121,7 +133,7 @@ func TestArchiveCompressionOptInAndColdRead(t *testing.T) {
 }
 
 func TestArchiveCompressionRoundTrip(t *testing.T) {
-	for _, size := range []int{1024, maxExtentSize} {
+	for _, size := range []int{256, 1024, maxExtentSize} {
 		raw := bytes.Repeat([]byte("decision"), size/8)
 		stored, err := compressArchiveExtent(raw)
 		if err != nil || !bytes.HasPrefix(stored, []byte(compressedExtentMagic)) || len(stored) > size*7/8 {
@@ -144,7 +156,7 @@ func TestArchiveCompressionPassThrough(t *testing.T) {
 	for i := range noise {
 		noise[i] = byte(r.Uint64())
 	}
-	for _, raw := range [][]byte{make([]byte, 1023), noise} {
+	for _, raw := range [][]byte{make([]byte, 255), noise[:512], noise} {
 		copy(raw, extentMagic[:])
 		stored, err := compressArchiveExtent(raw)
 		if err != nil || &stored[0] != &raw[0] {

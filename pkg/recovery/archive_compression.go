@@ -15,7 +15,7 @@ func compressArchiveExtent(raw []byte) ([]byte, error) {
 	if len(raw) > maxExtentSize {
 		return nil, errors.New("archive extent exceeds compression limit")
 	}
-	if len(raw) < 1024 {
+	if len(raw) < 256 {
 		return raw, nil
 	}
 	const header = len(compressedExtentMagic)
