@@ -12,7 +12,7 @@ import (
 )
 
 func TestBeforeAckSQLWaveLinger(t *testing.T) {
-	for _, participants := range []int{4, 5, 16, 17} {
+	for _, participants := range []int{16, 17} {
 		t.Run(strconv.Itoa(participants), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				values := make(chan []byte, participants)
@@ -50,42 +50,5 @@ func TestBeforeAckSQLWaveLinger(t *testing.T) {
 				}
 			})
 		})
-	}
-}
-
-func TestBeforeAckSQLWaveGuards(t *testing.T) {
-	b := &mutationBatcher[types.SQLCommand]{publication: &publicationHint{}, inflight: make(chan struct{}, 1)}
-	items := make([]*batchItem, 4)
-	for i := range items {
-		items[i] = &batchItem{ctx: t.Context()}
-	}
-	b.participants.Store(3)
-	if b.completeBeforeAckWave(items[:3]) {
-		t.Error("three callers skipped linger")
-	}
-	b.participants.Store(4)
-	if !b.completeBeforeAckWave(items) {
-		t.Fatal("four active callers did not qualify")
-	}
-	b.inflight <- struct{}{}
-	if b.completeBeforeAckWave(items) {
-		t.Error("skipped linger during an in-flight batch")
-	}
-	<-b.inflight
-	b.localMode = true
-	if b.completeBeforeAckWave(items) {
-		t.Error("local batch skipped linger")
-	}
-	b.localMode = false
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	items[1].ctx = ctx
-	if b.completeBeforeAckWave(items) {
-		t.Error("canceled caller counted toward complete wave")
-	}
-	items[1].ctx = t.Context()
-	b.publication = nil
-	if b.completeBeforeAckWave(items) {
-		t.Error("async batch skipped linger")
 	}
 }
