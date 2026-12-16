@@ -41,6 +41,11 @@ func replicaObservedPods(configs []Config, members []quepaxa.Member) []map[strin
 
 func installReplicaObservation(t *testing.T, store *operator.V1Alpha2StatusStore, ref operator.V1Alpha2ClusterRef, pods []map[string]any, replicas int) {
 	t.Helper()
+	installReplicaObservationWithReady(t, store, ref, pods, replicas, replicas)
+}
+
+func installReplicaObservationWithReady(t *testing.T, store *operator.V1Alpha2StatusStore, ref operator.V1Alpha2ClusterRef, pods []map[string]any, replicas, ready int) {
+	t.Helper()
 	kube := *store.Kube
 	client := *kube.Client
 	base := client.Transport
@@ -70,7 +75,7 @@ func installReplicaObservation(t *testing.T, store *operator.V1Alpha2StatusStore
 				"apiVersion": "apps/v1", "kind": "Deployment",
 				"metadata": map[string]any{"name": depName, "namespace": ref.Namespace, "uid": "deployment", "resourceVersion": "1", "generation": 1, "labels": labels, "ownerReferences": []any{map[string]any{"apiVersion": operator.V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}},
 				"spec":     map[string]any{"replicas": replicas, "selector": map[string]any{"matchLabels": labels}, "template": map[string]any{"metadata": map[string]any{"labels": labels}}},
-				"status":   map[string]any{"replicas": replicas, "readyReplicas": replicas, "updatedReplicas": replicas, "observedGeneration": 1},
+				"status":   map[string]any{"replicas": replicas, "readyReplicas": ready, "updatedReplicas": replicas, "observedGeneration": 1},
 			}), nil
 		default:
 			return base.RoundTrip(r)

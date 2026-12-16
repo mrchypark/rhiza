@@ -251,7 +251,7 @@ func (h *Host) reconcileActiveReplicaStep(ctx context.Context, a operator.V1Alph
 		if observation.DesiredReplicas != step.From {
 			return "blocked", fmt.Errorf("Deployment changed during replica step revalidation")
 		}
-		if !replicaDeploymentStable(observation, step.From) {
+		if !replicaDeploymentSettled(observation, step.From) {
 			return "waiting-deployment", nil
 		}
 		return h.renewReplicaStepIfNeeded(ctx, a, step, observation)
@@ -1162,5 +1162,11 @@ func replicaMemberPodEqual(member quepaxa.Member, pod operator.V1Alpha2RepairPod
 }
 
 func replicaDeploymentStable(observation operator.V1Alpha2ReplicaObservation, replicas int32) bool {
-	return observation.DesiredReplicas == replicas && observation.ObservedReplicas == replicas && observation.UpdatedReplicas == replicas && observation.ReadyReplicas == replicas && observation.ObservedDeploymentGeneration == observation.DeploymentGeneration
+	return replicaDeploymentSettled(observation, replicas) && observation.ReadyReplicas == replicas
+}
+
+// Upscale renewal is gated by authenticated voter probes below and must not
+// deadlock on a transient Pod Ready-count dip in Deployment status.
+func replicaDeploymentSettled(observation operator.V1Alpha2ReplicaObservation, replicas int32) bool {
+	return observation.DesiredReplicas == replicas && observation.ObservedReplicas == replicas && observation.UpdatedReplicas == replicas && observation.ObservedDeploymentGeneration == observation.DeploymentGeneration
 }
