@@ -675,7 +675,7 @@ func (c *Core) proposeOwned(ctx context.Context, value []byte, complete, executi
 			if c.reconfigEnabled {
 				cluster = c.clusterForSlot(decision.Slot)
 			}
-			if _, err := c.completeDecision(ctx, decision.Slot, len(cluster.Members) == 1); err != nil {
+			if err := c.completeDecisionInto(ctx, decision.Slot, len(cluster.Members) == 1, nil); err != nil {
 				return decision.Slot, nil, err
 			}
 		}
@@ -3163,15 +3163,23 @@ func (c *Core) admitLocalCompletionOwned(slot Slot) error {
 }
 
 func (c *Core) completeDecision(ctx context.Context, slot Slot, syncLocal bool) (DecidedValue, error) {
+	var result DecidedValue
+	err := c.completeDecisionInto(ctx, slot, syncLocal, &result)
+	return result, err
+}
+
+// A proposal needs only the completion error. With no result to return, the
+// transport can own the detached payload without making a second copy.
+func (c *Core) completeDecisionInto(ctx context.Context, slot Slot, syncLocal bool, result *DecidedValue) error {
 	if c.observer {
-		return DecidedValue{}, ErrQuorumUnavailable
+		return ErrQuorumUnavailable
 	}
 	lock := &c.recordLocks[uint64(slot)%uint64(len(c.recordLocks))]
 	lock.Lock()
 	if syncLocal {
 		if err := c.ensureDurableLocked(slot); err != nil {
 			lock.Unlock()
-			return DecidedValue{}, err
+			return err
 		}
 	} else {
 		c.mu.Lock()
@@ -3179,18 +3187,18 @@ func (c *Core) completeDecision(ctx context.Context, slot Slot, syncLocal bool) 
 		if loadErr != nil {
 			c.mu.Unlock()
 			lock.Unlock()
-			return DecidedValue{}, loadErr
+			return loadErr
 		}
 		if !ok {
 			c.mu.Unlock()
 			lock.Unlock()
-			return DecidedValue{}, fmt.Errorf("slot %d is not decided", slot)
+			return fmt.Errorf("slot %d is not decided", slot)
 		}
 		if !c.isLoggedLocked(slot) {
 			if err := c.appendDecision(value); err != nil {
 				c.mu.Unlock()
 				lock.Unlock()
-				return DecidedValue{}, err
+				return err
 			}
 			c.markDecisionLoggedLocked(slot)
 		}
@@ -3204,35 +3212,42 @@ func (c *Core) completeDecision(ctx context.Context, slot Slot, syncLocal bool) 
 	c.mu.RUnlock()
 	lock.Unlock()
 	if compacted {
-		return DecidedValue{}, fmt.Errorf("%w: slot %d is covered by the recovery floor", ErrCompacted, slot)
+		return fmt.Errorf("%w: slot %d is covered by the recovery floor", ErrCompacted, slot)
 	}
 	if loadErr != nil {
-		return DecidedValue{}, loadErr
+		return loadErr
 	}
 	if !ok {
-		return DecidedValue{}, fmt.Errorf("slot %d is not decided", slot)
+		return fmt.Errorf("slot %d is not decided", slot)
 	}
-	decision, err := c.certifiedDecision(value)
+	decision, err := c.decodeCertifiedMetadata(value)
 	if err != nil {
-		return DecidedValue{}, err
+		return err
 	}
 	if err := c.WaitTip(ctx, slot); err != nil {
-		return DecidedValue{}, err
+		return err
 	}
 	cluster := *c.config
 	if c.reconfigEnabled {
 		cluster = c.clusterForSlot(slot)
 	}
-	if len(cluster.Members) <= 1 {
-		return value, nil
+	if len(cluster.Members) > 1 {
+		if c.transport == nil {
+			return ErrQuorumUnavailable
+		}
+		decision.Proposal.Value = value.Value
+		if result != nil {
+			// SendDecision may mutate or retain its argument, even on error.
+			decision.Proposal.Value = bytes.Clone(value.Value)
+		}
+		if err := c.transport.SendDecision(ctx, decision); err != nil {
+			return fmt.Errorf("%w: learn decision: %v", ErrQuorumUnavailable, err)
+		}
 	}
-	if c.transport == nil {
-		return DecidedValue{}, ErrQuorumUnavailable
+	if result != nil {
+		*result = value
 	}
-	if err := c.transport.SendDecision(ctx, decision); err != nil {
-		return DecidedValue{}, fmt.Errorf("%w: learn decision: %v", ErrQuorumUnavailable, err)
-	}
-	return value, nil
+	return nil
 }
 
 func (c *Core) acceptDecision(decision Decision) error {
@@ -4064,11 +4079,21 @@ func (c *Core) updateHashIndexLocked(hash ValueHash, slot Slot) {
 }
 
 func (c *Core) certifiedDecision(value DecidedValue) (Decision, error) {
+	decision, err := c.decodeCertifiedMetadata(value)
+	if err != nil {
+		return Decision{}, err
+	}
+	decision.Proposal.Value = bytes.Clone(value.Value)
+	return decision, nil
+}
+
+// decodeCertifiedMetadata verifies the payload but leaves Proposal.Value
+// unset so the caller can attach an independently owned buffer if needed.
+func (c *Core) decodeCertifiedMetadata(value DecidedValue) (Decision, error) {
 	configID, decision, err := decodeCertificate(value.Certificate)
 	if err != nil {
 		return Decision{}, err
 	}
-	decision.Proposal.Value = append([]byte(nil), value.Value...)
 	cluster := *c.config
 	if c.reconfigEnabled {
 		cluster = c.clusterForSlot(value.Slot)
