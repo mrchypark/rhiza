@@ -2,6 +2,7 @@ package operator
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,53 @@ import (
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+func TestEmbeddedBeforeAckRechecksExistingAnchor(t *testing.T) {
+	p := testGuardProfile()
+	p.EmbeddedRuntime = true
+	p.GuardOnly.SQLSecret = nil
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "dest", UID: "target"}
+	plan, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := V1Alpha2BeforeAckTarget{Ref: ref, Assignment: plan}
+	var expected [32]byte
+	expected[0] = 1
+	const base = "/api/v1/namespaces/ns/configmaps"
+	for _, tc := range []struct {
+		name   string
+		change func(object)
+	}{
+		{"matching", nil},
+		{"wrong anchor", func(cm object) { asObject(cm["data"])["anchor"] = strings.Repeat("2", 64) }},
+		{"wrong assignment", func(cm object) { asObject(cm["data"])["assignment"] = strings.Repeat("3", 64) }},
+		{"mutable", func(cm object) { cm["immutable"] = false }},
+		{"deleting", func(cm object) { asObject(cm["metadata"])["deletionTimestamp"] = "2026-01-01T00:00:00Z" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == base:
+					w.WriteHeader(http.StatusConflict)
+				case r.Method == http.MethodGet && r.URL.Path == base+"/"+guardPinName(ref):
+					cm := object{"metadata": object{"name": guardPinName(ref), "namespace": ref.Namespace}, "immutable": true,
+						"data": object{"assignment": hashJSON(plan), "anchor": hex.EncodeToString(expected[:])}}
+					if tc.change != nil {
+						tc.change(cm)
+					}
+					_ = json.NewEncoder(w).Encode(cm)
+				default:
+					t.Errorf("unexpected recovery pin operation: %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			})
+			if err := installGuardPin(t.Context(), k, p, target, expected); (err != nil) != (tc.change != nil) {
+				t.Fatalf("existing anchor check: %v", err)
+			}
+		})
+	}
+}
 
 func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {

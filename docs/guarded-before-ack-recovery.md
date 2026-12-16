@@ -178,6 +178,52 @@ identities and guarded Pod templates. This cannot exclude out-of-band writers
 with stolen credentials. Mixed writers, ambiguous history, unguarded apps and
 PVC workloads are unsupported.
 
+### Embedded writer boundary ([#453](https://github.com/mrchypark/rhiza/issues/453))
+
+Since v0.38.0, an application can open `managedruntime.OpenAppFromEnvironment`
+in managed mode and wrap its HTTP handler with
+`managedruntime.WithGuardProbe(handler, app)`. Route **every** SQL writer,
+including migrations, background jobs and restarted processes, through that
+guarded runtime. Do not start a parallel direct database. The seal revokes
+authority for new writes and linearizable reads; it does not kill processes,
+prevent Kubernetes from creating Pods, fence external effects or turn local
+reads into fresh reads. Keep the old deployment under the same controls.
+
+The immutable ConfigMap pins the replacement's recovery anchor. It is **not**
+the [external recovery coordinator](recovery-anchor.md) or its CAS record.
+If your application uses that contract, preserve its evidence and
+`PendingWrite`; recovery reserves `Transition`, not a new application write.
+A missing external anchor is an error. Neither a pin nor a Service switch
+resolves an unknown commit or authorizes replay of an external effect.
+
+### Reproduce the checks
+
+The [v0.39.1 Linux provider job](https://github.com/mrchypark/rhiza/actions/runs/49551849169/job/152584099724)
+passed `TestEmbeddedGuardedGenerationTransition` for BeforeAck and Async on
+Floci S3 and verified container cleanup. This tests embedded hosts, not a
+Kubernetes rollout. From the repository root, exercise the live BeforeAck
+fork and refusal to reopen the sealed source separately:
+
+```sh
+go test ./pkg/managedsql -run '^TestManagedBeforeAckForkLiveQuorums$' -count=1 -v
+```
+
+For an isolated, single-node Docker-hosted Kubernetes cluster with containerd
+and the v1alpha2 CRD already installed, export `RHIZA_TEST_CONTEXT`,
+`RHIZA_DOCKER_CONTEXT` and `RHIZA_NODE_CONTAINER` for the same node. Run:
+
+```sh
+sh scripts/test-partition-learner.sh --preflight
+sh scripts/test-partition-learner.sh --guard-run
+```
+
+This is a **manual BeforeAck** switch using the example app and VersityGW.
+Require unchanged Service UID, replacement endpoints, restored SQL/KV data,
+and direct probe and write rejection on all three surviving source Pods.
+Verify namespace and test image cleanup; an identity mismatch stops removal.
+This procedure does not establish automatic BeforeAck failure detection,
+physical node loss, or safe integration of an arbitrary application.
+
 ## Activation and failure handling
 
 - Automatic modes `A` and `B` require sustained failure to verify quorum.

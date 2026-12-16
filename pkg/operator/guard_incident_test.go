@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,6 +184,17 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	if err != nil || a.Authority() != reserved.Authority() {
 		t.Fatalf("authority changed: %v", err)
 	}
+	// Compare the entire original, not just the ID and fingerprint returned by Pending.
+	if a.pending == nil || len(a.pending.OriginalSQL) == 0 || a.pending.Reservation == nil {
+		t.Fatal("fixture lacks a reserved SQL original")
+	}
+	checkPending := func(snapshot V1Alpha2AdmissionSnapshot) {
+		t.Helper()
+		if !reflect.DeepEqual(a.pending, snapshot.pending) || !sameJSON(a.Evidence(), snapshot.Evidence()) {
+			t.Fatal("seal or adoption changed the pending original, reservation or evidence")
+		}
+	}
+	checkPending(reserved)
 	restored := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: reserved.status.object["spec"], sourceAuthority: reserved.Authority(), guardChecks: g.guardChecks}
 	replacement := incidentService(ref.UID, object{})
 	asObject(replacement["metadata"])["uid"] = "replacement"
@@ -204,4 +216,9 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
 		t.Fatal(err)
 	}
+	after, err := LoadV1Alpha2Admission(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPending(after)
 }
