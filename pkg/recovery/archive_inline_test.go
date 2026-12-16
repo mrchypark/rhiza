@@ -143,6 +143,86 @@ func TestInlineArchivePublication(t *testing.T) {
 	}
 }
 
+func TestInlineArchiveMergedSpill(t *testing.T) {
+	ctx := t.Context()
+	b := &countingBucket{Bucket: objstore.NewInMemBucket()}
+	t.Cleanup(func() { b.Close() })
+	writer, peer := inlineTestManager(t, b), inlineTestManager(t, b)
+	src := archiveBenchmarkSource{prefixes: make([][32]byte, 4)}
+	rng := rand.NewChaCha8([32]byte{42})
+	for slot := quepaxa.Slot(1); slot <= 3; slot++ {
+		value := make([]byte, 500)
+		if _, err := rng.Read(value); err != nil {
+			t.Fatal(err)
+		}
+		d := localFixtureDecision(t, slot, value)
+		src.decisions = append(src.decisions, d)
+		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, d.Hash)
+	}
+	if err := writer.syncNow(ctx, src, 1); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := writer.BeginRecoverySnapshot(ctx, "prior", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close(ctx)
+	if err := peer.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := peer.head
+	_, next, _, err := peer.buildExtent(src, 2, 2, old.TailHash, old.Generation+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.syncNow(ctx, src, 2); err != nil {
+		t.Fatal(err)
+	}
+	head := writer.head
+	if len(head.Inline) != 0 || len(writer.extents) != 1 || head.TailObject != old.Generation+1 || b.blockPuts.Load() != 1 {
+		t.Fatalf("expected one merged external block: inline=%d refs=%d object=%d puts=%d", len(head.Inline), len(writer.extents), head.TailObject, b.blockPuts.Load())
+	}
+	attrs, err := b.Attributes(ctx, writer.key(extentObjectKey(head.TailHash, head.TailObject)))
+	if err != nil || attrs.Size <= inlineMergeTarget || attrs.Size >= int64(len(old.Inline)+len(next)) {
+		t.Fatalf("merged=%d old=%d next=%d err=%v", attrs.Size, len(old.Inline), len(next), err)
+	}
+	// The stale competitor must recheck the generation before any block PUT.
+	if err := peer.syncNow(ctx, src, 2); err != nil || peer.Tip() != 2 || b.blockPuts.Load() != 1 {
+		t.Fatalf("peer tip=%d puts=%d err=%v", peer.Tip(), b.blockPuts.Load(), err)
+	}
+	reopened := inlineTestManager(t, b)
+	if err := reopened.Load(ctx); err != nil || reopened.Tip() != 2 || len(reopened.extents) != 1 || reopened.extents[0].Start != 1 {
+		t.Fatalf("merged reopen tip=%d refs=%d err=%v", reopened.Tip(), len(reopened.extents), err)
+	}
+	if err := peer.syncNow(ctx, src, 3); err != nil {
+		t.Fatal(err)
+	}
+	gc := NewManager(b, "ha", 1)
+	defer gc.Close()
+	gc.inline.Store(true)
+	gc.compression.Store(true)
+	if err := gc.Cleanup(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	page, tip, err := pin.DecisionsFrom(ctx, 1, 3)
+	if err != nil || tip != 1 || len(page) != 1 || !bytes.Equal(page[0].Value, src.decisions[0].Value) {
+		t.Fatalf("prior snapshot tip=%d count=%d err=%v", tip, len(page), err)
+	}
+	cold := inlineTestManager(t, b)
+	if err := cold.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page, tip, err = cold.DecisionsFrom(ctx, 1, 3)
+	if err != nil || tip != 3 || len(page) != 3 {
+		t.Fatalf("cold tip=%d count=%d err=%v", tip, len(page), err)
+	}
+	for i, d := range page {
+		if !bytes.Equal(d.Value, src.decisions[i].Value) || !bytes.Equal(d.Certificate, src.decisions[i].Certificate) {
+			t.Fatalf("changed decision %d", i+1)
+		}
+	}
+}
+
 func TestInlineArchiveRejectsLegacyHead(t *testing.T) {
 	b := objstore.NewInMemBucket()
 	defer b.Close()

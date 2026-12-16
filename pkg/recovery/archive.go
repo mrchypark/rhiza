@@ -1315,19 +1315,20 @@ retry:
 				return fmt.Errorf("archive prefix mismatch before slot %d", from)
 			}
 			prefix = extent.EndPrefix
-			spill := false
+			spill, mergedSpill := false, false
 			if len(head.Inline) != 0 {
-				merged, encoded, err := m.mergeInlineExtent(ctx, last, extent, head.Inline)
+				merged, encoded, err := m.mergeInlineExtent(ctx, last, extent, head.Inline, len(data))
 				if err != nil {
 					return err
 				}
 				if encoded != nil {
 					extent, data = merged, encoded
+					mergedSpill = len(encoded) > inlineMergeTarget
 				} else {
 					spill = true
 				}
 			}
-			inline := head.InlineFormat && extent.End == through && len(data) <= maxInlineExtentSize
+			inline := head.InlineFormat && !mergedSpill && extent.End == through && len(data) <= maxInlineExtentSize
 			if casFirst && (spill || !inline) {
 				// Only reuse prepared bytes if the predecessor and lease still match.
 				if err := m.Load(ctx); err != nil {

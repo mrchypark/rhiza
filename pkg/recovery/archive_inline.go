@@ -98,7 +98,7 @@ const inlineMergeTarget = 1024
 
 // A nil encoding means spill the old tail unchanged. Never append into a
 // cached decision slice: snapshots may still use the previous publication.
-func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data []byte) (Extent, []byte, error) {
+func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data []byte, nextSize int) (Extent, []byte, error) {
 	if last.hash != next.PreviousHash || last.End+1 != next.Start || last.EndPrefix != next.StartPrefix ||
 		!bytes.Equal(last.inline, data) || sha256.Sum256(data) != last.hash {
 		return Extent{}, nil, fmt.Errorf("invalid inline archive join")
@@ -126,8 +126,14 @@ func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data
 		return Extent{}, nil, err
 	}
 	encoded, err := compressArchiveExtent(raw)
-	if err != nil || len(encoded) > inlineMergeTarget {
+	if err != nil {
 		return Extent{}, nil, err
+	}
+	// Above the HEAD target, spill both small tails as one immutable block
+	// only when that saves bytes over spilling the old and inlining the new.
+	if len(encoded) > inlineMergeTarget && (len(data) > inlineMergeTarget ||
+		nextSize > inlineMergeTarget || len(encoded) >= len(data)+nextSize) {
+		return Extent{}, nil, nil
 	}
 	merged.hash = sha256.Sum256(encoded)
 	return merged, encoded, nil
