@@ -147,6 +147,43 @@ func expectedOwnedClosePUTReadFailure(control *sqlWireControl, r *http.Request, 
 	return closing && strings.HasPrefix(r.URL.Path, prefix) && len(r.URL.Path) > len(prefix)
 }
 
+func TestGraphCloseCheckpointPUTScope(t *testing.T) {
+	const prefix = "/bucket/owned/checkpoint/blocks/"
+	block := prefix + strings.Repeat("a", 64) + ".block"
+	lifecycle := &sqlWireCloseLifecycle{}
+	request := func(method, path string, canceled bool) *http.Request {
+		r := httptest.NewRequest(method, path, nil)
+		if canceled {
+			ctx, cancel := context.WithCancel(r.Context())
+			cancel()
+			return r.WithContext(ctx)
+		}
+		return r
+	}
+	put := request(http.MethodPut, block, true)
+	if lifecycle.expectedCanceledPUT(prefix, put, io.ErrUnexpectedEOF) {
+		t.Fatal("accepted a short read before close")
+	}
+	lifecycle.closing.Store(true)
+	if !lifecycle.expectedCanceledPUT(prefix, put, io.ErrUnexpectedEOF) {
+		t.Fatal("rejected canceled checkpoint block upload during close")
+	}
+	for _, r := range []*http.Request{
+		request(http.MethodPut, block, false),
+		request(http.MethodPost, block, true),
+		request(http.MethodPut, "/bucket/owned/checkpoint/CURRENT", true),
+		request(http.MethodPut, "/bucket/other/checkpoint/blocks/a.block", true),
+		request(http.MethodPut, prefix, true),
+	} {
+		if lifecycle.expectedCanceledPUT(prefix, r, io.ErrUnexpectedEOF) {
+			t.Fatal("accepted unrelated short read")
+		}
+	}
+	if lifecycle.expectedCanceledPUT(prefix, put, io.ErrClosedPipe) {
+		t.Fatal("accepted unrelated body read error")
+	}
+}
+
 func TestOwnedClosePUTReadFailureClassification(t *testing.T) {
 	control := &sqlWireControl{finalPrefix: "owned"}
 	request := func(method, path string, canceled bool) *http.Request {

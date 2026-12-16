@@ -697,6 +697,9 @@ func logManagedNodeOpenFailure(enabled bool, stage string, err error) error {
 // application admission stays closed. The caller must Shutdown even when the
 // later evidence CAS or admission fails.
 func (n *Node) OpenManaged(ctx context.Context, cfg ManagedStartupConfig) (resultErr error) {
+	if n != nil && n.config != nil && archiveCodec(n.config) != "" {
+		return fmt.Errorf("managed startup does not support archive compression")
+	}
 	openStage := "prepared_config"
 	defer func() {
 		logManagedNodeOpenFailure(isManagedAppendOnlyProtocol(cfg.Identity.ApplicationProtocol), openStage, resultErr)
@@ -1397,6 +1400,9 @@ func logManagedGraphHistoryRefused(route string, target uint64, state ManagedRun
 // OpenPrepared performs bounded local recovery but cannot serve until the
 // actual application mutation gate is wired.
 func (n *Node) OpenPrepared(ctx context.Context, cfg PreparedStartupConfig) error {
+	if n != nil && n.config != nil && archiveCodec(n.config) != "" {
+		return fmt.Errorf("prepared startup does not support archive compression")
+	}
 	if n == nil || n.opened.Load() || n.preparedStartup != nil || n.managedStartup != nil {
 		return fmt.Errorf("node already opened or configured")
 	}

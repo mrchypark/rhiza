@@ -18,6 +18,8 @@ import (
 // verified, never-published genesis may admit work without an archive HEAD.
 var ErrArchiveHeadMissing = errors.New("archive HEAD not yet observed")
 
+var errInlineGeneration = errors.New("inline archives do not support generation seal or fork")
+
 // CheckUnsealed observes the remote HEAD on every call. It is a point-in-time
 // read, not a lease for subsequent writes or a substitute for quorum ReadIndex.
 func (m *Manager) CheckUnsealed(ctx context.Context) error {
@@ -75,6 +77,9 @@ func (m *Manager) recoverySeal(ctx context.Context, operationID string, publish 
 		m.mu.Lock()
 		head, version := m.head, m.headCAS
 		m.mu.Unlock()
+		if head.InlineFormat {
+			return errInlineGeneration
+		}
 		if version == nil || head.Generation == 0 || head.Tip == 0 {
 			return fmt.Errorf("managed archive requires an authoritative nonempty head")
 		}
@@ -126,6 +131,9 @@ func Seal(ctx context.Context, bucket objstore.Bucket, prefix, operationID strin
 	m.mu.Lock()
 	head, version := m.head, m.headCAS
 	m.mu.Unlock()
+	if head.InlineFormat {
+		return errInlineGeneration
+	}
 	if head.Sealed {
 		return verifySealIntent(ctx, m, operationID)
 	}

@@ -152,9 +152,7 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 	results := make(chan error, len(t.members)-1)
 	// All learners in this configuration receive the same immutable frame.
 	// Only the stream, authenticated connection and acknowledgment are per peer.
-	req := t.request(peerfb.OperationLearned)
-	req.Decision = decisionToWire(decision)
-	encoded := encodePeerRequestFrame(req)
+	encoded := t.encodeLearnedFrame(decision)
 	send := func(id quepaxa.NodeID) error {
 		_, err := t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return encoded })
 		return err

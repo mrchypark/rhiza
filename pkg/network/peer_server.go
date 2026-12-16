@@ -21,6 +21,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/peertest"
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network/peerfb"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -52,6 +53,7 @@ type PeerServer struct {
 	closeErr       error
 	closeTransport func() error
 	promotionReady <-chan struct{}
+	trustStream    bool // No application-supplied QUIC connection context.
 	// Installed only by package tests; nil leaves ordinary serving unchanged.
 	diagnostic          atomic.Pointer[func(string, error)]
 	capLogged           atomic.Bool
@@ -99,11 +101,11 @@ func startPeerServerOnAddr(ctx context.Context, addr string, server *Server, mem
 		return nil, err
 	}
 	if present {
-		return startPeerServer(ctx, server, members, peerToken, adminToken, promotionReady, borrowed.ListenEarly)
+		return startPeerServer(ctx, server, members, peerToken, adminToken, promotionReady, borrowed.ConnContext == nil, borrowed.ListenEarly)
 	}
 	var conn net.PacketConn
 	var transport *quic.Transport
-	peer, err := startPeerServer(ctx, server, members, peerToken, adminToken, promotionReady, func(tlsConfig *tls.Config, config *quic.Config) (*quic.EarlyListener, error) {
+	peer, err := startPeerServer(ctx, server, members, peerToken, adminToken, promotionReady, true, func(tlsConfig *tls.Config, config *quic.Config) (*quic.EarlyListener, error) {
 		var err error
 		conn, err = net.ListenPacket("udp", addr)
 		if err != nil {
@@ -132,10 +134,10 @@ func StartPeerServerOnTransport(ctx context.Context, transport *quic.Transport, 
 	if transport == nil {
 		return nil, fmt.Errorf("peer QUIC transport is required")
 	}
-	return startPeerServer(ctx, server, members, peerToken, adminToken, nil, transport.ListenEarly)
+	return startPeerServer(ctx, server, members, peerToken, adminToken, nil, transport.ConnContext == nil, transport.ListenEarly)
 }
 
-func startPeerServer(ctx context.Context, server *Server, members []quepaxa.Member, peerToken, adminToken string, promotionReady <-chan struct{}, listen func(*tls.Config, *quic.Config) (*quic.EarlyListener, error)) (*PeerServer, error) {
+func startPeerServer(ctx context.Context, server *Server, members []quepaxa.Member, peerToken, adminToken string, promotionReady <-chan struct{}, trustStream bool, listen func(*tls.Config, *quic.Config) (*quic.EarlyListener, error)) (*PeerServer, error) {
 	alpn, err := peerALPNForProfile(server.expectedPolicy, server.managedProfile)
 	if err != nil {
 		return nil, err
@@ -185,7 +187,8 @@ func startPeerServer(ctx context.Context, server *Server, members []quepaxa.Memb
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	peer := &PeerServer{
-		listener: listener, server: server, members: make(map[quepaxa.NodeID]quepaxa.Member, len(members)), adminToken: adminToken,
+		trustStream: trustStream,
+		listener:    listener, server: server, members: make(map[quepaxa.NodeID]quepaxa.Member, len(members)), adminToken: adminToken,
 		connections: make(chan struct{}, maxPeerConnections), streams: make(chan struct{}, maxPeerStreams), cancel: cancel, promotionReady: promotionReady,
 	}
 	for _, member := range members {
@@ -304,13 +307,13 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	learned := false
 	data, err := readPeerFrame(stream)
 	s.diagnosticPhase("request-read", err)
+	var certificateKey ed25519.PublicKey
 	if err == nil {
 		// Voter authorization is bound to the handshake certificate, so a
 		// request is never accepted as replayable early data. Checked before
 		// decoding so unauthenticated bytes are not materialized.
-		if !conn.ConnectionState().TLS.HandshakeComplete {
-			err = fmt.Errorf("peer authentication requires a completed TLS handshake")
-		}
+		state := conn.ConnectionState().TLS
+		certificateKey, err = peerCertificateKey(&state)
 		s.diagnosticPhase("request-handshake-check", err)
 	}
 	if err == nil {
@@ -329,7 +332,11 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			if request.Operation == peerfb.OperationPrepareCheckpoint {
 				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
 			}
-			response, err = s.handle(stream.Context(), peerCertificateKey(conn), request)
+			ctx := stream.Context()
+			if learned && s.trustStream {
+				ctx = safeapply.QUICStream(stream)
+			}
+			response, err = s.handle(ctx, certificateKey, request)
 			if learned && localtesthooks.Enabled {
 				message := ""
 				if err != nil {
@@ -377,19 +384,16 @@ func peerMember(config quepaxa.Cluster, id quepaxa.NodeID) (quepaxa.Member, bool
 // peerCertificateKey returns the Ed25519 public key of the certificate the
 // client presented during the TLS handshake. A client without a client
 // certificate yields nil and can only authenticate as a non-voter.
-func peerCertificateKey(conn *quic.Conn) ed25519.PublicKey {
-	if conn == nil || !conn.ConnectionState().TLS.HandshakeComplete {
-		return nil
+func peerCertificateKey(state *tls.ConnectionState) (ed25519.PublicKey, error) {
+	if !state.HandshakeComplete {
+		return nil, errors.New("peer authentication requires a completed TLS handshake")
 	}
-	certificates := conn.ConnectionState().TLS.PeerCertificates
+	certificates := state.PeerCertificates
 	if len(certificates) != 1 {
-		return nil
+		return nil, nil
 	}
-	key, ok := certificates[0].PublicKey.(ed25519.PublicKey)
-	if !ok {
-		return nil
-	}
-	return key
+	key, _ := certificates[0].PublicKey.(ed25519.PublicKey)
+	return key, nil
 }
 
 // handle serves one authenticated request. certificateKey is the Ed25519 key

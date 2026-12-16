@@ -1040,11 +1040,19 @@ func TestLocalSyncThroughBatchShutdownDoesNotPoison(t *testing.T) {
 	if _, _, err := node.core.Propose(ctx, []byte("first")); err != nil {
 		t.Fatal(err)
 	}
+	tip := node.core.Tip()
+	if tip == 0 {
+		_ = node.Shutdown()
+		t.Fatal("proposal did not advance the local tip")
+	}
+	waiter := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- node.syncLocalBackupThrough(ctx, node.core.Tip())
+		errCh <- node.syncLocalBackupThrough(waiter, tip)
 	}()
-	// Trigger Shutdown concurrently while batch timer / flush may be in flight.
+	// This direct call bypasses Server.Close's foreground join. Done is
+	// evaluated in the batch wait select after the flush worker is registered.
+	<-waiter.observed
 	if err := node.Shutdown(); err != nil {
 		t.Fatalf("Shutdown failed during batched local sync: %v", err)
 	}

@@ -181,7 +181,12 @@ func (m *Materializer) beginSQLiteReadSnapshot(ctx context.Context) (*sqliteSnap
 	if len(m.readers) != 0 {
 		reader = m.readers[0]
 	}
-	snapshot, err := beginSQLiteSnapshot(relay.ctx, reader)
+	var snapshot *sqliteSnapshot
+	if m.kvRead != nil && reader != nil {
+		snapshot, err = beginPreparedSnapshot(relay.ctx, reader, m.kvRead.slot)
+	} else {
+		snapshot, err = beginSQLiteSnapshot(relay.ctx, reader)
+	}
 	if err != nil || m.managedProtocol == "" {
 		m.mu.RUnlock()
 	} else {
@@ -203,6 +208,37 @@ func (m *Materializer) beginSQLiteSnapshotLocked(ctx context.Context) (*sqliteSn
 	return beginSQLiteSnapshot(ctx, m.db)
 }
 
+const snapshotSlotSQL = "SELECT value FROM _rhiza_meta WHERE key = 'applied_slot'"
+
+func beginPreparedSnapshot(ctx context.Context, db *sql.DB, slot *sql.Stmt) (*sqliteSnapshot, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// BEGIN DEFERRED takes no database locks. Keep rollback synchronous
+	// with Close, not an automatic rollback racing the caller on cancel.
+	// Pool acquisition, slot lookup and user SQL all use the relay context.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	s := &sqliteSnapshot{conn: conn, tx: tx}
+	var value string
+	// Bind the pool statement to this transaction, never query the pool
+	// directly. Rollback closes the bound handle, not the pool statement.
+	if err := tx.StmtContext(ctx, slot).QueryRowContext(ctx).Scan(&value); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.index, err = strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
 func beginSQLiteSnapshot(ctx context.Context, db *sql.DB) (*sqliteSnapshot, error) {
 	if db == nil {
 		return nil, sql.ErrConnDone
@@ -216,7 +252,7 @@ func beginSQLiteSnapshot(ctx context.Context, db *sql.DB) (*sqliteSnapshot, erro
 		return nil, err
 	}
 	var value string
-	if err := conn.QueryRowContext(ctx, `SELECT value FROM _rhiza_meta WHERE key = 'applied_slot'`).Scan(&value); err != nil {
+	if err := conn.QueryRowContext(ctx, snapshotSlotSQL).Scan(&value); err != nil {
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		_ = conn.Close()
 		return nil, err
@@ -245,7 +281,13 @@ func (snapshot *sqliteSnapshot) Close() error {
 	if snapshot == nil || snapshot.conn == nil {
 		return nil
 	}
-	_, rollbackErr := snapshot.conn.ExecContext(context.Background(), "ROLLBACK")
+	var rollbackErr error
+	if snapshot.tx != nil {
+		rollbackErr = snapshot.tx.Rollback()
+		snapshot.tx = nil
+	} else {
+		_, rollbackErr = snapshot.conn.ExecContext(context.Background(), "ROLLBACK")
+	}
 	closeErr := snapshot.conn.Close()
 	snapshot.conn = nil
 	if snapshot.release != nil {
@@ -769,6 +811,7 @@ func (m *Materializer) reopen() error {
 func (m *Materializer) adopt(source *Materializer) {
 	source.stopSQLiteCheckpoints()
 	m.db, m.writer, m.readers, m.graph = source.db, source.writer, source.readers, source.graph
+	m.kvRead, source.kvRead = source.kvRead, nil
 	m.tip, m.stateTip, m.tipHash = source.tip, source.stateTip, source.tipHash
 	m.recentSQLReceipts = source.recentSQLReceipts
 	m.sqlReceipts = source.sqlReceipts

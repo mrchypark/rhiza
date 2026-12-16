@@ -295,6 +295,10 @@ func (s *Server) executeSQLCommand(ctx context.Context, command types.SQLCommand
 		return ExecuteResponse{}, err
 	}
 	defer unlock()
+	if b := s.sqlBatcher; b != nil && !b.localMode {
+		b.participants.Add(1)
+		defer b.participants.Add(-1)
+	}
 	receipt, sqlResult, found, matches, err := s.material.SQLRequestResultFingerprint(ctx, command.RequestID, fingerprint, wantRows)
 	if err != nil {
 		return ExecuteResponse{}, err

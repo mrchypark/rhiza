@@ -530,8 +530,9 @@ type PeerRPCDiagnostic struct {
 }
 
 type peerRPCError struct {
-	diagnostic PeerRPCDiagnostic
-	cause      error
+	diagnostic  PeerRPCDiagnostic
+	cause       error
+	closedReuse bool
 }
 
 func (e *peerRPCError) Error() string {
@@ -677,6 +678,7 @@ func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request 
 func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation peerfb.Operation, frame func() []byte) (response *peerfb.ResponseT, err error) {
 	started := time.Now()
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
+	var closedReuse bool
 	defer func() {
 		if err == nil {
 			t.connectionFailureLogged.Store(false)
@@ -694,15 +696,20 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 			diagnostic.Elapsed = inner.RPCDiagnostic().Elapsed
 		}
 		diagnostic.TotalElapsed, diagnostic.TotalKnown = time.Since(started), true
-		err = &peerRPCError{diagnostic: diagnostic, cause: err}
+		err = &peerRPCError{diagnostic: diagnostic, cause: err, closedReuse: closedReuse}
 	}()
 	if err != nil {
 		return nil, err
 	}
 	requestStarted := time.Now()
+	if localtesthooks.Enabled && operation == peerfb.OperationReadIndex {
+		localtesthooks.Hit(fmt.Sprintf("network:read-tip:peer=%s:before-open", to))
+	}
 	response, err = t.callConnection(ctx, conn, frame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
+		// Check before invalidation/release: our own close must not qualify.
+		closedReuse = operation == peerfb.OperationReadIndex && !observation.DialMeasured && conn.Context().Err() != nil
 		t.invalidate(to, conn)
 	}
 	if localtesthooks.Enabled {
@@ -1004,6 +1011,7 @@ func (t *Transport) ReadTip(ctx context.Context, to quepaxa.NodeID) (quepaxa.Slo
 	var response *peerfb.ResponseT
 	var lastRetryErr error
 	var retryCtx context.Context
+	var reacquired bool
 	delay := 10 * time.Millisecond
 	for {
 		callCtx := ctx
@@ -1015,7 +1023,9 @@ func (t *Transport) ReadTip(ctx context.Context, to quepaxa.NodeID) (quepaxa.Slo
 			return 0, lastRetryErr
 		}
 		var retryable *readTipRetryableError
-		if !errors.As(err, &retryable) {
+		rpc, _ := err.(*peerRPCError)
+		reconnect := !reacquired && rpc != nil && rpc.closedReuse && rpc.diagnostic.Phase == "stream-open" && callCtx.Err() == nil
+		if !reconnect && !errors.As(err, &retryable) {
 			break
 		}
 		lastRetryErr = err
@@ -1025,6 +1035,12 @@ func (t *Transport) ReadTip(ctx context.Context, to quepaxa.NodeID) (quepaxa.Slo
 			var cancel context.CancelFunc
 			retryCtx, cancel = context.WithTimeout(ctx, time.Second)
 			defer cancel()
+		}
+		if reconnect {
+			// No frame was built. Share the refusal budget without another loop.
+			t.logReadTipFailure(ctx, to, err)
+			reacquired = true
+			continue
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -1041,17 +1057,21 @@ func (t *Transport) ReadTip(ctx context.Context, to quepaxa.NodeID) (quepaxa.Slo
 		}
 	}
 	if err != nil {
-		var diagnostic interface{ RPCDiagnostic() PeerRPCDiagnostic }
-		if ctx.Err() == nil && errors.As(err, &diagnostic) {
-			d := diagnostic.RPCDiagnostic()
-			log.Printf("read-index RPC failed node_hash=%x peer_hash=%x requested_config=%d error_type=%T quorum_unavailable=%t canceled=%t deadline=%t rpc_phase=%s elapsed_us=%d total_known=%t total_us=%d connection_known=%t connection_us=%d request_known=%t request_us=%d gate_wait_known=%t gate_wait_us=%d mutex_wait_known=%t mutex_wait_us=%d dial_measured=%t dial_us=%d dial_deadline_known=%t dial_remaining_us=%d", sha256.Sum256([]byte(t.localID)), sha256.Sum256([]byte(to)), t.configID, err, errors.Is(err, quepaxa.ErrQuorumUnavailable), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), d.Phase, d.Elapsed.Microseconds(), d.TotalKnown, d.TotalElapsed.Microseconds(), d.ConnectionKnown, d.ConnectionElapsed.Microseconds(), d.RequestKnown, d.RequestElapsed.Microseconds(), d.GateWaitKnown, d.GateWait.Microseconds(), d.MutexWaitKnown, d.MutexWait.Microseconds(), d.DialMeasured, d.DialElapsed.Microseconds(), d.DialDeadlineKnown, d.DialRemaining.Microseconds())
-		}
+		t.logReadTipFailure(ctx, to, err)
 		return 0, err
 	}
 	if response.ClusterId != string(t.clusterID) || response.ProposerId != string(to) || response.ConfigId != uint64(t.configID) {
 		return 0, fmt.Errorf("read-index source identity mismatch")
 	}
 	return quepaxa.Slot(response.Tip), nil
+}
+
+func (t *Transport) logReadTipFailure(ctx context.Context, to quepaxa.NodeID, err error) {
+	var diagnostic interface{ RPCDiagnostic() PeerRPCDiagnostic }
+	if ctx.Err() == nil && errors.As(err, &diagnostic) {
+		d := diagnostic.RPCDiagnostic()
+		log.Printf("read-index RPC failed node_hash=%x peer_hash=%x requested_config=%d error_type=%T quorum_unavailable=%t canceled=%t deadline=%t rpc_phase=%s elapsed_us=%d total_known=%t total_us=%d connection_known=%t connection_us=%d request_known=%t request_us=%d gate_wait_known=%t gate_wait_us=%d mutex_wait_known=%t mutex_wait_us=%d dial_measured=%t dial_us=%d dial_deadline_known=%t dial_remaining_us=%d", sha256.Sum256([]byte(t.localID)), sha256.Sum256([]byte(to)), t.configID, err, errors.Is(err, quepaxa.ErrQuorumUnavailable), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), d.Phase, d.Elapsed.Microseconds(), d.TotalKnown, d.TotalElapsed.Microseconds(), d.ConnectionKnown, d.ConnectionElapsed.Microseconds(), d.RequestKnown, d.RequestElapsed.Microseconds(), d.GateWaitKnown, d.GateWait.Microseconds(), d.MutexWaitKnown, d.MutexWait.Microseconds(), d.DialMeasured, d.DialElapsed.Microseconds(), d.DialDeadlineKnown, d.DialRemaining.Microseconds())
+	}
 }
 
 func (t *Transport) StageValue(ctx context.Context, to quepaxa.NodeID, hash quepaxa.ValueHash, value []byte) error {

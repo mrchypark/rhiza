@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/ncruces/go-sqlite3"
@@ -74,6 +75,7 @@ type Materializer struct {
 	db                       *sql.DB
 	writer                   *sql.DB
 	readers                  []*sql.DB
+	kvRead                   *kvReadStatement
 	mu                       sync.RWMutex
 	tip                      uint64
 	stateTip                 uint64
@@ -140,6 +142,7 @@ type CheckpointFile struct {
 
 type sqliteSnapshot struct {
 	conn    *sql.Conn
+	tx      *sql.Tx
 	index   uint64
 	release func()
 	relay   *snapshotRelay
@@ -318,6 +321,11 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 	// state, so NORMAL avoids a redundant per-command durability barrier.
 	writerDSN := fileURL + "?_pragma=journal_mode(wal)&_pragma=synchronous(normal)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)"
 	readerDSN := fileURL + "?mode=ro&_pragma=busy_timeout(5000)"
+	if protocol == "" {
+		// Match explicit BEGIN for the prepared snapshot path. The driver
+		// otherwise defaults BeginTx to IMMEDIATE even on a mode=ro file.
+		readerDSN += "&_txlock=deferred"
+	}
 
 	// Open main database for metadata
 	db, err := openSQLite(writerDSN, false)
@@ -379,6 +387,28 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 	if err := m.loadSQLReceiptBloom(); err != nil {
 		m.Close()
 		return nil, fmt.Errorf("load SQL receipts: %w", err)
+	}
+	if protocol == "" {
+		stmt, err := reader.Prepare(kvGetAtSQL)
+		if err != nil {
+			m.Close()
+			return nil, fmt.Errorf("prepare KV snapshot read: %w", err)
+		}
+		receipt, err := reader.Prepare(receiptQuery())
+		if err != nil {
+			_ = stmt.Close()
+			m.Close()
+			return nil, fmt.Errorf("prepare KV receipt read: %w", err)
+		}
+		slot, err := reader.Prepare(snapshotSlotSQL)
+		if err != nil {
+			_ = receipt.Close()
+			_ = stmt.Close()
+			m.Close()
+			return nil, fmt.Errorf("prepare SQL snapshot slot: %w", err)
+		}
+		m.kvRead = &kvReadStatement{stmt: stmt, receipt: receipt, slot: slot}
+		m.kvRead.refs.Store(1)
 	}
 	if protocol == "" || graphProtocol(protocol) {
 		graph, err := openGraphForPolicy(filepath.Join(filepath.Dir(dbPath), "latticedb"), m.tip, window, graphProtocol(protocol))
@@ -847,13 +877,25 @@ func (m *Materializer) requestMatches(ctx context.Context, kind types.MutationKi
 	return matches, found, err
 }
 
-// requestStatus returns the retained receipt and fingerprint match from one lookup.
-func (m *Materializer) requestStatus(ctx context.Context, kind types.MutationKind, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
+func (m *Materializer) readRequestReceipt(ctx context.Context, kind types.MutationKind, requestID string) (storedReceipt, error) {
+	if kind == types.MutationKV && m.managedProtocol == "" {
+		read := m.borrowKVRead()
+		if read == nil {
+			return storedReceipt{}, sql.ErrConnDone
+		}
+		defer read.release()
+		return scanReceipt(read.receipt.QueryRowContext(ctx, kind, requestID), m.idempotencyWindow)
+	}
 	reader, err := m.reader()
 	if err != nil {
-		return types.MutationReceipt{}, false, false, err
+		return storedReceipt{}, err
 	}
-	record, err := scanReceipt(reader.QueryRowContext(ctx, receiptQuery(), kind, requestID), m.idempotencyWindow)
+	return scanReceipt(reader.QueryRowContext(ctx, receiptQuery(), kind, requestID), m.idempotencyWindow)
+}
+
+// requestStatus returns the retained receipt and fingerprint match from one lookup.
+func (m *Materializer) requestStatus(ctx context.Context, kind types.MutationKind, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
+	record, err := m.readRequestReceipt(ctx, kind, requestID)
 	if err == sql.ErrNoRows {
 		return types.MutationReceipt{}, false, true, nil
 	}
@@ -874,8 +916,10 @@ func (m *Materializer) receiptInTx(ctx context.Context, tx *sql.Tx, kind types.M
 	return record, err == nil, err
 }
 
+const insertMutationReceipt = "INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, X'')"
+
 func insertReceipt(ctx context.Context, tx *sql.Tx, kind types.MutationKind, requestID string, fingerprint [32]byte, receipt types.MutationReceipt) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO _rhiza_idempotency(kind, request_id, fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, X'')`, kind, requestID, fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
+	_, err := tx.ExecContext(ctx, insertMutationReceipt, kind, requestID, fingerprint[:], receipt.Slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
 	return err
 }
 
@@ -1222,9 +1266,20 @@ func (m *Materializer) Apply(ctx context.Context, slot uint64, value []byte) err
 
 // ApplyBatch materializes a contiguous decision page with one SQLite commit.
 func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.DecidedValue) (applyErr error) {
-	for _, decision := range decisions {
-		if err := m.validateExecutionPolicy(decision.Value); err != nil {
+	// Keep at most one decoded batch, and only when no caller context hook
+	// can change the input between preflight and execution.
+	var decodedSQL []types.SQLCommand
+	if len(decisions) == 1 && m.managedProtocol == "" && safeapply.IsTrusted(ctx) {
+		var err error
+		decodedSQL, err = types.ValidateExecutionPolicyWithSQL(decisions[0].Value)
+		if err != nil {
 			return err
+		}
+	} else {
+		for _, decision := range decisions {
+			if err := m.validateExecutionPolicy(decision.Value); err != nil {
+				return err
+			}
 		}
 	}
 	if len(decisions) == 0 {
@@ -1363,7 +1418,7 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 			return fmt.Errorf("apply slot gap: have %d, got %d", m.tip, slot)
 		}
 		// oldTip is the last SQLite-durable tip; m.tip advances before this batch commits.
-		if err := m.applyValueLocked(ctx, conn, tx, statements, slot, decision.Value, hash, oldTip, &pending); err != nil {
+		if err := m.applyValueLocked(ctx, conn, tx, statements, slot, decision.Value, hash, oldTip, &pending, decodedSQL); err != nil {
 			m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
 			return err
 		}
@@ -1484,7 +1539,7 @@ func (m *Materializer) enqueueNotification(notification pendingNotification) {
 	}
 }
 
-func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification) error {
+func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification, commands []types.SQLCommand) error {
 	if m.managedProtocol != "" {
 		application, err := managedApplicationValue(value)
 		if graphProtocol(m.managedProtocol) {
@@ -1557,9 +1612,12 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 	if err != nil {
 		return fmt.Errorf("decode KV batch: %w", err)
 	}
-	commands, batched, err := types.DecodeSQLBatch(value)
-	if err != nil {
-		return fmt.Errorf("decode SQL batch: %w", err)
+	batched := commands != nil
+	if !batched {
+		commands, batched, err = types.DecodeSQLBatch(value)
+		if err != nil {
+			return fmt.Errorf("decode SQL batch: %w", err)
+		}
 	}
 	if barrier, err := types.DecodeReadBarrier(value); err != nil {
 		return fmt.Errorf("decode read barrier: %w", err)
@@ -1625,8 +1683,12 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				}
 			}()
 		}
+		var expiry *kvBatchExpiry
+		if m.managedProtocol == "" {
+			expiry = newKVBatchExpiry(kvCommands)
+		}
 		for index, command := range kvCommands {
-			if err := m.applyKV(ctx, tx, kvStatements, slot, command, uint32(index)); err != nil {
+			if err := m.applyKVWithExpiry(ctx, tx, kvStatements, slot, command, uint32(index), expiry); err != nil {
 				return err
 			}
 		}
@@ -1834,7 +1896,63 @@ func execKV(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, quer
 	return execPrepared(ctx, tx, prepared, query, args...)
 }
 
+func queryKVRow(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, query string, args ...any) (*sql.Row, error) {
+	if prepared == nil {
+		return tx.QueryRowContext(ctx, query, args...), nil
+	}
+	stmt, err := preparedStatement(ctx, tx, prepared, query)
+	if err != nil {
+		return nil, err
+	}
+	return stmt.QueryRowContext(ctx, args...), nil
+}
+
 func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, slot uint64, command types.KVCommand, batchIndex uint32) error {
+	return m.applyKVWithExpiry(ctx, tx, prepared, slot, command, batchIndex, nil)
+}
+
+// A proof belongs to one decoded batch in one writer transaction. No PUT
+// below can introduce a positive expiry, even if observed times go backwards.
+type kvBatchExpiry struct {
+	through int64
+	checked bool
+	due     bool
+}
+
+func newKVBatchExpiry(commands []types.KVCommand) *kvBatchExpiry {
+	if len(commands) < 2 {
+		return nil
+	}
+	through := commands[0].ObservedAtUnixMS
+	for _, c := range commands {
+		if c.Operation != "put" || c.TTLMS != 0 || c.ExpiresAtUnixMS != 0 {
+			return nil
+		}
+		through = max(through, c.ObservedAtUnixMS)
+	}
+	return &kvBatchExpiry{through: through}
+}
+
+func (batch *kvBatchExpiry) prune(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, observed int64) error {
+	if batch != nil {
+		// Probe only after a new receipt is claimed. A duplicate never prunes.
+		if !batch.checked {
+			const probe = "SELECT EXISTS(SELECT 1 FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ?)"
+			if err := tx.QueryRowContext(ctx, probe, batch.through).Scan(&batch.due); err != nil {
+				return err
+			}
+			batch.checked = true
+		}
+		if !batch.due {
+			return nil
+		}
+	}
+	// Never delete at the batch maximum: each command retains its own cutoff and limit.
+	_, err := execKV(ctx, tx, prepared, "DELETE FROM _rhiza_kv WHERE rowid IN (SELECT rowid FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ? LIMIT 256)", observed)
+	return err
+}
+
+func (m *Materializer) applyKVWithExpiry(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, slot uint64, command types.KVCommand, batchIndex uint32, expiry *kvBatchExpiry) error {
 	if command.RequestID == "" || len(command.RequestID) > types.MaxRequestIDBytes || command.Key == "" || len(command.Key) > 1024 || len(command.Value) > 16<<20 {
 		return fmt.Errorf("invalid KV command")
 	}
@@ -1852,15 +1970,44 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	if err != nil {
 		return err
 	}
-	if _, found, err := m.receiptInTx(ctx, tx, types.MutationKV, command.RequestID); err != nil {
-		return err
-	} else if found {
-		return nil
+	receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
+	writeReceipt := func(query string) (sql.Result, error) {
+		return execKV(ctx, tx, prepared, query, types.MutationKV, command.RequestID, fingerprint[:],
+			slot, receipt.Status, receipt.ErrorCode, receipt.RowsAffected, receipt.LastInsertID, receipt.Applied)
 	}
-	if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE rowid IN (SELECT rowid FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ? LIMIT 256)`, command.ObservedAtUnixMS); err != nil {
+	// Only PUT has a known outcome before mutation. Its receipt rolls back
+	// with the mutation; conflicts still require validating the stored row.
+	claimed := false
+	if command.Operation == "put" {
+		result, err := writeReceipt(insertMutationReceipt + " ON CONFLICT(kind, request_id) DO NOTHING")
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 0 && n != 1 {
+			return fmt.Errorf("unexpected KV PUT receipt count: %d", n)
+		}
+		claimed = n == 1
+	}
+	if !claimed {
+		row, err := queryKVRow(ctx, tx, prepared, receiptQuery(), types.MutationKV, command.RequestID)
+		if err != nil {
+			return err
+		}
+		_, err = scanReceipt(row, m.idempotencyWindow)
+		if err != sql.ErrNoRows {
+			return err
+		}
+		if command.Operation == "put" {
+			return fmt.Errorf("KV PUT conflict without receipt")
+		}
+	}
+	if err := expiry.prune(ctx, tx, prepared, command.ObservedAtUnixMS); err != nil {
 		return fmt.Errorf("prune expired KV entries: %w", err)
 	}
-	receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
 	const upsert = `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`
 	switch command.Operation {
 	case "put":
@@ -1869,13 +2016,18 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 		var affected sql.Result
 		affected, err = execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE key = ?`, command.Key)
 		if err == nil {
-			rows, _ := affected.RowsAffected()
+			var rows int64
+			rows, err = affected.RowsAffected()
 			receipt.Applied = rows > 0
 		}
 	case "cas":
 		var current []byte
 		var expires int64
-		lookupErr := tx.QueryRowContext(ctx, `SELECT value, expires_at_unix_ms FROM _rhiza_kv WHERE key = ?`, command.Key).Scan(&current, &expires)
+		row, queryErr := queryKVRow(ctx, tx, prepared, "SELECT value, expires_at_unix_ms FROM _rhiza_kv WHERE key = ?", command.Key)
+		if queryErr != nil {
+			return queryErr
+		}
+		lookupErr := row.Scan(&current, &expires)
 		exists := lookupErr == nil && (expires == 0 || expires > command.ObservedAtUnixMS)
 		if lookupErr != nil && lookupErr != sql.ErrNoRows {
 			return lookupErr
@@ -1888,8 +2040,10 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 	if err != nil {
 		return err
 	}
-	if err := insertReceipt(ctx, tx, types.MutationKV, command.RequestID, fingerprint, receipt); err != nil {
-		return err
+	if !claimed {
+		if _, err := writeReceipt(insertMutationReceipt); err != nil {
+			return err
+		}
 	}
 	if originalsPolicy(m.materializationPolicy) {
 		item, err := types.EncodeManagedKVBatchItem(command)
@@ -1919,24 +2073,55 @@ func (m *Materializer) KVGet(ctx context.Context, key string, now time.Time) ([]
 	return value, err == nil, err
 }
 
+// The reader pool owns one reference. Queries borrow under m.mu, but run
+// unlocked. Do not block retirement on Stmt.Close while an active query
+// may be waiting for a pool connection or calling into a caller context.
+type kvReadStatement struct {
+	stmt    *sql.Stmt
+	receipt *sql.Stmt
+	slot    *sql.Stmt
+	refs    atomic.Int64
+}
+
+func (m *Materializer) borrowKVRead() *kvReadStatement {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	read := m.kvRead
+	if read != nil {
+		read.refs.Add(1)
+	}
+	return read
+}
+
+func (s *kvReadStatement) release() {
+	if s.refs.Add(-1) == 0 {
+		_ = s.stmt.Close()
+		_ = s.receipt.Close()
+		_ = s.slot.Close()
+	}
+}
+
+// Unary + on the bound UnixMilli value keeps SQLite from replanning for
+// each expiry binding without changing the value or either indexed column.
+const kvGetAtSQL = "SELECT meta.value, kv.key IS NOT NULL, kv.value " +
+	"FROM _rhiza_meta AS meta LEFT JOIN _rhiza_kv AS kv " +
+	"ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > +?) " +
+	"WHERE meta.key = 'applied_slot'"
+
 // KVGetAt reads a value and the applied slot from one SQLite snapshot.
 func (m *Materializer) KVGetAt(ctx context.Context, key string, now time.Time) ([]byte, bool, uint64, error) {
 	if m.managedProtocol != "" {
 		return m.managedKVGetAt(ctx, key, now)
 	}
-	reader, err := m.reader()
-	if err != nil {
-		return nil, false, 0, err
+	read := m.borrowKVRead()
+	if read == nil {
+		return nil, false, 0, sql.ErrConnDone
 	}
+	defer read.release()
 	var slotText string
 	var found bool
 	var value []byte
-	err = reader.QueryRowContext(ctx, `
-		SELECT meta.value, kv.key IS NOT NULL, kv.value
-		FROM _rhiza_meta AS meta
-		LEFT JOIN _rhiza_kv AS kv
-		  ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > ?)
-		WHERE meta.key = 'applied_slot'`, key, now.UnixMilli()).Scan(&slotText, &found, &value)
+	err := read.stmt.QueryRowContext(ctx, key, now.UnixMilli()).Scan(&slotText, &found, &value)
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -2056,7 +2241,12 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 		_ = snapshot.Close()
 		resultErr = relay.mapError(resultErr)
 	}()
-	rows, err := snapshot.conn.QueryContext(relay.ctx, query, normalized...)
+	var rows *sql.Rows
+	if snapshot.tx != nil {
+		rows, err = snapshot.tx.QueryContext(relay.ctx, query, normalized...)
+	} else {
+		rows, err = snapshot.conn.QueryContext(relay.ctx, query, normalized...)
+	}
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
@@ -2135,9 +2325,26 @@ func (m *Materializer) closeConnections() error {
 	// Caller owns m.mu exclusively, so no new checkpoint can register while
 	// retirement waits. Completion does not need m.mu or the whole worker.
 	m.walCheckpointIO.Wait()
+	var graphErr error
 	if m.graph != nil {
-		m.graph.close()
+		graphErr = m.graph.close()
 		m.graph = nil
+	}
+	closeReaders := func() {
+		for _, r := range m.readers {
+			if r != nil {
+				r.Close()
+			}
+		}
+		m.readers = nil
+	}
+	if m.kvRead != nil {
+		// Preparing the read opens a read-only connection. Retire it before
+		// the last writable handle so SQLite can checkpoint on close before
+		// restore moves the main file and removes its WAL sidecars.
+		m.kvRead.release()
+		m.kvRead = nil
+		closeReaders()
 	}
 	if m.db != nil {
 		m.db.Close()
@@ -2147,13 +2354,10 @@ func (m *Materializer) closeConnections() error {
 		m.writer.Close()
 		m.writer = nil
 	}
-	for _, r := range m.readers {
-		if r != nil {
-			r.Close()
-		}
+	if m.readers != nil {
+		closeReaders()
 	}
-	m.readers = nil
-	return nil
+	return graphErr
 }
 
 // Health check

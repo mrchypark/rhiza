@@ -105,7 +105,8 @@ func (s *Server) handleKVMutation(w http.ResponseWriter, r *http.Request, operat
 		writeHTTPError(w, http.StatusBadRequest, "invalid_request", "invalid KV mutation request")
 		return
 	}
-	response, err := s.KVMutate(r.Context(), operation, req)
+	// The decoder populated a fresh request, never shared with a Go caller.
+	response, err := s.kvMutate(r.Context(), operation, req, operation == "put")
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -125,6 +126,22 @@ func (s *Server) KVCAS(ctx context.Context, req KVMutationRequest) (KVMutationRe
 }
 
 func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationRequest) (KVMutationResponse, error) {
+	return s.kvMutate(ctx, operation, req, false)
+}
+
+func admittedKVValue(value []byte, managed, ownedPut bool) []byte {
+	// Base64 decoding can leave two bytes of padding capacity. Do not pin
+	// larger backing arrays (e.g. duplicate JSON fields) against a small charge.
+	if ownedPut && len(value) != 0 && cap(value)-len(value) <= 2 {
+		return value
+	}
+	if managed {
+		return bytes.Clone(value)
+	}
+	return append([]byte(nil), value...)
+}
+
+func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationRequest, ownedPut bool) (KVMutationResponse, error) {
 	if !s.writable || !s.Ready() {
 		return KVMutationResponse{}, ErrNotReady
 	}
@@ -142,11 +159,9 @@ func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationR
 	}
 	defer lease.releaseCaller()
 	intent.RequestID, intent.Operation, intent.Key = cloneMutationString(intent.RequestID), cloneMutationString(intent.Operation), cloneMutationString(intent.Key)
-	if managedKVExecutionPolicy(s.expectedPolicy) {
-		intent.Value, intent.Expected = bytes.Clone(intent.Value), bytes.Clone(intent.Expected)
-	} else {
-		intent.Value, intent.Expected = append([]byte(nil), intent.Value...), append([]byte(nil), intent.Expected...)
-	}
+	managed := managedKVExecutionPolicy(s.expectedPolicy)
+	intent.Value = admittedKVValue(intent.Value, managed, ownedPut)
+	intent.Expected = admittedKVValue(intent.Expected, managed, false)
 	req.RequestID, req.Key, req.Value, req.Expected = intent.RequestID, intent.Key, intent.Value, intent.Expected
 	if operation != "put" && operation != "delete" && operation != "cas" {
 		return KVMutationResponse{}, ErrInvalidRequest
@@ -159,39 +174,31 @@ func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationR
 		return KVMutationResponse{}, err
 	}
 	defer unlock()
-	var mixedFingerprint [32]byte
-	if managedKVExecutionPolicy(s.expectedPolicy) {
-		mixedFingerprint, err = types.ManagedKVFingerprint(intent)
-		if err != nil {
-			return KVMutationResponse{}, err
-		}
-		receipt, found, matches, err := s.material.KVRequestStatusFingerprint(ctx, req.RequestID, mixedFingerprint)
-		if err != nil {
-			return KVMutationResponse{}, err
-		}
-		if !matches {
-			return KVMutationResponse{}, ErrRequestConflict
-		}
-		if found {
-			if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
-				return KVMutationResponse{}, err
-			}
-			return KVMutationResponse{MutationReceipt: receipt}, nil
-		}
+	// Admission owns the intent. Execution timestamps assigned below are not
+	// part of either fingerprint; only the receipt must be observed again.
+	var fingerprint [32]byte
+	lookup := s.material.KVRequestStatusByIntentHash
+	if managed {
+		lookup = s.material.KVRequestStatusFingerprint
+		fingerprint, err = types.ManagedKVFingerprint(intent)
 	} else {
-		receipt, found, matches, err := s.material.KVRequestStatus(ctx, intent)
-		if err != nil {
+		fingerprint, err = types.KVFingerprint(intent)
+	}
+	if err != nil {
+		return KVMutationResponse{}, err
+	}
+	receipt, found, matches, err := lookup(ctx, req.RequestID, fingerprint)
+	if err != nil {
+		return KVMutationResponse{}, err
+	}
+	if !matches {
+		return KVMutationResponse{}, ErrRequestConflict
+	}
+	if found {
+		if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
 			return KVMutationResponse{}, err
 		}
-		if !matches {
-			return KVMutationResponse{}, ErrRequestConflict
-		}
-		if found {
-			if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
-				return KVMutationResponse{}, err
-			}
-			return KVMutationResponse{MutationReceipt: receipt}, nil
-		}
+		return KVMutationResponse{MutationReceipt: receipt}, nil
 	}
 	command := intent
 	now := time.Now().UnixMilli()
@@ -206,8 +213,8 @@ func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationR
 	if err != nil {
 		return KVMutationResponse{}, err
 	}
-	if managedKVExecutionPolicy(s.expectedPolicy) {
-		receipt, found, matches, err := s.material.KVRequestStatusFingerprint(ctx, req.RequestID, mixedFingerprint)
+	if managed {
+		receipt, found, matches, err := lookup(ctx, req.RequestID, fingerprint)
 		if err != nil {
 			return KVMutationResponse{}, commitUnknown(submitSlot, req.RequestID, err)
 		}
@@ -225,7 +232,7 @@ func (s *Server) KVMutate(ctx context.Context, operation string, req KVMutationR
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("network:kv-postsubmit:before-receipt")
 	}
-	receipt, found, matches, err := s.material.KVRequestStatus(ctx, intent)
+	receipt, found, matches, err = lookup(ctx, req.RequestID, fingerprint)
 	if err == nil && postSubmitMissingForTest(ctx, "kv", req.RequestID) {
 		found = false
 	}

@@ -286,6 +286,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config == nil || n.config.NodeID == "" {
 		return fmt.Errorf("node ID is required")
 	}
+	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.config.EnableReconfiguration || n.config.Learner != nil || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
+		return fmt.Errorf("archive compression requires a new direct fixed-membership HA cluster")
+	}
+	if err := validateArchiveClusterPath(n.config); err != nil {
+		return err
+	}
 	preparedLearner := n.managedStartup != nil && (n.managedStartup.Prepared != nil || n.managedStartup.verifiedAdoption != nil) && n.config.Learner != nil && isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol)
 	preparedResume := preparedLearner && n.managedStartup.verifiedAdoption != nil
 	if n.opened.Load() {
@@ -348,6 +354,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && !objectStoreConfigured {
 		return fmt.Errorf("before-ack durability requires object storage")
+	}
+	if n.config.ObjStoreArchiveCompression && !objectStoreConfigured {
+		return fmt.Errorf("archive compression requires shared object storage")
 	}
 	diskOnly := len(n.config.Members) > 1 && !objectStoreConfigured
 	n.diskOnly = diskOnly
@@ -416,6 +425,18 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	localVoter, err := loadVoterIdentity(n.config)
 	if err != nil {
 		return err
+	}
+	if localVoter.identity != nil && localVoter.identity.ArchiveCodec != archiveCodec(n.config) {
+		return fmt.Errorf("%w: voter archive codec changed", ErrVoterStateLost)
+	}
+	if n.config.ObjStoreArchiveCompression && localVoter.identity == nil {
+		empty, err := managedMaterializerFilesAbsent(n.config.DataDir)
+		if err != nil {
+			return err
+		}
+		if !empty || localVoter.hadWAL {
+			return fmt.Errorf("%w: archive compression cannot adopt an existing database", ErrVoterStateLost)
+		}
 	}
 	if diskOnly && (localVoter.identity == nil || localVoter.identity.Nonce != string(n.config.NodeID)) {
 		return fmt.Errorf("%w: original persistent voter registration required", ErrVoterStateLost)
@@ -517,9 +538,34 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 
 	// 2. Open WAL
+	maxWALBytes := n.config.MaxWALBytes
+	if maxWALBytes == 0 {
+		maxWALBytes = 4 << 30
+	}
 	var wal *qlog.WAL
 	if n.config.Local {
 		wal, err = qlog.OpenLocalDeferredCleanup(n.config.DataDir + "/qlog")
+	} else if n.config.ObjStoreArchiveCompression {
+		// Keep the directory lock across inspection and mutable open. A
+		// failed registration read must neither repair an existing WAL nor
+		// create an unregistered manifest that blocks a fresh retry.
+		dir := filepath.Join(n.config.DataDir, "qlog")
+		wal, err = qlog.OpenReadOnly(dir)
+		localVoter.openForRegistration = func() (*qlog.WAL, error) {
+			n.wal = nil
+			if err := wal.Close(); err != nil {
+				return nil, err
+			}
+			writable, err := qlog.Open(dir)
+			if err != nil {
+				return nil, err
+			}
+			wal, n.wal = writable, writable
+			if err := wal.SetMaxBytes(maxWALBytes); err != nil {
+				return nil, err
+			}
+			return writable, nil
+		}
 	} else {
 		openStage = "runtime_wal_open"
 		wal, err = qlog.Open(n.config.DataDir + "/qlog")
@@ -528,11 +574,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		return fmt.Errorf("open WAL: %w", err)
 	}
 	n.wal = wal
-	maxWALBytes := n.config.MaxWALBytes
-	if maxWALBytes == 0 {
-		maxWALBytes = 4 << 30
-	}
-	if maxWALBytes > 0 {
+	if maxWALBytes > 0 && !n.config.ObjStoreArchiveCompression {
 		if err := wal.SetMaxBytes(maxWALBytes); err != nil {
 			return err
 		}
@@ -618,6 +660,15 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			n.archive, err = recovery.NewAppendOnlyManagerWithValueValidator(bucket, clusterPrefix, 1, validateValue)
 			if err != nil {
 				return err
+			}
+			if n.config.ObjStoreArchiveInline {
+				if err := n.archive.EnableArchiveInline(ctx); err != nil {
+					return fmt.Errorf("enable inline archive: %w", err)
+				}
+			} else if n.config.ObjStoreArchiveCompression {
+				if err := n.archive.EnableArchiveCompression(ctx); err != nil {
+					return fmt.Errorf("enable archive compression: %w", err)
+				}
 			}
 		}
 		openStage = "runtime_checkpoint_load"
@@ -1152,6 +1203,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			}
 			return err
 		})
+		server.EnableBeforeAckBatchOverlap()
 	}
 	n.server = server
 	server.SetCompactedHandler(n.wakeCatchUp)
@@ -1603,17 +1655,20 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 					if !active {
 						continue
 					}
+					var hint quepaxa.Slot
 					if cut != 0 && wait > 0 {
+						remaining := time.Until(tick.Add(wait))
 						select {
 						case <-ctx.Done():
 							return
-						case <-time.After(time.Until(tick.Add(wait))):
+						case <-time.After(remaining):
+							hint = n.asyncArchiveHint(cut, remaining)
 						}
 						if n.config.EnableReconfiguration && !core.IsVoter() {
 							continue
 						}
 					}
-					if err := n.syncArchiveRound(ctx, cut); err != nil {
+					if err := n.syncArchiveRoundWithHint(ctx, cut, hint); err != nil {
 						log.Printf("shared archive sync error: %v", err)
 					} else if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {

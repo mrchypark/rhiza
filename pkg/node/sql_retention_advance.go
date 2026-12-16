@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -35,8 +36,28 @@ func (n *Node) SQLRetentionBarriers() SQLRetentionBarrierStatus {
 	}
 }
 
+// Worker-local pacing only. A missed cycle cannot carry an old success forward.
+type retentionProgress struct {
+	target uint64
+	slot   quepaxa.Slot
+}
+
+func (p retentionProgress) forTarget(target uint64) quepaxa.Slot {
+	if target == 0 || p.target != target {
+		return 0
+	}
+	return p.slot
+}
+
 func (n *Node) runSQLRetentionBarriers(ctx context.Context) {
-	runSQLRetentionBarrierLoop(ctx, localtesthooks.RetentionInterval(sqlRetentionBarrierInterval), n.advanceSQLRetention)
+	n.runSQLRetentionBarriersAt(ctx, localtesthooks.RetentionInterval(sqlRetentionBarrierInterval))
+}
+
+func (n *Node) runSQLRetentionBarriersAt(ctx context.Context, interval time.Duration) {
+	var previous retentionProgress
+	runSQLRetentionBarrierLoop(ctx, interval, func(ctx context.Context) {
+		previous = n.advanceSQLRetention(ctx, previous)
+	})
 }
 
 func runSQLRetentionBarrierLoop(ctx context.Context, interval time.Duration, advance func(context.Context)) {
@@ -53,7 +74,7 @@ func runSQLRetentionBarrierLoop(ctx context.Context, interval time.Duration, adv
 	}
 }
 
-func (n *Node) advanceSQLRetention(ctx context.Context) {
+func (n *Node) advanceSQLRetention(ctx context.Context, previous retentionProgress) (next retentionProgress) {
 	if localtesthooks.RetentionPaused() {
 		return
 	}
@@ -87,42 +108,48 @@ func (n *Node) advanceSQLRetention(ctx context.Context) {
 		}
 		n.sqlRetentionQuorumBlocked.Store(false)
 	}
-	n.proposeSQLRetentionBarrier(operation, ctx)
+	slot := n.proposeSQLRetentionBarrier(operation, ctx, previous.forTarget(target))
+	if slot == 0 {
+		return
+	}
+	return retentionProgress{target: target, slot: slot}
 }
 
-func (n *Node) proposeSQLRetentionBarrier(operation, lifetime context.Context) {
+func (n *Node) proposeSQLRetentionBarrier(operation, lifetime context.Context, previous quepaxa.Slot) quepaxa.Slot {
 	// Preferred proposers get a head start, but no lease or exclusive ownership.
-	if !waitRetentionProposer(operation, n.core.NodeID(), n.core.ProposerOrder(), n.core.Tip) {
-		return
+	if !waitRetentionProposer(operation, n.core.NodeID(), n.core.ProposerOrder(), n.core.Tip, previous) {
+		return 0
 	}
 	var nonce [types.ReadBarrierNonceSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		n.observeSQLRetention("nonce-error", err)
 		n.sqlRetentionBarrierErrors.Add(1)
-		return
+		return 0
 	}
 	if operation.Err() != nil || lifetime.Err() != nil {
-		return
+		return 0
 	}
 	n.sqlRetentionBarrierAttempts.Add(1)
 	n.observeSQLRetention("proposal-start", nil)
 	value := types.EncodeReadBarrier(nonce)
+	var slot quepaxa.Slot
 	var err error
 	if n.core.LocalMode() {
-		_, err = n.server.ProposeLocalRetentionControl(lifetime, value)
+		slot, err = n.server.ProposeLocalRetentionControl(lifetime, value)
 	} else {
-		_, err = n.server.ProposeRetentionControl(operation, value)
+		slot, err = n.server.ProposeRetentionControl(operation, value)
 	}
 	n.observeSQLRetention("proposal-return", err)
 	if err == nil {
 		n.sqlRetentionBarrierCompleted.Add(1)
-	} else {
-		n.sqlRetentionBarrierErrors.Add(1)
-		n.sqlRetentionQuorumBlocked.Store(true)
+		return slot
 	}
+	n.sqlRetentionBarrierErrors.Add(1)
+	n.sqlRetentionQuorumBlocked.Store(true)
+	return 0
 }
 
-func waitRetentionProposer(ctx context.Context, local quepaxa.NodeID, order []quepaxa.NodeID, tip func() quepaxa.Slot) bool {
+func waitRetentionProposer(ctx context.Context, local quepaxa.NodeID, order []quepaxa.NodeID, tip func() quepaxa.Slot, previous quepaxa.Slot) bool {
 	start := tip()
 	for rank, id := range order {
 		if id != local {
@@ -131,12 +158,22 @@ func waitRetentionProposer(ctx context.Context, local quepaxa.NodeID, order []qu
 		if rank == 0 {
 			return ctx.Err() == nil
 		}
-		wait := time.NewTimer(time.Duration(min(rank, 20)) * 100 * time.Millisecond)
+		stagger := 100 * time.Millisecond
+		if previous != 0 && start == previous {
+			stagger = 25 * time.Millisecond
+		}
+		delay := time.Duration(min(rank, 20)) * stagger
+		wait := time.NewTimer(delay)
 		defer wait.Stop()
 		select {
 		case <-ctx.Done():
 			return false
 		case <-wait.C:
+			if localtesthooks.Enabled {
+				localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{
+					Stage: fmt.Sprintf("fallback-rank-%d-delay-%s", rank, delay),
+				})
+			}
 			return ctx.Err() == nil && tip() == start
 		}
 	}

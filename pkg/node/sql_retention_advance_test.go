@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
@@ -115,7 +116,7 @@ func testSQLRetentionWorkerRecoversActualFullPool(t *testing.T, managed bool) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runSQLRetentionBarrierLoop(workerCtx, time.Millisecond, n.advanceSQLRetention)
+		n.runSQLRetentionBarriersAt(workerCtx, time.Millisecond)
 	}()
 	defer func() { stop(); <-done }()
 	for {
@@ -166,17 +167,19 @@ func TestSQLRetentionBarrierUsesRealLocalConsensus(t *testing.T) {
 	t.Cleanup(server.Close)
 	n := &Node{core: core, material: material, server: server}
 	n.ready.Store(true)
-	n.advanceSQLRetention(context.Background())
+	if next := n.advanceSQLRetention(context.Background(), retentionProgress{target: 5, slot: 1}); next != (retentionProgress{}) {
+		t.Fatal("idle cycle retained pacing hint")
+	}
 	if core.Tip() != 0 || n.sqlRetentionBarrierAttempts.Load() != 0 {
 		t.Fatal("barrier proposed without result retention pressure")
 	}
-	n.proposeSQLRetentionBarrier(context.Background(), context.Background())
+	n.proposeSQLRetentionBarrier(context.Background(), context.Background(), 0)
 	if core.Tip() != 1 || material.Tip() != 1 || n.sqlRetentionBarrierCompleted.Load() != 1 {
 		t.Fatalf("barrier did not complete through consensus and apply: tip=%d applied=%d completed=%d", core.Tip(), material.Tip(), n.sqlRetentionBarrierCompleted.Load())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	n.proposeSQLRetentionBarrier(ctx, ctx)
+	n.proposeSQLRetentionBarrier(ctx, ctx, 1)
 	if core.Tip() != 1 || n.sqlRetentionBarrierAttempts.Load() != 1 {
 		t.Fatal("canceled worker proposed a barrier")
 	}
@@ -189,7 +192,7 @@ func TestSQLRetentionBarrierUsesThreeVoterConsensus(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	before := fixture.node.core.Tip()
-	fixture.node.proposeSQLRetentionBarrier(ctx, ctx)
+	own := fixture.node.proposeSQLRetentionBarrier(ctx, ctx, 0)
 	if fixture.node.sqlRetentionBarrierCompleted.Load() != 1 {
 		t.Fatalf("three-voter barrier did not complete: attempts=%d errors=%d", fixture.node.sqlRetentionBarrierAttempts.Load(), fixture.node.sqlRetentionBarrierErrors.Load())
 	}
@@ -197,10 +200,15 @@ func TestSQLRetentionBarrierUsesThreeVoterConsensus(t *testing.T) {
 		t.Fatalf("barrier did not advance and apply: before=%d tip=%d applied=%d", before, fixture.node.core.Tip(), fixture.node.material.Tip())
 	}
 	completed := fixture.node.core.Tip()
+	if own == 0 || own != completed {
+		t.Fatalf("2/3 success returned slot %d at tip %d", own, completed)
+	}
 	fixture.transport.setUnavailable("n2", true)
 	minority, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer stop()
-	fixture.node.proposeSQLRetentionBarrier(minority, minority)
+	if got := fixture.node.proposeSQLRetentionBarrier(minority, minority, own); got != 0 {
+		t.Fatalf("minority failure retained slot %d", got)
+	}
 	if fixture.node.sqlRetentionBarrierCompleted.Load() != 1 || fixture.node.core.Tip() != completed || fixture.node.material.Tip() != uint64(completed) || !fixture.node.SQLRetentionBarriers().QuorumCheckPending {
 		t.Fatalf("minority advanced barrier: completed=%d tip=%d applied=%d", fixture.node.sqlRetentionBarrierCompleted.Load(), fixture.node.core.Tip(), fixture.node.material.Tip())
 	}
@@ -251,7 +259,7 @@ func TestManagedThreeVoterSQLRetentionFullRecovery(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runSQLRetentionBarrierLoop(workerCtx, time.Millisecond, n.advanceSQLRetention)
+		n.runSQLRetentionBarriersAt(workerCtx, time.Millisecond)
 	}()
 	defer func() { stop(); <-done }()
 	for {
@@ -316,18 +324,56 @@ func TestSQLRetentionWorkerBoundsInflightAndStopsOnCancel(t *testing.T) {
 	}
 }
 
+func TestSQLRetentionFallbackPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		order := []quepaxa.NodeID{"n1", "n2", "n3"}
+		var current atomic.Uint64
+		current.Store(7)
+		tip := func() quepaxa.Slot { return quepaxa.Slot(current.Load()) }
+		own := retentionProgress{target: 100, slot: 7}
+		check := func(local quepaxa.NodeID, previous quepaxa.Slot, want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			if !waitRetentionProposer(t.Context(), local, order, tip, previous) || time.Since(start) != want {
+				t.Fatalf("local=%s previous=%d tip=%d elapsed=%s want=%s", local, previous, tip(), time.Since(start), want)
+			}
+		}
+		check("n2", 0, 100*time.Millisecond)
+		check("n3", 0, 200*time.Millisecond)
+		check("n1", own.forTarget(100), 0)
+		check("n2", own.forTarget(100), 25*time.Millisecond)
+		check("n3", own.forTarget(100), 50*time.Millisecond)
+		check("n2", own.forTarget(101), 100*time.Millisecond)
+		current.Store(0)
+		check("n2", 0, 100*time.Millisecond)
+		current.Store(7)
+		time.AfterFunc(10*time.Millisecond, func() { current.Add(1) })
+		if waitRetentionProposer(t.Context(), "n2", order, tip, own.slot) {
+			t.Fatal("peer advanced during accelerated wait")
+		}
+		check("n2", own.slot, 100*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.AfterFunc(10*time.Millisecond, cancel)
+		start := time.Now()
+		if waitRetentionProposer(ctx, "n3", order, tip, tip()) || time.Since(start) != 10*time.Millisecond {
+			t.Fatal("accelerated wait ignored cancellation")
+		}
+	})
+}
+
 func TestSQLRetentionPreferredAndFallbackVoters(t *testing.T) {
 	order := []quepaxa.NodeID{"n1", "n2", "n3"}
 	var current atomic.Uint64
 	current.Store(5)
 	tip := func() quepaxa.Slot { return quepaxa.Slot(current.Load()) }
-	if !waitRetentionProposer(context.Background(), "n1", order, tip) {
+	if !waitRetentionProposer(context.Background(), "n1", order, tip, 0) {
 		t.Fatal("preferred voter did not proceed")
 	}
-	if !waitRetentionProposer(context.Background(), "n2", order, tip) {
+	if !waitRetentionProposer(context.Background(), "n2", order, tip, 0) {
 		t.Fatal("fallback voter did not proceed while preferred made no progress")
 	}
-	if waitRetentionProposer(context.Background(), "not-member", order, tip) {
+	if waitRetentionProposer(context.Background(), "not-member", order, tip, 0) {
 		t.Fatal("non-member proceeded")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -342,7 +388,7 @@ func TestSQLRetentionPreferredAndFallbackVoters(t *testing.T) {
 		}
 		return value
 	}
-	go func() { result <- waitRetentionProposer(ctx, "n3", order, observedTip) }()
+	go func() { result <- waitRetentionProposer(ctx, "n3", order, observedTip, 0) }()
 	<-started
 	current.Add(1)
 	if <-result {
@@ -353,7 +399,7 @@ func TestSQLRetentionPreferredAndFallbackVoters(t *testing.T) {
 func TestSQLRetentionFallbackStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitRetentionProposer(ctx, "n2", []quepaxa.NodeID{"n1", "n2"}, func() quepaxa.Slot { return 1 }) {
+	if waitRetentionProposer(ctx, "n2", []quepaxa.NodeID{"n1", "n2"}, func() quepaxa.Slot { return 1 }, 0) {
 		t.Fatal("canceled voter proceeded")
 	}
 }

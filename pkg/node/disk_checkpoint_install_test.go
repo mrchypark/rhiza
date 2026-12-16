@@ -16,7 +16,7 @@ import (
 func TestPersistentVoterDiskCheckpointInstallFailureRequiresReopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	voters := openDiskCheckpointVoters(t, ctx)
+	voters, open := openDiskCheckpointVoters(t, ctx)
 	wait := func(stage string, ready func() bool) {
 		t.Helper()
 		for !ready() {
@@ -49,7 +49,7 @@ func TestPersistentVoterDiskCheckpointInstallFailureRequiresReopen(t *testing.T)
 	start := func() *Node {
 		t.Helper()
 		next := New(config)
-		if err := next.Open(ctx); err != nil {
+		if err := open(next); err != nil {
 			t.Fatal(err)
 		}
 		voters[0] = next
