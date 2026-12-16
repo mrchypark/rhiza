@@ -291,7 +291,7 @@ func (b *mutationBatcher[T]) run() {
 		coalesce, completion := b.collectionDemand(first.enqueued, !burstArrival.IsZero())
 		// A stalled worker is not evidence of continuing arrivals.
 		recentBurst := first.enqueued.Sub(burstArrival) < idleRateReset
-		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(first.encoded))
+		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, first.enqueued, len(first.encoded))
 
 	collect:
 		for !first.singleton && len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
@@ -356,11 +356,12 @@ func (b *mutationBatcher[T]) run() {
 				}
 			}
 			b.releaseQueue(next.reserved)
-			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, time.Now(), len(next.encoded))
 			if next.singleton || encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
+				// Observe the carry only as the first item of its own batch.
 				carry = next
 				break collect
 			}
+			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, next.enqueued, len(next.encoded))
 			items = append(items, next)
 			encoded = append(encoded, next.encoded)
 			encodedSize += 1 + len(next.encoded)
@@ -413,7 +414,8 @@ func observeArrivalRate(current float64, previous, now time.Time, bytes int) (fl
 	}
 	seconds := now.Sub(previous).Seconds()
 	if seconds <= 0 {
-		return current, now
+		// Concurrent submitters timestamp items before acquiring budgetMu.
+		return current, previous
 	}
 	rate := float64(bytes) / seconds
 	if current == 0 {
