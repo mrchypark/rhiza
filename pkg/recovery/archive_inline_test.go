@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,11 +145,8 @@ func TestInlineArchivePublication(t *testing.T) {
 	}
 }
 
-func TestInlineArchiveMergedSpill(t *testing.T) {
-	ctx := t.Context()
-	b := &countingBucket{Bucket: objstore.NewInMemBucket()}
-	t.Cleanup(func() { b.Close() })
-	writer, peer := inlineTestManager(t, b), inlineTestManager(t, b)
+func mergedSpillSource(t *testing.T) archiveBenchmarkSource {
+	t.Helper()
 	src := archiveBenchmarkSource{prefixes: make([][32]byte, 4)}
 	rng := rand.NewChaCha8([32]byte{42})
 	for slot := quepaxa.Slot(1); slot <= 3; slot++ {
@@ -159,6 +158,90 @@ func TestInlineArchiveMergedSpill(t *testing.T) {
 		src.decisions = append(src.decisions, d)
 		src.prefixes[slot] = quepaxa.AdvancePrefixHash(src.prefixes[slot-1], slot, d.Hash)
 	}
+	return src
+}
+
+type mergedSpillCollisionBucket struct {
+	objstore.Bucket
+	beforeBlock func() error
+	blockKey    string
+	blockLost   bool
+	headLost    bool
+}
+
+func (b *mergedSpillCollisionBucket) Upload(ctx context.Context, key string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
+	if strings.HasPrefix(key, "ha/archive/blocks/") {
+		if b.blockKey != "" {
+			return errors.New("unexpected second spill attempt")
+		}
+		b.blockKey = key
+		// The caller has already revalidated its predecessor. Let another
+		// publisher finish the identical spill before forwarding this PUT.
+		if err := b.beforeBlock(); err != nil {
+			return err
+		}
+	}
+	err := b.Bucket.Upload(ctx, key, r, opts...)
+	if err != nil && b.IsConditionNotMetErr(err) {
+		switch key {
+		case b.blockKey:
+			b.blockLost = true
+		case "ha/archive/head.bin":
+			b.headLost = true
+		}
+	}
+	return err
+}
+
+func TestInlineArchiveMergedSpillCollision(t *testing.T) {
+	ctx := t.Context()
+	b := objstore.NewInMemBucket()
+	t.Cleanup(func() { b.Close() })
+	src := mergedSpillSource(t)
+	winner := inlineTestManager(t, b)
+	if err := winner.syncNow(ctx, src, 1); err != nil {
+		t.Fatal(err)
+	}
+	prior := winner.head.Generation
+	gate := &mergedSpillCollisionBucket{Bucket: b, beforeBlock: func() error {
+		return winner.syncNow(ctx, src, 2)
+	}}
+	loser := inlineTestManager(t, gate)
+	if err := loser.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := loser.syncNow(ctx, src, 2); err != nil {
+		t.Fatal(err)
+	}
+	head := winner.head
+	if !gate.blockLost || !gate.headLost || gate.blockKey != winner.key(extentObjectKey(head.TailHash, head.TailObject)) {
+		t.Fatalf("expected identical block and stale HEAD conflicts: block=%t head=%t", gate.blockLost, gate.headLost)
+	}
+	cold := inlineTestManager(t, b)
+	if err := cold.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if head.Generation != prior+1 || head.TailObject != head.Generation || len(head.Inline) != 0 ||
+		!archiveHeadsEqual(head, loser.head) || !archiveHeadsEqual(head, cold.head) {
+		t.Fatal("publishers did not converge on the single winning external HEAD")
+	}
+	page, tip, err := cold.DecisionsFrom(ctx, 1, 3)
+	if err != nil || tip != 2 || len(page) != 2 {
+		t.Fatalf("cold tip=%d count=%d err=%v", tip, len(page), err)
+	}
+	for i, d := range page {
+		if !bytes.Equal(d.Value, src.decisions[i].Value) || !bytes.Equal(d.Certificate, src.decisions[i].Certificate) {
+			t.Fatalf("changed decision %d", i+1)
+		}
+	}
+}
+
+func TestInlineArchiveMergedSpill(t *testing.T) {
+	ctx := t.Context()
+	b := &countingBucket{Bucket: objstore.NewInMemBucket()}
+	t.Cleanup(func() { b.Close() })
+	writer, peer := inlineTestManager(t, b), inlineTestManager(t, b)
+	src := mergedSpillSource(t)
 	if err := writer.syncNow(ctx, src, 1); err != nil {
 		t.Fatal(err)
 	}
