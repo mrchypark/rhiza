@@ -239,19 +239,26 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) Load(ctx context.Context) error {
-	return m.loadWithRetries(ctx, make(map[extentObject]Extent), maxPublishRetries)
+	return m.LoadForCatchUp(ctx, 0)
 }
 
-func (m *Manager) loadWithRetries(ctx context.Context, verified map[extentObject]Extent, attempts int) error {
+// LoadForCatchUp uses the local decided tip only to choose the first read.
+// It is not evidence of remote publication or a minimum required archive tip.
+func (m *Manager) LoadForCatchUp(ctx context.Context, decided quepaxa.Slot) error {
+	return m.loadWithRetries(ctx, make(map[extentObject]Extent), maxPublishRetries, decided)
+}
+
+func (m *Manager) loadWithRetries(ctx context.Context, verified map[extentObject]Extent, attempts int, decided quepaxa.Slot) error {
 	// Keep validated immutable references across HEAD retries. A live writer
 	// must not force each retry to download the entire historical chain again.
 	for range attempts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := m.loadLocked(ctx, verified); !errors.Is(err, errArchiveStateChanged) {
+		if err := m.loadHeadWithHint(ctx, verified, false, decided); !errors.Is(err, errArchiveStateChanged) {
 			return err
 		}
+		decided = 0
 	}
 	return fmt.Errorf("shared archive state changed too often")
 }
@@ -261,6 +268,10 @@ func (m *Manager) loadLocked(ctx context.Context, verified map[extentObject]Exte
 }
 
 func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent, fixed bool) error {
+	return m.loadHeadWithHint(ctx, verified, fixed, 0)
+}
+
+func (m *Manager) loadHeadWithHint(ctx context.Context, verified map[extentObject]Extent, fixed bool, decided quepaxa.Slot) error {
 	m.mu.Lock()
 	oldHead, oldCAS := m.head, m.headCAS
 	m.mu.Unlock()
@@ -268,7 +279,8 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 		return fmt.Errorf("inline archive requires an inline head")
 	}
 	name := m.key("archive/head.bin")
-	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxInlineHeadSize, !fixed)
+	getFirst := !fixed && oldCAS != nil && decided > oldHead.Tip
+	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxInlineHeadSize, !fixed, getFirst)
 	if err != nil {
 		if fixed {
 			return fmt.Errorf("read required archive head: %w", err)
@@ -472,10 +484,22 @@ func (m *Manager) validateLoadedHead(ctx context.Context, verified map[extentObj
 }
 
 func (m *Manager) readStableObject(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64) (objstore.ObjectAttributes, []byte, bool, error) {
-	return m.readObjectSnapshot(ctx, name, known, allowMissing, limit, false)
+	return m.readObjectSnapshot(ctx, name, known, allowMissing, limit, false, false)
 }
 
-func (m *Manager) readObjectSnapshot(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64, callerRechecks bool) (objstore.ObjectAttributes, []byte, bool, error) {
+func (m *Manager) readObjectSnapshot(ctx context.Context, name string, known *objstore.ObjectVersion, allowMissing bool, limit int64, callerRechecks, getFirst bool) (objstore.ObjectAttributes, []byte, bool, error) {
+	if getFirst && callerRechecks {
+		// Only a version bound to the GET body can replace the first HEAD.
+		// validateLoadedHead still checks the live version after validation.
+		r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
+		if err != nil {
+			return objstore.ObjectAttributes{}, nil, false, err
+		}
+		if r != nil {
+			data, err := readLimitedObject(r, name, limit)
+			return objstore.ObjectAttributes{Version: version}, data, false, errors.Join(err, r.Close())
+		}
+	}
 	for range maxPublishRetries {
 		beforeCtx := ctx
 		if allowMissing {
@@ -490,7 +514,7 @@ func (m *Manager) readObjectSnapshot(ctx context.Context, name string, known *ob
 		}
 		// A live refresh rechecks HEAD after validating the block chain.
 		// Bind the changed body to the first HEAD without an intermediate HEAD.
-		if callerRechecks && known != nil && before.Version != nil {
+		if callerRechecks && !getFirst && known != nil && before.Version != nil {
 			r, version, err := objmetrics.OpenVersioned(ctx, m.bucket, name)
 			if err != nil {
 				return objstore.ObjectAttributes{}, nil, false, err
@@ -710,7 +734,7 @@ func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead
 		verified := make(map[extentObject]Extent)
 		err := m.validateLoadedHead(ctx, verified, false, head, attributes, priorCAS)
 		if errors.Is(err, errArchiveStateChanged) {
-			err = m.loadWithRetries(ctx, verified, maxPublishRetries-1)
+			err = m.loadWithRetries(ctx, verified, maxPublishRetries-1, 0)
 		}
 		if err != nil {
 			return err
@@ -1130,7 +1154,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		}
 		return tip >= through, nil
 	}
-	publish := func(ctx context.Context) error {
+	publish := func(ctx context.Context, casFirst bool) error {
 		if batch != nil {
 			// Honor late waiters, but don't start a new publication for an
 			// unrequested suffix if a peer already covered the whole batch.
@@ -1141,11 +1165,18 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 				through = tip
 			}
 		}
-		return m.syncNowLocked(ctx, core, through)
+		return m.syncNowAttemptLocked(ctx, core, through, casFirst)
 	}
 	work := func(ctx context.Context) error {
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
+		// A conditional HEAD write itself checks the previous version,
+		// including maintenance. Never speculate an external object PUT.
+		if hasCAS && m.inline.Load() {
+			if err := publish(ctx, true); err != errInlineNeedsLoad {
+				return err
+			}
+		}
 		if m.cas && !m.inline.Load() {
 			type lockResult struct {
 				fast bool
@@ -1174,7 +1205,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 				return err
 			}
 		}
-		return publish(ctx)
+		return publish(ctx, false)
 	}
 	if m.cas {
 		err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
@@ -1192,7 +1223,7 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			if err := m.Load(ctx); err != nil {
 				return err
 			}
-			return publish(ctx)
+			return publish(ctx, false)
 		}
 		return m.withPublicationLockRecheck(ctx, "archive-sync", recheck, lockedWork)
 	}
@@ -1208,8 +1239,17 @@ func (m *Manager) RequireExistingHeadForSync() {
 }
 
 func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepaxa.Slot) error {
+	return m.syncNowAttemptLocked(ctx, core, through, false)
+}
+
+func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through quepaxa.Slot, casFirst bool) error {
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
+		if casFirst && (!m.chainChecked || !m.head.InlineFormat || m.headCAS == nil || m.headCAS.Value == "" ||
+			m.tip >= through || m.head.Sealed || checkInlineAdmission(ctx, m.head) != nil) {
+			m.mu.Unlock()
+			return errInlineNeedsLoad
+		}
 		if m.requireExistingHead && m.headCAS == nil {
 			m.mu.Unlock()
 			return ErrArchiveHeadMissing
@@ -1257,6 +1297,9 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 		from := tip + 1
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
+			if casFirst && (err != nil || extent.StartPrefix != prefix || extent.End != through || sourceTip < through) {
+				return errInlineNeedsLoad
+			}
 			if err != nil {
 				return err
 			}
@@ -1272,6 +1315,9 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 				if encoded != nil {
 					extent, data = merged, encoded
 				} else {
+					if casFirst {
+						return errInlineNeedsLoad
+					}
 					if err := m.uploadExtent(ctx, last.hash, head.Inline, nextGeneration); err != nil {
 						return err
 					}
@@ -1283,6 +1329,8 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 			if head.InlineFormat && extent.End == through && len(data) <= maxInlineExtentSize {
 				head.Inline = slices.Clone(data)
 				extent.inline = head.Inline
+			} else if casFirst {
+				return errInlineNeedsLoad
 			} else if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
 				return err
 			}

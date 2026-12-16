@@ -72,7 +72,13 @@ func (n *Node) catchUpArchive(ctx context.Context) error {
 	if n.archive == nil || n.core == nil {
 		return nil
 	}
-	if err := n.archive.Load(ctx); err != nil {
+	// Only foreground BeforeAck is likely to have published an observed
+	// decision already. Async publishers commonly lead the remote archive.
+	var hint quepaxa.Slot
+	if n.managedStartup == nil && n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck && len(n.config.Members) > 1 {
+		hint = n.core.Tip()
+	}
+	if err := n.archive.LoadForCatchUp(ctx, hint); err != nil {
 		return err
 	}
 	if seal, _, ok := n.archive.RecoveryBase(); ok && archiveRecoveryRequired(n.core.Tip(), seal.Index) {

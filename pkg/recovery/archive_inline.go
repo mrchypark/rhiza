@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
 	"github.com/thanos-io/objstore"
 )
+
+// Only returned before any write. A typed conflict or ambiguous write must
+// follow the ordinary publication path, never this preparation fallback.
+var errInlineNeedsLoad = errors.New("inline publication needs a live head")
 
 // A detached reader can retain the external prefix, but must not hold a
 // slice covering the inline slot that a later append can replace under mu.
