@@ -324,6 +324,21 @@ These indexes are node-local derived state: they are not replicated, and Rhiza
 reconciles them when the node or replica opens or installs a checkpoint. Index
 labels and properties must be non-empty valid UTF-8.
 
+For ordinary `cmd/rhiza` voters, set the same JSON array on **every voter**
+before startup, including replacement voters. For example:
+
+```sh
+export RHIZA_LOCAL_GRAPH_NODE_PROPERTY_INDEXES='[{"label":"BenchmarkNode","property":"id"}]'
+```
+
+This is a node-local setting, not a switch to single-node mode. Unset means
+no declarations. Use at most 64 entries before deduplication. An empty array
+declares none; it does not drop existing indexes. Indexes do not enforce
+uniqueness. They add build, storage and write maintenance costs. Different
+index sets can change whether a replicated mutation fits its work budget.
+This setting does not enable indexes for managed materialization or configure
+the standalone learner and object-store roles.
+
 The dependency owns the complete language contract. See the version-pinned
 [`Supported Cypher Subset`](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/docs/engine_conformance.md#supported-cypher-subset)
 and [canonical EBNF grammar](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/internal/engine/testdata/query_grammar.ebnf).

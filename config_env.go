@@ -2,6 +2,7 @@ package rhiza
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mrchypark/rhiza/pkg/materializer"
 )
 
 // ConfigFromEnv returns a Config from the RHIZA_* environment used by the
@@ -18,6 +21,25 @@ func ConfigFromEnv() (Config, error) {
 	local, err := parseConfigEnvBool("RHIZA_LOCAL")
 	if err != nil {
 		return Config{}, err
+	}
+	var indexes []GraphNodePropertyIndex
+	const indexKey = "RHIZA_LOCAL_GRAPH_NODE_PROPERTY_INDEXES"
+	if raw, ok := os.LookupEnv(indexKey); ok {
+		if err := jsonv2.Unmarshal([]byte(raw), &indexes, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return Config{}, fmt.Errorf("invalid %s: %w", indexKey, err)
+		}
+		if indexes == nil {
+			return Config{}, fmt.Errorf("invalid %s: expected a JSON array", indexKey)
+		}
+		indexes, err = materializer.ValidateLocalGraphNodePropertyIndexes(indexes)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid %s: %w", indexKey, err)
+		}
+		// Local store identity hashes the slice as JSON. An empty declaration
+		// must match the nil slice used when the variable is unset.
+		if len(indexes) == 0 {
+			indexes = nil
+		}
 	}
 	var members []Member
 	if raw := os.Getenv("RHIZA_CLUSTER_MEMBERS"); raw != "" {
@@ -138,6 +160,7 @@ func ConfigFromEnv() (Config, error) {
 		ObjStoreArchiveInline:      archiveInline,
 		CheckpointInterval:         checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
 		MaxConcurrentReads: maxConcurrentReads, MaxLongPollReads: maxLongPollReads,
+		LocalGraphNodePropertyIndexes: indexes,
 	}, nil
 }
 
