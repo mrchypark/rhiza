@@ -125,7 +125,7 @@ func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data
 	if err != nil {
 		return Extent{}, nil, err
 	}
-	encoded, err := compressArchiveExtentAtTarget(raw, inlineMergeTarget)
+	encoded, err := compressArchiveExtent(raw)
 	if err != nil {
 		return Extent{}, nil, err
 	}
