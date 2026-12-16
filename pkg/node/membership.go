@@ -123,6 +123,9 @@ func (n *Node) changeMembership(ctx context.Context, request network.MembershipC
 			if len(data) == 0 || json.Unmarshal(data, &registration) != nil || registration.Version != voterIdentityVersion || registration.Node != string(request.Add.ID) || registration.Cluster != request.ClusterID || registration.Nonce != request.Add.WALIdentity || registration.LearnerPublicKey != fmt.Sprintf("%x", request.Add.PublicKey[:]) {
 				return network.ErrInvalidRequest
 			}
+			if registration.ArchiveCodec != archiveCodec(n.config) {
+				return fmt.Errorf("%w: candidate archive codec differs from the cluster", network.ErrInvalidRequest)
+			}
 			candidateConfig := *n.config
 			candidateConfig.NodeID = request.Add.ID
 			candidateConfig.Learner = request.Add
