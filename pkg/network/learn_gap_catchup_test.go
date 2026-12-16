@@ -149,8 +149,15 @@ func TestLearnGapBlocksQuorumUntilCatchUpInstallsPrefix(t *testing.T) {
 	restoreLower()
 
 	started := make(chan string, 2)
+	waiting := make(chan struct{}, 2)
 	events := make(chan string, 24)
 	restoreHigher := wrapRestore(localtesthooks.Set(func(event string) {
+		if event == "core:wait-tip:waiting" {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		}
 		if strings.Contains(event, ":slot=3") && (strings.Contains(event, "node=n2:") || strings.Contains(event, "node=n3:")) {
 			if strings.Contains(event, "phase=apply-start") {
 				started <- event // Observe the existing apply boundary without holding it.
@@ -192,9 +199,36 @@ func TestLearnGapBlocksQuorumUntilCatchUpInstallsPrefix(t *testing.T) {
 	default:
 	}
 
+	// Both learned handlers have a certified higher decision but no prefix.
+	// Archive restore must be able to quiesce before it can install the gap.
+	for range 2 {
+		select {
+		case <-waiting:
+		case <-ctx.Done():
+			t.Fatal("learned handlers did not enter WaitTip")
+		}
+	}
+	for _, node := range []quepaxa.NodeID{"n2", "n3"} {
+		s := cluster.servers[node]
+		// Quiesce's final lock is not context cancellable. Check ownership
+		// directly so a regression fails rather than hanging the test.
+		if !s.applyMu.TryLock() {
+			t.Fatalf("%s: WaitTip holds applyMu needed by Quiesce to restore the missing prefix", node)
+		}
+		s.applyMu.Unlock()
+		resume, err := s.Quiesce(ctx)
+		if err != nil {
+			t.Fatalf("%s: quiesce with learned gap: %v", node, err)
+		}
+		resume()
+	}
+	select {
+	case err := <-proposalDone:
+		t.Fatalf("quiesce acknowledged a missing prefix: %v", err)
+	default:
+	}
+
 	// Repair both peers concurrently so ordered application and ACK can proceed.
-	// apply-start does not prove entry into WaitTip; ordinary KV learned requests
-	// do not use the reconfiguration control-only automatic catch-up branch.
 	repairErr := make(chan error, 2)
 	for _, node := range []string{"n2", "n3"} {
 		go func(node string) { repairErr <- catchUp(node, higher) }(node)

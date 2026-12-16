@@ -1718,6 +1718,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error {
+	// A learned decision can arrive ahead of its prefix. Archive restore
+	// needs Quiesce (and therefore applyMu) to install a compacted gap.
+	// Wait without the lock, then recheck the prefix under it as usual.
+	if !s.localMode && s.core.Tip() < through {
+		if err := s.core.WaitTip(ctx, through); err != nil {
+			return err
+		}
+	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 
