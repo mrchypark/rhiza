@@ -1527,7 +1527,47 @@ func (c *Core) calculateLeaderSchedule(slot Slot) ([]NodeID, error) {
 		}
 		return left.average < right.average
 	})
+	if preferred := c.unanimousProposerLocked(slot); preferred != "" {
+		for i, id := range order {
+			if id == preferred {
+				copy(order[1:i+1], order[:i])
+				order[0] = id
+				break
+			}
+		}
+	}
 	return order, nil
+}
+
+// Only bias the proposed schedule, never the active order. Use the previous
+// complete fixed-membership epoch's installed certificates, excluding its
+// schedule slot. Missing hot history falls back to EWMA without WAL reads.
+func (c *Core) unanimousProposerLocked(slot Slot) NodeID {
+	if c.localMode || c.reconfigEnabled || len(c.config.Members) < 2 ||
+		slot <= leaderEpochSize || !c.isLeaderScheduleSlotLocked(slot) || c.tip != slot-1 {
+		return ""
+	}
+	first := slot - leaderEpochSize
+	if c.isLeaderScheduleSlotLocked(first) {
+		first++
+	}
+	var preferred NodeID
+	for i := first; i < slot; i++ {
+		value, ok := c.decided[i]
+		if !ok {
+			return ""
+		}
+		d, err := decodeDecision(value.Certificate)
+		if err != nil || d.ConfigID != c.config.ConfigID || d.Slot != i || d.Proposal.Hash != value.Hash {
+			return ""
+		}
+		id := d.Proposal.ProposerID
+		if id == "" || (preferred != "" && preferred != id) {
+			return ""
+		}
+		preferred = id
+	}
+	return preferred
 }
 
 func (c *Core) releaseSlot(slot Slot) {
