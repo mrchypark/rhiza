@@ -1751,31 +1751,27 @@ func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error
 			return nil
 		}
 		from := applied + 1
-		decisions, _, err := s.core.DecisionsFrom(from, 256)
+		// Bound the load itself: DecisionsFrom reads cold WAL entries and
+		// copies each value and certificate before returning the page.
+		decisions, _, err := s.core.DecisionsFrom(from, int(min(through-applied, 256)))
 		if err != nil {
 			return err
 		}
 		if len(decisions) == 0 {
 			return errors.New("decision gap")
 		}
-		end := len(decisions)
-		for i, decision := range decisions {
-			if decision.Slot > through {
-				end = i
-				break
-			}
-		}
+		last := decisions[len(decisions)-1]
 		// HA certified hints need WAL persistence before application. Local
 		// owns its durability pipeline and cannot accept external hints.
-		if !s.core.LocalMode() && end > 0 {
-			if err := s.core.EnsureDurableThrough(ctx, decisions[end-1].Slot); err != nil {
+		if !s.core.LocalMode() {
+			if err := s.core.EnsureDurableThrough(ctx, last.Slot); err != nil {
 				return err
 			}
 		}
-		if err := s.material.ApplyBatch(ctx, decisions[:end]); err != nil {
-			return fmt.Errorf("certified replay apply first_slot=%d last_slot=%d last_hash=%x ctx_canceled=%t: %w", decisions[0].Slot, decisions[end-1].Slot, decisions[end-1].Hash, ctx.Err() != nil, err)
+		if err := s.material.ApplyBatch(ctx, decisions); err != nil {
+			return fmt.Errorf("certified replay apply first_slot=%d last_slot=%d last_hash=%x ctx_canceled=%t: %w", decisions[0].Slot, last.Slot, last.Hash, ctx.Err() != nil, err)
 		}
-		if end < len(decisions) {
+		if last.Slot == through {
 			return nil
 		}
 	}
