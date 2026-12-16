@@ -63,7 +63,7 @@ not continuous peak measurements. The runs do not establish steady-state
 storage growth, fault behavior or production cloud performance.
 
 [Inline tails](../README.md#optional-inline-ha-archive-tail) require a new
-direct fixed multi-voter cluster, empty data directories, a fresh prefix
+direct multi-voter cluster, empty data directories, a fresh prefix
 and conditional writes. Set both `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true`
 and `RHIZA_OBJSTORE_ARCHIVE_INLINE=true` on every voter before first start
 and keep them on restart. Mixed settings can leave registration pending;

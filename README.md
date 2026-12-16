@@ -530,7 +530,7 @@ are rejected rather than ignored.
 
 ### Optional HA archive compression
 
-For a **new direct HA cluster** with multiple fixed voters and shared object
+For a **new direct HA cluster** with multiple voters and shared object
 storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
 `cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
 startup. Start with empty data directories and a fresh archive prefix. The
@@ -565,7 +565,7 @@ export RHIZA_OBJSTORE_ARCHIVE_INLINE=true
 
 In Go, set both `cfg.ObjStoreArchiveCompression = true` and
 `cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
-compression implicitly. The same new, direct, fixed multi-voter HA restrictions
+compression implicitly. The same new, direct multi-voter HA restrictions
 apply, and storage must support conditional writes. Direct reconfiguration,
 consensus learner admission and promotion are supported with matching
 settings on every voter and learner. Local, single-voter, managed or prepared
