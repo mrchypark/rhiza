@@ -320,7 +320,7 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 			args[ref.ArgIndex] = value
 		}
 		statementResult, err := func() (out types.SQLStatementResult, resultErr error) {
-			restore, err := beginUserSQL(conn, singleSchemaMaintenanceSQL(statement.SQL))
+			restore, err := beginUserSQL(conn, statement.SQL)
 			if err != nil {
 				return out, err
 			}
