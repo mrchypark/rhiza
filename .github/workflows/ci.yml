@@ -343,7 +343,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: [test, race, learner, learner-race, terminal, terminal-race, boundaries, managed, vulnerability]
+        lane: [test, race, race-ha-init, learner, learner-race, terminal, terminal-race, boundaries, managed, vulnerability]
     steps:
       - *go-checkout
       - *go-setup
@@ -355,10 +355,32 @@ jobs:
           CGO_ENABLED: 0
         run: go test ./...
       - name: Race detector
-        if: matrix.lane == 'race'
+        if: matrix.lane == 'race' || matrix.lane == 'race-ha-init'
         env:
           CGO_ENABLED: 1
-        run: go test -race ./...
+          LANE: ${{ matrix.lane }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Isolate the deadline-sensitive guarded SDK tests on their own runner.
+          isolated=github.com/mrchypark/rhiza/cmd/rhiza-ha-init
+          packages=$(go list -race -mod=readonly ./...)
+          matches=0
+          others=()
+          while IFS= read -r pkg; do
+            if [[ "$pkg" == "$isolated" ]]; then
+              matches=$((matches + 1))
+            else
+              others+=("$pkg")
+            fi
+          done <<< "$packages"
+          printf 'race packages: ha-init=%d others=%d\n' "$matches" "${#others[@]}"
+          (( matches == 1 && ${#others[@]} > 0 ))
+          case "$LANE" in
+            race-ha-init) go test -race "$isolated" ;;
+            race) go test -race "${others[@]}" ;;
+            *) exit 1 ;;
+          esac
       - name: Learner checkpoint adoption crash and lease boundaries
         if: matrix.lane == 'learner'
         env:
