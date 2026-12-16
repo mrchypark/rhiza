@@ -62,7 +62,7 @@ func TestInlineArchivePublication(t *testing.T) {
 		if b.heads.Load()-b.archiveHeads.Load() != otherHeads || b.publicationLockPuts.Load() != 0 {
 			t.Fatalf("unexpected out-of-band lock at %d", slot)
 		}
-		if got, want := b.blockPuts.Load(), []uint64{0, 0, 1, 3, 3, 3}[i]; got != want {
+		if got, want := b.blockPuts.Load(), []uint64{0, 1, 2, 4, 4, 4}[i]; got != want {
 			t.Fatalf("slot %d: block PUTs=%d want %d", slot, got, want)
 		}
 		if i == 0 {
@@ -100,6 +100,15 @@ func TestInlineArchivePublication(t *testing.T) {
 		}
 		if !cold.head.InlineFormat || (len(cold.head.Inline) != 0) != (i != 3) {
 			t.Fatalf("unexpected inline state at %d", slot)
+		}
+		if i == 1 || i == 2 {
+			tail := cold.extents[len(cold.extents)-1]
+			if size := len(cold.head.Inline); size <= 1024 || size > 4096 || tail.Start != slot {
+				t.Fatalf("fresh tail at %d: start=%d size=%d", slot, tail.Start, size)
+			}
+		}
+		if i == 5 && (len(cold.head.Inline) > 1024 || cold.extents[len(cold.extents)-1].Start != 5) {
+			t.Fatal("small tail did not merge within the transfer target")
 		}
 		got, tip, err := cold.DecisionsFrom(ctx, 1, 10)
 		if err != nil || tip != slot || len(got) != i+1 {

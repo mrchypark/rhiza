@@ -88,6 +88,9 @@ func (m *Manager) readExtentRef(ctx context.Context, ref Extent) (Extent, error)
 	return m.readExtent(ctx, ref.hash, ref.object)
 }
 
+// Limit repeated HEAD transfers without reducing the wire limit for a fresh tail.
+const inlineMergeTarget = 1024
+
 // A nil encoding means spill the old tail unchanged. Never append into a
 // cached decision slice: snapshots may still use the previous publication.
 func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data []byte) (Extent, []byte, error) {
@@ -118,7 +121,7 @@ func (m *Manager) mergeInlineExtent(ctx context.Context, last, next Extent, data
 		return Extent{}, nil, err
 	}
 	encoded, err := compressArchiveExtent(raw)
-	if err != nil || len(encoded) > maxInlineExtentSize {
+	if err != nil || len(encoded) > inlineMergeTarget {
 		return Extent{}, nil, err
 	}
 	merged.hash = sha256.Sum256(encoded)
