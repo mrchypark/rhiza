@@ -178,3 +178,25 @@ Across the four conditions, the mean sampled three-voter workload RSS peak
 was 261–294 MiB for A and 189–195 MiB for B. These are short trials with
 different receipt counts, not steady-state memory bounds. Request latency
 excludes any time an application spends waiting to fill a group.
+
+## Diagnostic limits
+
+[BeforeAck run 49744267777](https://github.com/mrchypark/rhiza/actions/runs/49744267777)
+observed 1,560 attempts before the archive HEAD conditional write, 308 with
+an external tail. Only two saw the requested target grow beyond the publication
+cut between starting the final block upload and preparing the HEAD write:
+2/1,303 at 16 clients and 0/257 at 128. At most two additional slots could
+have joined in that window. The diagnostic did not test whether they fit
+inline or would have saved a publication.
+
+[Read profiles 49743014421](https://github.com/mrchypark/rhiza/actions/runs/49743014421)
+attributed 74–79% of sampled CPU to the LatticeDB query path for unindexed
+Graph reads and 22.6–26.9% to snapshot setup on the ingress voter for local
+SQL reads at eight clients. These are cumulative shares from separate
+profiles, not additive costs or predicted speedups.
+
+Object-store HEAD requests during reads include background archive refreshes,
+not necessarily calls made by the reads themselves. The benchmark used a
+100 ms sync interval versus the one-minute default. Publishing less often
+to reduce polling costs can delay catch-up and leave more acknowledged Async
+writes unpublished. It does not remove the foreground BeforeAck barrier.
