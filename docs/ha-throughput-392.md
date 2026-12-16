@@ -227,3 +227,28 @@ reads. KV gains were 52–69% and 29–87%, respectively. Unindexed Graph reads
 changed by −1% to +1%. These short runs do not establish performance for
 diverse keys or sustained production traffic. The SQL follow-up did not
 replicate the KV or Graph comparisons.
+
+## KV writes at default settings: 9b2f358b → c56fdad8
+
+[Run 49758770154](https://github.com/mrchypark/rhiza/actions/runs/49758770154)
+compared `9b2f358b` (A) with `c56fdad8` (B) in ABBA, BAAB, ABBA order for
+each condition. Each sample issued 1,024 writes. No errors were reported.
+Each cell is the median of six adjacent paired percentage changes (B vs A).
+
+| Durability | Clients | Throughput | p99 latency | Workload HTTP requests | Sampled CPU | Sampled peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BeforeAck | 1 | +4.9% | −10.8% | −9.4% | −8.3% | −0.6% |
+| BeforeAck | 16 | +24.4% | −17.0% | −14.9% | −27.5% | −2.2% |
+| Async | 1 | +5.2% | −3.2% | −14.3% | −2.9% | 0.0% |
+| Async | 16 | +51.7% | −25.9% | −38.0% | −44.0% | −2.0% |
+
+At 16 clients, each revision handled 6,144 writes per durability mode across
+six trials. Summing distinct receipt slots **within each sample** gave
+552 → 518 for BeforeAck and 735 → 590 for Async. Slots with at least 16
+writes increased from 230 to 254 and from 116 to 212, respectively. These
+counts do not establish what caused the throughput gains. Neither mode
+reached 5× throughput.
+
+The separate [withdrawn experiment](https://github.com/mrchypark/rhiza/actions/runs/49757389547)
+at `cb879211` showed −0.1% throughput and +3.2% workload HTTP requests for
+BeforeAck at 16 clients. Its samples are not included above.
