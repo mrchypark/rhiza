@@ -704,13 +704,12 @@ func (g *graphState) applyOrderedCommands(ctx context.Context, slot uint64, hash
 		}
 		if end == len(commands) {
 			g.pending = nil
+			g.tip, g.durableTip = slot, slot
 		} else {
 			g.pending = &graphJournalEntry{Slot: slot, Hash: hash}
 		}
 		g.signalPublicationChange()
 	}
-	g.tip, g.durableTip = slot, slot
-	g.signalPublicationChange()
 	return nil
 }
 
@@ -967,6 +966,9 @@ func setPendingGraphApply(tx *latticedb.Tx, slot uint64, hash [32]byte) error {
 func (g *graphState) signalPublicationChange() {
 	close(g.streamWake)
 	g.streamWake = make(chan struct{})
+	if localtesthooks.Enabled {
+		localtesthooks.Hit("materializer:graph:publication-change")
+	}
 }
 
 func (g *graphState) poisonCommitOutcome() {

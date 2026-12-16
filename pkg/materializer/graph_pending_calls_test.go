@@ -27,7 +27,7 @@ func TestGraphPendingMetadataCalls(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var puts, deletes, groups atomic.Int32
+			var puts, deletes, groups, signals atomic.Int32
 			restore := localtesthooks.Set(func(event string) {
 				switch event {
 				case "materializer:graph:pending-put":
@@ -36,6 +36,8 @@ func TestGraphPendingMetadataCalls(t *testing.T) {
 					deletes.Add(1)
 				case "materializer:graph:ordered-group":
 					groups.Add(1)
+				case "materializer:graph:publication-change":
+					signals.Add(1)
 				}
 			})
 			defer restore()
@@ -48,6 +50,9 @@ func TestGraphPendingMetadataCalls(t *testing.T) {
 			}
 			if puts.Load() != want || deletes.Load() != want || groups.Load() != wantGroups {
 				t.Fatalf("PUT=%d DELETE=%d groups=%d; want %d, %d, %d", puts.Load(), deletes.Load(), groups.Load(), want, want, wantGroups)
+			}
+			if wantGroups > 0 && signals.Load() != wantGroups {
+				t.Fatalf("publication signals=%d, want one per ordered group (%d)", signals.Load(), wantGroups)
 			}
 			if _, found, err := m.graph.getMetadataValue(graphPendingKey); err != nil || found {
 				t.Fatalf("pending after completion: found=%v err=%v", found, err)
