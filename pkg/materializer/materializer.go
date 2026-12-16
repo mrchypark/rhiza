@@ -388,7 +388,13 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 			m.Close()
 			return nil, fmt.Errorf("prepare KV snapshot read: %w", err)
 		}
-		m.kvRead = &kvReadStatement{stmt: stmt}
+		receipt, err := reader.Prepare(receiptQuery())
+		if err != nil {
+			_ = stmt.Close()
+			m.Close()
+			return nil, fmt.Errorf("prepare KV receipt read: %w", err)
+		}
+		m.kvRead = &kvReadStatement{stmt: stmt, receipt: receipt}
 		m.kvRead.refs.Store(1)
 	}
 	if protocol == "" || graphProtocol(protocol) {
@@ -858,13 +864,25 @@ func (m *Materializer) requestMatches(ctx context.Context, kind types.MutationKi
 	return matches, found, err
 }
 
-// requestStatus returns the retained receipt and fingerprint match from one lookup.
-func (m *Materializer) requestStatus(ctx context.Context, kind types.MutationKind, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
+func (m *Materializer) readRequestReceipt(ctx context.Context, kind types.MutationKind, requestID string) (storedReceipt, error) {
+	if kind == types.MutationKV && m.managedProtocol == "" {
+		read := m.borrowKVRead()
+		if read == nil {
+			return storedReceipt{}, sql.ErrConnDone
+		}
+		defer read.release()
+		return scanReceipt(read.receipt.QueryRowContext(ctx, kind, requestID), m.idempotencyWindow)
+	}
 	reader, err := m.reader()
 	if err != nil {
-		return types.MutationReceipt{}, false, false, err
+		return storedReceipt{}, err
 	}
-	record, err := scanReceipt(reader.QueryRowContext(ctx, receiptQuery(), kind, requestID), m.idempotencyWindow)
+	return scanReceipt(reader.QueryRowContext(ctx, receiptQuery(), kind, requestID), m.idempotencyWindow)
+}
+
+// requestStatus returns the retained receipt and fingerprint match from one lookup.
+func (m *Materializer) requestStatus(ctx context.Context, kind types.MutationKind, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
+	record, err := m.readRequestReceipt(ctx, kind, requestID)
 	if err == sql.ErrNoRows {
 		return types.MutationReceipt{}, false, true, nil
 	}
@@ -1997,13 +2015,25 @@ func (m *Materializer) KVGet(ctx context.Context, key string, now time.Time) ([]
 // unlocked. Do not block retirement on Stmt.Close while an active query
 // may be waiting for a pool connection or calling into a caller context.
 type kvReadStatement struct {
-	stmt *sql.Stmt
-	refs atomic.Int64
+	stmt    *sql.Stmt
+	receipt *sql.Stmt
+	refs    atomic.Int64
+}
+
+func (m *Materializer) borrowKVRead() *kvReadStatement {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	read := m.kvRead
+	if read != nil {
+		read.refs.Add(1)
+	}
+	return read
 }
 
 func (s *kvReadStatement) release() {
 	if s.refs.Add(-1) == 0 {
 		_ = s.stmt.Close()
+		_ = s.receipt.Close()
 	}
 }
 
@@ -2019,14 +2049,10 @@ func (m *Materializer) KVGetAt(ctx context.Context, key string, now time.Time) (
 	if m.managedProtocol != "" {
 		return m.managedKVGetAt(ctx, key, now)
 	}
-	m.mu.RLock()
-	read := m.kvRead
+	read := m.borrowKVRead()
 	if read == nil {
-		m.mu.RUnlock()
 		return nil, false, 0, sql.ErrConnDone
 	}
-	read.refs.Add(1)
-	m.mu.RUnlock()
 	defer read.release()
 	var slotText string
 	var found bool

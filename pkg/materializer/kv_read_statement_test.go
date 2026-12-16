@@ -157,6 +157,69 @@ func TestKVGetAtPreparedRestore(t *testing.T) {
 	}
 }
 
+func TestKVRequestStatusPreparedRestoreAndReopen(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "kv.db")
+	open := func() *Materializer {
+		t.Helper()
+		m, err := Open(path, 1, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { m.Close() })
+		return m
+	}
+	m := open()
+	first := types.KVCommand{RequestID: "first", Key: "key", Operation: "put", Value: []byte("one"), ObservedAtUnixMS: 1}
+	second := first
+	second.RequestID = "second"
+	second.Value = []byte("two")
+	check := func(cmd types.KVCommand, slot uint64, match bool) {
+		t.Helper()
+		r, found, matches, err := m.KVRequestStatus(ctx, cmd)
+		if err != nil || found != (slot != 0) || matches != match || r.Slot != slot {
+			t.Fatalf("%s slot=%d found=%v matches=%v err=%v", cmd.RequestID, r.Slot, found, matches, err)
+		}
+	}
+	check(first, 0, true)
+	if err := m.Apply(ctx, 1, mustKVValue(t, first)); err != nil {
+		t.Fatal(err)
+	}
+	check(first, 1, true)
+	conflict := first
+	conflict.Value = second.Value
+	check(conflict, 1, false)
+	files, _, cleanup, err := m.CheckpointFilesAt(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := m.Apply(ctx, 2, mustKVValue(t, second)); err != nil {
+		t.Fatal(err)
+	}
+	check(first, 1, true)
+	check(second, 2, true)
+	if err := m.RestoreCheckpoint(ctx, files); err != nil {
+		t.Fatal(err)
+	}
+	check(second, 0, true)
+	check(first, 1, true)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.KVRequestStatus(ctx, first); !errors.Is(err, sql.ErrConnDone) {
+		t.Fatalf("closed lookup: %v", err)
+	}
+	m = open()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, _, err := m.KVRequestStatus(canceled, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+	check(first, 1, true)
+	check(second, 0, true)
+}
+
 func TestKVGetAtCloseWithQueuedReaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -173,8 +236,13 @@ func TestKVGetAtCloseWithQueuedReaders(t *testing.T) {
 	defer conn.Close()
 	const readers = 4
 	done := make(chan error, readers)
-	for range readers {
+	for i := range readers {
 		go func() {
+			if i%2 != 0 {
+				_, _, _, err := m.KVRequestStatus(ctx, types.KVCommand{RequestID: "lookup", Key: "key", Operation: "put", Value: []byte("one"), ObservedAtUnixMS: 1})
+				done <- err
+				return
+			}
 			_, _, _, err := m.KVGetAt(ctx, "key", time.Time{})
 			done <- err
 		}()
@@ -184,6 +252,9 @@ func TestKVGetAtCloseWithQueuedReaders(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 		runtime.Gosched()
+	}
+	if got := stmt.refs.Load(); got != readers+1 {
+		t.Fatalf("queued KV readers did not share statement lifetime: refs=%d", got)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
