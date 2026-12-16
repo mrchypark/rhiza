@@ -67,7 +67,9 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 - `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 `/usr/local/bin/rhiza-ha-init`이 있어야 합니다. 운영자, 초기화 이미지, 참조 호스트를 같은 검증 버전으로 맞추세요. 가능하면 다이제스트로 고정합니다. Kustomize 이미지 변경만으로 Secret이나 별도 CR의 이미지가 바뀌지 않습니다.
 - `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
 - 관리형 Graph(정책 10)는 최초 생성 전에 변경 불가능한 `runtime.json` Secret의 기존 `Storage` 객체에 `"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]`를 추가할 수 있습니다. 환경 변수로 덮어쓰지 않습니다. label과 property는 비어 있지 않은 UTF-8 문자열이며 중복 제거 전 최대 64개입니다. 정책 9에서는 비어 있지 않은 목록을 거부합니다.
+- 이 인덱스는 조회를 최적화할 뿐, 속성값의 중복을 막는 `UNIQUE` 제약이 아닙니다.
 - 모든 voter와 재시작·GuardOnly 복원 대상은 순서와 중복까지 같은 선언을 사용해야 합니다. 공통 부트스트랩과 멤버 설정 해시에 선언이 포함됩니다. 생략과 빈 배열은 기존 기본값을 유지합니다. 기존 세대의 인덱스 목록을 바꾸거나 교체 세대에서 추가·삭제하는 방식은 지원하지 않습니다.
+- 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 GuardOnly로 복구하세요.
 - `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
 - S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
 - `objstore_durability`를 생략하면 `before-ack`입니다. 이 설정은 응답 전에 해당 결정을 아카이브에 반영해야 합니다. `async`도 허용되지만 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
