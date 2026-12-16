@@ -242,13 +242,10 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 	if observation.DesiredReplicas != step.From {
 		return fmt.Errorf("replica step prior count changed: expected %d, observed %d", step.From, observation.DesiredReplicas)
 	}
-	if !step.ExpiresAt.After(time.Now()) {
-		return fmt.Errorf("replica step expired at %s", step.ExpiresAt.UTC())
-	}
 	if replicaStepBlocked(admission) {
 		return fmt.Errorf("replica mutation is blocked by authority work")
 	}
-	if step.DeploymentResourceVersion != observation.DeploymentResourceVersion {
+	if step.DeploymentResourceVersion != observation.DeploymentResourceVersion || !step.ExpiresAt.After(time.Now()) {
 		admission, step, err = waitReplicaUpRenewal(ctx, store, admission, step, observation)
 		if err != nil {
 			return err
@@ -269,34 +266,47 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 // Only the Host can re-prove the roster and CAS a renewal for this revision.
 func waitReplicaUpRenewal(ctx context.Context, store *V1Alpha2StatusStore, initial V1Alpha2AdmissionSnapshot, pinned V1Alpha2ReplicaStep, observed V1Alpha2ReplicaObservation) (V1Alpha2AdmissionSnapshot, V1Alpha2ReplicaStep, error) {
 	revision := fmt.Errorf("replica step revision changed: expected %s, observed %s", pinned.DeploymentResourceVersion, observed.DeploymentResourceVersion)
-	if !replicaObservationStable(observed, pinned.From) {
-		return initial, pinned, fmt.Errorf("%w: workload is not stable", revision)
+	if !replicaObservationSettled(observed, pinned.From) {
+		return initial, pinned, fmt.Errorf("%w: workload is not settled", revision)
 	}
-	// The Host renews independently. Allow one poll for an in-flight CAS,
-	// then yield to the next reconciliation rather than blocking other CRs.
-	wait, cancel := context.WithTimeout(ctx, min(v1alpha2ReplicaCheckWait, time.Second))
+	staleRevision := pinned.DeploymentResourceVersion != observed.DeploymentResourceVersion
+	staleExpiry := !pinned.ExpiresAt.After(time.Now())
+	if !staleRevision && !staleExpiry {
+		return initial, pinned, nil
+	}
+	// The Host renews independently on its own loop (normally 2-3 seconds).
+	// Let it complete a CAS for this exact workload observation before yielding.
+	wait, cancel := context.WithTimeout(ctx, v1alpha2ReplicaCheckWait)
 	defer cancel()
-	for attempt := 0; ; attempt++ {
+waitLoop:
+	for {
 		current, err := LoadV1Alpha2Admission(wait, store, initial.status.ref)
 		if err != nil {
+			if wait.Err() != nil {
+				break
+			}
 			return initial, pinned, fmt.Errorf("%w: reload Host approval: %w", revision, err)
 		}
 		step, ok, err := current.ReplicaStep()
 		if err != nil || !ok || !sameV1Alpha2ReplicaStepIntent(step, pinned) || current.Authority() != initial.Authority() || replicaStepBlocked(current) {
 			return initial, pinned, fmt.Errorf("%w: replica intent or authority changed", revision)
 		}
-		if !step.ExpiresAt.After(time.Now()) {
-			return initial, pinned, fmt.Errorf("%w: replica step expired", revision)
+		now := time.Now()
+		renewed := current.status.resourceVersion != initial.status.resourceVersion && step.ExpiresAt.After(now)
+		if staleRevision {
+			renewed = renewed && step.DeploymentResourceVersion == observed.DeploymentResourceVersion
+		} else {
+			renewed = renewed && step.DeploymentResourceVersion == pinned.DeploymentResourceVersion && step.ExpiresAt.After(pinned.ExpiresAt)
 		}
-		if step.DeploymentResourceVersion != pinned.DeploymentResourceVersion {
-			if step.DeploymentResourceVersion != observed.DeploymentResourceVersion || current.status.resourceVersion == initial.status.resourceVersion {
-				return initial, pinned, fmt.Errorf("%w: Host approval does not match observed revision", revision)
-			}
+		if renewed {
 			final, err := observeV1Alpha2ReplicaDeployment(wait, store, current, initial.Authority())
 			if err != nil {
+				if wait.Err() != nil {
+					break
+				}
 				return initial, pinned, err
 			}
-			if final != observed {
+			if !replicaObservationSettled(final, pinned.From) || !sameReplicaUpscaleObservation(final, observed) {
 				return initial, pinned, fmt.Errorf("%w: workload changed during Host renewal", revision)
 			}
 			// A lost voter may have caused the Host to cancel the step while
@@ -315,15 +325,19 @@ func waitReplicaUpRenewal(ctx context.Context, store *V1Alpha2StatusStore, initi
 			}
 			return latest, approved, nil
 		}
-		if attempt != 0 {
-			return initial, pinned, fmt.Errorf("%w: awaiting Host renewal", revision)
+		if wait.Err() != nil {
+			break
 		}
 		select {
 		case <-wait.Done():
-			return initial, pinned, fmt.Errorf("%w: waiting for Host renewal: %w", revision, wait.Err())
+			break waitLoop
 		case <-time.After(v1alpha2ReplicaCheckPoll):
 		}
 	}
+	if !pinned.ExpiresAt.After(time.Now()) {
+		return initial, pinned, fmt.Errorf("%w: replica step expired while awaiting Host renewal", revision)
+	}
+	return initial, pinned, fmt.Errorf("%w: awaiting Host renewal: %w", revision, wait.Err())
 }
 
 func replicaStepBlocked(admission V1Alpha2AdmissionSnapshot) bool {
@@ -490,7 +504,20 @@ func sameV1Alpha2ReplicaCheck(a, b V1Alpha2ReplicaCheck) bool {
 }
 
 func replicaObservationStable(observation V1Alpha2ReplicaObservation, desired int32) bool {
-	return observation.DesiredReplicas == desired && observation.ObservedReplicas == desired && observation.ReadyReplicas == desired && observation.UpdatedReplicas == desired && observation.ObservedDeploymentGeneration == observation.DeploymentGeneration
+	return replicaObservationSettled(observation, desired) && observation.ReadyReplicas == desired
+}
+
+// Upscale renewal needs an unchanged, settled workload shape and an
+// authenticated voter roster. Pod Ready count can dip during probes and must
+// not deadlock renewal; Host voter probes remain the membership gate.
+func replicaObservationSettled(observation V1Alpha2ReplicaObservation, desired int32) bool {
+	return observation.DesiredReplicas == desired && observation.ObservedReplicas == desired && observation.UpdatedReplicas == desired && observation.ObservedDeploymentGeneration == observation.DeploymentGeneration
+}
+
+func sameReplicaUpscaleObservation(a, b V1Alpha2ReplicaObservation) bool {
+	return a.DesiredReplicas == b.DesiredReplicas && a.ObservedReplicas == b.ObservedReplicas && a.UpdatedReplicas == b.UpdatedReplicas &&
+		a.DeploymentGeneration == b.DeploymentGeneration && a.ObservedDeploymentGeneration == b.ObservedDeploymentGeneration &&
+		a.DeploymentResourceVersion == b.DeploymentResourceVersion && a.Selector == b.Selector
 }
 
 func newV1Alpha2ReplicaCheckID() (string, error) {

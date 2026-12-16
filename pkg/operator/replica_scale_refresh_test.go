@@ -44,6 +44,55 @@ func TestReplicaScaleRefreshAfterHostReapproval(t *testing.T) {
 	}
 }
 
+func TestReplicaScaleRefreshAfterHostReapprovalWithReadinessDip(t *testing.T) {
+	s, step := replicaRefreshFixture(t)
+	asObject(s.deployment["status"])["readyReplicas"] = 2
+	refreshed := false
+	store := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		if !refreshed && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/apps/v1/") {
+			refreshed = true
+			asObject(s.deployment["metadata"])["resourceVersion"] = "92"
+			step.DeploymentResourceVersion = "92"
+			asObject(s.cluster["status"])["replicaStep"] = step
+			meta := asObject(s.cluster["metadata"])
+			meta["resourceVersion"] = replicaScaleNextVersion(t, str(meta["resourceVersion"]))
+		}
+		return s.roundTrip(r)
+	})
+	if err := ReconcileV1Alpha2ReplicaScale(t.Context(), store, phase2Ref); err != nil {
+		t.Fatalf("Host renewal while a Ready probe dips: %v", err)
+	}
+	if !refreshed || s.scalePuts != 1 || number(nested(s.deployment, "spec", "replicas")) != 4 {
+		t.Fatalf("refresh=%t scale writes=%d", refreshed, s.scalePuts)
+	}
+}
+
+func TestReplicaScaleRecoversExpiredStepAfterHostRenewal(t *testing.T) {
+	s, step := replicaRefreshFixture(t)
+	step.ExpiresAt = time.Now().Add(-time.Second)
+	asObject(s.cluster["status"])["replicaStep"] = step
+	workloadSeen, renewed := false, false
+	store := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/apps/v1/") {
+			workloadSeen = true
+		}
+		if workloadSeen && !renewed && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/rhizaclusters/") {
+			renewed = true
+			step.ExpiresAt = time.Now().Add(time.Minute)
+			asObject(s.cluster["status"])["replicaStep"] = step
+			meta := asObject(s.cluster["metadata"])
+			meta["resourceVersion"] = replicaScaleNextVersion(t, str(meta["resourceVersion"]))
+		}
+		return s.roundTrip(r)
+	})
+	if err := ReconcileV1Alpha2ReplicaScale(t.Context(), store, phase2Ref); err != nil {
+		t.Fatalf("expired step after Host renewal: %v", err)
+	}
+	if !renewed || s.scalePuts != 1 || number(nested(s.deployment, "spec", "replicas")) != 4 {
+		t.Fatalf("renewed=%t scale writes=%d", renewed, s.scalePuts)
+	}
+}
+
 func TestReplicaScaleRefreshGuards(t *testing.T) {
 	for _, tc := range []string{"count", "expired", "revision", "replacement", "transition", "changed-config", "withdrawn", "workload-changed", "conflict"} {
 		t.Run(tc, func(t *testing.T) {
