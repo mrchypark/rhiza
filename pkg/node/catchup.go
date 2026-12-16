@@ -16,6 +16,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -47,6 +48,13 @@ func archiveRound(now time.Time, interval time.Duration, id quepaxa.NodeID, memb
 // voter covered that cut, leave later decisions for the next round. Otherwise
 // the regular SyncThrough batch still picks up the entire decided suffix.
 func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
+	// BeforeAck already publishes on the foreground path. Capture even an
+	// empty cut before refreshing so the fallback does not chase decisions
+	// arriving during catch-up. Async still samples an unset cut afterwards.
+	beforeAck := n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck
+	if beforeAck && cut == 0 {
+		cut = n.core.Tip()
+	}
 	if err := n.catchUpArchive(ctx); err != nil {
 		return fmt.Errorf("catch-up: %w", err)
 	}
@@ -54,7 +62,7 @@ func (n *Node) syncArchiveRound(ctx context.Context, cut quepaxa.Slot) error {
 	if n.config.EnableReconfiguration && !n.core.IsVoter() {
 		return nil
 	}
-	if cut == 0 {
+	if !beforeAck && cut == 0 {
 		cut = n.core.Tip()
 	}
 	return n.archive.SyncThrough(ctx, n.core, cut)
