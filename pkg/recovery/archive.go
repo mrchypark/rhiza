@@ -1146,8 +1146,8 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			}
 		}
 	}
-	recheck := func(ctx context.Context) (bool, error) {
-		if err := m.Load(ctx); err != nil {
+	recheckWithHint := func(ctx context.Context, decided quepaxa.Slot) (bool, error) {
+		if err := m.LoadForCatchUp(ctx, decided); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return false, ctxErr
 			}
@@ -1160,6 +1160,9 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 			return false, ErrArchiveSealed
 		}
 		return tip >= through, nil
+	}
+	recheck := func(ctx context.Context) (bool, error) {
+		return recheckWithHint(ctx, 0)
 	}
 	publish := func(ctx context.Context, casFirst bool) error {
 		if batch != nil {
@@ -1219,7 +1222,9 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		if !errors.Is(err, errOptimisticCASConflict) {
 			return err
 		}
-		if covered, checkErr := recheck(ctx); checkErr != nil {
+		// A lost HEAD CAS suggests a new version. Only hint the first read;
+		// even a just-verified block collision is not proof of continued existence.
+		if covered, checkErr := recheckWithHint(ctx, through); checkErr != nil {
 			return checkErr
 		} else if covered {
 			return nil

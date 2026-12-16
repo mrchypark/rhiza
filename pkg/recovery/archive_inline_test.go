@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	objmetrics "github.com/mrchypark/rhiza/internal/objstore"
 	"github.com/mrchypark/rhiza/pkg/qlog"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
@@ -233,6 +238,100 @@ func TestInlineArchiveMergedSpillCollision(t *testing.T) {
 		if !bytes.Equal(d.Value, src.decisions[i].Value) || !bytes.Equal(d.Certificate, src.decisions[i].Certificate) {
 			t.Fatalf("changed decision %d", i+1)
 		}
+	}
+}
+
+func TestInlineArchiveConflictVersionedGet(t *testing.T) {
+	ctx := t.Context()
+	b := objstore.NewInMemBucket()
+	t.Cleanup(func() { b.Close() })
+	src := mergedSpillSource(t)
+	winner := inlineTestManager(t, b)
+	if err := winner.syncNow(ctx, src, 1); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := encodeHead(winner.head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := winner.syncNow(ctx, src, 2); err != nil {
+		t.Fatal(err)
+	}
+	current, err := encodeHead(winner.head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := winner.key(extentObjectKey(winner.head.TailHash, winner.head.TailObject))
+	block, err := winner.readObject(ctx, key, maxExtentSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			var heads, gets, blocks, conflicts atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				head := strings.HasSuffix(r.URL.Path, "/ha/archive/head.bin")
+				if !head && !strings.HasSuffix(r.URL.Path, "/"+key) {
+					http.Error(w, "unexpected key", http.StatusBadRequest)
+					return
+				}
+				if r.Method == http.MethodPut {
+					if head {
+						conflicts.Add(1)
+					}
+					w.WriteHeader(http.StatusPreconditionFailed)
+					fmt.Fprint(w, "<Error><Code>PreconditionFailed</Code></Error>")
+					return
+				}
+				data, tag := block, "block"
+				if head {
+					data, tag = prior, "prior"
+					if conflicts.Load() != 0 {
+						data, tag = current, "current"
+						if r.Method == http.MethodHead {
+							heads.Add(1)
+						} else {
+							gets.Add(1)
+						}
+					}
+				} else if blocks.Add(1) > 1 && missing {
+					// Delete after the conditional block PUT was verified.
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, "<Error><Code>NoSuchKey</Code></Error>")
+					return
+				}
+				w.Header().Set("Last-Modified", "Mon, 02 Jan 2006 15:04:05 GMT")
+				w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+				w.Header().Set("ETag", fmt.Sprintf("%q", tag))
+				if r.Method == http.MethodGet {
+					w.Write(data)
+				}
+			}))
+			defer s.Close()
+			store, err := objmetrics.NewBucketForNamespace(ctx, objmetrics.Config{
+				Provider: objmetrics.ProviderS3, Endpoint: strings.TrimPrefix(s.URL, "http://"),
+				Bucket: "archive-test", Region: "us-east-1", AccessKey: "test", SecretKey: "test-secret", Insecure: true,
+			}, "ha")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
+			m := inlineTestManager(t, store)
+			if err := m.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = m.syncNow(ctx, src, 2)
+			if conflicts.Load() != 1 {
+				t.Fatalf("HEAD conflicts=%d err=%v", conflicts.Load(), err)
+			}
+			if missing {
+				if err == nil || m.Tip() != 1 || blocks.Load() < 2 {
+					t.Fatalf("missing block: tip=%d blocks=%d err=%v", m.Tip(), blocks.Load(), err)
+				}
+			} else if err != nil || !archiveHeadsEqual(m.head, winner.head) || heads.Load() != 1 || gets.Load() != 1 || blocks.Load() != 2 {
+				t.Fatalf("tip=%d HEAD/GET/blocks=%d/%d/%d err=%v", m.Tip(), heads.Load(), gets.Load(), blocks.Load(), err)
+			}
+		})
 	}
 }
 
