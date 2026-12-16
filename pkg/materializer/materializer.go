@@ -2007,9 +2007,11 @@ func (s *kvReadStatement) release() {
 	}
 }
 
+// Unary + on the bound UnixMilli value keeps SQLite from replanning for
+// each expiry binding without changing the value or either indexed column.
 const kvGetAtSQL = "SELECT meta.value, kv.key IS NOT NULL, kv.value " +
 	"FROM _rhiza_meta AS meta LEFT JOIN _rhiza_kv AS kv " +
-	"ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > ?) " +
+	"ON kv.key = ? AND (kv.expires_at_unix_ms = 0 OR kv.expires_at_unix_ms > +?) " +
 	"WHERE meta.key = 'applied_slot'"
 
 // KVGetAt reads a value and the applied slot from one SQLite snapshot.

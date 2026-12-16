@@ -6,11 +6,94 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/ncruces/go-sqlite3"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
+
+func TestKVGetAtBindingPlan(t *testing.T) {
+	ctx := t.Context()
+	// One physical reader lets us inspect the exact statement KVGetAt used.
+	m, err := Open(filepath.Join(t.TempDir(), "kv.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for i, key := range []string{"a", "b", "permanent"} {
+		expiry := int64(10)
+		if key == "permanent" {
+			expiry = 0
+		}
+		if err := m.Apply(ctx, uint64(i+1), mustKVValue(t, types.KVCommand{
+			RequestID: key, Key: key, Operation: "put", Value: []byte(key), ObservedAtUnixMS: 1, ExpiresAtUnixMS: expiry,
+		})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		key   string
+		now   int64
+		found bool
+	}{
+		{"a", 8, true}, {"a", 8, true}, {"b", 8, true}, {"b", 9, true},
+		{"b", 10, false}, {"absent", 11, false}, {"permanent", 1 << 62, true},
+		{"a", -1, true},
+	}
+	for _, tc := range cases {
+		v, found, slot, err := m.KVGetAt(ctx, tc.key, time.UnixMilli(tc.now))
+		if err != nil || slot != 3 || found != tc.found || (found && string(v) != tc.key) || (!found && v != nil) {
+			t.Fatalf("%+v: value=%q found=%t slot=%d err=%v", tc, v, found, slot, err)
+		}
+	}
+
+	conn, err := m.readers[0].Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var runs, reparses int
+	if err := conn.Raw(func(raw any) error {
+		for stmt := range raw.(sqlite3driver.Conn).Raw().Stmts() {
+			if stmt.SQL() == kvGetAtSQL {
+				runs += stmt.Status(sqlite3.STMTSTATUS_RUN, false)
+				reparses += stmt.Status(sqlite3.STMTSTATUS_REPREPARE, false)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if runs != len(cases) || reparses != 0 {
+		t.Fatalf("KVGetAt runs=%d reprepare=%d, want %d and 0", runs, reparses, len(cases))
+	}
+
+	rows, err := conn.QueryContext(ctx, "EXPLAIN QUERY PLAN "+kvGetAtSQL, "a", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"meta", "kv"} {
+		if !strings.Contains(strings.Join(plan, "\n"), "SEARCH "+table+" USING INDEX sqlite_autoindex__rhiza_"+table+"_1 (key=?)") {
+			t.Fatalf("missing %s primary key lookup: %v", table, plan)
+		}
+	}
+}
 
 func TestKVGetAtPreparedRestore(t *testing.T) {
 	ctx := t.Context()
