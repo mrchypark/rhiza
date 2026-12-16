@@ -180,6 +180,15 @@ func TestKVRequestStatusPreparedRestoreAndReopen(t *testing.T) {
 		if err != nil || found != (slot != 0) || matches != match || r.Slot != slot {
 			t.Fatalf("%s slot=%d found=%v matches=%v err=%v", cmd.RequestID, r.Slot, found, matches, err)
 		}
+		intent := cmd
+		intent.ObservedAtUnixMS, intent.ExpiresAtUnixMS = 0, 0
+		fp, err := types.KVFingerprint(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, same, err := m.KVRequestStatusByIntentHash(ctx, cmd.RequestID, fp); err != nil || got != r || ok != found || same != matches {
+			t.Fatalf("precomputed %s receipt=%+v found=%v matches=%v err=%v", cmd.RequestID, got, ok, same, err)
+		}
 	}
 	check(first, 0, true)
 	if err := m.Apply(ctx, 1, mustKVValue(t, first)); err != nil {
@@ -238,6 +247,11 @@ func TestKVGetAtCloseWithQueuedReaders(t *testing.T) {
 	done := make(chan error, readers)
 	for i := range readers {
 		go func() {
+			if i == 1 {
+				_, _, _, err := m.KVRequestStatusByIntentHash(ctx, "lookup", [32]byte{})
+				done <- err
+				return
+			}
 			if i%2 != 0 {
 				_, _, _, err := m.KVRequestStatus(ctx, types.KVCommand{RequestID: "lookup", Key: "key", Operation: "put", Value: []byte("one"), ObservedAtUnixMS: 1})
 				done <- err
@@ -274,6 +288,9 @@ func TestKVGetAtCloseWithQueuedReaders(t *testing.T) {
 
 func TestKVGetAtManagedReaderBoundary(t *testing.T) {
 	m := managedMaterializer(t)
+	if _, found, matches, err := m.KVRequestStatusByIntentHash(t.Context(), "lookup", [32]byte{}); err == nil || found || matches {
+		t.Fatal("managed reader accepted a direct intent hash")
+	}
 	if m.kvRead != nil {
 		t.Fatal("managed reader acquired an ordinary KV statement")
 	}

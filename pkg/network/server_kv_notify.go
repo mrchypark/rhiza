@@ -174,39 +174,31 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 		return KVMutationResponse{}, err
 	}
 	defer unlock()
-	var mixedFingerprint [32]byte
-	if managedKVExecutionPolicy(s.expectedPolicy) {
-		mixedFingerprint, err = types.ManagedKVFingerprint(intent)
-		if err != nil {
-			return KVMutationResponse{}, err
-		}
-		receipt, found, matches, err := s.material.KVRequestStatusFingerprint(ctx, req.RequestID, mixedFingerprint)
-		if err != nil {
-			return KVMutationResponse{}, err
-		}
-		if !matches {
-			return KVMutationResponse{}, ErrRequestConflict
-		}
-		if found {
-			if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
-				return KVMutationResponse{}, err
-			}
-			return KVMutationResponse{MutationReceipt: receipt}, nil
-		}
+	// Admission owns the intent. Execution timestamps assigned below are not
+	// part of either fingerprint; only the receipt must be observed again.
+	var fingerprint [32]byte
+	lookup := s.material.KVRequestStatusByIntentHash
+	if managed {
+		lookup = s.material.KVRequestStatusFingerprint
+		fingerprint, err = types.ManagedKVFingerprint(intent)
 	} else {
-		receipt, found, matches, err := s.material.KVRequestStatus(ctx, intent)
-		if err != nil {
+		fingerprint, err = types.KVFingerprint(intent)
+	}
+	if err != nil {
+		return KVMutationResponse{}, err
+	}
+	receipt, found, matches, err := lookup(ctx, req.RequestID, fingerprint)
+	if err != nil {
+		return KVMutationResponse{}, err
+	}
+	if !matches {
+		return KVMutationResponse{}, ErrRequestConflict
+	}
+	if found {
+		if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
 			return KVMutationResponse{}, err
 		}
-		if !matches {
-			return KVMutationResponse{}, ErrRequestConflict
-		}
-		if found {
-			if err := s.waitReceiptDurable(ctx, receipt, req.RequestID); err != nil {
-				return KVMutationResponse{}, err
-			}
-			return KVMutationResponse{MutationReceipt: receipt}, nil
-		}
+		return KVMutationResponse{MutationReceipt: receipt}, nil
 	}
 	command := intent
 	now := time.Now().UnixMilli()
@@ -221,8 +213,8 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 	if err != nil {
 		return KVMutationResponse{}, err
 	}
-	if managedKVExecutionPolicy(s.expectedPolicy) {
-		receipt, found, matches, err := s.material.KVRequestStatusFingerprint(ctx, req.RequestID, mixedFingerprint)
+	if managed {
+		receipt, found, matches, err := lookup(ctx, req.RequestID, fingerprint)
 		if err != nil {
 			return KVMutationResponse{}, commitUnknown(submitSlot, req.RequestID, err)
 		}
@@ -240,7 +232,7 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("network:kv-postsubmit:before-receipt")
 	}
-	receipt, found, matches, err := s.material.KVRequestStatus(ctx, intent)
+	receipt, found, matches, err = lookup(ctx, req.RequestID, fingerprint)
 	if err == nil && postSubmitMissingForTest(ctx, "kv", req.RequestID) {
 		found = false
 	}
