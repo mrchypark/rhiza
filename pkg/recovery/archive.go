@@ -1243,6 +1243,7 @@ func (m *Manager) syncNowLocked(ctx context.Context, core source, through quepax
 }
 
 func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through quepaxa.Slot, casFirst bool) error {
+retry:
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
 		if casFirst && (!m.chainChecked || !m.head.InlineFormat || m.headCAS == nil || m.headCAS.Value == "" ||
@@ -1297,7 +1298,7 @@ func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through
 		from := tip + 1
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
-			if casFirst && (err != nil || extent.StartPrefix != prefix || extent.End != through || sourceTip < through) {
+			if casFirst && (err != nil || extent.StartPrefix != prefix || sourceTip < through) {
 				return errInlineNeedsLoad
 			}
 			if err != nil {
@@ -1307,6 +1308,7 @@ func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through
 				return fmt.Errorf("archive prefix mismatch before slot %d", from)
 			}
 			prefix = extent.EndPrefix
+			spill := false
 			if len(head.Inline) != 0 {
 				merged, encoded, err := m.mergeInlineExtent(ctx, last, extent, head.Inline)
 				if err != nil {
@@ -1315,22 +1317,34 @@ func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through
 				if encoded != nil {
 					extent, data = merged, encoded
 				} else {
-					if casFirst {
-						return errInlineNeedsLoad
-					}
-					if err := m.uploadExtent(ctx, last.hash, head.Inline, nextGeneration); err != nil {
-						return err
-					}
-					last.inline, last.object = nil, nextGeneration
-					added = append(added, last)
+					spill = true
 				}
-				head.Inline = nil
 			}
-			if head.InlineFormat && extent.End == through && len(data) <= maxInlineExtentSize {
+			inline := head.InlineFormat && extent.End == through && len(data) <= maxInlineExtentSize
+			if casFirst && (spill || !inline) {
+				// Only reuse prepared bytes if the predecessor and lease still match.
+				if err := m.Load(ctx); err != nil {
+					return err
+				}
+				casFirst = false
+				if version, ok := m.HeadVersion(); !ok || version != *headCAS {
+					continue retry
+				}
+				if err := checkInlineAdmission(ctx, head); err != nil {
+					return err
+				}
+			}
+			if spill {
+				if err := m.uploadExtent(ctx, last.hash, head.Inline, nextGeneration); err != nil {
+					return err
+				}
+				last.inline, last.object = nil, nextGeneration
+				added = append(added, last)
+			}
+			head.Inline = nil
+			if inline {
 				head.Inline = slices.Clone(data)
 				extent.inline = head.Inline
-			} else if casFirst {
-				return errInlineNeedsLoad
 			} else if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
 				return err
 			}

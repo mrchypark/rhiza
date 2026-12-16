@@ -1655,17 +1655,20 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 					if !active {
 						continue
 					}
+					var hint quepaxa.Slot
 					if cut != 0 && wait > 0 {
+						remaining := time.Until(tick.Add(wait))
 						select {
 						case <-ctx.Done():
 							return
-						case <-time.After(time.Until(tick.Add(wait))):
+						case <-time.After(remaining):
+							hint = n.asyncArchiveHint(cut, remaining)
 						}
 						if n.config.EnableReconfiguration && !core.IsVoter() {
 							continue
 						}
 					}
-					if err := n.syncArchiveRound(ctx, cut); err != nil {
+					if err := n.syncArchiveRoundWithHint(ctx, cut, hint); err != nil {
 						log.Printf("shared archive sync error: %v", err)
 					} else if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {

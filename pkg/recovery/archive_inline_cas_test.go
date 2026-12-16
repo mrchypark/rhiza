@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -45,6 +46,16 @@ func TestInlineCASFirstReadback(t *testing.T) {
 	}
 }
 
+type inlineBuildCounter struct {
+	archiveBenchmarkSource
+	builds int
+}
+
+func (s *inlineBuildCounter) DecisionsFromBounded(from quepaxa.Slot, limit, budget int) ([]quepaxa.DecidedValue, quepaxa.Slot, error) {
+	s.builds++
+	return s.archiveBenchmarkSource.DecisionsFromBounded(from, limit, budget)
+}
+
 func TestInlineCASFirstPeerAdvance(t *testing.T) {
 	b, m, peer, src := inlineCASFixture(t)
 	ctx := t.Context()
@@ -55,14 +66,27 @@ func TestInlineCASFirstPeerAdvance(t *testing.T) {
 	if err := m.syncNow(ctx, src, 2); err != nil || m.Tip() != 2 || b.puts.Load() != before+1 {
 		t.Fatalf("conflict recheck: tip=%d attempts=%d err=%v", m.Tip(), b.puts.Load()-before, err)
 	}
-	if err := peer.syncNow(ctx, src, src.Tip()); err != nil {
+	large := make([]byte, 2*maxInlineExtentSize)
+	if _, err := rand.NewChaCha8([32]byte{1}).Read(large); err != nil {
 		t.Fatal(err)
 	}
-	if b.blockPuts.Load() == 0 {
-		t.Fatal("fixture did not spill")
+	decisions, _, err := src.DecisionsFromBounded(1, 2, maxExtentPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third := localFixtureDecision(t, 3, large)
+	big := &inlineBuildCounter{archiveBenchmarkSource: archiveBenchmarkSource{
+		decisions: append(decisions, third),
+		prefixes:  append(src.prefixes[:3:3], quepaxa.AdvancePrefixHash(src.prefixes[2], 3, third.Hash)),
+	}}
+	if err := peer.syncNow(ctx, big, big.Tip()); err != nil {
+		t.Fatal(err)
+	}
+	if big.builds != 1 || b.blockPuts.Load() != 2 {
+		t.Fatalf("spill: builds=%d blocks=%d, want 1 and 2", big.builds, b.blockPuts.Load())
 	}
 	before = b.puts.Load()
-	if err := m.syncNow(ctx, src, src.Tip()); err != nil || m.Tip() != src.Tip() || b.puts.Load() != before {
+	if err := m.syncNow(ctx, big, big.Tip()); err != nil || m.Tip() != big.Tip() || b.puts.Load() != before {
 		t.Fatalf("stale spill: tip=%d writes=%d err=%v", m.Tip(), b.puts.Load()-before, err)
 	}
 }
