@@ -141,3 +141,40 @@ fell from 9.08 to 8.86. The counters recorded no SDK retries or HTTP failures.
 The measurements show more slots, not why the batches were smaller.
 These are gateway configuration results, not an engine speedup or a
 prediction for production S3.
+
+## SQL: one versus 16 rows per receipt
+
+[Run 49741645295](https://github.com/mrchypark/rhiza/actions/runs/49741645295)
+used the same `a84a7c3f` server build, three voters, default S3 settings and
+one client in A–B–B–A order. Each trial inserted 8,192 rows: A sent 8,192
+single-row requests; B sent 512 requests with 16 rows each. Verification
+checked the full ID set and replayed every request against its original
+receipt outside the measured workload.
+
+| Mode | Rows/s (A → B) | Request p99 (ms) | Workload object HTTP requests/row | Sampled voter CPU (ms/row) |
+|---|---:|---:|---:|---:|
+| BeforeAck | 149 → 2,260 | 15.92 → 12.54 | 8.982 → 0.565 | 6.379 → 0.446 |
+| Async | 425 → 6,387 | 4.61 → 4.42 | 0.443 → 0.034 | 4.124 → 0.277 |
+
+The existing `Execute` API accepts a single multi-row statement (two rows shown):
+
+```sql
+INSERT INTO benchmark_writes(id) VALUES (0), (1);
+```
+
+All rows in that request commit or roll back together and share one request
+ID and receipt. The gain is in rows per second, not independent writes per
+second or a faster server build.
+
+The same run used Graph `UNWIND range(0,15) AS i CREATE (:BenchmarkNode {id: i})`
+with disjoint ranges for each request and the same replay checks.
+
+| Mode | Nodes/s (A → B) | Request p99 (ms) | Workload object HTTP requests/node | Sampled voter CPU (ms/node) |
+|---|---:|---:|---:|---:|
+| BeforeAck | 72 → 1,164 | 22.76 → 21.65 | 9.584 → 0.596 | 17.641 → 1.081 |
+| Async | 170 → 2,436 | 11.38 → 11.75 | 1.035 → 0.078 | 9.694 → 0.676 |
+
+Across the four conditions, the mean sampled three-voter workload RSS peak
+was 261–294 MiB for A and 189–195 MiB for B. These are short trials with
+different receipt counts, not steady-state memory bounds. Request latency
+excludes any time an application spends waiting to fill a group.
