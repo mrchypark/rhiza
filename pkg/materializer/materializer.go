@@ -1683,8 +1683,12 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				}
 			}()
 		}
+		var expiry *kvBatchExpiry
+		if m.managedProtocol == "" {
+			expiry = newKVBatchExpiry(kvCommands)
+		}
 		for index, command := range kvCommands {
-			if err := m.applyKV(ctx, tx, kvStatements, slot, command, uint32(index)); err != nil {
+			if err := m.applyKVWithExpiry(ctx, tx, kvStatements, slot, command, uint32(index), expiry); err != nil {
 				return err
 			}
 		}
@@ -1904,6 +1908,51 @@ func queryKVRow(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, 
 }
 
 func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, slot uint64, command types.KVCommand, batchIndex uint32) error {
+	return m.applyKVWithExpiry(ctx, tx, prepared, slot, command, batchIndex, nil)
+}
+
+// A proof belongs to one decoded batch in one writer transaction. No PUT
+// below can introduce a positive expiry, even if observed times go backwards.
+type kvBatchExpiry struct {
+	through int64
+	checked bool
+	due     bool
+}
+
+func newKVBatchExpiry(commands []types.KVCommand) *kvBatchExpiry {
+	if len(commands) < 2 {
+		return nil
+	}
+	through := commands[0].ObservedAtUnixMS
+	for _, c := range commands {
+		if c.Operation != "put" || c.TTLMS != 0 || c.ExpiresAtUnixMS != 0 {
+			return nil
+		}
+		through = max(through, c.ObservedAtUnixMS)
+	}
+	return &kvBatchExpiry{through: through}
+}
+
+func (batch *kvBatchExpiry) prune(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, observed int64) error {
+	if batch != nil {
+		// Probe only after a new receipt is claimed. A duplicate never prunes.
+		if !batch.checked {
+			const probe = "SELECT EXISTS(SELECT 1 FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ?)"
+			if err := tx.QueryRowContext(ctx, probe, batch.through).Scan(&batch.due); err != nil {
+				return err
+			}
+			batch.checked = true
+		}
+		if !batch.due {
+			return nil
+		}
+	}
+	// Never delete at the batch maximum: each command retains its own cutoff and limit.
+	_, err := execKV(ctx, tx, prepared, "DELETE FROM _rhiza_kv WHERE rowid IN (SELECT rowid FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ? LIMIT 256)", observed)
+	return err
+}
+
+func (m *Materializer) applyKVWithExpiry(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, slot uint64, command types.KVCommand, batchIndex uint32, expiry *kvBatchExpiry) error {
 	if command.RequestID == "" || len(command.RequestID) > types.MaxRequestIDBytes || command.Key == "" || len(command.Key) > 1024 || len(command.Value) > 16<<20 {
 		return fmt.Errorf("invalid KV command")
 	}
@@ -1956,7 +2005,7 @@ func (m *Materializer) applyKV(ctx context.Context, tx *sql.Tx, prepared map[str
 			return fmt.Errorf("KV PUT conflict without receipt")
 		}
 	}
-	if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_kv WHERE rowid IN (SELECT rowid FROM _rhiza_kv WHERE expires_at_unix_ms > 0 AND expires_at_unix_ms <= ? LIMIT 256)`, command.ObservedAtUnixMS); err != nil {
+	if err := expiry.prune(ctx, tx, prepared, command.ObservedAtUnixMS); err != nil {
 		return fmt.Errorf("prune expired KV entries: %w", err)
 	}
 	const upsert = `INSERT INTO _rhiza_kv(key, value, expires_at_unix_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at_unix_ms=excluded.expires_at_unix_ms`
