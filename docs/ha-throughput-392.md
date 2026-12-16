@@ -71,3 +71,73 @@ do not switch formats or roll back to older readers. Local, single-voter,
 managed, learner and reconfiguration paths are unsupported. Automatic
 archive GC is unavailable in this direct HA configuration; do not budget
 for reclamation based on these storage figures.
+
+## Follow-up: replay bounds and S3 connection reuse
+
+The replay bound changes Rhiza's default behavior. The gateway experiment
+changes only the local S3 gateway setting, not product or CI defaults.
+
+### Bound WAL reads to the requested prefix
+
+[Run 49733837930](https://github.com/mrchypark/rhiza/actions/runs/49733837930)
+compared `a5a8ab0d` (A) with `1ca3918b` (B) at 128 clients, 8,192 writes
+per trial. Each durability mode ran ABBA BAAB ABBA. Pair adjacent trials
+and compute the median of six B/A changes. CPU is sampled CPU time summed
+across the three voters during writes, not gateway CPU.
+
+| Mode | Median writes/s A → B | Paired change | Median CPU seconds A → B | Paired change |
+|---|---:|---:|---:|---:|
+| Async | 9,973 → 9,900 | +0.11% | 1.880 → 1.950 | +4.86% |
+| BeforeAck | 5,507 → 5,519 | −0.84% | 2.705 → 2.740 | +4.62% |
+
+B won three of six throughput pairs in each mode. CPU increased in four
+of six pairs in each mode. All 24 trials passed SQL verification and reached
+the reported archive tip required by the receipts. This was not a restore
+test.
+
+Keep the bound for correctness, not speed. Previously, applying through
+slot 257 could read and fail on a corrupt cold WAL entry at slot 258 before
+discarding the unrequested suffix. Limiting the load itself lets replay
+finish through 257 and still surfaces the corruption when 258 is requested.
+
+### VersityGW keep-alive
+
+The loopback S3 fixture used VersityGW image digest
+`sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499`.
+VersityGW disables HTTP keep-alive by default. To opt in, pass the
+[global option](https://github.com/versity/versitygw/wiki/Global-Options)
+before the backend name, keeping the same credentials and data directory:
+
+```sh
+versitygw --keep-alive --port :9000 --health /_/health posix /data
+```
+
+On `1ca3918b`, the S3 transport diagnostics counted reused connections
+among successful connection acquisitions across all three voters during
+2,000 writes. With the [default gateway](https://github.com/mrchypark/rhiza/actions/runs/49734584783),
+every observed response indicated close and no idle pool overflow occurred.
+With [keep-alive enabled](https://github.com/mrchypark/rhiza/actions/runs/49736415518),
+reuse rose from 0/4,513 to 4,558/4,566 for BeforeAck and from 0/307 to
+516/518 for Async. These instrumented runs diagnose connection churn, not
+throughput.
+
+[Run 49736422101](https://github.com/mrchypark/rhiza/actions/runs/49736422101)
+used identical uninstrumented Rhiza binaries at `520d0fef`, 1,024 writes
+per trial and the same six-pair method. A used the default gateway; B added
+only `--keep-alive`.
+
+| Mode | Clients | Paired writes/s change | Other paired changes during writes |
+|---|---:|---:|---|
+| BeforeAck | 1 | +27.9% | p99 −21.5%, voter CPU −22.3% |
+| BeforeAck | 16 | +5.6% | p99 −10.5%, object HTTP requests +33.5% |
+| Async | 1 | +2.3% | |
+| Async | 16 | +1.2% | |
+
+For BeforeAck at 16 clients, total object HTTP requests including verification
+and archive drain rose 23.4%, versus 33.5% during writes alone. Excluding the
+initial `CREATE TABLE` slot, the median trial-average batch size fell from
+13.34 to 9.85 writes per slot, while median workload HTTP requests per slot
+fell from 9.08 to 8.86. The counters recorded no SDK retries or HTTP failures.
+The measurements show more slots, not why the batches were smaller.
+These are gateway configuration results, not an engine speedup or a
+prediction for production S3.
