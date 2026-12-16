@@ -331,9 +331,14 @@ func TestSQLiteSnapshotReentrantContext(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "read":
+			ctx.match = "beginPreparedSnapshot"
 			snapshot, err := m.beginSQLiteReadSnapshot(ctx)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if snapshot.tx == nil {
+				_ = snapshot.Close()
+				t.Fatal("expected prepared read snapshot")
 			}
 			_ = snapshot.Close()
 		case "plain":

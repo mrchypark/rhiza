@@ -142,6 +142,7 @@ type CheckpointFile struct {
 
 type sqliteSnapshot struct {
 	conn    *sql.Conn
+	tx      *sql.Tx
 	index   uint64
 	release func()
 	relay   *snapshotRelay
@@ -320,6 +321,11 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 	// state, so NORMAL avoids a redundant per-command durability barrier.
 	writerDSN := fileURL + "?_pragma=journal_mode(wal)&_pragma=synchronous(normal)&_pragma=wal_autocheckpoint(0)&_pragma=busy_timeout(5000)"
 	readerDSN := fileURL + "?mode=ro&_pragma=busy_timeout(5000)"
+	if protocol == "" {
+		// Match explicit BEGIN for the prepared snapshot path. The driver
+		// otherwise defaults BeginTx to IMMEDIATE even on a mode=ro file.
+		readerDSN += "&_txlock=deferred"
+	}
 
 	// Open main database for metadata
 	db, err := openSQLite(writerDSN, false)
@@ -394,7 +400,14 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 			m.Close()
 			return nil, fmt.Errorf("prepare KV receipt read: %w", err)
 		}
-		m.kvRead = &kvReadStatement{stmt: stmt, receipt: receipt}
+		slot, err := reader.Prepare(snapshotSlotSQL)
+		if err != nil {
+			_ = receipt.Close()
+			_ = stmt.Close()
+			m.Close()
+			return nil, fmt.Errorf("prepare SQL snapshot slot: %w", err)
+		}
+		m.kvRead = &kvReadStatement{stmt: stmt, receipt: receipt, slot: slot}
 		m.kvRead.refs.Store(1)
 	}
 	if protocol == "" || graphProtocol(protocol) {
@@ -2017,6 +2030,7 @@ func (m *Materializer) KVGet(ctx context.Context, key string, now time.Time) ([]
 type kvReadStatement struct {
 	stmt    *sql.Stmt
 	receipt *sql.Stmt
+	slot    *sql.Stmt
 	refs    atomic.Int64
 }
 
@@ -2034,6 +2048,7 @@ func (s *kvReadStatement) release() {
 	if s.refs.Add(-1) == 0 {
 		_ = s.stmt.Close()
 		_ = s.receipt.Close()
+		_ = s.slot.Close()
 	}
 }
 
@@ -2177,7 +2192,12 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 		_ = snapshot.Close()
 		resultErr = relay.mapError(resultErr)
 	}()
-	rows, err := snapshot.conn.QueryContext(relay.ctx, query, normalized...)
+	var rows *sql.Rows
+	if snapshot.tx != nil {
+		rows, err = snapshot.tx.QueryContext(relay.ctx, query, normalized...)
+	} else {
+		rows, err = snapshot.conn.QueryContext(relay.ctx, query, normalized...)
+	}
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
