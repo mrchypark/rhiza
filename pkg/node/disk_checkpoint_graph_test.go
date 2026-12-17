@@ -14,12 +14,12 @@ import (
 func TestPersistentVoterDiskCheckpointStaleGraph(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	configs := persistentVoterConfigs(t)
+	configs, open := diskCheckpointVoterConfigs(t, ctx)
 	voters := make([]*Node, len(configs))
 	start := func(i int) {
 		t.Helper()
 		n := New(&configs[i])
-		if err := n.Open(ctx); err != nil {
+		if err := open(n); err != nil {
 			t.Fatalf("open voter %d: %v", i, err)
 		}
 		voters[i] = n

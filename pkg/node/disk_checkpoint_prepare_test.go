@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/peertest"
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/quic-go/quic-go"
 )
 
-func openDiskCheckpointVoters(t *testing.T, ctx context.Context) ([]*Node, func(*Node) error) {
+func diskCheckpointVoterConfigs(t *testing.T, ctx context.Context) ([]types.ExecutionConfig, func(*Node) error) {
 	t.Helper()
 	// Keep the exact sockets advertised in the roster bound through shutdown.
 	peers := make(map[string]*quic.Transport)
@@ -28,6 +29,16 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) ([]*Node, func(
 			}
 		})
 	})
+	// Reopen by endpoint, not slice position: tests may reorder voters.
+	return configs, func(n *Node) error {
+		cfg := n.config
+		return n.Open(peertest.WithTransport(ctx, string(cfg.ClusterID), string(cfg.NodeID), cfg.PeerAddr, peers[cfg.PeerAddr]))
+	}
+}
+
+func openDiskCheckpointVoters(t *testing.T, ctx context.Context) ([]*Node, func(*Node) error) {
+	t.Helper()
+	configs, open := diskCheckpointVoterConfigs(t, ctx)
 	var voters []*Node
 	t.Cleanup(func() {
 		for _, n := range voters {
@@ -38,12 +49,6 @@ func openDiskCheckpointVoters(t *testing.T, ctx context.Context) ([]*Node, func(
 			}
 		}
 	})
-	// Voters are reordered below. Reopen by endpoint, not slice position,
-	// and borrow the same transport rather than binding its socket again.
-	open := func(n *Node) error {
-		cfg := n.config
-		return n.Open(peertest.WithTransport(ctx, string(cfg.ClusterID), string(cfg.NodeID), cfg.PeerAddr, peers[cfg.PeerAddr]))
-	}
 	for i := range configs {
 		n := New(&configs[i])
 		if err := open(n); err != nil {
