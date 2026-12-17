@@ -167,17 +167,27 @@ func requestFromEnvironment() (RuntimeRequest, error) {
 // RunReplacementLoop reconciles managed membership until ctx is cancelled.
 // The caller must wait for it to return before closing host.
 func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
-	if cfg.ExperimentalGenerationGuard {
+	if host == nil {
 		return
 	}
 	ctx = localtesthooks.WithManagedControlLoop(ctx)
+	reconcile := func(ctx context.Context) (string, error) {
+		return reconcileReplacement(ctx, host, cfg)
+	}
+	logLabel := "managed replacement"
+	if cfg.ExperimentalGenerationGuard {
+		logLabel = "managed replica scale"
+		reconcile = func(ctx context.Context) (string, error) {
+			return host.ReconcileExternalReplicas(ctx)
+		}
+	}
 	last := ""
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
-		stage, err := reconcileReplacement(attempt, host, cfg)
+		stage, err := reconcile(attempt)
 		cancel()
 		outcome := stage + ":ok"
 		if err != nil {
@@ -185,7 +195,7 @@ func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg manageds
 		}
 		if outcome != last && ctx.Err() == nil {
 			// Only fixed stage and error type are logged, never SDK/profile content.
-			log.Printf("managed replacement %s", outcome)
+			log.Printf("%s %s", logLabel, outcome)
 			last = outcome
 		}
 		wait := 2*time.Second + time.Duration(rand.IntN(1000))*time.Millisecond

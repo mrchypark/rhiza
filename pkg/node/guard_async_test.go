@@ -44,6 +44,34 @@ func TestGuardedAsyncOriginalAndPinnedRestore(t *testing.T) {
 	}
 }
 
+func TestGuardedAsyncAcceptsOnlyVerifiedScaleEnrollment(t *testing.T) {
+	c := &types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityAsync, EnableReconfiguration: true, Learner: &quepaxa.Member{ID: "scale-member"}}
+	cfg := ManagedStartupConfig{ExperimentalGenerationGuard: true, GuardedScaleMember: true,
+		RepairOrigin: []byte("exact repair origin"),
+		Identity:     ManagedStartupIdentity{ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol}}
+	if err := validateManagedGenerationGuard(c, cfg); err != nil {
+		t.Fatalf("verified scale member rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*types.ExecutionConfig, *ManagedStartupConfig){
+		"protocol": func(_ *types.ExecutionConfig, s *ManagedStartupConfig) {
+			s.Identity.ApplicationProtocol = sqlpolicy.ManagedRequestApplicationProtocol
+		},
+		"reconfiguration": func(c *types.ExecutionConfig, _ *ManagedStartupConfig) { c.EnableReconfiguration = false },
+		"learner":         func(c *types.ExecutionConfig, _ *ManagedStartupConfig) { c.Learner = nil },
+		"repair-origin":   func(_ *types.ExecutionConfig, s *ManagedStartupConfig) { s.RepairOrigin = nil },
+		"fresh":           func(_ *types.ExecutionConfig, s *ManagedStartupConfig) { s.Identity.Fresh = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copyConfig := *c
+			copyStartup := cfg
+			mutate(&copyConfig, &copyStartup)
+			if validateManagedGenerationGuard(&copyConfig, copyStartup) == nil {
+				t.Fatal("invalid guarded Async scale member accepted")
+			}
+		})
+	}
+}
+
 func TestGuardedAsyncWALRestart(t *testing.T) {
 	testGuardedWALRestart(t, types.ObjectStoreDurabilityAsync)
 }

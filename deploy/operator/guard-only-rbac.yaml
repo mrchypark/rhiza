@@ -59,6 +59,13 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
+  # Read only the stable guard Service annotations to keep recovery intent
+  # ahead of new replica scale proposals. Replace rhiza-sql with the profile's
+  # exact GuardOnly.Service name.
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [rhiza-sql]
+    verbs: [get]
   # Replace this name with the exact GuardOnly.SQLSecret.name; never grant
   # namespace-wide Secret access or access to the private runtime profile.
   - apiGroups: [""]

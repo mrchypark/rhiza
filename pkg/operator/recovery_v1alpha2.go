@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,11 +132,7 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	// Overlap the three voter deadlines without unbounded fan-out on a
 	// larger Pod list. Each worker owns disjoint result slots. Join every
 	// probe before deciding, even when a majority has already responded.
-	type probeResult struct {
-		status network.VoterRecoveryStatus
-		ok     bool
-	}
-	results := make([]probeResult, len(targets))
+	results := make([]v1alpha2ProbeResult, len(targets))
 	workers := min(3, len(targets))
 	var wg sync.WaitGroup
 	for worker := range workers {
@@ -150,22 +147,17 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	if err := ctx.Err(); err != nil {
 		return V1Alpha2QuorumHealth{}, err
 	}
-	reachable := 0
-	quorumReported := false
-	readOnlyNode := false
-	for _, result := range results {
-		if !result.ok {
-			continue
-		}
-		reachable++
-		if result.status.Ready {
-			readOnlyNode = true
-		}
-		if result.status.Quorum {
-			quorumReported = true
+	var expectedRoster []types.NodeID
+	if guard != nil {
+		if writers, ok := guard.guardChecks.(*guardWriters); ok && len(writers.source.Target.VoterIDs) != 0 {
+			expectedRoster = guardExpectedVoterIDs(writers.source.Target)
 		}
 	}
+	reachable, quorumReported, readOnlyNode := v1alpha2ProbeHealth(results, expectedRoster)
 	voters := len(bootstrap.Members)
+	if len(expectedRoster) != 0 {
+		voters = len(expectedRoster)
+	}
 	if len(targets) > voters {
 		voters = len(targets)
 	}
@@ -191,6 +183,61 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		WriteAllowed:      quorumVerified,
 		Durability:        string(bootstrap.Durability),
 	}, nil
+}
+
+type v1alpha2ProbeResult struct {
+	status network.VoterRecoveryStatus
+	ok     bool
+}
+
+// v1alpha2ProbeHealth fails closed on mixed configuration or roster answers
+// when the certified scaled roster requires membership-bearing probes. Legacy
+// unscaled clusters leave expected nil and retain the historical aggregation.
+func v1alpha2ProbeHealth(results []v1alpha2ProbeResult, expected []types.NodeID) (reachable int, quorumReported, readOnlyNode bool) {
+	if len(expected) != 0 {
+		expected = slices.Clone(expected)
+		slices.Sort(expected)
+	}
+	var confirmedConfig uint64
+	var confirmedMembers []network.VoterRecoveryMember
+	for _, result := range results {
+		if !result.ok {
+			continue
+		}
+		if len(expected) != 0 {
+			status := result.status
+			if status.ConfigID == 0 || len(status.Members) != len(expected) {
+				continue
+			}
+			members := slices.Clone(status.Members)
+			slices.SortFunc(members, func(a, b network.VoterRecoveryMember) int {
+				return strings.Compare(a.NodeID, b.NodeID)
+			})
+			valid := true
+			for i, member := range members {
+				if member.NodeID != string(expected[i]) || member.PeerURL == "" || i > 0 && members[i-1].NodeID == member.NodeID {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+			if confirmedConfig == 0 {
+				confirmedConfig, confirmedMembers = status.ConfigID, members
+			} else if confirmedConfig != status.ConfigID || !slices.Equal(confirmedMembers, members) {
+				continue
+			}
+		}
+		reachable++
+		if result.status.Ready {
+			readOnlyNode = true
+		}
+		if result.status.Quorum {
+			quorumReported = true
+		}
+	}
+	return reachable, quorumReported, readOnlyNode
 }
 
 func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
@@ -236,15 +283,15 @@ func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
 // must be fenced before activating a replacement quorum generation. No
 // DaemonSet is assumed or required.
 type V1Alpha2FenceScope struct {
-	ClusterUID       string
-	Generation       int64
-	SourceClusterID  string
-	DeploymentName   string
-	BindingUID       string
-	OperationID      string
-	VoterMemberIDs   []string
-	VoterPodUIDs     []string
-	PhysicalBinding  string
+	ClusterUID      string
+	Generation      int64
+	SourceClusterID string
+	DeploymentName  string
+	BindingUID      string
+	OperationID     string
+	VoterMemberIDs  []string
+	VoterPodUIDs    []string
+	PhysicalBinding string
 }
 
 // V1Alpha2GenerationFencer establishes independent fencing evidence (such as
@@ -257,20 +304,20 @@ type V1Alpha2GenerationFencer interface {
 // independent fencing proof, and reserved authority.transition for activating
 // generation+1 with a full quorum (never a single-voter emergency writer).
 type V1Alpha2WholeGenerationRecoveryPlan struct {
-	ClusterUID                  string                        `json:"clusterUID"`
-	ExpectedGeneration          int64                         `json:"expectedGeneration"`
-	TargetGeneration            int64                         `json:"targetGeneration"`
-	TargetVoterCount            int                           `json:"targetVoterCount"`
-	Durability                  types.ObjectStoreDurability   `json:"durability"`
-	AcceptedUnpublishedTailLoss bool                          `json:"acceptedUnpublishedTailLoss"`
-	VerifiedCutTip              uint64                        `json:"verifiedCutTip"`
-	HeadHash                    [32]byte                      `json:"headHash"`
-	PrefixHash                  [32]byte                      `json:"prefixHash"`
-	CapturedHead                []byte                        `json:"-"`
-	FenceHash                   string                        `json:"fenceHash"`
-	ProofID                     string                        `json:"proofID"`
-	TransitionDigest            string                        `json:"transitionDigest"`
-	Admission                   V1Alpha2AdmissionSnapshot     `json:"-"`
+	ClusterUID                  string                      `json:"clusterUID"`
+	ExpectedGeneration          int64                       `json:"expectedGeneration"`
+	TargetGeneration            int64                       `json:"targetGeneration"`
+	TargetVoterCount            int                         `json:"targetVoterCount"`
+	Durability                  types.ObjectStoreDurability `json:"durability"`
+	AcceptedUnpublishedTailLoss bool                        `json:"acceptedUnpublishedTailLoss"`
+	VerifiedCutTip              uint64                      `json:"verifiedCutTip"`
+	HeadHash                    [32]byte                    `json:"headHash"`
+	PrefixHash                  [32]byte                    `json:"prefixHash"`
+	CapturedHead                []byte                      `json:"-"`
+	FenceHash                   string                      `json:"fenceHash"`
+	ProofID                     string                      `json:"proofID"`
+	TransitionDigest            string                      `json:"transitionDigest"`
+	Admission                   V1Alpha2AdmissionSnapshot   `json:"-"`
 }
 
 // PrepareV1Alpha2WholeGenerationRecovery executes stop-all fencing (scaling the
@@ -315,7 +362,7 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	if hasV1Alpha2Transition(admission.Transition()) {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 authority transition is already active")
 	}
-	if _, repairing := admission.Repair(); repairing {
+	if admission.SQLReservationsClosed() {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("v1alpha2 authority repair is active")
 	}
 	if _, scaling, _ := admission.ReplicaStep(); scaling {
@@ -328,15 +375,23 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 	if bootstrap.EvidenceFormat != "" && bootstrap.EvidenceFormat != protocol {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("recovery protocol %q differs from bootstrap evidence format %q", protocol, bootstrap.EvidenceFormat)
 	}
+	appliedVoterIDs, err := admission.AppliedVoterIDs()
+	if err != nil {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, err
+	}
+	targetVoterCount := len(appliedVoterIDs)
 	if sqlPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		auth := admission.Authority()
-		_, installed, err := BuildV1Alpha2RuntimePlan(ref, auth.Owner.LogicalID, auth.Binding.DeploymentUID, graphProfile, bootstrap.Members)
+		// Profile binding is independent of the certified quorum size; the
+		// current applied roster below sets the target count, while bootstrap
+		// membership remains the trusted archive-history genesis.
+		_, installed, err := BuildV1Alpha2RuntimePlan(ref, auth.Owner.LogicalID, auth.Binding.DeploymentUID, graphProfile, nil)
 		if err != nil || installed.PhysicalBinding != bootstrap.PhysicalBinding {
 			return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation Graph runtime profile differs from bootstrap binding")
 		}
 	}
-	if len(bootstrap.Members) < 3 {
-		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery requires target quorum >= 3 voters, got %d", len(bootstrap.Members))
+	if targetVoterCount < 3 {
+		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("whole-generation recovery requires target quorum >= 3 voters, got %d", targetVoterCount)
 	}
 	if bootstrap.Durability == types.ObjectStoreDurabilityAsync && !policy.AllowDataLoss {
 		return V1Alpha2WholeGenerationRecoveryPlan{}, fmt.Errorf("async durability whole-generation recovery requires explicit AllowDataLoss policy")
@@ -428,7 +483,7 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 		"operationID":                 operationID,
 		"expectedGeneration":          expectedGen,
 		"targetGeneration":            expectedGen + 1,
-		"targetVoterCount":            len(bootstrap.Members),
+		"targetVoterCount":            targetVoterCount,
 		"sourceClusterID":             string(sourceClusterID),
 		"durability":                  bootstrap.Durability,
 		"acceptedUnpublishedTailLoss": bootstrap.Durability == types.ObjectStoreDurabilityAsync,
@@ -456,7 +511,7 @@ func PrepareV1Alpha2WholeGenerationRecovery(
 		ClusterUID:                  ref.UID,
 		ExpectedGeneration:          expectedGen,
 		TargetGeneration:            expectedGen + 1,
-		TargetVoterCount:            len(bootstrap.Members),
+		TargetVoterCount:            targetVoterCount,
 		Durability:                  bootstrap.Durability,
 		AcceptedUnpublishedTailLoss: bootstrap.Durability == types.ObjectStoreDurabilityAsync,
 		VerifiedCutTip:              uint64(view.Tip()),

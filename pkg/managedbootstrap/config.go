@@ -115,7 +115,11 @@ func ManagedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref op
 	if err != nil {
 		return result, err
 	}
-	return managedsql.Config{StorageRoot: root, Runtime: cfg, Store: store, Ref: ref, Plan: init.Assignment().Plan, PodUID: podUID, ExperimentalGenerationGuard: guard, RecoveryAnchorHash: pin}, nil
+	guardService := ""
+	if profile.GuardOnly != nil {
+		guardService = profile.GuardOnly.Service
+	}
+	return managedsql.Config{StorageRoot: root, Runtime: cfg, Store: store, Ref: ref, Plan: init.Assignment().Plan, PodUID: podUID, ExperimentalGenerationGuard: guard, GuardServiceName: guardService, RecoveryAnchorHash: pin}, nil
 }
 
 func validateManagedProfileBinding(ref operator.V1Alpha2ClusterRef, profile operator.V1Alpha2RuntimeProfile, assignment operator.V1Alpha2ApplicationInitPlan, plan operator.V1Alpha2BootstrapPlan) error {

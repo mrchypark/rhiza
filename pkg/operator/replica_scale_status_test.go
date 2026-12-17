@@ -84,6 +84,51 @@ func replicaCASSetup(t *testing.T, object map[string]json.RawMessage) (*V1Alpha2
 	return store, f.object, old
 }
 
+func replicaStatusWithVoterIDs(t *testing.T, proposal int32, step *V1Alpha2ReplicaStep, applied *int32, ids []string) map[string]json.RawMessage {
+	t.Helper()
+	object := replicaStatusObject(t, proposal, step, applied)
+	var status map[string]any
+	if json.Unmarshal(object["status"], &status) != nil {
+		t.Fatal("decode replica status fixture")
+	}
+	status["appliedVoterIDs"] = ids
+	object["status"] = mustManagedJSON(status)
+	return object
+}
+
+func TestV1Alpha2AppliedVoterRosterValidationAndCancelPreservation(t *testing.T) {
+	applied := int32(4)
+	ids := []string{"node-a", "node-b", "node-c", "node-d"}
+	object := replicaStatusWithVoterIDs(t, 4, nil, &applied, ids)
+	_, _, admission := replicaCASSetup(t, object)
+	got, err := admission.AppliedVoterIDs()
+	if err != nil || !slices.Equal(got, []types.NodeID{"node-a", "node-b", "node-c", "node-d"}) {
+		t.Fatalf("roster=%v err=%v", got, err)
+	}
+	for name, mutate := range map[string]func([]string) []string{
+		"count": func(in []string) []string { return append(in[:0:0], in[:3]...) },
+		"order": func(in []string) []string { return []string{"node-b", "node-a", "node-c", "node-d"} },
+		"empty": func(in []string) []string { out := append([]string(nil), in...); out[0] = ""; return out },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := replicaStatusWithVoterIDs(t, 4, nil, &applied, mutate(ids))
+			if _, err := (&V1Alpha2StatusStore{}).snapshot(phase2Ref, bad); err == nil {
+				t.Fatal("invalid applied roster accepted")
+			}
+		})
+	}
+	step := V1Alpha2ReplicaStep{Generation: 2, DeploymentUID: "deployment", DeploymentResourceVersion: "91", ConfigID: 5, From: 4, To: 3, ExpiresAt: time.Now().Add(time.Minute)}
+	cancelObject := replicaStatusWithVoterIDs(t, 3, &step, nil, ids)
+	cancelStore, _, old := replicaCASSetup(t, cancelObject)
+	cleared, observation, err := AbandonV1Alpha2ReplicaStep(t.Context(), cancelStore, old, old.Authority(), 4)
+	if err != nil || observation != V1Alpha2CASApplied {
+		t.Fatalf("safe cancel with existing roster: %s %v", observation, err)
+	}
+	if got, err := cleared.AppliedVoterIDs(); err != nil || !slices.Equal(got, []types.NodeID{"node-a", "node-b", "node-c", "node-d"}) {
+		t.Fatalf("cancel changed current roster: %v err=%v", got, err)
+	}
+}
+
 func TestV1Alpha2ReplicaStepCASPreservesAndReapproves(t *testing.T) {
 	ctx := context.Background()
 	store, _, old := replicaCASSetup(t, replicaStatusObject(t, 4, nil, nil))

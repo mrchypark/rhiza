@@ -329,7 +329,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: deployment changed", ErrV1Alpha2BootstrapPending)
 	}
 	if stage != nil {
-		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix}, Deployment: name, DeploymentRV: d.ResourceVersion, Spec: c.Spec}
+		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix, VoterIDs: guardBootstrapVoterIDs(bootstrap)}, Deployment: name, DeploymentRV: d.ResourceVersion, Spec: c.Spec}
 		return V1Alpha2StatusSnapshot{}, nil
 	}
 	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, d.ResourceVersion, assignment, bootstrap)
@@ -777,7 +777,17 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		return err
 	}
 	if profile.GuardOnly != nil {
-		return reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec)
+		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
+			return err
+		}
+		if active, err := guardRecoveryActive(ctx, kube, ref, profile); err != nil {
+			return err
+		} else if active {
+			if snapshot.replicaStep == nil {
+				return nil
+			}
+		}
+		return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 	}
 	// Persistent workloads have an immutable template and no Deployment.
 	if !spec.ManagedPVC() {

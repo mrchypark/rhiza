@@ -97,9 +97,7 @@ func serveManagedWithAuth(ctx context.Context, cfg managedsql.Config, listen str
 	repairDone := make(chan struct{})
 	go func() {
 		defer close(repairDone)
-		if !cfg.ExperimentalGenerationGuard {
-			managedruntime.RunReplacementLoop(serveCtx, host, cfg)
-		}
+		managedruntime.RunReplacementLoop(serveCtx, host, cfg)
 	}()
 	defer func() { cancelServe(); <-repairDone }()
 	shutdownDone := make(chan struct{})

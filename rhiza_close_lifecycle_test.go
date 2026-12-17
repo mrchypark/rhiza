@@ -311,12 +311,9 @@ func TestDBCloseRetainsNativeArchiveFailureAndJoins(t *testing.T) {
 				t.Logf("joined Close errors=%v denied_before=%d denied_after=%d", errs, deniedBeforeClose, deniedAfterClose)
 				nativeFailure := false
 				for i, db := range dbs {
+					// Both extent and HEAD failures retain the original storage
+					// error. A HEAD upload rejection is not a lost CAS conflict.
 					wantError := "injected archive publication failure"
-					if headOnly {
-						// Preserve the existing CAS manager's actual failure,
-						// which does not retain the underlying HEAD error.
-						wantError = "shared archive publication conflicted too many times"
-					}
 					if errs[i] == nil {
 						t.Fatalf("voter n%d reported success despite an unpublished suffix", i+1)
 					}

@@ -614,8 +614,11 @@ type ManagedStartupConfig struct {
 	promotionReady chan struct{}
 	// BootstrapMember opens an original member using immutable voter registration
 	// continuity instead of a learner adoption receipt. It grants no empty source.
-	BootstrapMember  bool
-	verifiedAdoption *preparedAdoption
+	BootstrapMember bool
+	// GuardedScaleMember is set only by the managed Host after it verifies an
+	// exact active guarded scale step or a restart already in the certified roster.
+	GuardedScaleMember bool
+	verifiedAdoption   *preparedAdoption
 	// ExperimentalGenerationGuard is opt-in for managed append-only voters.
 	// Guarded Async requires original voters; restores must pin the fork.
 	ExperimentalGenerationGuard bool
