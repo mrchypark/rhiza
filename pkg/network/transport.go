@@ -56,6 +56,12 @@ func newPeerQUICConfig(maxIdleTimeout time.Duration) *quic.Config {
 var errPeerRejected = errors.New("peer rejected request")
 var errTransportClosed = errors.New("peer transport is closed")
 
+// ErrPeerRetryable reports an authenticated peer's temporary not-ready or
+// overload response. Callers may try another peer or a verified fallback;
+// authentication, identity, policy, and malformed-response errors do not
+// carry this classification.
+var ErrPeerRetryable = errors.New("peer reported a retryable condition")
+
 var peerDiagnosticPoolSequence atomic.Uint64
 
 type peerConfigurationLagError struct{}
@@ -728,13 +734,14 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 		case peerErrorCompacted:
 			return nil, quepaxa.ErrCompacted
 		case peerErrorRetryable:
-			if operation == peerfb.OperationReadIndex {
-				if err == nil {
-					return nil, fmt.Errorf("peer retryable response omitted error")
-				}
-				return nil, &readTipRetryableError{cause: err}
+			if err == nil {
+				return nil, fmt.Errorf("peer retryable response omitted error")
 			}
-			return nil, err
+			retryable := &peerRetryableResponseError{cause: err}
+			if operation == peerfb.OperationReadIndex {
+				return nil, &readTipRetryableError{cause: retryable}
+			}
+			return nil, retryable
 		case peerErrorConfigurationLag:
 			if operation == peerfb.OperationReadIndex {
 				return nil, peerConfigurationLagError{}
@@ -1001,6 +1008,16 @@ type readTipRetryableError struct{ cause error }
 
 func (e *readTipRetryableError) Error() string { return e.cause.Error() }
 func (e *readTipRetryableError) Unwrap() error { return e.cause }
+
+// peerRetryableResponseError keeps the peer's existing diagnostic text while
+// making the retryable response code discoverable through errors.Is.
+type peerRetryableResponseError struct{ cause error }
+
+func (e *peerRetryableResponseError) Error() string { return e.cause.Error() }
+func (e *peerRetryableResponseError) Unwrap() error { return e.cause }
+func (e *peerRetryableResponseError) Is(target error) bool {
+	return target == ErrPeerRetryable
+}
 
 func (t *Transport) ReadTip(ctx context.Context, to quepaxa.NodeID) (quepaxa.Slot, error) {
 	peer, err := t.transportForCurrent()

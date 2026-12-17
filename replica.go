@@ -400,9 +400,13 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if quepaxa.Slot(r.material.Tip()) > r.core.Tip() {
 		return nil, fmt.Errorf("replica materialized slot %d is ahead of certified tip %d", r.material.Tip(), r.core.Tip())
 	}
+	var initialManagedErr error
 	if r.managed != nil {
 		if err := r.syncManaged(childCtx); err != nil {
-			return nil, err
+			if !errors.Is(err, errManagedArchiveBehind) {
+				return nil, err
+			}
+			initialManagedErr = err
 		}
 	} else {
 		objectErr := r.syncObjectStore(childCtx)
@@ -419,6 +423,9 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	}
 	r.statusMu.Lock()
 	r.status.AppliedSlot, r.status.LastSync = r.material.Tip(), time.Now()
+	if initialManagedErr != nil {
+		r.status.LastError = initialManagedErr.Error()
+	}
 	r.statusMu.Unlock()
 	r.ready.Store(true)
 	if mode == ReplicaModeLearner {

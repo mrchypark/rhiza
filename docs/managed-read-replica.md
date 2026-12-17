@@ -53,20 +53,33 @@ Status().Source, LastSync and LastError. No linearizable or read-your-writes
 guarantee is provided. Async archive state can lag acknowledged operations.
 
 Compacted or unavailable peers allow fallback to a verified archive, including
-a certified checkpoint and suffix when available. The reader does not create
-pins, publish, or retain objects for you. Keep the full source append-only;
-an absent, regressing, incompatible or unverifiable archive cannot advance the
-reader. An unchanged versioned archive HEAD and an unchanged fully applied
-local cut allow a subsequent fallback to skip the checkpoint download.
+a certified checkpoint and suffix when available. Authenticated peers may also
+report a retryable not-ready or overload response, report that quorum is
+unavailable, reject a connection or stream for capacity, or interrupt the
+transport. These transient conditions allow trying another peer and then a
+verified archive. TLS, authentication, profile, identity, a missing advertised
+peer slot, malformed data and generic peer rejection errors do not authorize
+fallback. The reader does not
+create pins, publish, or retain objects for you. Keep the full source
+append-only; an absent, regressing, incompatible or unverifiable archive cannot
+advance the reader. An unchanged versioned archive HEAD and an unchanged fully
+applied local cut allow a subsequent fallback to skip the checkpoint download.
 Advancing to a newer checkpoint requires an unbroken hash chain from the
 existing local history. A transient timeout or matching-but-lagging archive
 does not invalidate that history; Sync reports failure and can be retried.
-A missing advertised peer slot, identity, authentication or profile error
-does not authorize fallback. Conflicting or unverifiable history stops reads.
-Close and reopen after fixing such a failure. Reuse the private
-reader directory only for the same plan and identity. Do not copy voter state.
-Allow space for local WAL growth and temporary checkpoint downloads. Rebuild
-in a fresh directory from trusted history if local state is lost.
+A conflicting or unverifiable archive stops reads. Close and reopen after
+fixing such a failure.
+
+On a cold reopen, if every peer is unavailable and a verified archive matches
+the existing local certified prefix but ends before the local applied cut,
+Open succeeds for local-only reads and records the archive-behind condition in
+LastError. Background synchronization keeps retrying. Explicit Sync continues
+to report the behind condition and can be retried until the archive catches up;
+successful catch-up clears LastError. An absent, regressed, conflicting or
+unverifiable archive still fails Open. Reuse the private reader directory only
+for the same plan and identity. Do not copy voter state. Allow space for local
+WAL growth and temporary checkpoint downloads. Rebuild in a fresh directory
+from trusted history if local state is lost.
 
 Graph, recovered generation forks, automatic endpoint discovery and following
 voters beyond the pinned endpoint set are not supported. Reconfiguration mode

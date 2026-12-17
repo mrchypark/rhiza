@@ -159,6 +159,52 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 	if reader.Status().AppliedSlot != 2 || reader.Status().Source != "object-store" {
 		t.Fatal(reader.Status())
 	}
+	t.Run("transient-peer-errors-use-next-peer-or-verified-archive", func(t *testing.T) {
+		savedFetch := reader.fetch
+		defer func() { reader.fetch = savedFetch }()
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "peer-retryable", err: network.ErrPeerRetryable},
+			{name: "quorum-unavailable", err: quepaxa.ErrQuorumUnavailable},
+			{name: "remote-connection-capacity", err: &quic.ApplicationError{ErrorCode: 1, Remote: true}},
+			{name: "remote-stream-capacity", err: &quic.StreamError{ErrorCode: 1, Remote: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reader.fetch = func(context.Context, quepaxa.NodeID, quepaxa.Slot, int) (network.DecisionsResponse, error) {
+					return network.DecisionsResponse{}, tc.err
+				}
+				reader.syncedHead = nil
+				reader.managed.archiveTip = 0
+				before := reader.ObjectStoreStats()
+				if err := reader.Sync(ctx); err != nil {
+					t.Fatalf("transient peer error did not fall back: %v", err)
+				}
+				if !reader.Ready() || reader.Status().Source != "object-store" || reader.Status().LastError != "" {
+					t.Fatalf("fallback status: ready=%t %+v", reader.Ready(), reader.Status())
+				}
+				if after := reader.ObjectStoreStats(); after.Heads <= before.Heads {
+					t.Fatalf("verified archive was not consulted: heads before=%d after=%d", before.Heads, after.Heads)
+				}
+			})
+		}
+
+		originalMembers := reader.config.Members
+		defer func() { reader.config.Members = originalMembers }()
+		reader.config.Members = append(append([]ReplicaMember(nil), originalMembers...), ReplicaMember{ID: "second"})
+		calls := 0
+		reader.fetch = func(_ context.Context, source quepaxa.NodeID, _ quepaxa.Slot, _ int) (network.DecisionsResponse, error) {
+			calls++
+			if source == member.ID {
+				return network.DecisionsResponse{}, network.ErrPeerRetryable
+			}
+			return network.DecisionsResponse{Tip: 2}, nil
+		}
+		if err := reader.Sync(ctx); err != nil || calls != 2 || !reader.Ready() || reader.Status().Source != "peer:second" {
+			t.Fatalf("second peer was not selected: calls=%d ready=%t status=%+v err=%v", calls, reader.Ready(), reader.Status(), err)
+		}
+	})
 	t.Run("empty-page-never-hidden", func(t *testing.T) {
 		reader.config.Members = append(reader.config.Members, ReplicaMember{ID: "second"})
 		calls := 0

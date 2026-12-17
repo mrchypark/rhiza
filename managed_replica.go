@@ -83,13 +83,20 @@ func (r *ReadReplica) validateReplicaValue(value []byte) error {
 // Unknown errors (including TLS/profile, authentication and source identity
 // failures) must not be masked by a different peer or a valid older archive.
 func managedSourceUnavailable(err error) bool {
-	return errors.Is(err, quepaxa.ErrCompacted) || managedTransportInterrupted(err)
+	return errors.Is(err, quepaxa.ErrCompacted) ||
+		errors.Is(err, quepaxa.ErrQuorumUnavailable) ||
+		errors.Is(err, network.ErrPeerRetryable) ||
+		managedTransportInterrupted(err)
 }
 
 func managedTransportInterrupted(err error) bool {
 	var closed *quic.ApplicationError
-	if errors.As(err, &closed) {
-		return closed.ErrorCode == 0
+	if errors.As(err, &closed) && (closed.ErrorCode == 0 || closed.Remote && closed.ErrorCode == 1) {
+		return true
+	}
+	var stream *quic.StreamError
+	if errors.As(err, &stream) && stream.Remote && stream.ErrorCode == 1 {
+		return true
 	}
 	var networkErr net.Error
 	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
