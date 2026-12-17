@@ -46,6 +46,10 @@ type Config struct {
 	Plan        operator.V1Alpha2ApplicationInitPlan
 	PodUID      string
 	Prepared    *recovery.VerifiedPreparedStartup
+	// GuardedScalePrepared carries a prepared learner snapshot only for an
+	// exact guarded scale enrollment previously checked by ManagedRepairConfig.
+	// Guarded Hosts reject the general Prepared field unconditionally.
+	GuardedScalePrepared *recovery.VerifiedPreparedStartup
 	// RepairOrigin carries the exact immutable repair.json bytes, never a path
 	// that could be replaced between verification and adoption.
 	RepairOrigin []byte
@@ -53,6 +57,9 @@ type Config struct {
 	// BeforeAck or Async responses and linearizable reads. Enable on every source host
 	// before any recovery seal; it cannot fence unguarded processes.
 	ExperimentalGenerationGuard bool
+	// GuardServiceName is the stable GuardOnly Service whose recovery intent
+	// annotations take precedence over new replica scale proposals.
+	GuardServiceName string
 	// RecoveryAnchorHash pins the verified managed append-only fork selected by
 	// the trusted recovery owner. Supply the same pin on every target restart.
 	RecoveryAnchorHash [32]byte
@@ -98,6 +105,20 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	openStage := "host_config"
 	cfg.Runtime = node.CloneManagedRuntimeConfig(cfg.Runtime)
 	cfg.RepairOrigin = bytes.Clone(cfg.RepairOrigin)
+	if cfg.ExperimentalGenerationGuard {
+		if cfg.Prepared != nil {
+			return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
+		}
+		if cfg.GuardedScalePrepared != nil {
+			if cfg.Runtime.Learner == nil || len(cfg.RepairOrigin) == 0 || !cfg.Runtime.EnableReconfiguration {
+				return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
+			}
+			cfg.Prepared = cfg.GuardedScalePrepared
+			cfg.GuardedScalePrepared = nil
+		}
+	} else if cfg.GuardedScalePrepared != nil {
+		return nil, logManagedHostOpenFailure(openStage, errGuardBinding)
+	}
 	if cfg.Runtime.ObjStoreProvider == "" {
 		cfg.Runtime.ObjStoreProvider = "s3"
 	}
@@ -116,8 +137,16 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 			return nil, logManagedHostOpenFailure(openStage, errGuardBinding)
 		}
 	}
-	if cfg.ExperimentalGenerationGuard && (cfg.Runtime.Learner != nil || cfg.Prepared != nil || len(cfg.RepairOrigin) != 0) {
-		return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
+	if cfg.ExperimentalGenerationGuard {
+		hasLearner, hasOrigin := cfg.Runtime.Learner != nil, len(cfg.RepairOrigin) != 0
+		if hasLearner != hasOrigin {
+			return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
+		}
+		// Guarded learner/repair startup participates in approved replica steps
+		// only. Without reconfiguration every such startup is rejected.
+		if (hasLearner || hasOrigin) && !cfg.Runtime.EnableReconfiguration {
+			return nil, logManagedHostOpenFailure(openStage, errGuardMembership)
+		}
 	}
 	if cfg.Plan.ApplicationProtocol != "" && cfg.Plan.Generation != 0 {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("mixed managed generation is not supported"))
@@ -180,6 +209,26 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	}
 	if cfg.Runtime.Learner == nil && !initialMember {
 		return nil, logManagedHostOpenFailure(openStage, fmt.Errorf("exact initial Pod/member/key is not in bootstrap plan"))
+	}
+	guardScaleMember := false
+	if cfg.ExperimentalGenerationGuard && (cfg.Runtime.Learner != nil || len(cfg.RepairOrigin) != 0) {
+		admission, err := operator.LoadV1Alpha2Admission(ctx, cfg.Store, cfg.Ref)
+		if err != nil {
+			return nil, logManagedHostOpenFailure(openStage, err)
+		}
+		guardScaleMember, err = guardScaleStartupAllowed(admission, cfg)
+		if err != nil {
+			return nil, logManagedHostOpenFailure(openStage, err)
+		}
+	} else if cfg.ExperimentalGenerationGuard && initial.Assignment().State != "Unused" {
+		admission, err := operator.LoadV1Alpha2Admission(ctx, cfg.Store, cfg.Ref)
+		if err != nil {
+			return nil, logManagedHostOpenFailure(openStage, err)
+		}
+		applied, rosterErr := admission.AppliedVoterIDs()
+		if rosterErr != nil || !slices.Contains(applied, types.NodeID(cfg.Runtime.NodeID)) {
+			return nil, logManagedHostOpenFailure(openStage, errors.Join(errGuardMembership, rosterErr))
+		}
 	}
 	openStage = "host_prepared_identity"
 	if cfg.Prepared != nil && cfg.Runtime.Learner != nil {
@@ -282,6 +331,7 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	if err := h.node.OpenManaged(ctx, node.ManagedStartupConfig{
 		StorageRoot: cfg.StorageRoot, PeerRecovery: true, Identity: h.identity, Checker: h,
 		Prepared: cfg.Prepared, RepairOrigin: cfg.RepairOrigin, BootstrapMember: cfg.Runtime.Learner == nil,
+		GuardedScaleMember:          guardScaleMember,
 		ExperimentalGenerationGuard: cfg.ExperimentalGenerationGuard,
 		RecoveryAnchorHash:          cfg.RecoveryAnchorHash,
 	}); err != nil {
@@ -376,6 +426,31 @@ func logManagedHostOpenFailure(stage string, err error) error {
 
 func repairPlanMatchesConfiguredLearner(plan operator.V1Alpha2RepairPlan, cfg Config) bool {
 	return cfg.Runtime.Learner != nil && plan.ClusterUID == cfg.Ref.UID && plan.Generation == cfg.Plan.Generation && plan.DeploymentUID == cfg.Plan.DeploymentUID && plan.StorageID == cfg.Plan.StorageID && plan.BootstrapPlanDigest == cfg.Plan.BootstrapPlanDigest && plan.Replacement.PodUID == cfg.PodUID && plan.Replacement.NodeID == cfg.Runtime.NodeID && plan.Replacement.PublicKey == cfg.Runtime.Learner.PublicKey && plan.Replacement.PeerURL == cfg.Runtime.Learner.PeerURL
+}
+
+// Guarded replacement stays forbidden. A guarded scale enrollment is the only
+// repair-shaped startup allowed: either its exact up-step repair is live, or a
+// restarted Pod proves the same identity is already in the certified roster.
+func guardScaleStartupAllowed(a operator.V1Alpha2AdmissionSnapshot, cfg Config) (bool, error) {
+	hasLearner, hasOrigin := cfg.Runtime.Learner != nil, len(cfg.RepairOrigin) != 0
+	if !hasLearner && !hasOrigin {
+		return false, nil
+	}
+	if !hasLearner || !hasOrigin || !cfg.Runtime.EnableReconfiguration || len(cfg.RepairOrigin) > (128<<10)+4096 {
+		return false, errGuardMembership
+	}
+	var gate struct {
+		Version int
+		Repair  operator.V1Alpha2RepairRecord
+	}
+	if json.Unmarshal(cfg.RepairOrigin, &gate) != nil || gate.Version != 1 || gate.Repair.State != "Closed" || gate.Repair.Completion != nil || gate.Repair.AddCompletion != nil || !repairPlanMatchesConfiguredLearner(gate.Repair.Plan, cfg) {
+		return false, errGuardMembership
+	}
+	allowed, err := operator.GuardScaleRepairAuthorized(a, gate.Repair.Plan, types.NodeID(cfg.Runtime.NodeID))
+	if err != nil || !allowed {
+		return false, errors.Join(errGuardMembership, err)
+	}
+	return true, nil
 }
 
 func evidenceHash(raw json.RawMessage) string {
@@ -639,9 +714,6 @@ func (h *Host) RemoveRepairVoter(ctx context.Context, repairID string) error {
 // the current roster before its sole ADD. A later live HEAD is never
 // substituted for an already captured one.
 func (h *Host) CaptureRepairHandoff(ctx context.Context, repairID string) (operator.V1Alpha2RepairHandoff, error) {
-	if h.cfg.ExperimentalGenerationGuard {
-		return operator.V1Alpha2RepairHandoff{}, errGuardMembership
-	}
 	a, err := h.live(ctx)
 	if err != nil {
 		return operator.V1Alpha2RepairHandoff{}, err
@@ -722,9 +794,6 @@ func (h *Host) AddRepairVoter(ctx context.Context, repairID, registeredWALIdenti
 }
 
 func (h *Host) closedRepair(ctx context.Context, repairID string) (operator.V1Alpha2RepairRecord, error) {
-	if h.cfg.ExperimentalGenerationGuard {
-		return operator.V1Alpha2RepairRecord{}, errGuardMembership
-	}
 	a, err := h.live(ctx)
 	if err != nil {
 		return operator.V1Alpha2RepairRecord{}, err
@@ -732,6 +801,12 @@ func (h *Host) closedRepair(ctx context.Context, repairID string) (operator.V1Al
 	r, ok := a.Repair()
 	if !ok || !a.SQLReservationsClosed() || r.Plan.OperationID != repairID || r.Plan.BootstrapPlanDigest != h.cfg.Plan.BootstrapPlanDigest || uint64(uint(r.Plan.ExpectedConfigID)) != r.Plan.ExpectedConfigID {
 		return operator.V1Alpha2RepairRecord{}, fmt.Errorf("exact live closed repair required")
+	}
+	if h.cfg.ExperimentalGenerationGuard {
+		step, active, err := a.ReplicaStep()
+		if err != nil || !active || !replicaStepPlanMatches(step, r.Plan) {
+			return operator.V1Alpha2RepairRecord{}, errors.Join(errGuardMembership, err)
+		}
 	}
 	if err := validateRepairSequenceProfile(r.Plan.Sequence, h.cfg.Plan.ApplicationProtocol); err != nil {
 		return r, err

@@ -404,15 +404,11 @@ func TestNodeShutdownRetainsArchivePublicationFailure(t *testing.T) {
 			archive := recovery.NewManager(shutdownArchiveFailureBucket{Bucket: objstore.NewInMemBucket(), headOnly: headOnly, failure: failure}, "shutdown", 1)
 			node := &Node{config: &types.ExecutionConfig{}, core: core, wal: wal, archive: archive}
 			closeErr := node.Shutdown()
-			if headOnly {
-				// The existing CAS manager maps failed HEAD writes to its own
-				// retry-exhaustion error. Close must retain that actual error,
-				// not pretend it still exposes the underlying upload sentinel.
-				if closeErr == nil || closeErr.Error() != "shared archive publication conflicted too many times" {
-					t.Fatalf("shutdown HEAD failure=%v", closeErr)
-				}
-			} else if !errors.Is(closeErr, failure) {
-				t.Fatalf("shutdown error=%v, want original extent publication failure", closeErr)
+			// A failed HEAD write is an actual storage error, not a lost CAS
+			// conflict. Shutdown must retain the real upload failure in both
+			// extent-only and HEAD-only failure modes.
+			if !errors.Is(closeErr, failure) {
+				t.Fatalf("shutdown error=%v, want original publication failure", closeErr)
 			}
 			if node.archive != nil || node.wal != nil || node.Ready() {
 				t.Fatal("failure bypassed resource teardown")

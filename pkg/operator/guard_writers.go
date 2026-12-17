@@ -3,14 +3,17 @@ package operator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/network"
 )
 
 type guardStage struct {
@@ -25,12 +28,46 @@ type guardWriters struct {
 	source, target guardStage
 }
 
+func guardBootstrapVoterIDs(boot V1Alpha2BootstrapPlan) []types.NodeID {
+	ids := make([]types.NodeID, 0, len(boot.Members))
+	for _, member := range boot.Members {
+		ids = append(ids, types.NodeID(member.Member.ID))
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func validGuardVoterIDs(ids []types.NodeID) bool {
+	if len(ids) < 3 || len(ids) > 64 {
+		return false
+	}
+	for i, id := range ids {
+		if !validRepairText(string(id), 256) || i > 0 && ids[i-1] >= id {
+			return false
+		}
+	}
+	return true
+}
+
+func guardExpectedVoterIDs(t V1Alpha2BeforeAckTarget) []types.NodeID {
+	if len(t.VoterIDs) != 0 {
+		ids := slices.Clone(t.VoterIDs)
+		slices.Sort(ids)
+		return ids
+	}
+	return guardBootstrapVoterIDs(t.Bootstrap)
+}
+
 // Revalidate the entire inventory before fan-out. Never send a bearer to
 // a second, label-only list or treat an unknown destination as a failed vote.
 func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSnapshot, boot V1Alpha2BootstrapPlan) ([]object, error) {
 	w, ok := g.guardChecks.(*guardWriters)
 	if !ok || s.ref != w.source.Target.Ref || s.Authority() != g.sourceAuthority || !reflect.DeepEqual(boot, w.source.Target.Bootstrap) {
 		return nil, fmt.Errorf("guard probe authority changed")
+	}
+	current, err := s.AppliedVoterIDs()
+	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) {
+		return nil, errors.Join(fmt.Errorf("guard probe roster changed"), err)
 	}
 	live, err := w.verifyWriters(ctx, w.source)
 	if err != nil {
@@ -93,10 +130,10 @@ func (g *guardWriters) VerifyBeforeAckGuards(ctx context.Context, s V1Alpha2Guar
 	return nil
 }
 
-// Guarded assignments are created only after collecting every original Pod
-// while still in the bootstrap gate. Deployment revision one, immutable image
-// pins and the exact original Pod identities exclude an upgrade or replacement.
-// Unknown, deleted and recreated writers cannot attest the complete history.
+// Guarded assignments keep the immutable image/template/profile and one
+// revision-one ReplicaSet. Pods must match the current certified roster, which
+// starts as the original bootstrap set and advances only through approved
+// replica steps. Unknown, deleted and recreated writers cannot attest it.
 func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]object, error) {
 	k, p := g.kube, g.profile
 	t := stage.Target
@@ -104,8 +141,14 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err := validateGuardWorkload(stage.Spec, p); err != nil {
 		return nil, err
 	}
-	if stage.Spec.Replicas == nil || int(*stage.Spec.Replicas) != len(t.Bootstrap.Members) || len(t.Bootstrap.Members) < 3 {
-		return nil, fmt.Errorf("writer count differs from bootstrap")
+	expectedIDs := guardExpectedVoterIDs(t)
+	if !guardWriterSpecReplicasValid(stage.Spec.Replicas) || len(expectedIDs) < 3 || len(expectedIDs) > 64 || len(t.Bootstrap.Members) < 3 {
+		return nil, fmt.Errorf("writer count differs from certified roster")
+	}
+	for i, id := range expectedIDs {
+		if !validRepairText(string(id), 256) || i > 0 && expectedIDs[i-1] >= id {
+			return nil, fmt.Errorf("invalid certified voter roster")
+		}
 	}
 	plan, boot, err := BuildV1Alpha2RuntimePlan(ref, stage.Spec.LogicalID, t.Assignment.DeploymentUID, p, t.Bootstrap.Members)
 	if err != nil || plan != t.Assignment || !reflect.DeepEqual(boot, t.Bootstrap) {
@@ -133,8 +176,8 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err := k.Get(ctx, base+"/deployments/"+stage.Deployment, &dep); err != nil {
 		return nil, err
 	}
-	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) != 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || number(nested(dep, "spec", "replicas")) != int64(len(boot.Members)) {
+	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
+		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !guardWriterDeploymentMatches(stage.Spec.Replicas, len(expectedIDs), number(nested(dep, "spec", "replicas"))) {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
 	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))
@@ -177,25 +220,39 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err := k.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/pods"+selector, &pods); err != nil {
 		return nil, err
 	}
-	if pods.Metadata.Continue != "" || len(pods.Items) != len(boot.Members) {
+	if pods.Metadata.Continue != "" || len(pods.Items) != len(expectedIDs) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
-	roster := map[string]string{}
-	for _, m := range boot.Members {
-		roster[m.PodUID] = m.Member.PeerURL
+	roster := make(map[types.NodeID]bool, len(expectedIDs))
+	for _, id := range expectedIDs {
+		roster[id] = true
 	}
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
-		if ip == nil || !ip.IsGlobalUnicast() || roster[uid] != "quic://"+net.JoinHostPort(ip.String(), strconv.Itoa(p.PeerPort)) || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
+		nodeID, idErr := types.ManagedNodeID(uid)
+		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || !roster[types.NodeID(nodeID)] || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
-		delete(roster, uid)
+		delete(roster, types.NodeID(nodeID))
 		if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 			return nil, err
 		}
 	}
+	if len(roster) != 0 {
+		return nil, fmt.Errorf("certified writer inventory incomplete")
+	}
 	return pods.Items, nil
+}
+
+// A pending CR /scale proposal is not certified membership. Recovery follows
+// the certified roster and the actual Deployment replica count instead.
+func guardWriterSpecReplicasValid(specReplicas *int32) bool {
+	return specReplicas != nil && *specReplicas >= 3 && *specReplicas <= 64
+}
+
+func guardWriterDeploymentMatches(specReplicas *int32, certified int, deploymentReplicas int64) bool {
+	return guardWriterSpecReplicasValid(specReplicas) && certified >= 3 && certified <= 64 && deploymentReplicas == int64(certified)
 }
 
 func guardOwner(obj object, kind, uid string) bool {
@@ -284,21 +341,74 @@ func checkGuardTargetReady(ctx context.Context, pods []object, t V1Alpha2BeforeA
 }
 
 func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTarget, token string, tip uint64, probe V1Alpha2ProbeFunc) error {
-	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(t.Bootstrap.Members) {
+	expectedIDs := guardExpectedVoterIDs(t)
+	if guardVersionFor(t.Bootstrap.Durability) == "" || len(pods) < 3 || len(pods) != len(expectedIDs) {
 		return ErrV1Alpha2BootstrapPending
+	}
+	requireMembership := len(t.VoterIDs) != 0
+	var peerPort int
+	if requireMembership {
+		if len(t.Bootstrap.Members) == 0 {
+			return ErrV1Alpha2BootstrapPending
+		}
+		u, err := url.Parse(t.Bootstrap.Members[0].Member.PeerURL)
+		if err != nil {
+			return ErrV1Alpha2BootstrapPending
+		}
+		_, port, err := net.SplitHostPort(u.Host)
+		if err != nil {
+			return ErrV1Alpha2BootstrapPending
+		}
+		peerPort, err = strconv.Atoi(port)
+		if err != nil {
+			return ErrV1Alpha2BootstrapPending
+		}
 	}
 	for _, pod := range pods {
 		if !guardProbeRunning(pod) {
 			return ErrV1Alpha2BootstrapPending
 		}
 	}
+	podURLs := make(map[string]string, len(pods))
 	for _, pod := range pods {
 		id, err := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
 		if err != nil {
 			return err
 		}
+		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
+		if requireMembership && (ip == nil || !ip.IsGlobalUnicast()) {
+			return ErrV1Alpha2BootstrapPending
+		}
+		podURLs[string(id)] = "quic://" + net.JoinHostPort(ip.String(), strconv.Itoa(peerPort))
+	}
+	var confirmedConfig uint64
+	var confirmedMembers []network.VoterRecoveryMember
+	for _, pod := range pods {
+		id, _ := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
 		status, ok := probe(ctx, pod, t.Bootstrap.ClusterID, id, token)
 		if !ok || !status.Ready || !status.Quorum || status.Durability != string(t.Bootstrap.Durability) || status.AppliedTip < tip || status.CertifiedTip < tip {
+			return ErrV1Alpha2BootstrapPending
+		}
+		if requireMembership {
+			if status.ConfigID == 0 || len(status.Members) != len(expectedIDs) || confirmedConfig != 0 && status.ConfigID != confirmedConfig || confirmedMembers != nil && !reflect.DeepEqual(status.Members, confirmedMembers) {
+				return ErrV1Alpha2BootstrapPending
+			}
+			confirmedConfig, confirmedMembers = status.ConfigID, status.Members
+		}
+	}
+	if requireMembership {
+		expected := make(map[string]bool, len(expectedIDs))
+		for _, id := range expectedIDs {
+			expected[string(id)] = true
+		}
+		seen := make(map[string]bool, len(confirmedMembers))
+		for _, member := range confirmedMembers {
+			if !expected[member.NodeID] || seen[member.NodeID] || podURLs[member.NodeID] == "" || podURLs[member.NodeID] != member.PeerURL {
+				return ErrV1Alpha2BootstrapPending
+			}
+			seen[member.NodeID] = true
+		}
+		if len(seen) != len(expected) {
 			return ErrV1Alpha2BootstrapPending
 		}
 	}

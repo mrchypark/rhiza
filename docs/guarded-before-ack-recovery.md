@@ -166,7 +166,8 @@ Apply [guard-only-rbac.yaml](../deploy/operator/guard-only-rbac.yaml) in
 addition to the base roles. Adjust namespaces, ServiceAccount subjects and
 the exact Service name. The operator gains namespace-wide RhizaCluster and
 ConfigMap creation, ReplicaSet listing and named Service update. The host
-gains ConfigMap get. Both accounts must already be able to create
+gains ConfigMap get and named Service get (to observe recovery annotations
+before proposing replica scale). Both accounts must already be able to create
 `SelfSubjectAccessReview` requests. Before sealing, the operator checks pin
 creation/read, Service update, target status update and PodDisruptionBudget
 creation/read; the staged host checks read access to its exact anchor pin.

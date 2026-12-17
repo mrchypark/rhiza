@@ -107,7 +107,13 @@ deployment configuration.
 Set `spec.replicas` to seed the voter roster. After genesis it is the desired
 size, not proof of certified membership. Choose a single writer: a manual
 change to the CR's `/scale` or one autoscaler. Do not use this procedure
-for a fixed PVC roster or a `GuardOnly` deployment.
+for a fixed PVC roster. A `GuardOnly` deployment participates through the
+same Host-approved steps when reconfiguration is enabled; its pinned image,
+template and profile remain immutable, ordinary Pod replacement and upgrades
+stay prohibited, and automatic recovery/arming pauses while a step is active.
+Recovery annotations on the guarded Service take precedence over new scale
+proposals; an already-active step pauses recovery without clearing those
+annotations, and arming resumes against the certified roster after completion.
 
 ```yaml
 apiVersion: rhiza.mrchypark.dev/v1alpha2
@@ -241,8 +247,9 @@ principal and namespace accordingly. The guard requests short-lived tokens
 bound to the exact staged Pods and authenticates each token before reviewing
 the host's permissions; the host also needs the self-review permissions in the
 supplement. Set the Secret resource name in the supplement to the exact
-SQL-only Secret, and grant the host access to the target RhizaCluster and its
-status, Pods, ReplicaSet and Deployment. Do not grant the SQL client access to
+SQL-only Secret, the exact guard Service for annotation reads, and the host
+access to the target RhizaCluster and its status, Pods, ReplicaSet and
+Deployment. Do not grant the SQL client access to
 the host's runtime-profile Secret or admin credentials.
 
 These identity and authorization checks are point-in-time evidence. Permission

@@ -3,6 +3,7 @@ package managedsql
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -40,6 +41,30 @@ func TestGuardProbeUsesLinearizableRead(t *testing.T) {
 	}
 }
 
+func TestGuardProbeBindsCurrentMembership(t *testing.T) {
+	cfg := Config{ExperimentalGenerationGuard: true}
+	cfg.Runtime.AdminToken = "test"
+	cfg.Runtime.ClusterID = "cluster"
+	cfg.Runtime.NodeID = "node-a"
+	cfg.Runtime.ObjStoreDurability = "before-ack"
+	nonce := strings.Repeat("b", 64)
+	query := func(context.Context, QueryRequest) (QueryResponse, error) {
+		return QueryResponse{ConsensusTip: 5, AppliedSlot: 5}, nil
+	}
+	members := []network.VoterRecoveryMember{{NodeID: "node-a", PeerURL: "quic://127.0.0.10:9090"}, {NodeID: "node-b", PeerURL: "quic://127.0.0.11:9090"}, {NodeID: "node-c", PeerURL: "quic://127.0.0.12:9090"}}
+	probe, err := guardProbeWithMembership(t.Context(), cfg, query, func(context.Context) (uint64, []network.VoterRecoveryMember, error) {
+		return 7, members, nil
+	}, "Bearer test", nonce)
+	if err != nil || !network.VerifyRecoveryProbe(probe, nonce, cfg.Runtime.AdminToken) || probe.Status.ConfigID != 7 || !reflect.DeepEqual(probe.Status.Members, members) {
+		t.Fatalf("membership not bound into signed probe: %+v err=%v", probe.Status, err)
+	}
+	if _, err := guardProbeWithMembership(t.Context(), cfg, query, func(context.Context) (uint64, []network.VoterRecoveryMember, error) {
+		return 0, nil, nil
+	}, "Bearer test", nonce); err == nil {
+		t.Fatal("missing guard membership was accepted")
+	}
+}
+
 func TestGuardHostRejectsStrippedConfig(t *testing.T) {
 	cfg := Config{Store: &operator.V1Alpha2StatusStore{}, PodUID: "pod"}
 	cfg.Plan.ApplicationProtocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
@@ -64,17 +89,25 @@ func TestGuardHostRejectsMembershipControl(t *testing.T) {
 	h := &Host{cfg: Config{ExperimentalGenerationGuard: true}}
 	ctx := t.Context()
 	_, plan := h.PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil)
-	_, handoff := h.CaptureRepairHandoff(ctx, "repair")
-	_, scale := h.ReconcileExternalReplicas(ctx)
 	for op, err := range map[string]error{
-		"plan": plan, "handoff": handoff, "scale": scale,
+		"plan":    plan,
 		"leave":   h.LeaveVoter(ctx, LeaveVoterRequest{}),
 		"replace": h.ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}),
-		"add":     h.AddRepairVoter(ctx, "repair", "wal"),
-		"remove":  h.RemoveRepairVoter(ctx, "repair"),
 	} {
 		if !errors.Is(err, errGuardMembership) {
 			t.Errorf("%s reached membership control: %v", op, err)
 		}
+	}
+	if _, err := h.CaptureRepairHandoff(ctx, "repair"); err == nil {
+		t.Fatal("unapproved guard repair handoff succeeded")
+	}
+	if err := h.AddRepairVoter(ctx, "repair", "wal"); err == nil {
+		t.Fatal("unapproved guard repair add succeeded")
+	}
+	if err := h.RemoveRepairVoter(ctx, "repair"); err == nil {
+		t.Fatal("unapproved guard repair remove succeeded")
+	}
+	if _, err := h.ReconcileExternalReplicas(ctx); err == nil {
+		t.Fatal("unbacked guard scale reconciliation succeeded")
 	}
 }

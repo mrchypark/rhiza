@@ -68,9 +68,6 @@ type replicaLeaveProof struct {
 // The Deployment is changed only by the operator; this method changes
 // membership only after the exact approved Pod topology appears.
 func (h *Host) ReconcileExternalReplicas(ctx context.Context) (string, error) {
-	if h.cfg.ExperimentalGenerationGuard {
-		return "disabled", errGuardMembership
-	}
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
 
@@ -82,6 +79,9 @@ func (h *Host) ReconcileExternalReplicas(ctx context.Context) (string, error) {
 		return "proposal", err
 	} else if !external {
 		return "disabled", nil
+	}
+	if h.cfg.ExperimentalGenerationGuard && h.cfg.GuardServiceName == "" {
+		return "frozen", fmt.Errorf("guard recovery Service is required before replica scale")
 	}
 	if err := h.replicaDRBlocked(ctx); err != nil {
 		return "frozen", err
@@ -109,6 +109,15 @@ func (h *Host) ReconcileExternalReplicas(ctx context.Context) (string, error) {
 		}
 		return h.reconcileActiveReplicaStep(ctx, a, step)
 	}
+	if h.cfg.ExperimentalGenerationGuard {
+		active, err := operator.GuardServiceRecoveryActive(ctx, h.cfg.Store.Kube, h.cfg.Ref, h.cfg.GuardServiceName)
+		if err != nil {
+			return "frozen", err
+		}
+		if active {
+			return "frozen", fmt.Errorf("guard recovery is active before replica scale")
+		}
+	}
 	if h.replicaDecisionBlocked(a) {
 		return "frozen", fmt.Errorf("pending application write or transition blocks replica scale")
 	}
@@ -116,6 +125,16 @@ func (h *Host) ReconcileExternalReplicas(ctx context.Context) (string, error) {
 	proposal, enabled, err := a.ReplicaProposal()
 	if err != nil || !enabled {
 		return "proposal", err
+	}
+	if h.cfg.ExperimentalGenerationGuard && !h.cfg.Runtime.EnableReconfiguration {
+		target, targetErr := a.TargetVoterCount()
+		if targetErr != nil {
+			return "blocked", targetErr
+		}
+		if int(proposal) == target {
+			return "idle", nil
+		}
+		return "blocked", fmt.Errorf("guarded external scaling requires reconfiguration")
 	}
 	snapshot, err := h.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
 	if err != nil {

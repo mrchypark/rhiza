@@ -36,8 +36,8 @@ func TestGuardedEmbeddedStartup(t *testing.T) {
 			t.Fatalf("missing %s environment passed bootstrap: %v", version, err)
 		}
 	}
-	// Both Go and FFI call this entrypoint; it must not even inspect the
-	// authority or start a repair attempt for guarded configurations.
+	// A hostless loop invocation remains a no-op; guarded hosts run through
+	// the same loop but reconcile only explicitly authorized replica steps.
 	RunReplacementLoop(t.Context(), nil, managedsql.Config{ExperimentalGenerationGuard: true})
 }
 

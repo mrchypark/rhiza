@@ -16,15 +16,22 @@ const (
 
 // VoterRecoveryStatus reports the read-only facts an operator needs to assess
 // voter recovery. It does not grant recovery or fencing authority.
+type VoterRecoveryMember struct {
+	NodeID  string `json:"node_id"`
+	PeerURL string `json:"peer_url"`
+}
+
 type VoterRecoveryStatus struct {
-	NodeID       string `json:"node_id"`
-	ClusterID    string `json:"cluster_id"`
-	Durability   string `json:"durability"`
-	Ready        bool   `json:"ready"`
-	Quorum       bool   `json:"quorum"`
-	CertifiedTip uint64 `json:"certified_tip"`
-	AppliedTip   uint64 `json:"applied_tip"`
-	ArchiveTip   uint64 `json:"archive_tip"`
+	NodeID       string                `json:"node_id"`
+	ClusterID    string                `json:"cluster_id"`
+	Durability   string                `json:"durability"`
+	Ready        bool                  `json:"ready"`
+	Quorum       bool                  `json:"quorum"`
+	CertifiedTip uint64                `json:"certified_tip"`
+	AppliedTip   uint64                `json:"applied_tip"`
+	ArchiveTip   uint64                `json:"archive_tip"`
+	ConfigID     uint64                `json:"config_id,omitempty"`
+	Members      []VoterRecoveryMember `json:"members,omitempty"`
 }
 
 // SetVoterRecoveryStatus installs the voter-only recovery status source.

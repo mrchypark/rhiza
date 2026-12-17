@@ -27,9 +27,8 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return err
 	}
 	_, pending := admission.Pending()
-	_, repairing := admission.Repair()
 	_, scaling, _ := admission.ReplicaStep()
-	if pending || hasV1Alpha2Transition(admission.Transition()) || repairing || scaling {
+	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling {
 		return nil
 	}
 	rawCluster, err := json.Marshal(snapshot.object)

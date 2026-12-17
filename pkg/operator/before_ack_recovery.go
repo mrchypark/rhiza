@@ -32,6 +32,7 @@ type beforeAckSealRequest struct {
 	Source           V1Alpha2AuthorityView
 	SourcePrefix     string
 	SourceBootstrap  V1Alpha2BootstrapPlan
+	SourceVoterIDs   []types.NodeID `json:",omitempty"`
 	Target           V1Alpha2ClusterRef
 	TargetPrefix     string
 	TargetAssignment V1Alpha2ApplicationInitPlan
@@ -45,6 +46,7 @@ type V1Alpha2BeforeAckTarget struct {
 	Assignment  V1Alpha2ApplicationInitPlan
 	Bootstrap   V1Alpha2BootstrapPlan
 	StorageRoot string
+	VoterIDs    []types.NodeID
 }
 
 func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget) (beforeAckSealRequest, error) {
@@ -70,6 +72,16 @@ func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoo
 	source, err := a.status.BootstrapPlan()
 	if err != nil {
 		return zero, err
+	}
+	if _, active, err := a.ReplicaStep(); err != nil || active {
+		return zero, errors.Join(fmt.Errorf("active replica step blocks guarded recovery"), err)
+	}
+	if repair, ok := a.Repair(); ok && repair.State == "Closed" {
+		return zero, fmt.Errorf("closed repair blocks guarded recovery")
+	}
+	sourceVoterIDs, err := a.AppliedVoterIDs()
+	if err != nil || !validGuardVoterIDs(sourceVoterIDs) {
+		return zero, errors.Join(fmt.Errorf("certified source voter roster unavailable"), err)
 	}
 	if version == "" || version != guardVersionFor(source.Durability) || source.Durability != t.Bootstrap.Durability {
 		return zero, fmt.Errorf("recovery requires identical guarded source and target durability")
@@ -103,7 +115,7 @@ func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoo
 		return zero, err
 	}
 	length, err := a.TargetVoterCount()
-	if err != nil || length != len(source.Members) {
+	if err != nil || length != len(sourceVoterIDs) || length != len(t.Bootstrap.Members) {
 		return zero, fmt.Errorf("unsupported changed voter target")
 	}
 	t.Bootstrap.Members = slices.Clone(t.Bootstrap.Members)
@@ -121,7 +133,23 @@ func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoo
 			}
 		}
 	}
-	request := beforeAckSealRequest{guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source,
+	sourceIDs := make(map[types.NodeID]bool, len(sourceVoterIDs))
+	for _, id := range sourceVoterIDs {
+		sourceIDs[id] = true
+	}
+	for _, next := range t.Bootstrap.Members {
+		id, idErr := types.ManagedNodeID(next.PodUID)
+		if idErr != nil || sourceIDs[types.NodeID(id)] {
+			return zero, errors.Join(fmt.Errorf("replacement reuses current source member"), idErr)
+		}
+	}
+	requestVoterIDs := sourceVoterIDs
+	if slices.Equal(sourceVoterIDs, guardBootstrapVoterIDs(source)) {
+		// Legacy unscaled operation IDs predate this optional field. Keep the
+		// field omitted whenever the certified roster is exactly genesis.
+		requestVoterIDs = nil
+	}
+	request := beforeAckSealRequest{guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source, SourceVoterIDs: requestVoterIDs,
 		Target: t.Ref, TargetPrefix: targetPrefix, TargetAssignment: plan, TargetBootstrap: t.Bootstrap}
 	if _, err := request.operationID(); err != nil {
 		return zero, err
@@ -140,7 +168,14 @@ func (r beforeAckSealRequest) operationID() (string, error) {
 		r.TargetBootstrap.EvidenceFormat != r.SourceBootstrap.EvidenceFormat {
 		return "", fmt.Errorf("invalid BeforeAck recovery binding")
 	}
-	if err := validateV1Alpha2BootstrapPlan(r.Target, r.TargetAssignment, r.TargetBootstrap, len(r.SourceBootstrap.Members)); err != nil {
+	sourceVoterIDs := r.SourceVoterIDs
+	if len(sourceVoterIDs) == 0 {
+		sourceVoterIDs = guardBootstrapVoterIDs(r.SourceBootstrap)
+	}
+	if !validGuardVoterIDs(sourceVoterIDs) {
+		return "", fmt.Errorf("invalid guarded source voter roster")
+	}
+	if err := validateV1Alpha2BootstrapPlan(r.Target, r.TargetAssignment, r.TargetBootstrap, len(sourceVoterIDs)); err != nil {
 		return "", err
 	}
 	if r.SourceBootstrap.Durability == types.ObjectStoreDurabilityAsync {
@@ -275,9 +310,11 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err != nil {
 		return zero, err
 	}
-	_, repairing := a.Repair()
-	_, scaling, _ := a.ReplicaStep()
-	if repairing || scaling {
+	busy, err := v1alpha2RecoveryMutationBusy(a)
+	if err != nil {
+		return zero, err
+	}
+	if busy {
 		return zero, fmt.Errorf("managed authority is busy")
 	}
 	if !hasV1Alpha2Transition(a.Transition()) {
@@ -479,9 +516,11 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 	if err != nil {
 		return err
 	}
-	_, repairing := a.Repair()
-	_, scaling, _ := a.ReplicaStep()
-	if repairing || scaling || !hasV1Alpha2Transition(a.Transition()) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
+	busy, err := v1alpha2RecoveryMutationBusy(a)
+	if err != nil {
+		return err
+	}
+	if busy || !hasV1Alpha2Transition(a.Transition()) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
 		return fmt.Errorf("missing or conflicting recovery reservation")
 	}
 	r, err := req.bindTarget(a)
@@ -584,6 +623,16 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 		return fmt.Errorf("managed reservation changed")
 	}
 	return nil
+}
+
+// Only an open repair or an active replica step owns membership mutation.
+// Completed/Aborted repair history is durable audit evidence, not a lock.
+func v1alpha2RecoveryMutationBusy(a V1Alpha2AdmissionSnapshot) (bool, error) {
+	_, scaling, err := a.ReplicaStep()
+	if err != nil {
+		return false, err
+	}
+	return a.SQLReservationsClosed() || scaling, nil
 }
 
 func beforeAckMembers(plan V1Alpha2BootstrapPlan) []quepaxa.Member {

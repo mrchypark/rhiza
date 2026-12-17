@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"time"
+
+	"github.com/mrchypark/rhiza/internal/types"
 )
 
 // V1Alpha2ReplicaStep is the Host-approved membership transition target.
@@ -49,6 +52,62 @@ func (s V1Alpha2AdmissionSnapshot) ReplicaStep() (V1Alpha2ReplicaStep, bool, err
 
 func (s V1Alpha2AdmissionSnapshot) ReplicaCheck() (V1Alpha2ReplicaCheck, bool, error) {
 	return replicaCheck(s.status)
+}
+
+// AppliedVoterIDs returns the current certified roster when a completed
+// replica step recorded it, or the immutable initial roster before the first
+// completed step. Genesis bootstrap history remains separately available.
+func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
+	if s.appliedVoterIDs != nil {
+		return slices.Clone(s.appliedVoterIDs), nil
+	}
+	if s.appliedVoterCount != nil {
+		if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount) {
+			return slices.Clone(s.repair.Plan.FinalVoterIDs), nil
+		}
+		plan, err := s.BootstrapPlan()
+		if err == nil && len(plan.Members) == int(*s.appliedVoterCount) {
+			ids := make([]types.NodeID, 0, len(plan.Members))
+			for _, entry := range plan.Members {
+				ids = append(ids, types.NodeID(entry.Member.ID))
+			}
+			slices.Sort(ids)
+			return ids, nil
+		}
+		return nil, fmt.Errorf("certified voter roster missing")
+	}
+	plan, err := s.BootstrapPlan()
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]types.NodeID, 0, len(plan.Members))
+	for _, entry := range plan.Members {
+		ids = append(ids, types.NodeID(entry.Member.ID))
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+func (s V1Alpha2AdmissionSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
+	return s.status.AppliedVoterIDs()
+}
+
+// ScaledVoterRoster reports explicit replicated-roster history. Clusters
+// created by pre-scaling releases have no appliedVoterIDs marker and retain
+// their legacy bootstrap-roster probes and recovery identities.
+func (s V1Alpha2StatusSnapshot) ScaledVoterRoster() bool {
+	if s.appliedVoterIDs != nil {
+		return true
+	}
+	if s.appliedVoterCount == nil {
+		return false
+	}
+	plan, err := s.BootstrapPlan()
+	return err == nil && int(*s.appliedVoterCount) != len(plan.Members)
+}
+
+func (s V1Alpha2AdmissionSnapshot) ScaledVoterRoster() bool {
+	return s.status.ScaledVoterRoster()
 }
 
 func replicaProposal(s V1Alpha2StatusSnapshot) (int32, bool, error) {
@@ -114,6 +173,37 @@ func parseV1Alpha2ReplicaStep(s V1Alpha2StatusSnapshot) (*V1Alpha2ReplicaStep, *
 		return nil, nil, err
 	}
 	return &step, applied, nil
+}
+
+func parseV1Alpha2AppliedVoterIDs(s V1Alpha2StatusSnapshot, applied *int32) ([]types.NodeID, error) {
+	status, err := jsonObject(s.object["status"])
+	if err != nil {
+		return nil, err
+	}
+	raw, ok := status["appliedVoterIDs"]
+	if !ok {
+		return nil, nil
+	}
+	_, external, err := replicaProposal(s)
+	if err != nil || !external {
+		return nil, fmt.Errorf("manual cluster cannot record appliedVoterIDs")
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, fmt.Errorf("appliedVoterIDs cannot be null")
+	}
+	var ids []types.NodeID
+	if json.Unmarshal(raw, &ids) != nil || len(ids) < 3 || len(ids) > 64 {
+		return nil, fmt.Errorf("invalid appliedVoterIDs")
+	}
+	if applied == nil || len(ids) != int(*applied) {
+		return nil, fmt.Errorf("appliedVoterIDs count differs from appliedVoterCount")
+	}
+	for i, id := range ids {
+		if !validRepairText(string(id), 256) || i > 0 && ids[i-1] >= id {
+			return nil, fmt.Errorf("invalid appliedVoterIDs")
+		}
+	}
+	return ids, nil
 }
 
 func validateV1Alpha2ReplicaStepBinding(s V1Alpha2StatusSnapshot, step V1Alpha2ReplicaStep) error {
@@ -392,6 +482,7 @@ func CommitV1Alpha2ReplicaStep(ctx context.Context, store *V1Alpha2StatusStore, 
 			delete(status, "replicaStep")
 			delete(status, "replicaCheck")
 			status["appliedVoterCount"], _ = json.Marshal(current.To)
+			status["appliedVoterIDs"], _ = json.Marshal(repair.Plan.FinalVoterIDs)
 		})
 	}
 	if replicaStepPending(old) {

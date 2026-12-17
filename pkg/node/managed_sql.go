@@ -766,6 +766,12 @@ func validateManagedGenerationGuard(c *types.ExecutionConfig, cfg ManagedStartup
 	case types.ObjectStoreDurabilityBeforeAck:
 		return nil
 	case types.ObjectStoreDurabilityAsync:
+		if cfg.GuardedScaleMember {
+			if c.Learner != nil && len(cfg.RepairOrigin) != 0 && c.EnableReconfiguration && !cfg.Identity.Fresh {
+				return nil
+			}
+			return fmt.Errorf("guarded Async scale member requires exact repair identity and reconfiguration")
+		}
 		if cfg.BootstrapMember && c.Learner == nil && cfg.Prepared == nil && len(cfg.RepairOrigin) == 0 &&
 			(cfg.RecoveryAnchorHash == ([32]byte{}) || !cfg.Identity.Fresh) {
 			return nil

@@ -287,6 +287,14 @@ spec:
                   message: appliedVoterCount cannot be removed
                 - rule: '!has(oldSelf.appliedVoterCount) || !has(self.appliedVoterCount) || self.appliedVoterCount == oldSelf.appliedVoterCount || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from))'
                   message: appliedVoterCount changes only on replica step clear
+                - rule: '!has(self.appliedVoterIDs) || (has(self.appliedVoterCount) && self.appliedVoterIDs.size() == self.appliedVoterCount)'
+                  message: appliedVoterIDs count must match appliedVoterCount
+                - rule: '!has(oldSelf.appliedVoterIDs) || has(self.appliedVoterIDs)'
+                  message: appliedVoterIDs cannot be removed
+                - rule: '!has(self.appliedVoterIDs) || has(oldSelf.appliedVoterIDs) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
+                  message: appliedVoterIDs can only be initialized by a completed replica step
+                - rule: '!has(oldSelf.appliedVoterIDs) || !has(self.appliedVoterIDs) || self.appliedVoterIDs == oldSelf.appliedVoterIDs || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
+                  message: appliedVoterIDs changes only to the completed replica step final roster
                 - rule: '!has(oldSelf.repair) || has(self.repair)'
                   message: repair record cannot be removed
                 - rule: '!has(self.repair) || (has(self.authority) && has(self.applicationInit) && self.applicationInit.state == "Consumed" && self.repair.plan.bootstrapPlanDigest == self.applicationInit.plan.bootstrapPlanDigest)'
@@ -346,6 +354,11 @@ spec:
                   maxLength: 307
                   pattern: '^rhiza\.mrchypark\.dev/cluster-uid=[^,]{1,256},rhiza\.mrchypark\.dev/generation=([0-9]{1,19})$'
                 appliedVoterCount: {type: integer, format: int32, minimum: 3, maximum: 64}
+                appliedVoterIDs:
+                  type: array
+                  minItems: 3
+                  maxItems: 64
+                  items: {type: string, minLength: 1, maxLength: 256}
                 replicaStep:
                   type: object
                   required: [generation, deploymentUID, deploymentResourceVersion, configID, from, to, expiresAt]

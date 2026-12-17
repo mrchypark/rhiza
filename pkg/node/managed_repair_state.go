@@ -24,6 +24,28 @@ type ManagedRepairSnapshot struct {
 	LearnerWALIdentity string
 }
 
+// ManagedCurrentCluster returns the open voter's current certified membership
+// for authenticated status probes. Reconfiguration support is not required.
+func (n *Node) ManagedCurrentCluster(ctx context.Context) (quepaxa.Cluster, error) {
+	if n == nil {
+		return quepaxa.Cluster{}, network.ErrNotReady
+	}
+	n.shutdownMu.Lock()
+	defer n.shutdownMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return quepaxa.Cluster{}, err
+	}
+	if !n.opened.Load() || n.managedStartup == nil || n.core == nil || !n.core.IsVoter() {
+		return quepaxa.Cluster{}, network.ErrNotReady
+	}
+	current := n.core.CurrentCluster()
+	current.Members = append([]quepaxa.Member(nil), current.Members...)
+	if current.ConfigID == 0 || len(current.Members) == 0 {
+		return quepaxa.Cluster{}, network.ErrNotReady
+	}
+	return current, nil
+}
+
 // ManagedRepairSnapshot reads only state needed to bind a managed replacement
 // plan. It does not infer learner identity from a Pod name or public key.
 func (n *Node) ManagedRepairSnapshot(ctx context.Context, learnerID quepaxa.NodeID, learnerKey quepaxa.PublicKey) (ManagedRepairSnapshot, error) {

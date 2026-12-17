@@ -4,10 +4,64 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
 )
+
+// GuardScaleRepairAuthorized permits a guarded repair startup only when the
+// exact identity is already in the certified roster (a same-Pod restart), or
+// when an active, approved scale-up step owns the identical closed/terminal
+// add-only enrollment. Ordinary replacements are never authorized here.
+func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID types.NodeID) (bool, error) {
+	applied, err := a.AppliedVoterIDs()
+	if err != nil {
+		return false, err
+	}
+	if slices.Contains(applied, nodeID) {
+		return guardScaleRestartPlanMatches(saved, nodeID), nil
+	}
+	step, active, err := a.ReplicaStep()
+	if err != nil {
+		return false, err
+	}
+	repair, repairOK := a.Repair()
+	return guardScaleRepairAuthorizedState(applied, step, active, repair, repairOK, saved, nodeID), nil
+}
+
+func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID types.NodeID) bool {
+	if saved.Sequence != V1Alpha2RepairAdd || saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) {
+		return false
+	}
+	if saved.Replacement.PodUID != "" {
+		podID, err := types.ManagedNodeID(saved.Replacement.PodUID)
+		if err != nil || podID != nodeID {
+			return false
+		}
+	}
+	return true
+}
+
+func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2ReplicaStep, active bool, repair V1Alpha2RepairRecord, repairOK bool, saved V1Alpha2RepairPlan, nodeID types.NodeID) bool {
+	if slices.Contains(applied, nodeID) {
+		return guardScaleRestartPlanMatches(saved, nodeID)
+	}
+	if !active || step.To != step.From+1 || saved.Sequence != V1Alpha2RepairAdd ||
+		saved.Generation != step.Generation || saved.DeploymentUID != step.DeploymentUID ||
+		saved.ExpectedConfigID != step.ConfigID || len(saved.FinalVoterIDs) != int(step.To) ||
+		saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) {
+		return false
+	}
+	if !repairOK || !reflect.DeepEqual(repair.Plan, saved) {
+		return false
+	}
+	if repair.State == "Closed" {
+		return true
+	}
+	return repair.State == "Completed" && repair.Completion != nil && repair.Completion.Kind == "Terminal" && slices.Contains(repair.Completion.FinalVoterIDs, nodeID)
+}
 
 const (
 	GuardOnlyVersion      = "before-ack-guard-v1"

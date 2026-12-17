@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/mrchypark/rhiza/internal/types"
 )
 
 var (
@@ -40,6 +42,7 @@ type V1Alpha2StatusSnapshot struct {
 	replicaStep             *V1Alpha2ReplicaStep
 	replicaCheck            *V1Alpha2ReplicaCheck
 	appliedVoterCount       *int32
+	appliedVoterIDs         []types.NodeID
 }
 
 func (s V1Alpha2StatusSnapshot) Ref() V1Alpha2ClusterRef          { return s.ref }
@@ -203,6 +206,10 @@ func (s *V1Alpha2StatusStore) snapshot(ref V1Alpha2ClusterRef, obj map[string]js
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	snap.replicaStep, snap.appliedVoterCount, err = parseV1Alpha2ReplicaStep(snap)
+	if err != nil {
+		return V1Alpha2StatusSnapshot{}, err
+	}
+	snap.appliedVoterIDs, err = parseV1Alpha2AppliedVoterIDs(snap, snap.appliedVoterCount)
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}

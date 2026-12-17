@@ -587,11 +587,23 @@ func validateRepairPromotionPaths(stagingDir, finalDir string) error {
 
 // The returned cleanup owns only the SDK handle. Failed/partial local evidence
 // is preserved; an existing adopted DataDir is never reconstructed over itself.
+func guardScaleRepairAllowed(a operator.V1Alpha2AdmissionSnapshot, saved operator.V1Alpha2RepairPlan, podUID string, nodeID types.NodeID, learner *quepaxa.Member) bool {
+	if learner == nil || saved.Replacement.PodUID != podUID || saved.Replacement.NodeID != nodeID || saved.Replacement.PublicKey != learner.PublicKey || saved.Replacement.PeerURL != learner.PeerURL {
+		return false
+	}
+	allowed, err := operator.GuardScaleRepairAuthorized(a, saved, nodeID)
+	return err == nil && allowed
+}
+
 func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, podName, podUID, identity, bootstrapPath, repairPath string, profile operator.V1Alpha2RuntimeProfile) (managedsql.Config, func() error, error) {
 	var empty managedsql.Config
 	noop := func() error { return nil }
-	if profile.GuardOnly != nil || os.Getenv(operator.GenerationGuardEnv) != "" {
-		return empty, noop, errors.New("guard-only writers require original membership")
+	guard, guardEnv := profile.GuardOnly, os.Getenv(operator.GenerationGuardEnv)
+	if guard == nil && guardEnv != "" || guard != nil && guardEnv != guard.Version {
+		return empty, noop, errors.New("managed writer guard differs from installed profile")
+	}
+	if guard != nil && !profile.Storage.EnableReconfiguration {
+		return empty, noop, errors.New("guard-only learner startup requires reconfiguration")
 	}
 	if err := operator.ValidateV1Alpha2ApplicationProfile(profile.ApplicationProtocol, profile.EvidenceFormat); err != nil {
 		return empty, noop, err
@@ -637,6 +649,16 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 		cfg.Runtime.PeerAddr = u.Host
 	}
 	cfg.Runtime.Learner = &quepaxa.Member{ID: replacement.NodeID, PublicKey: replacement.PublicKey, PeerURL: replacement.PeerURL}
+	if guard != nil {
+		store := &operator.V1Alpha2StatusStore{Kube: kube}
+		a, err := operator.LoadV1Alpha2Admission(ctx, store, ref)
+		if err != nil {
+			return empty, noop, err
+		}
+		if !guardScaleRepairAllowed(a, saved.Repair.Plan, podUID, cfg.Runtime.NodeID, cfg.Runtime.Learner) {
+			return empty, noop, errors.New("guard-only writers require original membership or an exact approved scale enrollment")
+		}
+	}
 	physical, member, err := node.New(&cfg.Runtime).PreparedStartupBindingDigestsForProtocol(cfg.Plan.ApplicationProtocol)
 	if err != nil {
 		return empty, noop, err
@@ -732,7 +754,11 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 		if err != nil {
 			return fail(repairPreparedVerificationFailed(err))
 		}
-		cfg.Prepared = prepared
+		if guard != nil {
+			cfg.GuardedScalePrepared = prepared
+		} else {
+			cfg.Prepared = prepared
+		}
 		cleanupRepairStagingArtifacts(filepath.Dir(cfg.Runtime.DataDir), capture.PlanDigest)
 		return cfg, closeBucket, nil
 	}
@@ -754,7 +780,11 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 	if err := writeRepairRestoredMarker(cfg.Runtime.DataDir, marker); err != nil {
 		return fail(repairPreparedVerificationFailed(fmt.Errorf("write repair readiness marker: %w", err)))
 	}
-	cfg.Prepared = prepared
+	if guard != nil {
+		cfg.GuardedScalePrepared = prepared
+	} else {
+		cfg.Prepared = prepared
+	}
 	cleanupRepairStagingArtifacts(filepath.Dir(cfg.Runtime.DataDir), capture.PlanDigest)
 	return cfg, closeBucket, nil
 }
