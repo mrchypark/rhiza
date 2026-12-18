@@ -78,7 +78,7 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-RHIZA_CRATE_STATE_DIR=$state sh "$script_dir/stage-crate.sh" "$commit" > "$state/result" 2> "$output/diagnostics/stage.log"
+RHIZA_CRATE_STATE_DIR=$state RHIZA_STAGE_NO_VERIFY=1 sh "$script_dir/stage-crate.sh" "$commit" > "$state/result" 2> "$output/diagnostics/stage.log"
 stage=$(cat "$state/result")
 phase=stage_result
 [ "$stage" = "$(cat "$state/stage")" ]

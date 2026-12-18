@@ -237,6 +237,25 @@ jobs:
           )
           go test -race . -run '^TestS3(Membership|VoterIdentity)' -count=1 -timeout=8m
 
+  rust-ffi-race:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: 1
+      GOEXPERIMENT: cgocheck2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: FFI lifecycle and concurrency
+        run: go test -race ./cmd/rhiza-ffi
+
   rust-sdk:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -271,10 +290,6 @@ jobs:
           fi
       - uses: rui314/setup-mold@v1
         if: runner.os == 'Linux'
-      - name: FFI lifecycle and concurrency
-        env:
-          GOEXPERIMENT: cgocheck2
-        run: go test -race ./cmd/rhiza-ffi
       - name: Rust format
         run: cargo fmt --manifest-path sdk/rust/Cargo.toml --check
       - name: Build shared native archive once
@@ -443,7 +458,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","managed","vulnerability"]' || '["test","race","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","managed","vulnerability"]') }}
+        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]' || '["test","race","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]') }}
     steps:
       - *go-checkout
       - *go-setup
@@ -505,7 +520,7 @@ jobs:
           go test -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
           go test -race -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
       - name: Node foreground certified GC preparation and attribution
-        if: matrix.lane == 'boundaries'
+        if: matrix.lane == 'boundaries-fg'
         env:
           CGO_ENABLED: 1
         run: >-
@@ -513,7 +528,7 @@ jobs:
           -run '^(TestNodeForegroundCertifiedGCPreparationRequiresRealSealAndCurrent|TestNodeForegroundPreparationUsesFreshCanceledContexts|TestNodeForegroundPreparationDeadlineBridge|TestNodeArchiveExtentAttributionRowGate|TestNodeForegroundPublisherBusyCollectorBoundsConcurrentEvents|TestNodeForegroundArchiveBusy.*|TestNodeForegroundRecoveryPin.*|TestNodeForegroundOverloadSiteCollectorCountsFixedNames|TestCheckpointClaimLifecycle.*|TestNodeForegroundClaimLifecycle.*|TestNodeForegroundCheckpointClaimRetry.*|TestNodeForegroundBatchAdmissionCollectorAggregatesConcurrentEvents|TestInternalBatchAdmissionTaggedObserverAndDirectControlIsolation)$'
           -count=1 -timeout=1m
       - name: Node foreground certified GC preparation and attribution (race)
-        if: matrix.lane == 'boundaries'
+        if: matrix.lane == 'boundaries-fg'
         env:
           CGO_ENABLED: 1
         run: >-
@@ -589,7 +604,7 @@ jobs:
           go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
           go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
       - name: Managed checkpoint durability and retained reopen
-        if: matrix.lane == 'managed'
+        if: matrix.lane == 'managed-ckpt'
         env:
           CGO_ENABLED: 1
         run: >-
@@ -597,7 +612,7 @@ jobs:
           -run '^(TestManagedGraphAppliedHintCertificateSurvivesWALReopen|TestManagedGraphAdoptionReopen.*|TestServerCertifiedHintReplayPersistsBeforeApply|TestManagedInitialAdmissionCutAllowsOnlyLaterRecorderProgress|TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection|TestInternalRequestActualPostApplyCancellationRecoversExactOriginalWithControlISR|TestInternalRequestReopenedKVInitialAdmissionRetainsOwnedCutAcrossControlISR|TestInternalRequestReopenedKVInitialAdmissionRejectsApplicationISRAfterOwnedCut|TestManagedRequestStartupRetainsSelectedSealAcrossLaterCertifiedQCKP)$'
           -count=1 -timeout=60s
       - name: Managed checkpoint durability and retained reopen (race)
-        if: matrix.lane == 'managed'
+        if: matrix.lane == 'managed-ckpt'
         env:
           CGO_ENABLED: 1
         run: >-
