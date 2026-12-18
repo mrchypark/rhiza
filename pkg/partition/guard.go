@@ -22,6 +22,8 @@ type GuardConfig struct {
 	Kubernetes            *operator.Kubernetes
 	Endpoint, Token       string
 	ServiceUID, SourceUID string
+	Durability            string
+	AllowAsyncLossConsent bool
 }
 
 type selection struct{ uid, rv string }
@@ -41,6 +43,9 @@ var serviceLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 // change. Endpoint must use the Service's short DNS name and /partition.
 // Supply both UIDs from trusted provisioning, not from a snapshot response.
 func NewGuardedLearner(partition, table string, cfg GuardConfig) (*Learner, error) {
+	if strings.EqualFold(cfg.Durability, "async") && !cfg.AllowAsyncLossConsent {
+		return nil, errors.New("async partition learner requires explicit loss consent")
+	}
 	source, err := remoteSource(cfg.Endpoint, cfg.Token, true)
 	if err != nil {
 		return nil, err

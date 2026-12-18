@@ -35,9 +35,33 @@ type V1Alpha2ClusterSpec struct {
 	LogicalID                   string                     `json:"logicalID"`
 	Replicas                    *int32                     `json:"replicas"`
 	Workload                    V1Alpha2Workload           `json:"workload"`
-	AutomaticRecovery           string                     `json:"automaticRecovery,omitempty"`
-	ProvisionalRetentionSeconds *int64                     `json:"provisionalRetentionSeconds,omitempty"`
-	DeletionPolicy              string                     `json:"deletionPolicy,omitempty"`
+	AutomaticRecovery           string                        `json:"automaticRecovery,omitempty"`
+	ProvisionalRetentionSeconds *int64                        `json:"provisionalRetentionSeconds,omitempty"`
+	DeletionPolicy              string                        `json:"deletionPolicy,omitempty"`
+	PartitionReaders            []V1Alpha2PartitionReaderSpec `json:"partitionReaders,omitempty"`
+}
+
+// V1Alpha2PartitionIndexSpec declares a local SQLite read index on a partition reader.
+type V1Alpha2PartitionIndexSpec struct {
+	Name    string   `json:"name"`
+	Columns []string `json:"columns"`
+	Unique  bool     `json:"unique,omitempty"`
+}
+
+// V1Alpha2PartitionReaderSpec declares an independent non-voting partition reader workload.
+type V1Alpha2PartitionReaderSpec struct {
+	Name                   string                       `json:"name"`
+	Partition              string                       `json:"partition"`
+	Table                  string                       `json:"table"`
+	Kind                   string                       `json:"kind,omitempty"`
+	Replicas               int32                        `json:"replicas"`
+	RefreshIntervalSeconds int32                        `json:"refreshIntervalSeconds,omitempty"`
+	Image                  string                       `json:"image"`
+	Port                   int32                        `json:"port,omitempty"`
+	SourceServiceName      string                       `json:"sourceServiceName,omitempty"`
+	CredentialsSecretName  string                       `json:"credentialsSecretName"`
+	AllowAsyncLossConsent  bool                         `json:"allowAsyncLossConsent,omitempty"`
+	Indexes                []V1Alpha2PartitionIndexSpec `json:"indexes,omitempty"`
 }
 
 // ManagedPVC pairs per-ordinal claims with the managed application protocol.
@@ -240,7 +264,7 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		}
 		seen[container.Name] = true
 	}
-	return nil
+	return validatePartitionReaderStructural(c.Spec.PartitionReaders)
 }
 
 func validateV1Alpha2PodMetadata(m *V1Alpha2PodMetadata) error {
@@ -473,6 +497,7 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 	previous := old.Spec
 	if previous.ManagedPVC() && next.Spec.ManagedPVC() {
 		previous.Replicas = next.Spec.Replicas
+		previous.PartitionReaders = next.Spec.PartitionReaders
 	}
 	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, next.Spec) {
 		return fmt.Errorf("persistent voter configuration is immutable")

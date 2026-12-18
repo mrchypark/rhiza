@@ -33,6 +33,7 @@ const ReplicaModeManaged ReplicaMode = "managed-read-only"
 type ManagedReplicaConfig struct {
 	ReplicaConfig
 	Profile                    network.ManagedPeerProfile
+	GenerationAnchorHash       [32]byte
 	BootstrapMembers           []Member
 	ObjStoreDurability         ObjectStoreDurability
 	ObjStoreArchiveCompression bool
@@ -41,14 +42,15 @@ type ManagedReplicaConfig struct {
 }
 
 type managedReplica struct {
-	archiveTip      quepaxa.Slot
-	source          thanos.Bucket
-	prefix          string
-	profile         network.ManagedPeerProfile
-	cluster         quepaxa.Cluster
-	policy          sqlpolicy.MaterializationPolicy
-	window          uint64
-	reconfiguration bool
+	archiveTip           quepaxa.Slot
+	source               thanos.Bucket
+	prefix               string
+	profile              network.ManagedPeerProfile
+	generationAnchorHash [32]byte
+	cluster              quepaxa.Cluster
+	policy               sqlpolicy.MaterializationPolicy
+	window               uint64
+	reconfiguration      bool
 }
 
 type managedPinnedClusterResolver struct {
@@ -214,6 +216,9 @@ func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 		}
 		return errManagedArchiveBehind
 	}
+	if err := validateManagedArchiveAndAnchor(r.managed, view); err != nil {
+		return err
+	}
 	if view.Base() > quepaxa.Slot(r.material.Tip()) {
 		if err := r.restoreManagedBase(ctx, view); err != nil {
 			return err
@@ -312,10 +317,17 @@ func (r *ReadReplica) verifyManagedCheckpointJoin(ctx context.Context, seal quep
 	return nil
 }
 
+func validateManagedArchiveAndAnchor(m *managedReplica, view *recovery.ReadOnlyView) error {
+	if m != nil && m.generationAnchorHash != ([32]byte{}) && view.Base() == 0 {
+		return fmt.Errorf("%w: recovered generation archive requires non-zero checkpoint base", errManagedArchiveFatal)
+	}
+	return nil
+}
+
 func (r *ReadReplica) restoreManagedBase(ctx context.Context, view *recovery.ReadOnlyView) error {
 	seal, decision, ok := view.RecoveryBase()
-	if !ok || seal.Index != view.Base() || seal.GenerationAnchorHash != ([32]byte{}) {
-		return fmt.Errorf("managed reader requires an unanchored certified checkpoint")
+	if !ok || seal.Index != view.Base() || seal.GenerationAnchorHash != r.managed.generationAnchorHash {
+		return fmt.Errorf("managed reader requires a certified checkpoint matching generation anchor")
 	}
 	if err := r.verifyManagedCheckpointJoin(ctx, seal); err != nil {
 		return err
@@ -362,8 +374,17 @@ func OpenManagedReadReplica(ctx context.Context, cfg ManagedReplicaConfig) (*Rea
 func (cfg ManagedReplicaConfig) binding() (*managedReplica, error) {
 	p := cfg.Profile
 	policy, window, err := types.ManagedApplicationPolicy(p.ApplicationProtocol)
-	if err != nil || policy != sqlpolicy.ManagedRequestMaterializationPolicy || p.Generation != 0 {
-		return nil, fmt.Errorf("managed reader requires generation zero and the append-only SQL/KV protocol")
+	if err != nil || policy != sqlpolicy.ManagedRequestMaterializationPolicy {
+		return nil, fmt.Errorf("managed reader requires the append-only SQL/KV protocol")
+	}
+	if p.Generation < 0 {
+		return nil, fmt.Errorf("managed reader generation must be non-negative")
+	}
+	if p.Generation == 0 && cfg.GenerationAnchorHash != ([32]byte{}) {
+		return nil, fmt.Errorf("managed reader generation zero cannot bind a generation anchor hash")
+	}
+	if p.Generation > 0 && cfg.GenerationAnchorHash == ([32]byte{}) {
+		return nil, fmt.Errorf("managed reader for recovered generation requires GenerationAnchorHash")
 	}
 	if cfg.ClusterID == "" || path.Base(cfg.ClusterID) != cfg.ClusterID || cfg.ClusterID == "." || cfg.ClusterID == ".." ||
 		cfg.ObjStorePrefix == "" || path.Clean(cfg.ObjStorePrefix) != cfg.ObjStorePrefix || cfg.AdminToken == "" || len(cfg.LocalGraphNodePropertyIndexes) != 0 {
@@ -392,5 +413,12 @@ func (cfg ManagedReplicaConfig) binding() (*managedReplica, error) {
 	if err != nil || digest != p.BootstrapPlanDigest {
 		return nil, fmt.Errorf("managed reader bootstrap plan mismatch")
 	}
-	return &managedReplica{profile: p, cluster: quepaxa.Cluster{ConfigID: 1, Members: members}, policy: policy, window: window, reconfiguration: cfg.EnableReconfiguration}, nil
+	return &managedReplica{
+		profile:              p,
+		generationAnchorHash: cfg.GenerationAnchorHash,
+		cluster:              quepaxa.Cluster{ConfigID: 1, Members: members},
+		policy:               policy,
+		window:               window,
+		reconfiguration:      cfg.EnableReconfiguration,
+	}, nil
 }
