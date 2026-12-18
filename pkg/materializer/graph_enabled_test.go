@@ -1359,7 +1359,7 @@ func TestGraphResultsAreStableAcrossMaterializerIndexAndParameterOrder(t *testin
 }
 
 func TestGraphQueryWorkLimitRecordsRejectedReceiptAndAdvancesReplay(t *testing.T) {
-	if options := graphQueryOptions(); options.MaxWork != MaxGraphQueryWork {
+	if options := graphQueryOptions(); options.MaxWork != uint64(MaxGraphQueryWork) {
 		t.Fatalf("graph query work limit=%d, want fixed limit %d", options.MaxWork, MaxGraphQueryWork)
 	}
 	ctx := context.Background()
@@ -1449,7 +1449,7 @@ func TestGraphQueryWorkLimitRecordsRejectedReceiptAndAdvancesReplay(t *testing.T
 	inspectionCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	inspection, err := m.graph.db.QueryContext(inspectionCtx, unchangedQuery, nil, latticedb.QueryOptions{
-		MaxRows: MaxReturningRows, MaxWork: MaxGraphQueryWork, MaxBytes: 64 << 20,
+		MaxRows: uint64(MaxReturningRows), MaxWork: uint64(MaxGraphQueryWork), MaxBytes: 64 << 20,
 	})
 	if err != nil {
 		t.Fatalf("bounded rollback inspection: %v", err)

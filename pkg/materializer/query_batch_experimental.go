@@ -19,7 +19,7 @@ import (
 // ExperimentalQueryBatchLimit and ExperimentalQueryBatchTimeout bound input
 // and request work; SQLite cleanup must still complete before releasing locks.
 const ExperimentalQueryBatchLimit = 64
-const ExperimentalQueryBatchTimeout = 2 * time.Second
+var ExperimentalQueryBatchTimeout = 2 * time.Second
 
 type ExperimentalBatchQuery struct {
 	SQL  string

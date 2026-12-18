@@ -232,7 +232,7 @@ func validateIndependentEvidence(scope independentScope, ev *IndependentEvidence
 		return fmt.Errorf("fencing: independent evidence is incomplete")
 	}
 	observedAt, err := time.Parse(time.RFC3339, ev.ObservedAt)
-	if err != nil || observedAt.After(time.Now().Add(attestationClockSkew)) {
+	if err != nil || observedAt.After(time.Now().Add(operatorTimeouts().AttestationClockSkew)) {
 		return fmt.Errorf("fencing: independent evidence observation time is invalid")
 	}
 	if ev.RequestHash != scope.requestHash || ev.LedgerHash != scope.ledgerHash {
@@ -317,7 +317,7 @@ func validateEvidenceStorage(want AttestationStoreScope, got *EvidenceStorage) e
 	if got.scope() != want {
 		return fmt.Errorf("fencing: storage evidence is bound to another location")
 	}
-	if got.QuietWindowSeconds < minIndependentQuietWindowSeconds || int64(got.QuietWindowSeconds) > maxPolicySeconds {
+	if got.QuietWindowSeconds < int(operatorTimeouts().IndependentQuietWindowMinSeconds) || int64(got.QuietWindowSeconds) > maxPolicySeconds {
 		return fmt.Errorf("fencing: storage quiet window is too short")
 	}
 	for _, snapshot := range []StorageSnapshot{got.Before, got.After} {
@@ -333,7 +333,7 @@ func validateEvidenceStorage(want AttestationStoreScope, got *EvidenceStorage) e
 	if fromErr != nil || toErr != nil || to.Sub(from) < time.Duration(got.QuietWindowSeconds)*time.Second {
 		return fmt.Errorf("fencing: storage evidence does not span its quiet window")
 	}
-	if to.After(time.Now().Add(attestationClockSkew)) {
+	if to.After(time.Now().Add(operatorTimeouts().AttestationClockSkew)) {
 		return fmt.Errorf("fencing: storage evidence observes a future window")
 	}
 	return nil

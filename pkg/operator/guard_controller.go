@@ -26,7 +26,7 @@ const (
 var guardTransport = &http.Transport{DisableKeepAlives: true}
 
 func guardHTTPClient() *http.Client {
-	return &http.Client{Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: operatorTimeouts().HTTPTimeout, Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*storage.MeteredBucket, error) {

@@ -53,7 +53,7 @@ func RunModeController(ctx context.Context, k *Kubernetes, name string, finalize
 	if k == nil || !validNamespace(k.Namespace) || name != "" && !validNamespace(name) || finalize == nil {
 		return errors.New("invalid mode controller configuration")
 	}
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(operatorTimeouts().ModePollInterval)
 	defer tick.Stop()
 	for {
 		if name != "" {

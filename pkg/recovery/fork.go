@@ -60,7 +60,7 @@ type forkIntent struct {
 	Reconfiguration      bool     `json:"reconfiguration,omitempty"`
 }
 
-const forkLease = 10 * time.Minute
+var forkLease = 10 * time.Minute
 
 // Fork copies a verified, pinned archive generation and its recovery
 // checkpoint into an isolated target prefix. The caller must fence every old

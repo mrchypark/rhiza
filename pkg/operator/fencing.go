@@ -299,8 +299,9 @@ func cloneClient(c *http.Client) *http.Client {
 	cc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	if cc.Timeout == 0 || cc.Timeout > maxFenceTimeout {
-		cc.Timeout = maxFenceTimeout
+	limit := operatorTimeouts().MaxFenceTimeout
+	if cc.Timeout == 0 || cc.Timeout > limit {
+		cc.Timeout = limit
 	}
 	return &cc
 }

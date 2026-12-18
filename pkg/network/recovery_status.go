@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const (
+var (
 	recoveryStatusTimeout  = 2 * time.Second
 	recoveryArchiveTimeout = 30 * time.Second
 )

@@ -75,7 +75,7 @@ func validateSQLCommand(command types.SQLCommand, verifyChecksum bool) error {
 			if !statement.WantRows {
 				return fmt.Errorf("expected_returned_rows requires want_rows")
 			}
-			if *statement.ExpectedReturnedRows < 0 || *statement.ExpectedReturnedRows > MaxReturningRows {
+			if *statement.ExpectedReturnedRows < 0 || *statement.ExpectedReturnedRows > int64(MaxReturningRows) {
 				return fmt.Errorf("expected_returned_rows must be between 0 and %d", MaxReturningRows)
 			}
 		}
@@ -314,8 +314,8 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 			}
 			value := prior.Rows[0][column]
 			resolvedBytes += sqlValueSize(value)
-			if resolvedBytes > MaxMutationResultBytes {
-				return result, fmt.Errorf("resolved output references exceed %d bytes", MaxMutationResultBytes)
+			if resolvedBytes > maxMutationResultBytes() {
+				return result, fmt.Errorf("resolved output references exceed %d bytes", maxMutationResultBytes())
 			}
 			args[ref.ArgIndex] = value
 		}

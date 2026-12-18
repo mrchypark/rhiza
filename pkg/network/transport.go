@@ -35,9 +35,11 @@ func managedKVExecutionPolicy(policy sqlpolicy.MaterializationPolicy) bool {
 	return policy == sqlpolicy.ManagedSQLKVMaterializationPolicy || policy == sqlpolicy.ManagedRequestMaterializationPolicy || policy == sqlpolicy.ManagedGraphRequestMaterializationPolicy
 }
 
-const peerRPCTimeout = 5 * time.Second
-const checkpointPrepareTimeout = 5 * time.Minute
-const peerIdleTimeout = 30 * time.Second
+var (
+	peerRPCTimeout           = 5 * time.Second
+	checkpointPrepareTimeout = 5 * time.Minute
+	peerIdleTimeout          = 30 * time.Second
+)
 
 // Keep-alive protects active streams during long peer computations. Superseded
 // configuration transports are retired explicitly instead of accumulating.

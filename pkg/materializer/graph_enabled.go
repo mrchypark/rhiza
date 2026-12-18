@@ -1339,7 +1339,7 @@ func (m *Materializer) GraphQueryAt(ctx context.Context, cypher string, args map
 }
 
 func graphQueryOptions() latticedb.QueryOptions {
-	return latticedb.QueryOptions{MaxRows: MaxReturningRows, MaxWork: MaxGraphQueryWork, MaxBytes: MaxResultBytes}
+	return latticedb.QueryOptions{MaxRows: uint64(MaxReturningRows), MaxWork: uint64(MaxGraphQueryWork), MaxBytes: uint64(MaxResultBytes)}
 }
 
 func ValidateGraphReachableRequest(request types.GraphReachableRequest) error {
@@ -1349,8 +1349,8 @@ func ValidateGraphReachableRequest(request types.GraphReachableRequest) error {
 		return fmt.Errorf("invalid graph reachability direction %q", request.Direction)
 	}
 	if request.StartLabel == "" || request.StartProperty == "" || request.EdgeType == "" || request.ResultProperty == "" ||
-		request.MaxDepth == 0 || request.MaxDepth > MaxGraphReachableDepth || request.MaxResults == 0 || request.MaxResults > MaxReturningRows ||
-		request.MaxScannedEdges == 0 || request.MaxScannedEdges > MaxGraphReachableEdges || request.MaxBytes == 0 || request.MaxBytes > MaxResultBytes {
+		request.MaxDepth == 0 || request.MaxDepth > uint32(MaxGraphReachableDepth) || request.MaxResults == 0 || request.MaxResults > uint(MaxReturningRows) ||
+		request.MaxScannedEdges == 0 || request.MaxScannedEdges > uint(MaxGraphReachableEdges) || request.MaxBytes == 0 || request.MaxBytes > uint(MaxResultBytes) {
 		return fmt.Errorf("invalid graph reachability request")
 	}
 	if _, err := graphArg(request.StartValue); err != nil {

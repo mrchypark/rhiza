@@ -88,4 +88,40 @@ type ExecutionConfig struct {
 	MaxWALBytes           int64         `json:"max_wal_bytes"`
 	MaxConcurrentReads    int           `json:"max_concurrent_reads"`
 	MaxLongPollReads      int           `json:"max_long_poll_reads"`
+
+	// Runtime tuning (optional; zero values use safe operational defaults)
+	HTTPReadTimeout               time.Duration `json:"http_read_timeout,omitempty"`
+	HTTPWriteTimeout              time.Duration `json:"http_write_timeout,omitempty"`
+	HTTPIdleTimeout               time.Duration `json:"http_idle_timeout,omitempty"`
+	ShutdownTimeout               time.Duration `json:"shutdown_timeout,omitempty"`
+	DrainTimeout                  time.Duration `json:"drain_timeout,omitempty"`
+	WALSegmentMaxBytes            int64         `json:"wal_segment_max_bytes,omitempty"`
+	LocalCheckpointMaxBytes       uint64        `json:"local_checkpoint_max_bytes,omitempty"`
+	LocalDescriptorMaxBytes       int           `json:"local_descriptor_max_bytes,omitempty"`
+	RecoveryLeaseDuration         time.Duration `json:"recovery_lease_duration,omitempty"`
+	RecoveryRenewInterval         time.Duration `json:"recovery_renew_interval,omitempty"`
+	LocalRPCTimeout               time.Duration `json:"local_rpc_timeout,omitempty"`
+	PeerRPCTimeout                time.Duration `json:"peer_rpc_timeout,omitempty"`
+	PeerIdleTimeout               time.Duration `json:"peer_idle_timeout,omitempty"`
+	CheckpointPrepareTimeout      time.Duration `json:"checkpoint_prepare_timeout,omitempty"`
+	RecoveryStatusTimeout         time.Duration `json:"recovery_status_timeout,omitempty"`
+	RecoveryArchiveTimeout        time.Duration `json:"recovery_archive_timeout,omitempty"`
+	ArchiveSyncTimeout            time.Duration `json:"archive_sync_timeout,omitempty"`
+	ForkLeaseDuration             time.Duration `json:"fork_lease_duration,omitempty"`
+	MaxRequestBodyBytes           int64         `json:"max_request_body_bytes,omitempty"`
+	MaxRetainedDecisionSlots      int           `json:"max_retained_decision_slots,omitempty"`
+	FrozenRecoveryTimeout         time.Duration `json:"frozen_recovery_timeout,omitempty"`
+	MaxSQLBytes                   int           `json:"max_sql_bytes,omitempty"`
+	MaxSQLStatements              int           `json:"max_sql_statements,omitempty"`
+	MaxSQLArgs                    int           `json:"max_sql_args,omitempty"`
+	MaxSQLResultColumns           int           `json:"max_sql_result_columns,omitempty"`
+	MaxReturningRows              int           `json:"max_returning_rows,omitempty"`
+	MaxResultBytes                int           `json:"max_result_bytes,omitempty"`
+	MaxMutationResultBytes        int           `json:"max_mutation_result_bytes,omitempty"`
+	MaxCellBytes                  int           `json:"max_cell_bytes,omitempty"`
+	MaxGraphReachableDepth        int           `json:"max_graph_reachable_depth,omitempty"`
+	MaxGraphReachableEdges        int           `json:"max_graph_reachable_edges,omitempty"`
+	MaxGraphQueryWork             int           `json:"max_graph_query_work,omitempty"`
+	MaxGraphPropertyIndexes       int           `json:"max_graph_property_indexes,omitempty"`
+	ExperimentalQueryBatchTimeout time.Duration `json:"experimental_query_batch_timeout,omitempty"`
 }

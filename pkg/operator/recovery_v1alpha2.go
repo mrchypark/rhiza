@@ -288,7 +288,7 @@ func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
 			return network.VoterRecoveryStatus{}, false
 		}
 		challenge := hex.EncodeToString(nonce[:])
-		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		callCtx, cancel := context.WithTimeout(ctx, operatorTimeouts().ProbeTimeout)
 		defer cancel()
 		port := podRecoveryProbePort(pod)
 		endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + "/recovery/probe?nonce=" + url.QueryEscape(challenge)
