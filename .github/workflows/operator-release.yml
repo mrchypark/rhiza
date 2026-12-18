@@ -12,7 +12,6 @@ on:
       - "deploy/**"
       - "go.mod"
       - "go.sum"
-      - "sdk/rust/Cargo.toml"
       - "scripts/test-operator-image-test.sh"
       - ".github/workflows/operator-release.yml"
   release:
@@ -55,7 +54,7 @@ jobs:
           uname -m > "$RUNNER_TEMP/operator-$ARCH/runner.txt"
           printf 'EVIDENCE=%s/operator-%s\n' "$RUNNER_TEMP" "$ARCH" >> "$GITHUB_ENV"
           printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
           test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Check the smoke harness without Docker
@@ -133,7 +132,7 @@ jobs:
           set -eu
           case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
           test "$RELEASE_TAG" = "v$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/operator-release-$ARCH"
@@ -249,7 +248,7 @@ jobs:
         working-directory: ${{ runner.temp }}/operator-digests
         run: |
           set -eu
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$GITHUB_WORKSPACE/sdk/rust/Cargo.toml" | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' "$GITHUB_WORKSPACE/deploy/helm/rhiza-operator/Chart.yaml" | head -n 1)
           for arch in amd64 arm64; do
             jq -e --arg arch "$arch" --arg revision "$GITHUB_SHA" --arg version "$version" '
               .architecture == $arch and .revision == $revision and .version == $version and
