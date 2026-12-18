@@ -535,12 +535,18 @@ storage, set `RHIZA_OBJSTORE_ARCHIVE_COMPRESSION=true` or
 `cfg.ObjStoreArchiveCompression = true` in Go on every voter before first
 startup. Start with empty data directories and a fresh archive prefix. The
 setting defaults to off and is fixed at registration. Keep it on restarts.
-Both durability modes are supported. The option is producer-only for a new
-direct HA cluster. Direct reconfiguration, consensus learner admission and
+Both durability modes are supported. Direct reconfiguration, consensus learner admission and
 promotion are supported when every voter and learner uses the same archive
 format and a matching decoder. Bootstrap Members are immutable; changing the
-codec, adopting an existing namespace, Local or single-voter use, managed or
-prepared startup, and operator generation seal/fork are unsupported.
+codec, adopting an existing namespace, Local or single-voter use, and
+standalone prepared startup are unsupported.
+
+For a **new managed multi-voter HA cluster**, set
+`Storage.objstore_archive_compression` to `true` in the immutable runtime
+profile before bootstrap. This selects `s2-v1` for managed append-only
+startup. [GuardOnly recovery](docs/guarded-before-ack-recovery.md) preserves
+the registered format across generation seal and fork. This is not a
+migration path for existing archives.
 
 Read-only OpenLearner and OpenReadReplica readers automatically decode s2-v1
 and inline-s2-v1 archives when built with a matching decoder. They take no
@@ -565,11 +571,12 @@ export RHIZA_OBJSTORE_ARCHIVE_INLINE=true
 
 In Go, set both `cfg.ObjStoreArchiveCompression = true` and
 `cfg.ObjStoreArchiveInline = true`. Inline defaults to off and never enables
-compression implicitly. The same new, direct multi-voter HA restrictions
+compression implicitly. For managed HA, set both
+`Storage.objstore_archive_compression` and `Storage.objstore_archive_inline`
+to `true` in the runtime profile. The same new multi-voter HA restrictions
 apply, and storage must support conditional writes. Direct reconfiguration,
 consensus learner admission and promotion are supported with matching
-settings on every voter and learner. Local, single-voter, managed or prepared
-startup, and operator generation seal/fork remain unsupported. Read-only
+settings on every voter and learner. Read-only
 OpenLearner and OpenReadReplica readers consume inline-s2-v1 archives with a
 matching decoder without publishing archives or checkpoints. Keep both
 settings on restart. Existing clusters, including S2 clusters, cannot switch
