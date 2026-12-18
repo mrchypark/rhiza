@@ -684,9 +684,6 @@ func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot
 				return r.applyCertified(ctx)
 			}
 			if len(response.Decisions) == 0 {
-				if r.managed != nil {
-					return fmt.Errorf("managed peer %s omitted certified slot %d", member.ID, r.core.Tip()+1)
-				}
 				if firstErr == nil {
 					firstErr = fmt.Errorf("peer %s omitted slot %d", member.ID, r.core.Tip()+1)
 				}
@@ -788,18 +785,33 @@ func (r *ReadReplica) KVGet(ctx context.Context, req KVGetRequest) (KVGetRespons
 	return r.api.KVGet(ctx, req)
 }
 func (r *ReadReplica) GraphQuery(ctx context.Context, req GraphQueryRequest) (GraphResult, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphResult{}, ErrNotReady
+	}
 	return r.api.GraphQuery(ctx, req)
 }
 func (r *ReadReplica) GraphReachable(ctx context.Context, req GraphReachableRequest) (GraphReachableResult, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphReachableResult{}, ErrNotReady
+	}
 	return r.api.GraphReachable(ctx, req)
 }
 func (r *ReadReplica) GraphChanges(ctx context.Context, req GraphStreamReadRequest) (GraphStreamReadResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamReadResponse{}, ErrNotReady
+	}
 	return r.api.GraphChanges(ctx, req)
 }
 func (r *ReadReplica) GraphStreamRead(ctx context.Context, req GraphStreamReadRequest) (GraphStreamReadResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamReadResponse{}, ErrNotReady
+	}
 	return r.api.GraphStreamRead(ctx, req)
 }
 func (r *ReadReplica) GraphStreamOffset(ctx context.Context, req GraphStreamOffsetRequest) (GraphStreamOffsetResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamOffsetResponse{}, ErrNotReady
+	}
 	return r.api.GraphStreamOffset(ctx, req)
 }
 func (r *ReadReplica) RequestStatus(ctx context.Context, req RequestStatusRequest) (RequestStatusResponse, error) {

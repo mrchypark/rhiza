@@ -9,6 +9,7 @@ package main
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -45,7 +46,11 @@ var readerHandles = make(map[uint64]*readerEntry)
 
 func goReader(handle uint64, input []byte) []byte {
 	var call callEnvelope
-	if validInput(input) != nil || !jsontext.Value(input).IsValid() || decodeStrict(input, &call) != nil || len(call.Request) == 0 || call.Request[0] != '{' {
+	if validInput(input) != nil || !jsontext.Value(input).IsValid() || decodeStrict(input, &call) != nil {
+		return marshalError("invalid_request", "invalid reader call")
+	}
+	trimmedReq := bytes.TrimSpace(call.Request)
+	if len(trimmedReq) == 0 || trimmedReq[0] != '{' {
 		return marshalError("invalid_request", "invalid reader call")
 	}
 	if handle == 0 && call.Operation == "open" {

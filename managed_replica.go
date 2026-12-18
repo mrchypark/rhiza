@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path"
@@ -99,10 +100,14 @@ func managedTransportInterrupted(err error) bool {
 		return true
 	}
 	var networkErr net.Error
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) ||
 		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.As(err, &networkErr) && networkErr.Timeout()
 }
+
+var errManagedArchiveFatal = errors.New("managed archive fatal error")
 
 func (r *ReadReplica) syncManaged(ctx context.Context) error {
 	if quepaxa.Slot(r.material.Tip()) >= r.core.CompactionFloor() {
@@ -121,7 +126,7 @@ func (r *ReadReplica) syncManaged(ctx context.Context) error {
 		}
 	}
 	err := r.syncManagedArchive(ctx)
-	if err != nil && !errors.Is(err, context.Canceled) && !managedTransportInterrupted(err) && !errors.Is(err, errManagedArchiveBehind) {
+	if err != nil && errors.Is(err, errManagedArchiveFatal) {
 		r.latchLearnerCheckpointFailure(err)
 	}
 	return err
@@ -149,12 +154,15 @@ func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("verify managed replica archive: %w", err)
 	}
+	if view.Tip() == 0 && m.archiveTip == 0 && r.core.Tip() == 0 {
+		return fmt.Errorf("managed archive not yet published")
+	}
 	if view.Tip() == 0 || view.Tip() < m.archiveTip {
-		return fmt.Errorf("managed archive missing or regressed")
+		return fmt.Errorf("%w: managed archive missing or regressed", errManagedArchiveFatal)
 	}
 	if view.Tip() < r.core.Tip() {
 		if hash, ok := r.core.PrefixHash(view.Tip()); !ok || hash != view.PrefixHash() {
-			return fmt.Errorf("managed archive conflicts with replica prefix")
+			return fmt.Errorf("%w: managed archive conflicts with replica prefix", errManagedArchiveFatal)
 		}
 		return errManagedArchiveBehind
 	}

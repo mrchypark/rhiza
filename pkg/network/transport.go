@@ -735,7 +735,7 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 			return nil, quepaxa.ErrCompacted
 		case peerErrorRetryable:
 			if err == nil {
-				return nil, fmt.Errorf("peer retryable response omitted error")
+				err = errors.New("peer retryable response omitted error")
 			}
 			retryable := &peerRetryableResponseError{cause: err}
 			if operation == peerfb.OperationReadIndex {
