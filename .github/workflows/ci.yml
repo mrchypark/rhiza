@@ -239,10 +239,10 @@ jobs:
 
   rust-sdk:
     needs: changes
-    if: (github.event_name != 'pull_request' || matrix.os == 'ubuntu-latest') && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: 1
