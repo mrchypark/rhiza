@@ -175,12 +175,6 @@ func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg manageds
 		return reconcileReplacement(ctx, host, cfg)
 	}
 	logLabel := "managed replacement"
-	if cfg.ExperimentalGenerationGuard {
-		logLabel = "managed replica scale"
-		reconcile = func(ctx context.Context) (string, error) {
-			return host.ReconcileExternalReplicas(ctx)
-		}
-	}
 	last := ""
 	for {
 		if ctx.Err() != nil {

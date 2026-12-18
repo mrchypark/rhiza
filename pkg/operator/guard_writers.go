@@ -70,7 +70,7 @@ func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSna
 	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) || !w.source.scale.matches(s) {
 		return nil, errors.Join(fmt.Errorf("guard probe roster changed"), err)
 	}
-	live, err := w.verifyWriters(ctx, w.source)
+	live, err := w.verifySourceWriters(ctx, w.source)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func guardProbeRestarting(pod object) bool {
 
 func matchGuardProbePods(verified, live []object) error {
 	invalid := fmt.Errorf("guard probe inventory changed")
-	if len(live) < 3 || len(live) != len(verified) {
+	if len(live) != len(verified) {
 		return invalid
 	}
 	expected := map[string]object{}
@@ -152,19 +152,28 @@ func (g *guardWriters) VerifyBeforeAckGuards(ctx context.Context, s V1Alpha2Guar
 		s.SourceBinding != g.source.Target.Assignment.PhysicalBinding || s.Target != g.target.Target.Ref || s.TargetAssignment != g.target.Target.Assignment {
 		return fmt.Errorf("writer scope differs from recovery request")
 	}
-	for _, stage := range []guardStage{g.source, g.target} {
-		if _, err := g.verifyWriters(ctx, stage); err != nil {
-			return err
-		}
+	if _, err := g.verifySourceWriters(ctx, g.source); err != nil {
+		return err
+	}
+	if _, err := g.verifyWriters(ctx, g.target); err != nil {
+		return err
 	}
 	return nil
 }
 
-// Guarded assignments keep the immutable image/template/profile and one
-// revision-one ReplicaSet. Pods must match the current certified roster, which
-// starts as the original bootstrap set and advances only through approved
-// replica steps. Unknown, deleted and recreated writers cannot attest it.
 func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]object, error) {
+	return g.verifyWritersMode(ctx, stage, false)
+}
+
+func (g *guardWriters) verifySourceWriters(ctx context.Context, stage guardStage) ([]object, error) {
+	return g.verifyWritersMode(ctx, stage, true)
+}
+
+// Guarded assignments keep the immutable image/template/profile and one
+// revision-one ReplicaSet. Target verification requires the exact certified
+// roster; source verification also tolerates deleted voters and unstarted
+// Init-gated Deployment replacement Pods so scaling and GuardOnly DR remain live.
+func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, allowSourceReplacements bool) ([]object, error) {
 	k, p := g.kube, g.profile
 	t := stage.Target
 	ref := t.Ref
@@ -251,7 +260,11 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 		return nil, err
 	}
 	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
-	if pods.Metadata.Continue != "" || (len(pods.Items) != len(expectedIDs) && (!hasLearner || len(pods.Items) != len(expectedIDs)+1)) {
+	maxPods := len(expectedIDs)
+	if hasLearner {
+		maxPods++
+	}
+	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) || (allowSourceReplacements && len(pods.Items) > maxPods) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
 	roster := make(map[types.NodeID]bool, len(expectedIDs))
@@ -267,7 +280,14 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 		id := types.NodeID(nodeID)
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
-		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || (!isVoter && !isLearner) || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
+		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
+		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && !guardMainContainerStarted(pod) {
+			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || (!isVoter && !isLearner) || !ownerOK {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
 		if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
@@ -280,10 +300,27 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 			seenLearner = true
 		}
 	}
-	if len(roster) != 0 {
+	if !allowSourceReplacements && len(roster) != 0 {
 		return nil, fmt.Errorf("certified writer inventory incomplete")
 	}
 	return voters, nil
+}
+
+func guardMainContainerStarted(pod object) bool {
+	if str(nested(pod, "status", "phase")) != "Pending" {
+		return true
+	}
+	for _, raw := range list(nested(pod, "status", "containerStatuses")) {
+		cs := asObject(raw)
+		if started, _ := cs["started"].(bool); started {
+			return true
+		}
+		state := asObject(cs["state"])
+		if asObject(state["running"]) != nil || asObject(state["terminated"]) != nil || str(nested(cs, "lastState", "terminated", "containerID")) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // A pending CR /scale proposal is not certified membership. Recovery follows
