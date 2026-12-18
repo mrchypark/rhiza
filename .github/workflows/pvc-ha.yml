@@ -1,8 +1,7 @@
 name: PVC HA embedded recovery
 on:
-  push:
-    branches: [feature/pvc-ha]
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
