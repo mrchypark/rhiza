@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"time"
 
 	storage "github.com/mrchypark/rhiza/internal/objstore"
@@ -118,6 +119,18 @@ func armEmbeddedGuard(ctx context.Context, ann object, stamp string, pods []obje
 	return nil
 }
 
+func sameBootstrapRoster(members []V1Alpha2BootstrapMember, applied []types.NodeID) bool {
+	if len(members) != len(applied) {
+		return false
+	}
+	want := make([]types.NodeID, len(members))
+	for i, m := range members {
+		want[i] = m.Member.ID
+	}
+	slices.Sort(want)
+	return slices.Equal(want, applied)
+}
+
 func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) (guardStage, error) {
 	init, err := parseV1Alpha2ApplicationInit(s)
 	if err != nil {
@@ -133,6 +146,8 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 		if err != nil {
 			return guardStage{}, err
 		}
+	} else if applied, appliedErr := s.AppliedVoterIDs(); appliedErr == nil && len(applied) >= 3 && !sameBootstrapRoster(boot.Members, applied) {
+		voterIDs = applied
 	}
 	name, err := V1Alpha2GenesisDeploymentName(s.ref.UID)
 	if err != nil {

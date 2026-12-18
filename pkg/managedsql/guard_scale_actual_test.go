@@ -71,11 +71,11 @@ func TestGuardedHostUsesCommonReplicaStepProposal(t *testing.T) {
 	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[0].Runtime.NodeID}); !errors.Is(err, errGuardMembership) {
 		t.Fatalf("guarded public leave was not blocked: %v", err)
 	}
-	if err := hosts[0].ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}); !errors.Is(err, errGuardMembership) {
-		t.Fatalf("guarded public replacement was not blocked: %v", err)
+	if err := hosts[0].ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}); err == nil {
+		t.Fatal("empty guarded replacement plan was not rejected")
 	}
-	if plan, err := hosts[0].PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil); !errors.Is(err, errGuardMembership) || plan != nil {
-		t.Fatalf("guarded ordinary replacement planning was not blocked: plan=%v err=%v", plan, err)
+	if plan, err := hosts[0].PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil); err != nil || plan != nil {
+		t.Fatalf("healthy guarded cluster should not plan replacement: plan=%v err=%v", plan, err)
 	}
 }
 

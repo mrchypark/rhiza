@@ -55,12 +55,32 @@ func repairResumeFailure(stage repairResumeStage, err error) error {
 	return err
 }
 
+func (h *Host) ensureReplacementAllowedDuringGuard(ctx context.Context) error {
+	if !h.cfg.ExperimentalGenerationGuard {
+		return nil
+	}
+	if h.cfg.GuardServiceName == "" || h.cfg.Store == nil || h.cfg.Store.Kube == nil {
+		return errGuardMembership
+	}
+	if err := h.replicaDRBlocked(ctx); err != nil {
+		return err
+	}
+	active, err := operator.GuardServiceRecoveryActive(ctx, h.cfg.Store.Kube, h.cfg.Ref, h.cfg.GuardServiceName)
+	if err != nil {
+		return err
+	}
+	if active {
+		return errGuardMembership
+	}
+	return nil
+}
+
 // ReplaceVoter resumes only the exact closed replacement intent supplied by
 // the caller. It never proves physical death, executes pending SQL, or creates
 // a replacement identity; the Pod identity is validated by the status API.
 func (h *Host) ReplaceVoter(ctx context.Context, plan operator.V1Alpha2RepairPlan) error {
-	if h.cfg.ExperimentalGenerationGuard {
-		return errGuardMembership
+	if err := h.ensureReplacementAllowedDuringGuard(ctx); err != nil {
+		return err
 	}
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
