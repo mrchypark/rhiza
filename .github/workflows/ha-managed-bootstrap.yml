@@ -1,9 +1,26 @@
 name: HA managed kubelet bootstrap
 on:
   pull_request:
+    paths:
+      - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
+      - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "deploy/**"
+      - "Dockerfile*"
+      - "scripts/guard-recovery-ci.sh"
+      - ".github/workflows/ha-managed-bootstrap.yml"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:

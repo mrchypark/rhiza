@@ -2,10 +2,28 @@ name: HA read-only view providers
 
 on:
   pull_request:
+    paths:
+      - "internal/objstore/**"
+      - "pkg/node/**"
+      - "pkg/network/**"
+      - "pkg/checkpoint/**"
+      - "pkg/recovery/**"
+      - "pkg/managedsql/**"
+      - "pkg/quepaxa/**"
+      - "pkg/materializer/**"
+      - "cmd/rhiza-ha-init/**"
+      - ".github/workflows/ha-readonly-view.yml"
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -2,8 +2,24 @@ name: Operator image
 
 on:
   pull_request:
+    paths:
+      - "Dockerfile.operator"
+      - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
+      - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "internal/**"
+      - "deploy/**"
+      - "go.mod"
+      - "go.sum"
+      - "scripts/test-operator-image-test.sh"
+      - ".github/workflows/operator-release.yml"
   release:
     types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -38,7 +54,7 @@ jobs:
           uname -m > "$RUNNER_TEMP/operator-$ARCH/runner.txt"
           printf 'EVIDENCE=%s/operator-%s\n' "$RUNNER_TEMP" "$ARCH" >> "$GITHUB_ENV"
           printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
           test -n "$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - name: Check the smoke harness without Docker
@@ -116,7 +132,7 @@ jobs:
           set -eu
           case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
           test "$RELEASE_TAG" = "v$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/operator-release-$ARCH"
@@ -232,7 +248,7 @@ jobs:
         working-directory: ${{ runner.temp }}/operator-digests
         run: |
           set -eu
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$GITHUB_WORKSPACE/sdk/rust/Cargo.toml" | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' "$GITHUB_WORKSPACE/deploy/helm/rhiza-operator/Chart.yaml" | head -n 1)
           for arch in amd64 arm64; do
             jq -e --arg arch "$arch" --arg revision "$GITHUB_SHA" --arg version "$version" '
               .architecture == $arch and .revision == $revision and .version == $version and
@@ -271,3 +287,38 @@ jobs:
           path: ${{ runner.temp }}/operator-digests
           if-no-files-found: error
           retention-days: 14
+
+  publish-chart:
+    if: github.event_name == 'release'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.2
+      - name: Verify chart version matches release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -eu
+          chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
+          app_version=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
+          test "$RELEASE_TAG" = "v$chart_version"
+          test "$RELEASE_TAG" = "$app_version"
+      - name: Package and push Helm chart to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/helm-chart"
+          helm lint --strict deploy/helm/rhiza-operator
+          helm package deploy/helm/rhiza-operator --destination "$RUNNER_TEMP/helm-chart"
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          helm push "$RUNNER_TEMP/helm-chart"/rhiza-operator-*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
