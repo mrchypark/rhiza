@@ -64,7 +64,11 @@ sh "$worktree_dir/sdk/rust/scripts/prepare-native.sh"
 tar -cf - --exclude=./target -C "$worktree_dir/sdk/rust" . | tar -xf - -C "$stage_dir"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$stage_dir/Cargo.toml" | head -n 1)
-cargo package --manifest-path "$stage_dir/Cargo.toml" --locked >&2
+if [ "${RHIZA_STAGE_NO_VERIFY:-0}" = 1 ]; then
+    cargo package --manifest-path "$stage_dir/Cargo.toml" --locked --no-verify >&2
+else
+    cargo package --manifest-path "$stage_dir/Cargo.toml" --locked >&2
+fi
 
 crate=$(ls "$stage_dir"/target/package/*.crate)
 size=$(wc -c < "$crate" | tr -d ' ')

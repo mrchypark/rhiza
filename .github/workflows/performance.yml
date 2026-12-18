@@ -352,6 +352,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: true
       - name: Verify measurement-summary validation
         run: sh scripts/ci-local-compaction-summary_test.sh
       - name: Compare Local compaction and verify ACK restore

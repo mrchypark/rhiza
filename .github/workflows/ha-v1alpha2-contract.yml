@@ -39,6 +39,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: true
       - name: Focused unit and manifest tests
         run: |
           go test ./pkg/operator -run '^(TestPhase[123489]|TestAuthorityV1Alpha2|TestApplicationInit|TestRepairV1Alpha2|TestManagedMixedProfile)' -count=1 -timeout=60s
@@ -46,7 +47,14 @@ jobs:
           go test ./cmd/rhiza-operator -count=1 -timeout=60s
       - name: Phase 2, 3, 4, 8 and 9 race tests
         run: go test -race ./pkg/operator -run '^(TestPhase[23489]|TestAuthorityV1Alpha2|TestApplicationInit|TestRepairV1Alpha2|TestManagedMixedProfile)' -count=1 -timeout=60s
+      - name: Cache Kind binary
+        id: kind-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/kind
+          key: kind-v0.33.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install kind
+        if: steps.kind-cache.outputs.cache-hit != 'true'
         run: go install sigs.k8s.io/kind@v0.33.0
       - name: Actual baseline managed handoff qualification
         run: |
