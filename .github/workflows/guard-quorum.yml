@@ -8,7 +8,7 @@ permissions:
 jobs:
   quorum:
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         scenario: [quorum, restart-before-ack, restart-async]
     runs-on: ubuntu-24.04
