@@ -263,7 +263,7 @@ if grep -Eq '^RUN .*apt-get' Dockerfile.managed-ffi-contract; then echo 'managed
 grep -Fq 'ENTRYPOINT ["rhiza-operator"]' Dockerfile.managed-ffi-contract
 grep -Fq 'COPY --chmod=0755 scripts/managed-ffi-contract-entrypoint.sh /usr/local/bin/rhiza-ha-init' Dockerfile.managed-ffi-contract
 grep -Fq 'exec /usr/local/libexec/rhiza-ha-init "$@"' scripts/managed-ffi-contract-entrypoint.sh
-grep -Fq 'main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}' "$operator_builder"
+grep -Fq 'main["readinessProbe"] = c.ReadinessProbe' "$operator_builder"
 grep -Fq 'podSpec, err := V1Alpha2ManagedSQLPodSpec' "$operator_initializer"
 grep -Fq 'name=="rhizaclusters" and .kind=="RhizaCluster"' "$direct"
 grep -Fq 'create podchaos.chaos-mesh.org' "$direct"
