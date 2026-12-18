@@ -223,7 +223,7 @@ func TestDiskCacheEvictionAndRestartAccounting(t *testing.T) {
 }
 
 func TestFeedLongPollChangeFeedAndCompaction(t *testing.T) {
-	store := NewFeedStore(FeedConfig{MaxBufferedOps: 3, MaxWait: 2 * time.Second})
+	store := NewFeedStore(FeedConfig{MaxBufferedOps: 3, MaxWait: 2 * time.Second, TrustHints: true})
 	scopeA := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
 	scopeB := Scope{SourceID: "src-1", Table: "grants", Partition: "B"}
 
@@ -466,4 +466,130 @@ func TestApplyFeedTypedPKCollisionPrevention(t *testing.T) {
 	if next.Rows[0][0] != int64(1) || next.Rows[0][2] != "int-role" || next.Rows[1][0] != "1" || next.Rows[1][2] != "str-updated" {
 		t.Fatalf("typed PK collision occurred: %v", next.Rows)
 	}
+}
+
+func TestFeedReviewRegressions(t *testing.T) {
+	t.Run("TrustHintsFalseDoesNotSkipUnnotifiedSlot", func(t *testing.T) {
+		store := NewFeedStore(FeedConfig{MaxBufferedOps: 10}) // TrustHints defaults to false
+		scope := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+		var cur atomic.Pointer[Snapshot]
+		s10 := feedSnapshot("A", 10, []any{"u1", "A", "r10"})
+		cur.Store(&s10)
+
+		srv := httptest.NewServer(FeedHandler(func(r *http.Request) (ResolvedSource, error) {
+			return ResolvedSource{
+				Scope: scope,
+				Key:   "tok",
+				Source: func(context.Context) (Snapshot, error) {
+					return *cur.Load(), nil
+				},
+			}, nil
+		}, store))
+		defer srv.Close()
+
+		remote, err := RemoteFeedSource(srv.URL+"/partition", "tok", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := remote(t.Context()); err != nil || got.Slot != 10 {
+			t.Fatalf("unexpected initial: %+v err=%v", got, err)
+		}
+		// Unnotified write at slot 11 + notified write at slot 12: must include u2 from slot 11!
+		s12 := feedSnapshot("A", 12, []any{"u1", "A", "r10"}, []any{"u2", "A", "r11"}, []any{"u3", "A", "r12"})
+		cur.Store(&s12)
+		store.RecordChanges(scope, 12, []ChangeOp{{Kind: OpUpsert, Row: []any{"u3", "A", "r12"}}})
+		got, err := remote(t.Context())
+		if err != nil || got.Slot != 12 || len(got.Rows) != 3 {
+			t.Fatalf("expected full state with unnotified slot 11 row, got %+v err=%v", got, err)
+		}
+	})
+
+	t.Run("OutOfOrderNotificationAndBlobDeepCopy", func(t *testing.T) {
+		store := NewFeedStore(FeedConfig{MaxBufferedOps: 10, TrustHints: true})
+		scope := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+		var cur atomic.Pointer[Snapshot]
+		s10 := feedSnapshot("A", 10, []any{"u1", "A", []byte("orig")})
+		cur.Store(&s10)
+		if _, _, err := store.loadSnapshot(t.Context(), scope, func(context.Context) (Snapshot, error) {
+			return *cur.Load(), nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		buf := []byte("aaaa")
+		store.RecordChanges(scope, 11, []ChangeOp{{Kind: OpUpsert, Row: []any{"u1", "A", buf}}})
+		buf[0] = 'Z' // mutate caller buffer after RecordChanges
+		raw, _, _, ok := store.tryFeed(scope, 10)
+		if !ok {
+			t.Fatal("expected feed to be available")
+		}
+		applied, err := applyFeed(s10, raw)
+		if err != nil || string(applied.Rows[0][2].([]byte)) != "aaaa" {
+			t.Fatalf("expected deep-copied blob 'aaaa', got %q err=%v", applied.Rows[0][2], err)
+		}
+
+		// Out-of-order notification (slot 12 then slot 11) must invalidate buffered feed.
+		store.RecordChanges(scope, 12, []ChangeOp{{Kind: OpUpsert, Row: []any{"u2", "A", []byte("v12")}}})
+		store.RecordChanges(scope, 11, []ChangeOp{{Kind: OpUpsert, Row: []any{"u3", "A", []byte("v11")}}})
+		if _, _, _, ok := store.tryFeed(scope, 10); ok {
+			t.Fatal("expected out-of-order notification to invalidate buffered feed")
+		}
+	})
+
+	t.Run("SameSlotExpiryNotTreatedAs304", func(t *testing.T) {
+		store := NewFeedStore(FeedConfig{})
+		scope := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+		var cur atomic.Pointer[Snapshot]
+		s1 := feedSnapshot("A", 10, []any{"u1", "A", "alive"}, []any{"u2", "A", "expiring"})
+		cur.Store(&s1)
+
+		srv := httptest.NewServer(FeedHandler(func(r *http.Request) (ResolvedSource, error) {
+			return ResolvedSource{
+				Scope: scope,
+				Key:   "tok",
+				Source: func(context.Context) (Snapshot, error) {
+					return *cur.Load(), nil
+				},
+			}, nil
+		}, store))
+		defer srv.Close()
+
+		remote, err := RemoteFeedSource(srv.URL+"/partition", "tok", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := remote(t.Context()); err != nil || len(got.Rows) != 2 {
+			t.Fatalf("unexpected initial: %+v err=%v", got, err)
+		}
+		// Same slot 10, but expired row removed -> must NOT return 304.
+		s2 := feedSnapshot("A", 10, []any{"u1", "A", "alive"})
+		cur.Store(&s2)
+		got2, err := remote(t.Context())
+		if err != nil || len(got2.Rows) != 1 {
+			t.Fatalf("expected updated snapshot with 1 row at same slot 10, got %+v err=%v", got2, err)
+		}
+	})
+
+	t.Run("WaiterRetainedDuringMaxPartitionsEviction", func(t *testing.T) {
+		store := NewFeedStore(FeedConfig{MaxPartitions: 1, MaxWait: 2 * time.Second})
+		scopeA := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+		scopeB := Scope{SourceID: "src-1", Table: "grants", Partition: "B"}
+		store.NotifyHint(scopeA, 10)
+
+		psA := store.state(scopeA)
+		done := make(chan time.Duration, 1)
+		start := time.Now()
+		go func() {
+			store.waitForSlot(t.Context(), psA, 10, time.Second)
+			done <- time.Since(start)
+		}()
+		time.Sleep(20 * time.Millisecond)
+		// Accessing B while A has an active waiter should not strand A's waiter.
+		_ = store.state(scopeB)
+		store.NotifyHint(scopeA, 11)
+		elapsed := <-done
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("waiter was stranded during eviction (elapsed=%v)", elapsed)
+		}
+	})
 }

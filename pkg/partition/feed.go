@@ -81,6 +81,8 @@ type partitionState struct {
 	bufferedSize int
 	needsCompact bool
 	notifyCh     chan struct{}
+	waiters      int
+	evicted      bool
 	lastAccess   time.Time
 }
 
@@ -168,17 +170,42 @@ func (fs *FeedStore) state(scope Scope) *partitionState {
 	if len(fs.partitions) >= fs.maxPartitions {
 		var oldestKey string
 		var oldestTime time.Time
+		var oldestState *partitionState
 		for pk, state := range fs.partitions {
 			state.mu.Lock()
 			t := state.lastAccess
+			w := state.waiters
 			state.mu.Unlock()
+			// Prefer evicting idle states with no active long-poll waiters.
+			if w > 0 {
+				continue
+			}
 			if oldestKey == "" || t.Before(oldestTime) {
 				oldestKey = pk
 				oldestTime = t
+				oldestState = state
+			}
+		}
+		if oldestKey == "" {
+			for pk, state := range fs.partitions {
+				state.mu.Lock()
+				t := state.lastAccess
+				state.mu.Unlock()
+				if oldestKey == "" || t.Before(oldestTime) {
+					oldestKey = pk
+					oldestTime = t
+					oldestState = state
+				}
 			}
 		}
 		if oldestKey != "" {
 			delete(fs.partitions, oldestKey)
+			if oldestState != nil {
+				oldestState.mu.Lock()
+				oldestState.evicted = true
+				oldestState.signalLocked()
+				oldestState.mu.Unlock()
+			}
 		}
 	}
 	ps = newPartitionState()
@@ -196,12 +223,14 @@ func (fs *FeedStore) NotifyHint(scope Scope, slot uint64) {
 	ps.mu.Lock()
 	if slot > ps.latestSlot {
 		ps.latestSlot = slot
-		ps.batches = nil
-		ps.bufferedOps = 0
-		ps.bufferedSize = 0
-		ps.needsCompact = true
-		ps.signalLocked()
 	}
+	// Always invalidate any buffered incremental feed on hint/out-of-order
+	// notifications so callers never observe a gap.
+	ps.batches = nil
+	ps.bufferedOps = 0
+	ps.bufferedSize = 0
+	ps.needsCompact = true
+	ps.signalLocked()
 	ps.mu.Unlock()
 }
 
@@ -230,12 +259,25 @@ func (fs *FeedStore) RecordChanges(scope Scope, slot uint64, ops []ChangeOp) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if slot <= ps.latestSlot {
+		// Out-of-order notification: invalidate buffered incremental feed so
+		// the missing slot is never skipped.
+		ps.needsCompact = true
+		ps.batches = nil
+		ps.bufferedOps = 0
+		ps.bufferedSize = 0
+		ps.signalLocked()
 		return
 	}
 	cloned := make([]ChangeOp, len(ops))
 	opBytes := 0
 	for i, op := range ops {
-		cloned[i] = ChangeOp{Kind: op.Kind, Row: slices.Clone(op.Row)}
+		rowCopy := slices.Clone(op.Row)
+		for ci, cell := range rowCopy {
+			if b, ok := cell.([]byte); ok {
+				rowCopy[ci] = bytes.Clone(b)
+			}
+		}
+		cloned[i] = ChangeOp{Kind: op.Kind, Row: rowCopy}
 		opBytes += opByteSize(cloned[i])
 	}
 	ps.latestSlot = slot
@@ -275,14 +317,24 @@ func (fs *FeedStore) waitForSlot(ctx context.Context, ps *partitionState, since 
 	}
 	defer fs.activeWaiters.Add(-1)
 
+	ps.mu.Lock()
+	ps.waiters++
+	ps.mu.Unlock()
+	defer func() {
+		ps.mu.Lock()
+		ps.waiters--
+		ps.mu.Unlock()
+	}()
+
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
 		ps.mu.Lock()
 		latest := ps.latestSlot
+		evicted := ps.evicted
 		ch := ps.notifyCh
 		ps.mu.Unlock()
-		if latest == 0 || latest > since {
+		if evicted || latest == 0 || latest > since {
 			return
 		}
 		select {
@@ -372,7 +424,7 @@ func (fs *FeedStore) updateBaseState(ps *partitionState, snap *cachedSnapshot) {
 }
 
 func (fs *FeedStore) tryFeed(scope Scope, since uint64) ([]byte, uint64, string, bool) {
-	if since == 0 {
+	if since == 0 || !fs.trustHints {
 		return nil, 0, "", false
 	}
 	ps := fs.state(scope)
@@ -473,16 +525,16 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if since > 0 && snap.base.slot <= since {
-			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
-			return
-		}
-		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && (inm == snap.base.digest || inm == `"`+snap.base.digest+`"`) {
-			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
-			return
-		}
-
 		base := r.Header.Get(baseHeader)
+		inm := strings.TrimSpace(r.Header.Get("If-None-Match"))
+		if inm != "" && (inm == snap.base.digest || inm == `"`+snap.base.digest+`"`) {
+			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
+			return
+		}
+		if since > 0 && snap.base.slot <= since && (base == "" || base == snap.base.digest) {
+			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
+			return
+		}
 		kind, body := snapshotType, snap.base.body
 		var precompressed *cachedSnapshot
 		if base != "" && base != snap.base.digest && prevSnap != nil && prevSnap.base != nil && prevSnap.base.digest == base {
