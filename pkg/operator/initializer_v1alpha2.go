@@ -792,6 +792,9 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
 		return err
 	}
+	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
+		return err
+	}
 	if profile.GuardOnly != nil {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
 			return err

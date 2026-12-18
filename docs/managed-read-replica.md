@@ -1,7 +1,8 @@
 # Permanent managed SQL reader
 
-This Go API is for a trusted passive process following a generation-zero
-managed SQL/KV append-only cluster. It is not OpenLearner, a Local database,
+This Go API is for a trusted passive process following a managed SQL/KV
+append-only cluster (generation zero or a recovered generation pinned via
+`GenerationAnchorHash`). It is not OpenLearner, a Local database,
 an admission learner, or a substitute voter. It starts no listener and
 never participates in quorum, accepts writes or promotes itself.
 
@@ -81,9 +82,13 @@ for the same plan and identity. Do not copy voter state. Allow space for local
 WAL growth and temporary checkpoint downloads. Rebuild in a fresh directory
 from trusted history if local state is lost.
 
-Graph, recovered generation forks, automatic endpoint discovery and following
-voters beyond the pinned endpoint set are not supported. Reconfiguration mode
-selects certificate verification rules; it does not enroll the reader.
+Graph, automatic endpoint discovery and following voters beyond the pinned
+endpoint set are not supported. For recovered generations (`Profile.Generation > 0`),
+pin the successor cluster's `GenerationAnchorHash`, `BootstrapPlanDigest`, and
+`Members` from the verified recovery plan; when a predecessor archive is sealed
+(`ErrArchiveSealed`), reopen against the successor generation's trusted plan.
+Reconfiguration mode selects certificate verification rules; it does not enroll
+the reader.
 
 ## Rust reader
 

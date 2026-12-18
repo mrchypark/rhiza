@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,8 +33,9 @@ type Source func(context.Context) (Snapshot, error)
 
 type view struct {
 	Snapshot
-	kv map[string][]byte
-	db *sqlite3.Conn // guarded by Learner.sqlGate
+	indexes []IndexSpec
+	kv      map[string][]byte
+	db      *sqlite3.Conn // guarded by Learner.sqlGate
 }
 
 // Learner never votes. Local readers need not wait for a remote refresh.
@@ -43,6 +45,10 @@ type Learner struct {
 	guard            *serviceGuard
 	refreshing       chan struct{}
 	current          atomic.Pointer[view]
+	indexes          atomic.Pointer[[]IndexSpec]
+	statusMu         sync.Mutex
+	lastRefresh      time.Time
+	lastError        string
 	sqlGate          chan struct{}
 	closed           atomic.Bool
 }
@@ -60,13 +66,16 @@ func validName(s string) bool {
 
 // Sync atomically replaces the complete view. Only a guarded learner accepts
 // the operator's verified one-way replacement of the original cluster.
-func (l *Learner) Sync(ctx context.Context) error {
+func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	select {
 	case l.refreshing <- struct{}{}:
 		defer func() { <-l.refreshing }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	defer func() {
+		l.recordSync(syncErr)
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -134,6 +143,9 @@ func (l *Learner) Sync(ctx context.Context) error {
 	}
 	if l.closed.Load() {
 		return network.ErrNotReady
+	}
+	if ptr := l.indexes.Load(); ptr != nil {
+		next.indexes = cloneIndexSpecs(*ptr)
 	}
 	if err := checkNativeRefresh(next.Snapshot, time.Now()); err != nil {
 		return err
@@ -310,6 +322,11 @@ func (v *view) populate(db *sqlite3.Conn) error {
 			return err
 		}
 		if err := insert.Exec(); err != nil {
+			return err
+		}
+	}
+	for _, idx := range v.indexes {
+		if err := execIndex(db, v.Table, idx); err != nil {
 			return err
 		}
 	}
