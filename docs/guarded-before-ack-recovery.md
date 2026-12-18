@@ -39,6 +39,22 @@ The storage backend must support conditional HEAD updates.
 }
 ```
 
+### Optional archive format
+
+For a new multi-voter cluster with a fresh storage prefix, choose the format
+in the `Storage` object above before creating the immutable Secret:
+
+- Omit both flags for the default uncompressed archive.
+- Set `"objstore_archive_compression": true` for `s2-v1`.
+- Set both `"objstore_archive_compression": true` and
+  `"objstore_archive_inline": true` for `inline-s2-v1`. Inline alone is invalid.
+
+Use matching operator, initializer and writer builds. Keep the same format
+on restart and across GuardOnly recovery: the target generation inherits
+the source format. Neither changing the profile nor forking a generation
+migrates an existing archive. The choice does not change the BeforeAck or
+Async durability contract or the fencing requirements.
+
 ### Select exactly one writer
 
 - **Reference BeforeAck**: add `GuardOnly.SQLSecret` with fields `Name`, `Key`,

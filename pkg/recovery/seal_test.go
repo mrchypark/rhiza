@@ -132,7 +132,6 @@ func TestInlineSealAndForkRejectBeforeMutation(t *testing.T) {
 		}
 	}
 	check("seal", func() error { return Seal(ctx, b, "ha", "op") })
-	check("managed seal", func() error { return m.SealForRecovery(ctx, "op") })
 	opts := ForkOptions{SourcePrefix: "ha", TargetPrefix: "target", OperationID: "op", Members: members}
 	fork := func() error { _, err := Fork(ctx, b, opts); return err }
 	check("fork", fork)

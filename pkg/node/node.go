@@ -286,8 +286,8 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if n.config == nil || n.config.NodeID == "" {
 		return fmt.Errorf("node ID is required")
 	}
-	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.managedStartup != nil || n.preparedStartup != nil || enroll) {
-		return fmt.Errorf("archive compression requires a new direct HA cluster")
+	if n.config.ObjStoreArchiveCompression && (n.config.Local || len(n.config.Members) < 2 || n.preparedStartup != nil || enroll) {
+		return fmt.Errorf("archive compression requires a new HA cluster")
 	}
 	if err := validateArchiveClusterPath(n.config); err != nil {
 		return err
@@ -635,6 +635,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		if profile == nil {
 			identityErr = ensureVoterIdentity(ctx, n.config, bucket, n.wal, localVoter, enroll, beforeWrite...)
 		} else {
+			if n.config.ObjStoreArchiveCompression && n.managedStartup.Identity.Fresh {
+				localVoter.managedBirth, _, err = n.managedSQLScope(n.managedStartup.Identity)
+				if err != nil {
+					return err
+				}
+			}
 			identityErr = ensureVoterIdentityWithProfile(ctx, n.config, bucket, n.wal, localVoter, enroll, false, profile, beforeWrite...)
 		}
 		if identityErr != nil {

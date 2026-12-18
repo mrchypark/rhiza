@@ -46,6 +46,11 @@ func (f *stubV1Alpha2Fencer) FenceGeneration(_ context.Context, scope V1Alpha2Fe
 
 func testV1Alpha2ClusterWithArchive(t *testing.T, durability types.ObjectStoreDurability, capture ...func(*recovery.Manager, *quepaxa.Core)) (*V1Alpha2StatusStore, V1Alpha2ClusterRef, thanosobjstore.Bucket, string, quepaxa.Cluster, func() int) {
 	t.Helper()
+	return testV1Alpha2ClusterWithCodec(t, durability, "", capture...)
+}
+
+func testV1Alpha2ClusterWithCodec(t *testing.T, durability types.ObjectStoreDurability, codec string, capture ...func(*recovery.Manager, *quepaxa.Core)) (*V1Alpha2StatusStore, V1Alpha2ClusterRef, thanosobjstore.Bucket, string, quepaxa.Cluster, func() int) {
+	t.Helper()
 	ctx := context.Background()
 	ref := V1Alpha2ClusterRef{Name: "cluster", Namespace: "ns", UID: "uid-recovery"}
 	clusterID, err := types.ManagedClusterID(ref.UID, 0)
@@ -81,15 +86,34 @@ func testV1Alpha2ClusterWithArchive(t *testing.T, durability types.ObjectStoreDu
 	}
 	// Seed a certified single-node archive under prefix for ReadOnlyView verification.
 	sourceCluster := quepaxa.Cluster{ConfigID: 1, Members: members}
-	record, err := json.Marshal(recovery.NewMembershipRecord(path.Base(prefix), sourceCluster.Members, string(durability)))
+	membership := recovery.NewMembershipRecord(path.Base(prefix), sourceCluster.Members, string(durability))
+	membership.ArchiveCodec = codec
+	record, err := json.Marshal(membership)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := bucket.Upload(ctx, path.Join(prefix, "voters", "membership.json"), strings.NewReader(string(record)), thanosobjstore.WithIfNotExists()); err != nil {
 		t.Fatal(err)
 	}
-	archiveMgr := recovery.NewManager(bucket, prefix, 1)
+	var archiveMgr *recovery.Manager
+	if codec == "" {
+		archiveMgr = recovery.NewManager(bucket, prefix, 1)
+	} else {
+		archiveMgr, err = recovery.NewAppendOnlyManager(bucket, prefix, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Cleanup(archiveMgr.Close)
+	switch codec {
+	case recovery.ArchiveCodecS2:
+		err = archiveMgr.EnableArchiveCompression(ctx)
+	case recovery.ArchiveCodecInlineS2:
+		err = archiveMgr.EnableArchiveInline(ctx)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	wal, err := qlog.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

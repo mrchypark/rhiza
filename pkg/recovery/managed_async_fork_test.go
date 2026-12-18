@@ -17,28 +17,85 @@ func TestManagedAsyncForkRestoresOnlyPublishedPrefix(t *testing.T) {
 	testManagedPublishedPrefix(t, nil)
 }
 
+// Measure one incremental publication after an identical warm-up. Exclude
+// registration, cold start and cleanup from both time and object counts.
+func BenchmarkManagedArchiveFormats(b *testing.B) {
+	src, err := newArchiveMemorySource(2, 512)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct{ name, codec string }{
+		{"default", ""}, {"S2", ArchiveCodecS2}, {"inline", ArchiveCodecInlineS2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var puts, gets, attrs, uploaded uint64
+			b.StopTimer()
+			for range b.N {
+				counter := &archiveMemoryMetricsBucket{Bucket: objstore.NewInMemBucket()}
+				m, err := NewAppendOnlyManager(counter, "bench", 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				registerArchiveCodec(b, m, []quepaxa.Member{{ID: "bench", PublicKey: testPublicKey("bench")}}, "before-ack", tc.codec)
+				if err := m.syncNow(b.Context(), src, 1); err != nil {
+					b.Fatal(err)
+				}
+				counter.puts.Store(0)
+				counter.gets.Store(0)
+				counter.attributes.Store(0)
+				counter.uploadedBytes.Store(0)
+				b.StartTimer()
+				err = m.syncNow(b.Context(), src, 2)
+				b.StopTimer()
+				m.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := counter.Close(); err != nil {
+					b.Fatal(err)
+				}
+				puts += counter.puts.Load()
+				gets += counter.gets.Load()
+				attrs += counter.attributes.Load()
+				uploaded += counter.uploadedBytes.Load()
+			}
+			b.ReportMetric(float64(puts)/float64(b.N), "PUT/op")
+			b.ReportMetric(float64(gets)/float64(b.N), "GET/op")
+			b.ReportMetric(float64(attrs)/float64(b.N), "ATTR/op")
+			b.ReportMetric(float64(uploaded)/float64(b.N), "uploaded-B/op")
+		})
+	}
+}
+
 func TestManagedGuardOnlyIndexedForkAndReadOnlyRestore(t *testing.T) {
 	testManagedPublishedPrefix(t, []types.GraphNodePropertyIndex{{Label: "Item", Property: "id"}})
 }
 
 func testManagedPublishedPrefix(t *testing.T, indexes []types.GraphNodePropertyIndex) {
+	for _, codec := range []string{"", ArchiveCodecS2, ArchiveCodecInlineS2} {
+		t.Run("codec="+codec, func(t *testing.T) { testManagedCodecPrefix(t, indexes, codec) })
+	}
+}
+
+func testManagedCodecPrefix(t *testing.T, indexes []types.GraphNodePropertyIndex, codec string) {
 	t.Helper()
 	ctx := t.Context()
 	const policy = sqlpolicy.ManagedGraphRequestMaterializationPolicy
 	for _, mode := range []string{"async", "before-ack"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newGraphPreparedFixtureForMembership(t, false, indexes...)
+			f := newGraphArchiveFixture(t, false, mode, codec, indexes...)
 			target := quepaxa.Cluster{ConfigID: 1, Members: []quepaxa.Member{{ID: "fresh", PublicKey: testPublicKey("fresh")}}}
 			o := ForkOptions{SourcePrefix: "mixed", TargetPrefix: "fresh", SourceBootstrap: f.bootstrap,
 				LocalGraphNodePropertyIndexes: indexes,
 				TargetMembers:                 target.Members, TargetMembership: NewMembershipRecord("fresh", target.Members, mode),
 				OperationID: "published-cut", ApplicationProtocol: preparedGraphApplicationProtocol}
 			if err := VerifyManagedForkSource(ctx, f.bucket, o); err == nil {
-				t.Fatal("accepted absent source registration")
+				t.Fatal("accepted absent or mismatched source registration")
 			}
-			registration := NewMembershipRecord("mixed", f.bootstrap.Members, mode)
-			if err := f.bucket.Upload(ctx, "mixed/voters/membership.json", bytes.NewReader(mustJSON(registration)), objstore.WithIfNotExists()); err != nil {
-				t.Fatal(err)
+			o.TargetMembership.ArchiveCodec = codec
+			if codec == "" {
+				registerArchiveCodec(t, f.archive, f.bootstrap.Members, mode, codec)
 			}
 			published := f.archive.Tip()
 			if published != f.core.Tip() {
@@ -106,6 +163,9 @@ func testManagedPublishedPrefix(t *testing.T, indexes []types.GraphNodePropertyI
 			if err := f.archive.SealForRecovery(ctx, o.OperationID); err != nil {
 				t.Fatal(err)
 			}
+			if err := f.archive.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := Fork(ctx, f.bucket, wrong); err == nil {
 				t.Fatal("mixed durability fork accepted")
 			}
@@ -159,6 +219,10 @@ func testManagedPublishedPrefix(t *testing.T, indexes []types.GraphNodePropertyI
 			if err != nil || view.Tip() != published || view.Base() != published {
 				t.Fatalf("invalid restored view: %v", err)
 			}
+			head, err := decodeHead(view.CapturedHead())
+			if err != nil || head.InlineFormat != (codec == ArchiveCodecInlineS2) {
+				t.Fatalf("wrong successor envelope: %v", err)
+			}
 			restored, err := PrepareReadOnlyRestoreForPolicy(ctx, view, filepath.Join(t.TempDir(), "restored"), policy, f.window)
 			if err != nil {
 				t.Fatal(err)
@@ -185,5 +249,19 @@ func testManagedPublishedPrefix(t *testing.T, indexes []types.GraphNodePropertyI
 				t.Fatalf("restored wrong graph: %+v %v", rows, err)
 			}
 		})
+	}
+}
+
+func registerArchiveCodec(t testing.TB, m *Manager, members []quepaxa.Member, mode, codec string) {
+	t.Helper()
+	reg := NewMembershipRecord(m.prefix, members, mode)
+	reg.ArchiveCodec = codec
+	if err := m.bucket.Upload(t.Context(), m.key("voters/membership.json"), bytes.NewReader(mustJSON(reg)), objstore.WithIfNotExists()); err != nil {
+		t.Fatal(err)
+	}
+	if codec != "" {
+		if err := m.enableArchiveCodec(t.Context(), codec); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

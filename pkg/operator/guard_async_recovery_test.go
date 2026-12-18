@@ -171,6 +171,40 @@ func TestGuardMembershipMismatchBeforeReservation(t *testing.T) {
 	}
 }
 
+func TestGuardRecoveryPreservesArchiveCodec(t *testing.T) {
+	for _, mode := range []types.ObjectStoreDurability{types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityAsync} {
+		for _, codec := range []string{recovery.ArchiveCodecS2, recovery.ArchiveCodecInlineS2} {
+			t.Run(string(mode)+"/"+codec, func(t *testing.T) {
+				ctx := t.Context()
+				store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithCodec(t, mode, codec)
+				a, err := LoadV1Alpha2Admission(ctx, store, ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc := incidentService(ref.UID, object{guardManual: ref.UID})
+				k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
+				checks := incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}
+				g := &guardIntent{archiveCodec: codec, version: guardVersionFor(mode), guardChecks: checks, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
+				if err := g.bind(svc, ref, nil); err != nil {
+					t.Fatal(err)
+				}
+				req := V1Alpha2BeforeAckRequest{Source: ref, SourcePrefix: prefix, RequestID: g.requestID(ref), Target: stagedBeforeAckTarget(t, a.status), Guards: g}
+				result, err := ExecuteV1Alpha2BeforeAckRecovery(ctx, store, bucket, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+					t.Fatal(err)
+				}
+				g.archiveCodec = ""
+				if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err == nil {
+					t.Fatal("accepted recovery with changed archive format")
+				}
+			})
+		}
+	}
+}
+
 func TestGuardAsyncPublishedCut(t *testing.T) {
 	for _, mode := range []string{"manual", "automatic"} {
 		t.Run(mode, func(t *testing.T) {

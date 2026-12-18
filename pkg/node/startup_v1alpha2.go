@@ -701,7 +701,12 @@ func logManagedNodeOpenFailure(enabled bool, stage string, err error) error {
 // later evidence CAS or admission fails.
 func (n *Node) OpenManaged(ctx context.Context, cfg ManagedStartupConfig) (resultErr error) {
 	if n != nil && n.config != nil && archiveCodec(n.config) != "" {
-		return fmt.Errorf("managed startup does not support archive compression")
+		if !isManagedAppendOnlyProtocol(cfg.Identity.ApplicationProtocol) {
+			return fmt.Errorf("archive compression requires managed append-only startup")
+		}
+		if err := validateArchiveClusterPath(n.config); err != nil {
+			return err
+		}
 	}
 	openStage := "prepared_config"
 	defer func() {

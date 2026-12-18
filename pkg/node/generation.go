@@ -49,6 +49,7 @@ func (n *Node) PrepareManagedRecoverySource(ctx context.Context, i ManagedStartu
 		return err
 	}
 	want := recovery.NewMembershipRecord(string(n.config.ClusterID), n.config.Members, string(n.config.ObjStoreDurability))
+	want.ArchiveCodec = archiveCodec(n.config)
 	anchor, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, prefix, want, pin, policy, n.config.LocalGraphNodePropertyIndexes...)
 	if err != nil {
 		return err
@@ -143,6 +144,7 @@ func (n *Node) installGenerationAnchor(guard *startupRecoveryGuard) (*checkpoint
 	}
 	prefix := path.Join(n.config.ObjStorePrefix, string(n.config.ClusterID))
 	want := recovery.NewMembershipRecord(string(n.config.ClusterID), n.config.Members, string(n.config.ObjStoreDurability))
+	want.ArchiveCodec = archiveCodec(n.config)
 	anchor, err := recovery.VerifyGenerationAnchorForPolicy(guard.Context(), n.bucket, prefix, want, hash, n.materializationPolicy(), n.config.LocalGraphNodePropertyIndexes...)
 	if err != nil {
 		return nil, err

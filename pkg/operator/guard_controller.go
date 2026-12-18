@@ -218,6 +218,7 @@ type guardChecks interface {
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
 	graphIndexes []types.GraphNodePropertyIndex
+	archiveCodec string
 	sourcePods   []object
 	guardChecks
 	version                    string
@@ -368,6 +369,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, embedded: p.EmbeddedRuntime, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
+	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err
 	}
