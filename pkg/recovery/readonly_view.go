@@ -97,7 +97,7 @@ func openReadOnlyViewAtHeadForPolicy(ctx context.Context, bucket objstore.Bucket
 	if err := validateReadOnlyProfile(expected, window, applicationProtocol); err != nil {
 		return nil, err
 	}
-	if bucket == nil || len(capturedHead) == 0 || len(capturedHead) > maxArchiveHeadSize {
+	if bucket == nil || len(capturedHead) == 0 || len(capturedHead) > maxInlineHeadSize {
 		return nil, fmt.Errorf("invalid captured archive head")
 	}
 	// Discovery is bounded by capturedHead.Tip. A later CURRENT cannot move the
@@ -217,6 +217,7 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			return nil, fmt.Errorf("source anchored lineage does not match archive")
 		}
 		membership := NewMembershipRecord(stored.TargetMembership.Cluster, bootstrap.Members, stored.TargetMembership.Durability)
+		membership.ArchiveCodec = stored.TargetMembership.ArchiveCodec
 		anchor, err = verifyGenerationAnchorForPolicy(ctx, bucket, prefix, membership, anchorHash, &head, expectedPolicy, indexes...)
 		if err != nil {
 			return nil, fmt.Errorf("verify source lineage: %w", err)

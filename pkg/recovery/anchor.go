@@ -225,6 +225,9 @@ func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 		head = archive.head
 		archive.mu.Unlock()
 	}
+	if anchor.Version == 2 && (!managedCodec(expectedMembership.ArchiveCodec) || head.InlineFormat != (expectedMembership.ArchiveCodec == ArchiveCodecInlineS2)) {
+		return GenerationAnchor{}, fmt.Errorf("managed generation archive format mismatch")
+	}
 	lineage := head.LineageAnchor
 	if lineage == nil {
 		lineage = head.BaseAnchor

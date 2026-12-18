@@ -32,6 +32,10 @@ func newGraphPreparedFixture(t *testing.T) *mixedRecoveryFixture {
 }
 
 func newGraphPreparedFixtureForMembership(t *testing.T, reconfiguration bool, indexes ...types.GraphNodePropertyIndex) *mixedRecoveryFixture {
+	return newGraphArchiveFixture(t, reconfiguration, "", "", indexes...)
+}
+
+func newGraphArchiveFixture(t *testing.T, reconfiguration bool, mode, codec string, indexes ...types.GraphNodePropertyIndex) *mixedRecoveryFixture {
 	t.Helper()
 	ctx := context.Background()
 	f := &mixedRecoveryFixture{ctx: ctx, bucket: objstore.NewInMemBucket(), window: preparedGraphWindow}
@@ -58,6 +62,9 @@ func newGraphPreparedFixtureForMembership(t *testing.T, reconfiguration bool, in
 		t.Fatal(err)
 	}
 	t.Cleanup(f.archive.Close)
+	if codec != "" {
+		registerArchiveCodec(t, f.archive, f.bootstrap.Members, mode, codec)
+	}
 	command := types.GraphCommand{RequestID: "base", Cypher: `CREATE (:Item {id: 'base'})`, Events: []types.GraphStreamEvent{{Stream: "events", Kind: "created", Payload: "base"}}}
 	value, err := types.EncodeManagedGraphExecution(command)
 	if err != nil {
