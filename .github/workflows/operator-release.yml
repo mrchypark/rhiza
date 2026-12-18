@@ -2,9 +2,14 @@ name: Operator image
 
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "Dockerfile.operator"
+      - "cmd/rhiza-operator/**"
+      - "pkg/operator/**"
+      - "deploy/**"
+      - "sdk/rust/Cargo.toml"
+      - "scripts/test-operator-image-test.sh"
+      - ".github/workflows/operator-release.yml"
   release:
     types: [published]
 

@@ -1,9 +1,15 @@
 name: HA v1alpha2 contract
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "pkg/operator/**"
+      - "pkg/managedsql/**"
+      - "pkg/node/**"
+      - "pkg/recovery/**"
+      - "deploy/operator/**"
+      - "scripts/test-ha-v1alpha2-contract.sh"
+      - "scripts/ci/ha-managed-kv-old-handoff.sh"
+      - ".github/workflows/ha-v1alpha2-contract.yml"
   push:
     branches: [main]
   workflow_dispatch:

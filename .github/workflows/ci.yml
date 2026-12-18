@@ -65,8 +65,7 @@ jobs:
           fi
 
   managed-retention-process:
-    needs: scope
-    if: needs.scope.outputs.skip_heavy_go != 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -93,8 +92,7 @@ jobs:
             /tmp/rhiza-embedded-providers.*/selected-tests.txt
 
   embedded-object-storage-providers:
-    needs: scope
-    if: needs.scope.outputs.skip_heavy_go != 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -129,8 +127,7 @@ jobs:
             ${{ runner.temp }}/rhiza-embedded-ffi.*/*
 
   legacy-recovery-rejection:
-    needs: scope
-    if: needs.scope.outputs.skip_heavy_go != 'true'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -237,6 +234,7 @@ jobs:
           go test -race . -run '^TestS3(Membership|VoterIdentity)' -count=1 -timeout=8m
 
   rust-sdk:
+    if: github.event_name != 'pull_request' || matrix.os == 'ubuntu-latest'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -402,7 +400,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: [test, race, race-ha-init, learner, learner-race, terminal, terminal-race, boundaries, managed, vulnerability]
+        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","managed","vulnerability"]' || '["test","race","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","managed","vulnerability"]') }}
     steps:
       - *go-checkout
       - *go-setup

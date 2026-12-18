@@ -1,9 +1,5 @@
 name: HA managed kubelet bootstrap
 on:
-  pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
   push:
     branches: [main]
   workflow_dispatch:
