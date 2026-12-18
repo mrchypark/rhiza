@@ -5,12 +5,33 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	pseudorand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
 	"testing"
 )
+
+func TestEncodingProbe(t *testing.T) {
+	noise := make([]byte, 128<<10)
+	stream := pseudorand.NewChaCha8([32]byte{})
+	stream.Read(noise)
+	if worthEncoding(noise) {
+		t.Fatal("incompressible body passed probe")
+	}
+	wire, coding := adaptiveBlock(noise)
+	if coding != "" || &wire[0] != &noise[0] {
+		t.Fatal("expected original raw buffer")
+	}
+	for _, start := range []int{0, len(noise)/2 - 2048, len(noise) - 4096} {
+		mixed := bytes.Clone(noise)
+		clear(mixed[start : start+4096])
+		if !worthEncoding(mixed) {
+			t.Fatal("missed compressible sample", start)
+		}
+	}
+}
 
 func TestAdaptiveBlock(t *testing.T) {
 	noise := make([]byte, 8192)

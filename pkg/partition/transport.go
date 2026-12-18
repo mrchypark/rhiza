@@ -172,8 +172,23 @@ func decode(data []byte) (Snapshot, error) {
 
 const blockCoding = "x-rhiza-s2"
 
+// Probe disjoint regions before allocating a full encoding buffer for large
+// bodies. A missed opportunity only changes wire size, never decoded bytes.
+func worthEncoding(body []byte) bool {
+	const sample = 4096
+	if len(body) < 3*sample {
+		return len(body) >= 1024
+	}
+	for _, start := range [...]int{0, (len(body) - sample) / 2, len(body) - sample} {
+		if n := s2.EstimateBlockSize(body[start : start+sample]); n > 0 && n+64 < sample {
+			return true
+		}
+	}
+	return false
+}
+
 func adaptiveBlock(body []byte) ([]byte, string) {
-	if len(body) >= 1024 {
+	if worthEncoding(body) {
 		block := s2.Encode(nil, body)
 		if len(block)+64 < len(body) {
 			return block, blockCoding
