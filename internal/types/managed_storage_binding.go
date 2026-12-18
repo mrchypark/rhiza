@@ -34,6 +34,9 @@ func ValidateManagedGraphIndexes(protocol string, indexes []GraphNodePropertyInd
 // Pass the actual scoped ObjStorePrefix and generation ClusterID. This performs
 // no SDK calls/provisioning and never includes credentials in the digest.
 func ManagedStorageBinding(c ExecutionConfig) (string, error) {
+	if c.ObjStoreArchiveInline && !c.ObjStoreArchiveCompression {
+		return "", fmt.Errorf("inline archive requires explicit archive compression")
+	}
 	provider := c.ObjStoreProvider
 	if provider == "" {
 		provider = "s3"
@@ -84,6 +87,7 @@ func ManagedStorageBinding(c ExecutionConfig) (string, error) {
 		Provider, Endpoint, Bucket, Prefix, Account, FilesystemDir, Cluster, Region string
 		Insecure                                                                    bool
 		GraphIndexes                                                                []GraphNodePropertyIndex `json:",omitempty"`
-	}{provider, endpoint, c.ObjStoreBucket, path.Clean(c.ObjStorePrefix), account, fsDir, string(c.ClusterID), c.ObjStoreRegion, c.ObjStoreInsecure, c.LocalGraphNodePropertyIndexes})
+		ArchiveCompression, ArchiveInline                                           bool                     `json:",omitempty"`
+	}{provider, endpoint, c.ObjStoreBucket, path.Clean(c.ObjStorePrefix), account, fsDir, string(c.ClusterID), c.ObjStoreRegion, c.ObjStoreInsecure, c.LocalGraphNodePropertyIndexes, c.ObjStoreArchiveCompression, c.ObjStoreArchiveInline})
 	return fmt.Sprintf("%x", sha256.Sum256(source)), nil
 }

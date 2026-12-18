@@ -146,8 +146,11 @@ func TestInlineArchivePublication(t *testing.T) {
 	if err := legacy.SyncThrough(ctx, core, slot); err == nil || b.puts.Load() != before {
 		t.Fatalf("legacy publication: err=%v puts=%d", err, b.puts.Load()-before)
 	}
-	if err := writer.SealForRecovery(ctx, "drill"); !errors.Is(err, errInlineGeneration) || b.puts.Load() != before {
-		t.Fatalf("unsupported seal: %v", err)
+	if err := writer.SealForRecovery(ctx, "drill"); err != nil || b.puts.Load() != before+1 {
+		t.Fatalf("managed seal: %v", err)
+	}
+	if err := writer.SealForRecovery(ctx, "drill"); err != nil || b.puts.Load() != before+1 {
+		t.Fatalf("repeated managed seal: %v", err)
 	}
 }
 

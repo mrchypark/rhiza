@@ -77,8 +77,15 @@ func (m *Manager) recoverySeal(ctx context.Context, operationID string, publish 
 		m.mu.Lock()
 		head, version := m.head, m.headCAS
 		m.mu.Unlock()
-		if head.InlineFormat {
-			return errInlineGeneration
+		codec, err := m.registeredArchiveCodec(ctx)
+		if err != nil {
+			return err
+		}
+		if head.InlineFormat != (codec == ArchiveCodecInlineS2) {
+			return errors.New("managed seal archive format mismatch")
+		}
+		if err := checkInlineAdmission(ctx, head); err != nil {
+			return err
 		}
 		if version == nil || head.Generation == 0 || head.Tip == 0 {
 			return fmt.Errorf("managed archive requires an authoritative nonempty head")

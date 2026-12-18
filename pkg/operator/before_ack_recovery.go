@@ -27,6 +27,7 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 // rosters and assignments so that even a retry with rotated keys is distinct.
 type beforeAckSealRequest struct {
 	graphIndexes     []types.GraphNodePropertyIndex
+	archiveCodec     string
 	guardVersion     string
 	RequestID        string
 	Source           V1Alpha2AuthorityView
@@ -62,6 +63,7 @@ func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (bef
 		}
 		bound, err := bindGuardedTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version)
 		bound.graphIndexes = slices.Clone(intent.graphIndexes)
+		bound.archiveCodec = intent.archiveCodec
 		return bound, err
 	}
 	return bindBeforeAckTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target)
@@ -604,12 +606,14 @@ func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAck
 
 func (r beforeAckSealRequest) forkOptions(owner string) recovery.ForkOptions {
 	targetMembers := beforeAckMembers(r.TargetBootstrap)
+	membership := recovery.NewMembershipRecord(string(r.TargetBootstrap.ClusterID), targetMembers, string(r.TargetBootstrap.Durability))
+	membership.ArchiveCodec = r.archiveCodec
 	return recovery.ForkOptions{
 		LocalGraphNodePropertyIndexes: r.graphIndexes,
 		SourcePrefix:                  r.SourcePrefix, TargetPrefix: r.TargetPrefix, OperationID: owner,
 		SourceBootstrap:     quepaxa.Cluster{ConfigID: 1, Members: beforeAckMembers(r.SourceBootstrap)},
 		TargetMembers:       targetMembers,
-		TargetMembership:    recovery.NewMembershipRecord(string(r.TargetBootstrap.ClusterID), targetMembers, string(r.TargetBootstrap.Durability)),
+		TargetMembership:    membership,
 		ApplicationProtocol: r.SourceBootstrap.EvidenceFormat, Reconfiguration: r.SourceBootstrap.Reconfiguration,
 	}
 }

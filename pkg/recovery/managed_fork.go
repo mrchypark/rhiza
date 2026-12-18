@@ -70,11 +70,13 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 	if err != nil {
 		return zero, err
 	}
+	targetRecord := NewMembershipRecord(o.TargetMembership.Cluster, o.TargetMembers, o.TargetMembership.Durability)
+	targetRecord.ArchiveCodec = o.TargetMembership.ArchiveCodec
 	if bucket == nil || !supportsCAS(bucket) || !managedGenerationProtocol(o.ApplicationProtocol) ||
 		o.SourceBootstrap.ConfigID != 1 || !validForkMemberIDs(forkMemberIDs(o.SourceBootstrap.Members)) ||
 		!validForkMemberIDs(forkMemberIDs(o.TargetMembers)) || len(o.Members) != 0 ||
 		!managedGenerationDurability(o.TargetMembership.Durability) || strings.TrimSpace(o.TargetMembership.Cluster) == "" ||
-		o.TargetMembership != NewMembershipRecord(o.TargetMembership.Cluster, o.TargetMembers, o.TargetMembership.Durability) {
+		o.TargetMembership != targetRecord || !managedCodec(targetRecord.ArchiveCodec) {
 		return zero, fmt.Errorf("managed generation requires append-only durability, CAS and exact membership")
 	}
 	keys := make(map[quepaxa.PublicKey]bool)
@@ -91,7 +93,9 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 	// the immutable registration written by the source voters independently
 	// of the requested target, before reserving either side of the fork.
 	key := forkKey(source, "voters/membership.json")
-	want := mustJSON(NewMembershipRecord(path.Base(source), o.SourceBootstrap.Members, o.TargetMembership.Durability))
+	sourceRecord := NewMembershipRecord(path.Base(source), o.SourceBootstrap.Members, o.TargetMembership.Durability)
+	sourceRecord.ArchiveCodec = targetRecord.ArchiveCodec
+	want := mustJSON(sourceRecord)
 	r, err := bucket.Get(ctx, key)
 	if err != nil {
 		return zero, fmt.Errorf("read managed source membership: %w", err)
@@ -102,6 +106,21 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 	}
 	if !bytes.Equal(got, want) {
 		return zero, fmt.Errorf("managed source membership or durability mismatch")
+	}
+	// Check the actual envelope before any irreversible seal, not just
+	// the requested registration. Readers accept both formats.
+	headKey := forkKey(source, "archive/head.bin")
+	r, err = bucket.Get(ctx, headKey)
+	if err != nil {
+		return zero, err
+	}
+	data, err := readLimitedObject(r, headKey, maxInlineHeadSize)
+	if err := errors.Join(err, r.Close()); err != nil {
+		return zero, err
+	}
+	head, err := decodeHead(data)
+	if err != nil || head.InlineFormat != (sourceRecord.ArchiveCodec == ArchiveCodecInlineS2) {
+		return zero, fmt.Errorf("managed source archive format mismatch")
 	}
 	sourceHash, err := bootstrapHash(o.SourceBootstrap)
 	if err != nil {
@@ -115,6 +134,10 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 		MemberIDs: forkMemberIDs(o.SourceBootstrap.Members), SourceBootstrapHash: sourceHash,
 		GraphIndexHash:       managedForkIndexHash(o.LocalGraphNodePropertyIndexes),
 		TargetMembershipHash: targetHash, ApplicationProtocol: o.ApplicationProtocol, Reconfiguration: o.Reconfiguration}, nil
+}
+
+func managedCodec(codec string) bool {
+	return codec == "" || codec == ArchiveCodecS2 || codec == ArchiveCodecInlineS2
 }
 
 func managedForkIndexHash(indexes []types.GraphNodePropertyIndex) string {
@@ -247,6 +270,7 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 			return zero, err
 		}
 		base := archiveHead{ConfigID: 1, Generation: 1, Base: view.Tip(), Tip: view.Tip(), BasePrefix: prefix, BaseAnchor: &archiveAnchorRef{Hash: hash}}
+		base.InlineFormat = o.TargetMembership.ArchiveCodec == ArchiveCodecInlineS2
 		data, err := encodeHead(base)
 		if err != nil {
 			return zero, err

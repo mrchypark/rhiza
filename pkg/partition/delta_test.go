@@ -83,7 +83,7 @@ func TestSparseTransfer(t *testing.T) {
 		t.Logf("%s: body=%d full=%d", label, actual.bytes, len(full))
 		switch label {
 		case "initial", "generation", "restart":
-			if actual.kind != snapshotType || actual.bytes != len(full) {
+			if actual.kind != snapshotType || actual.bytes >= len(full) {
 				t.Fatal(label, actual)
 			}
 		default:

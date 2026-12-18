@@ -147,6 +147,13 @@ or incompatible view can require a full transfer. This is not a change feed
 or a reduction in the cost of taking the source snapshot. The tiny example
 does not guarantee that any particular refresh uses a delta.
 
+RemoteSource offers `Accept-Encoding: x-rhiza-s2`. After selecting a full
+snapshot or delta, the handler sends a single S2 block only for bodies of
+at least 1 KiB when it saves more than 64 bytes. Otherwise it sends raw
+bytes. The MAC covers the coding and transmitted body before decompression;
+both wire and decoded bodies are limited to 16 MiB. The final snapshot
+digest still covers the complete uncompressed snapshot.
+
 The source query is bounded by engine row and byte budgets (at most 10,000
 rows). The encoded snapshot must fit 16 MiB. Oversized snapshots fail rather
 than being split across different quorum cuts. The learner does not persist
