@@ -33,7 +33,7 @@ func TestGuardTargetRevokedAfterInitBlocksSeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := incidentService(ref.UID, object{guardManual: ref.UID})
+	service := incidentService(ref.UID, object{})
 	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(service) })
 	checks := &liveAccessTestChecks{testBeforeAckGuards: func(context.Context, V1Alpha2GuardScope) error { return nil }, allowed: true}
 	// Model an initially successful init-time check, then withdraw access.

@@ -21,9 +21,6 @@ type LeaveVoterRequest struct {
 // LeaveVoter cannot authorize a manual removal from a replica-controlled
 // cluster. Reduce spec.replicas instead; the Host certifies each leave.
 func (h *Host) LeaveVoter(ctx context.Context, request LeaveVoterRequest) error {
-	if h.cfg.ExperimentalGenerationGuard {
-		return errGuardMembership
-	}
 	h.replicaMu.Lock()
 	defer h.replicaMu.Unlock()
 	return h.leaveVoterLocked(ctx, request, nil)

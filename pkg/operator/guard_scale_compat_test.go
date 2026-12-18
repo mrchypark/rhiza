@@ -64,7 +64,6 @@ func TestGuardServiceRecoveryActiveAnnotations(t *testing.T) {
 		want        bool
 	}{
 		{"none", object{}, false},
-		{"manual", object{guardManual: "uid"}, true},
 		{"suspect", object{guardSuspect: "since"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

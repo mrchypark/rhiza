@@ -91,12 +91,14 @@ func TestGuardHostRejectsMembershipControl(t *testing.T) {
 	_, plan := h.PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil)
 	for op, err := range map[string]error{
 		"plan":    plan,
-		"leave":   h.LeaveVoter(ctx, LeaveVoterRequest{}),
 		"replace": h.ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}),
 	} {
 		if !errors.Is(err, errGuardMembership) {
 			t.Errorf("%s reached membership control: %v", op, err)
 		}
+	}
+	if err := h.LeaveVoter(ctx, LeaveVoterRequest{}); err == nil {
+		t.Error("empty leave succeeded")
 	}
 	if _, err := h.CaptureRepairHandoff(ctx, "repair"); err == nil {
 		t.Fatal("unapproved guard repair handoff succeeded")

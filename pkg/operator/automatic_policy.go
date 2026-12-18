@@ -91,8 +91,8 @@ func DecideAutoRecovery(
 	completed []time.Time,
 ) (AutoDecision, string) {
 	// Validate policy fields.
-	if policy.FailureGraceSeconds <= 0 || policy.CooldownSeconds <= 0 || policy.MaxRecoveriesPerDay < 0 {
-		return AutoBlocked, "policy fields FailureGraceSeconds, CooldownSeconds must be positive and MaxRecoveriesPerDay must be non-negative"
+	if policy.FailureGraceSeconds < 0 || policy.CooldownSeconds <= 0 || policy.MaxRecoveriesPerDay < 0 {
+		return AutoBlocked, "policy fields FailureGraceSeconds must be non-negative, CooldownSeconds must be positive, and MaxRecoveriesPerDay must be non-negative"
 	}
 	if policy.FailureGraceSeconds > maxPolicySeconds || policy.CooldownSeconds > maxPolicySeconds {
 		return AutoBlocked, "policy duration exceeds time.Duration"
@@ -121,15 +121,17 @@ func DecideAutoRecovery(
 		return AutoDegraded, "quorum verified but some voters unreachable"
 	}
 
-	// No verified quorum — require persisted suspect timestamp.
-	if suspectedSince.IsZero() {
-		return AutoSuspect, "no verified quorum and suspect timestamp not persisted"
-	}
+	// No verified quorum — require persisted suspect timestamp unless grace is 0.
+	if policy.FailureGraceSeconds > 0 {
+		if suspectedSince.IsZero() {
+			return AutoSuspect, "no verified quorum and suspect timestamp not persisted"
+		}
 
-	// Not yet past the grace period — still suspect.
-	elapsed := now.Sub(suspectedSince)
-	if elapsed < time.Duration(policy.FailureGraceSeconds)*time.Second {
-		return AutoSuspect, "within failure grace period"
+		// Not yet past the grace period — still suspect.
+		elapsed := now.Sub(suspectedSince)
+		if elapsed < time.Duration(policy.FailureGraceSeconds)*time.Second {
+			return AutoSuspect, "within failure grace period"
+		}
 	}
 
 	// Past grace but async source without AllowDataLoss — blocked.

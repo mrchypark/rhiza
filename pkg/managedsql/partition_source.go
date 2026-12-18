@@ -35,10 +35,7 @@ func (h *Host) PartitionSourceID() (string, error) {
 		b = append(b, field...)
 	}
 	sum := sha256.Sum256(b)
-	if h.cfg.ExperimentalGenerationGuard {
-		// A GuardOnly replacement gets its own CR UID at generation zero.
-		// The learner checks these fields against the *independent* Service.
-		return "guard-v1:" + i.Member.ClusterUID + ":" + strconv.FormatInt(int64(i.Member.Generation), 10) + ":" + hex.EncodeToString(sum[:]), nil
-	}
-	return hex.EncodeToString(sum[:]), nil
+	// Always include ClusterUID and Generation so partition readers/learners
+	// share one source ID format across all managed clusters.
+	return "guard-v1:" + i.Member.ClusterUID + ":" + strconv.FormatInt(int64(i.Member.Generation), 10) + ":" + hex.EncodeToString(sum[:]), nil
 }

@@ -159,7 +159,7 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	target.Assignment.ApplicationProtocol = old.ApplicationProtocol
-	service := incidentService(source.UID, object{guardManual: source.UID})
+	service := incidentService(source.UID, object{})
 	control := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(service) })
 	gateCalls := 0
 	checks := boundGateChecks{testBeforeAckGuards: func(context.Context, V1Alpha2GuardScope) error { return nil }, review: func(ctx context.Context) error {

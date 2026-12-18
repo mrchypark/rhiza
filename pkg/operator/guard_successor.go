@@ -23,7 +23,6 @@ type guardCompletion struct {
 	TargetUID   string    `json:"targetUID"`
 	OperationID string    `json:"operationID"`
 	Anchor      string    `json:"anchor"`
-	Manual      bool      `json:"manual"`
 	CompletedAt time.Time `json:"completedAt"`
 }
 
@@ -193,14 +192,13 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	}
 	var transition struct {
 		OperationID, TargetAssignment, TargetClusterUID, ServiceUID string
-		Manual                                                      *bool
 	}
-	if json.Unmarshal(source.Transition(), &transition) != nil || transition.Manual == nil ||
+	if json.Unmarshal(source.Transition(), &transition) != nil ||
 		transition.TargetAssignment != plan.AssignmentID || transition.TargetClusterUID != ref.UID ||
 		!validInitString(transition.OperationID) || !validInitString(transition.ServiceUID) || source.Authority().Owner.LogicalID != a.Authority().Owner.LogicalID {
 		return zero, fmt.Errorf("guarded predecessor reservation differs from selected successor")
 	}
-	intent := guardIntent{version: p.GuardOnly.Version, originalUID: transition.ServiceUID, manual: *transition.Manual}
+	intent := guardIntent{version: p.GuardOnly.Version, originalUID: transition.ServiceUID}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
 	if digest == "" || intent.requestID(parent) != id || nested(svc, "metadata", "annotations", guardCutover) != digest {
 		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence")
@@ -212,7 +210,7 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if len(history) == guardHistoryLimit {
 		history = history[1:]
 	}
-	history = append(history, guardCompletion{SourceUID: parent.UID, TargetUID: ref.UID, OperationID: transition.OperationID, Anchor: anchor, Manual: *transition.Manual, CompletedAt: now})
+	history = append(history, guardCompletion{SourceUID: parent.UID, TargetUID: ref.UID, OperationID: transition.OperationID, Anchor: anchor, CompletedAt: now})
 	updated, _, err := updateV1Alpha2AdmissionStatus(ctx, store, a, func(status, _ map[string]json.RawMessage) {
 		status["recoveryHistory"] = mustMarshal(history)
 	})

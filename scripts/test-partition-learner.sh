@@ -411,16 +411,7 @@ pause_probes() {
 if [ "$guard" = true ]; then
   guard_pods "$uid" ready > "$private/old"
   probe_voters "$private/old" 200
-  if [ "$mode" = --async-run ]; then
-    pause_probes
-  else
-    phase=manual-recovery
-    rv=$(k get service "$service" -o json | jq -er --arg svc "$svc_uid" --arg uid "$uid" '
-      select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/cluster-uid"]==$uid) |
-      .metadata.resourceVersion')
-    owned
-    k annotate service "$service" --resource-version="$rv" "rhiza.mrchypark.dev/recover-source-uid=$uid"
-  fi
+  pause_probes
   deadline=$(($(date +%s)+300))
   until switched; do [ "$(date +%s)" -lt "$deadline" ] || exit 1; sleep 2; done
   k get rhizaclusters -o json | jq -e --arg target "$target" --arg mode "$durability" --slurpfile pods "$private/new" '

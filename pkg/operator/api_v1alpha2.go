@@ -36,6 +36,7 @@ type V1Alpha2ClusterSpec struct {
 	Replicas                    *int32                     `json:"replicas"`
 	Workload                    V1Alpha2Workload           `json:"workload"`
 	AutomaticRecovery           string                        `json:"automaticRecovery,omitempty"`
+	FailureGraceSeconds         *int64                        `json:"failureGraceSeconds,omitempty"`
 	ProvisionalRetentionSeconds *int64                        `json:"provisionalRetentionSeconds,omitempty"`
 	DeletionPolicy              string                        `json:"deletionPolicy,omitempty"`
 	PartitionReaders            []V1Alpha2PartitionReaderSpec `json:"partitionReaders,omitempty"`
@@ -222,6 +223,9 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	}
 	if c.Spec.DeletionPolicy != "" && c.Spec.DeletionPolicy != "Orphan" && c.Spec.DeletionPolicy != "Delete" {
 		return fmt.Errorf("invalid deletionPolicy")
+	}
+	if v := c.Spec.FailureGraceSeconds; v != nil && (*v < 0 || *v > math.MaxInt64/int64(time.Second)) {
+		return fmt.Errorf("invalid failureGraceSeconds")
 	}
 	if v := c.Spec.ProvisionalRetentionSeconds; v != nil && (*v < 0 || *v > math.MaxInt64/int64(time.Second)) {
 		return fmt.Errorf("invalid provisionalRetentionSeconds")

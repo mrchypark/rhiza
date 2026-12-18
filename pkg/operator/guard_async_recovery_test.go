@@ -180,7 +180,7 @@ func TestGuardRecoveryPreservesArchiveCodec(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				svc := incidentService(ref.UID, object{guardManual: ref.UID})
+				svc := incidentService(ref.UID, object{})
 				k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
 				checks := incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}
 				g := &guardIntent{archiveCodec: codec, version: guardVersionFor(mode), guardChecks: checks, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
@@ -220,9 +220,6 @@ func TestGuardAsyncPublishedCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			annotations := object{}
-			if mode == "manual" {
-				annotations[guardManual] = ref.UID
-			}
 			svc := incidentService(ref.UID, annotations)
 			k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
 			checks := incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}
