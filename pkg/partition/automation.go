@@ -250,12 +250,14 @@ func (l *Learner) Status() LearnerStatus {
 }
 
 // RunRefresh runs an initial sync and then periodically refreshes until ctx is canceled
-// or the learner is closed. Transient sync failures are recorded in Status().LastError.
+// or the learner is closed. Transient sync failures (including source ErrNotReady)
+// are recorded in Status().LastError and retried on subsequent ticks.
 func (l *Learner) RunRefresh(ctx context.Context, interval time.Duration) error {
 	if interval <= 0 {
 		return errors.New("partition refresh interval must be positive")
 	}
-	if err := l.Sync(ctx); errors.Is(err, network.ErrNotReady) || l.closed.Load() {
+	_ = l.Sync(ctx)
+	if l.closed.Load() {
 		return network.ErrNotReady
 	}
 	ticker := time.NewTicker(interval)
@@ -265,7 +267,8 @@ func (l *Learner) RunRefresh(ctx context.Context, interval time.Duration) error 
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			if err := l.Sync(ctx); errors.Is(err, network.ErrNotReady) || l.closed.Load() {
+			_ = l.Sync(ctx)
+			if l.closed.Load() {
 				return network.ErrNotReady
 			}
 		}

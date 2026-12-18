@@ -146,8 +146,11 @@ func TestReconcileV1Alpha2PartitionReadersIndependentScaleAndIsolation(t *testin
 		t.Fatalf("expected Deployment and Service, got dep=%v svc=%v", dep != nil, svc != nil)
 	}
 	labels := dep["metadata"].(map[string]any)["labels"].(map[string]any)
-	if labels[partitionReaderRoleLabel] != partitionReaderRoleValue {
+	if labels[partitionReaderRoleLabel] != partitionReaderRoleValue || labels[partitionReaderClusterLabel] != ref.UID {
 		t.Fatalf("unexpected reader role label: %v", labels)
+	}
+	if _, hasGuardCluster := labels[guardClusterLabel]; hasGuardCluster {
+		t.Fatalf("reader must not carry GuardOnly writer cluster label: %v", labels)
 	}
 	if _, hasGen := labels[guardGenerationLabel]; hasGen {
 		t.Fatalf("reader must not carry voter generation label: %v", labels)

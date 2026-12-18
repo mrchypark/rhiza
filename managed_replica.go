@@ -341,7 +341,20 @@ func (r *ReadReplica) restoreManagedBase(ctx context.Context, view *recovery.Rea
 	if err != nil {
 		return err
 	}
-	if r.core.Tip() < seal.Index {
+	if r.core.Tip() == 0 && r.managed.generationAnchorHash != ([32]byte{}) {
+		if err := r.core.InstallFencedGenerationBase(ctx, quepaxa.FencedGenerationBase{
+			ConfigID:   seal.ConfigID,
+			Index:      seal.Index,
+			PrefixHash: seal.PrefixHash,
+			RootHash:   seal.RootHash,
+			AnchorHash: r.managed.generationAnchorHash,
+		}); err != nil {
+			return err
+		}
+		if err := r.core.ValidateCheckpointBase(ctx, seal, decision); err != nil {
+			return err
+		}
+	} else if r.core.Tip() < seal.Index {
 		if err := r.core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
 			return err
 		}

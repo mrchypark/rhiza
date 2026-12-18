@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	partitionReaderRoleLabel   = "rhiza.mrchypark.dev/role"
-	partitionReaderRoleValue   = "partition-reader"
-	partitionReaderNameLabel   = "rhiza.mrchypark.dev/reader"
-	partitionReaderDefaultPort = int32(8080)
+	partitionReaderClusterLabel = "rhiza.mrchypark.dev/reader-cluster-uid"
+	partitionReaderRoleLabel    = "rhiza.mrchypark.dev/role"
+	partitionReaderRoleValue    = "partition-reader"
+	partitionReaderNameLabel    = "rhiza.mrchypark.dev/reader"
+	partitionReaderDefaultPort  = int32(8080)
 )
 
 var partitionTablePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,127}$`)
@@ -172,9 +173,9 @@ func partitionReaderResourceName(clusterName, readerName string) string {
 
 func partitionReaderLabels(clusterUID, readerName string) map[string]string {
 	return map[string]string{
-		guardClusterLabel:        clusterUID,
-		partitionReaderRoleLabel: partitionReaderRoleValue,
-		partitionReaderNameLabel: readerName,
+		partitionReaderClusterLabel: clusterUID,
+		partitionReaderRoleLabel:    partitionReaderRoleValue,
+		partitionReaderNameLabel:    readerName,
 	}
 }
 
@@ -280,7 +281,7 @@ func reconcilePartitionReaderDeployment(ctx context.Context, kube *Kubernetes, r
 	}
 	collectionPath := "/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/deployments"
 	itemPath := collectionPath + "/" + url.PathEscape(name)
-	return upsertPartitionReaderObject(ctx, kube, collectionPath, itemPath, desired, nil)
+	return upsertPartitionReaderObject(ctx, kube, ref, collectionPath, itemPath, desired, nil)
 }
 
 func reconcilePartitionReaderService(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, r V1Alpha2PartitionReaderSpec) error {
@@ -318,7 +319,7 @@ func reconcilePartitionReaderService(ctx context.Context, kube *Kubernetes, ref 
 	}
 	collectionPath := "/api/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/services"
 	itemPath := collectionPath + "/" + url.PathEscape(name)
-	return upsertPartitionReaderObject(ctx, kube, collectionPath, itemPath, desired, func(existing, desired map[string]any) {
+	return upsertPartitionReaderObject(ctx, kube, ref, collectionPath, itemPath, desired, func(existing, desired map[string]any) {
 		oldSpec, _ := existing["spec"].(map[string]any)
 		newSpec, _ := desired["spec"].(map[string]any)
 		if oldSpec == nil || newSpec == nil {
@@ -333,7 +334,7 @@ func reconcilePartitionReaderService(ctx context.Context, kube *Kubernetes, ref 
 	})
 }
 
-func upsertPartitionReaderObject(ctx context.Context, kube *Kubernetes, collectionPath, itemPath string, desired map[string]any, preserve func(existing, desired map[string]any)) error {
+func upsertPartitionReaderObject(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, collectionPath, itemPath string, desired map[string]any, preserve func(existing, desired map[string]any)) error {
 	var existing map[string]any
 	err := kube.Get(ctx, itemPath, &existing)
 	if err != nil {
@@ -341,6 +342,9 @@ func upsertPartitionReaderObject(ctx context.Context, kube *Kubernetes, collecti
 			return err
 		}
 		return kube.Post(ctx, collectionPath, desired, nil)
+	}
+	if !partitionReaderOwnedBy(existing, ref) {
+		return fmt.Errorf("existing resource %s is not owned by partition reader cluster %s", itemPath, ref.UID)
 	}
 	if oldMeta, ok := existing["metadata"].(map[string]any); ok {
 		if rv, ok := oldMeta["resourceVersion"].(string); ok && rv != "" {
@@ -355,8 +359,34 @@ func upsertPartitionReaderObject(ctx context.Context, kube *Kubernetes, collecti
 	return kube.Put(ctx, itemPath, desired, nil)
 }
 
+func partitionReaderOwnedBy(existing map[string]any, ref V1Alpha2ClusterRef) bool {
+	meta, ok := existing["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	labels, _ := meta["labels"].(map[string]any)
+	if labels == nil || labels[partitionReaderRoleLabel] != partitionReaderRoleValue || labels[partitionReaderClusterLabel] != ref.UID {
+		return false
+	}
+	owners, ok := meta["ownerReferences"].([]any)
+	if !ok {
+		return false
+	}
+	for _, raw := range owners {
+		owner, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		ctrl, _ := owner["controller"].(bool)
+		if ctrl && owner["kind"] == "RhizaCluster" && owner["uid"] == ref.UID {
+			return true
+		}
+	}
+	return false
+}
+
 func pruneOrphanedPartitionReaders(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, desiredNames map[string]bool) error {
-	selector := url.QueryEscape(guardClusterLabel + "=" + ref.UID + "," + partitionReaderRoleLabel + "=" + partitionReaderRoleValue)
+	selector := url.QueryEscape(partitionReaderClusterLabel + "=" + ref.UID + "," + partitionReaderRoleLabel + "=" + partitionReaderRoleValue)
 	collections := []string{
 		"/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/deployments",
 		"/api/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/services",
