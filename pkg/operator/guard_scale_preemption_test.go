@@ -223,3 +223,19 @@ func TestGuardScaleManualAndAutomaticRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardScaleEnrolledLearner(t *testing.T) {
+	applied := []types.NodeID{"n1", "n2", "n3"}
+	scale := &guardScale{step: V1Alpha2ReplicaStep{From: 3, To: 4}, next: []types.NodeID{"n1", "n2", "n3", "n4"}}
+	id, ok := scale.enrolledLearner(applied)
+	if !ok || id != "n4" {
+		t.Fatalf("enrolledLearner = (%q, %t), want (n4, true)", id, ok)
+	}
+	scaleDown := &guardScale{step: V1Alpha2ReplicaStep{From: 4, To: 3}, next: []types.NodeID{"n1", "n2", "n3"}}
+	if _, ok := scaleDown.enrolledLearner([]types.NodeID{"n1", "n2", "n3", "n4"}); ok {
+		t.Fatal("scale down unexpectedly reported enrolled learner")
+	}
+	if _, ok := (&guardScale{step: V1Alpha2ReplicaStep{From: 3, To: 4}}).enrolledLearner(applied); ok {
+		t.Fatal("scale without closed repair unexpectedly reported enrolled learner")
+	}
+}

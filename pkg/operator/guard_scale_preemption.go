@@ -51,6 +51,23 @@ func guardScaleState(s V1Alpha2StatusSnapshot) (*guardScale, error) {
 	return scale, nil
 }
 
+func (scale *guardScale) enrolledLearner(applied []types.NodeID) (types.NodeID, bool) {
+	if scale == nil || scale.step.To <= scale.step.From || len(scale.next) != len(applied)+1 {
+		return "", false
+	}
+	var learner types.NodeID
+	for _, id := range scale.next {
+		if slices.Contains(applied, id) {
+			continue
+		}
+		if learner != "" {
+			return "", false
+		}
+		learner = id
+	}
+	return learner, learner != ""
+}
+
 func (scale *guardScale) matches(s V1Alpha2StatusSnapshot) bool {
 	live, err := guardScaleState(s)
 	return err == nil && (live == nil && scale == nil || live != nil && scale != nil && live.digest == scale.digest)

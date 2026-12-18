@@ -250,29 +250,40 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err := k.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/pods"+selector, &pods); err != nil {
 		return nil, err
 	}
-	if pods.Metadata.Continue != "" || len(pods.Items) != len(expectedIDs) {
+	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
+	if pods.Metadata.Continue != "" || (len(pods.Items) != len(expectedIDs) && (!hasLearner || len(pods.Items) != len(expectedIDs)+1)) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
 	roster := make(map[types.NodeID]bool, len(expectedIDs))
 	for _, id := range expectedIDs {
 		roster[id] = true
 	}
+	voters := make([]object, 0, len(expectedIDs))
+	seenLearner := false
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
 		nodeID, idErr := types.ManagedNodeID(uid)
-		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || !roster[types.NodeID(nodeID)] || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
+		id := types.NodeID(nodeID)
+		isVoter := roster[id]
+		isLearner := hasLearner && id == learnerID && !seenLearner
+		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || (!isVoter && !isLearner) || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
-		delete(roster, types.NodeID(nodeID))
 		if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 			return nil, err
+		}
+		if isVoter {
+			delete(roster, id)
+			voters = append(voters, pod)
+		} else {
+			seenLearner = true
 		}
 	}
 	if len(roster) != 0 {
 		return nil, fmt.Errorf("certified writer inventory incomplete")
 	}
-	return pods.Items, nil
+	return voters, nil
 }
 
 // A pending CR /scale proposal is not certified membership. Recovery follows
