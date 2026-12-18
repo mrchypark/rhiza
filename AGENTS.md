@@ -43,3 +43,16 @@ Local functional tests are appropriate. Do not use Google Cloud Build.
   the application's ordinary write protocol.
 - Receipt verification checks the exact request and live binding/generation.
   A stored receipt alone cannot authorize activation or cached future writes.
+
+## Release PRs and CI
+
+- Prepare synchronized releases on a `feature/prepare-v<version>` or
+  `chore/prepare-v<version>` branch (or with a `Prepare synchronized ...` PR
+  title) and touch only release-sync files (`README.md`, `CHANGELOG.md`,
+  `docs/`, `deploy/`, `examples/*/{README.md,go.mod}`, `sdk/rust/`). Doing so
+  triggers the lightweight path in `.github/workflows/ci.yml` (`scope` job),
+  keeping `go-fast`, `rust-sdk`, `containers`, and the required `go` check
+  while skipping heavy Go/emulator test suites.
+- Before pushing an annotated `v<version>` tag, stage and publish `rhizadb`
+  with `sdk/rust/scripts/stage-crate.sh` and verify
+  `scripts/check-release-sync.sh v<version>`.
