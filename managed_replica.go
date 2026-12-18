@@ -172,17 +172,17 @@ func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 		}
 	}
 	if view.Base() > r.core.Tip() || view.Base() < r.core.CompactionFloor() {
-		return fmt.Errorf("managed archive base cannot join certified history")
+		return fmt.Errorf("%w: managed archive base cannot join certified history", errManagedArchiveFatal)
 	}
 	values := view.Decisions()
 	for _, v := range values {
 		if err := r.validateReplicaValue(v.Value); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errManagedArchiveFatal, err)
 		}
 	}
 	skip := r.core.Tip() - view.Base()
 	if skip > quepaxa.Slot(len(values)) {
-		return fmt.Errorf("managed archive missing certified suffix")
+		return fmt.Errorf("%w: managed archive missing certified suffix", errManagedArchiveFatal)
 	}
 	var prefix [32]byte
 	if seal, _, ok := view.RecoveryBase(); ok {
@@ -193,7 +193,7 @@ func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 	}
 	if tip := r.core.Tip(); tip != 0 {
 		if actual, ok := r.core.PrefixHash(tip); !ok || prefix != actual {
-			return fmt.Errorf("managed archive conflicts with replica prefix")
+			return fmt.Errorf("%w: managed archive conflicts with replica prefix", errManagedArchiveFatal)
 		}
 	}
 	for page := range slices.Chunk(values[skip:], 128) {
@@ -205,7 +205,7 @@ func (r *ReadReplica) syncManagedArchive(ctx context.Context) error {
 		}
 	}
 	if actual, ok := r.core.PrefixHash(view.Tip()); !ok || actual != view.PrefixHash() {
-		return fmt.Errorf("managed archive suffix mismatch")
+		return fmt.Errorf("%w: managed archive suffix mismatch", errManagedArchiveFatal)
 	}
 	if err := r.applyCertified(ctx); err != nil {
 		return err

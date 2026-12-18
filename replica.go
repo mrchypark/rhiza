@@ -684,6 +684,9 @@ func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot
 				return r.applyCertified(ctx)
 			}
 			if len(response.Decisions) == 0 {
+				if r.managed != nil {
+					return fmt.Errorf("managed peer %s omitted certified slot %d", member.ID, r.core.Tip()+1)
+				}
 				if firstErr == nil {
 					firstErr = fmt.Errorf("peer %s omitted slot %d", member.ID, r.core.Tip()+1)
 				}
