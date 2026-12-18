@@ -307,7 +307,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	writers := &guardWriters{kube: k, profile: p, source: source}
-	sourcePods, err := writers.verifyWriters(ctx, source)
+	sourcePods, err := writers.verifySourceWriters(ctx, source)
 	if err != nil {
 		if nested(svc, "metadata", "annotations", guardSuspect) != nil && nested(svc, "metadata", "annotations", guardSource) == ref.UID {
 			return errors.Join(err, clearGuardClock(ctx, k, path, svc))
