@@ -246,7 +246,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: 1
-      GOEXPERIMENT: cgocheck2
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
@@ -256,17 +257,42 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/rust
+          cache-on-failure: true
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Configure sccache and mold linker
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - uses: rui314/setup-mold@v1
+        if: runner.os == 'Linux'
       - name: FFI lifecycle and concurrency
+        env:
+          GOEXPERIMENT: cgocheck2
         run: go test -race ./cmd/rhiza-ffi
       - name: Rust format
         run: cargo fmt --manifest-path sdk/rust/Cargo.toml --check
+      - name: Build shared native archive once
+        run: |
+          mkdir -p "$RUNNER_TEMP/rhiza-native"
+          go build -buildmode=c-archive -o "$RUNNER_TEMP/rhiza-native/librhiza_ffi.a" ./cmd/rhiza-ffi
       - name: Rust lint
+        env:
+          RHIZA_NATIVE_LIB_DIR: ${{ runner.temp }}/rhiza-native
         run: cargo clippy --manifest-path sdk/rust/Cargo.toml --locked --all-targets -- -D warnings
       - name: Embedded Rust integration
+        env:
+          RHIZA_NATIVE_LIB_DIR: ${{ runner.temp }}/rhiza-native
         run: cargo test --manifest-path sdk/rust/Cargo.toml --locked --all-targets
       - name: Rust managed reader against a Go-certified archive
         env:
           RHIZA_TEST_RUST_READER: "1"
+          RHIZA_NATIVE_LIB_DIR: ${{ runner.temp }}/rhiza-native
         run: |
           set -o pipefail
           go test ./cmd/rhiza-ffi -run '^TestManagedReadReplicaBridge$' -count=1 -timeout=4m -v | tee "$RUNNER_TEMP/managed-reader.log"
@@ -277,6 +303,9 @@ jobs:
           sh sdk/rust/scripts/ci-package-artifact_test.sh
           sh sdk/rust/scripts/publish-verified-crate_test.sh
           sh sdk/rust/scripts/ci-package-artifact.sh "$(git rev-parse HEAD)" "$RUNNER_TEMP/crate-package"
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
       - name: Verified source crate (Ubuntu only)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4

@@ -63,6 +63,12 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.link_test
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.link_test
+        with:
+          workspaces: sdk/rust
+      - uses: rui314/setup-mold@v1
+        if: matrix.link_test && matrix.goos == 'linux'
       - name: Build the stripped archive
         env:
           CGO_ENABLED: "1"
@@ -76,6 +82,7 @@ jobs:
         if: matrix.link_test
         env:
           GOROOT: /nonexistent
+          RUSTFLAGS: ${{ matrix.goos == 'linux' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: |
           export RHIZA_NATIVE_LIB_DIR="$RUNNER_TEMP/native"
           cargo build --manifest-path sdk/rust/Cargo.toml --locked --example embedded
