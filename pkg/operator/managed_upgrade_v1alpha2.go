@@ -91,6 +91,10 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		if c.Name != want.Name {
 			return fmt.Errorf("managed image upgrade container identity changed")
 		}
+		wantProbe := want.ReadinessProbe
+		if wantProbe == nil {
+			wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
+		}
 		changed = changed || c.Image != want.Image ||
 			!containerResourcesEqual(c.Resources, want.Resources) ||
 			!normalizedPortsEqual(c.Ports, want.Ports) ||
@@ -98,7 +102,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 			!slices.Equal(c.Command, want.Command) ||
 			!slices.Equal(c.Args, want.Args) ||
 			!embeddedEnvEqual(c.Env, want.Env) ||
-			!embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
+			!embeddedProbeEqual(c.ReadinessProbe, wantProbe)
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||

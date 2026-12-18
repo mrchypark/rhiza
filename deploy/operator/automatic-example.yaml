@@ -24,3 +24,22 @@ spec:
         containers:
           - name: app
             image: ghcr.io/mrchypark/rhiza-operator:v0.46.0
+            command: ["/usr/local/bin/rhiza-ha-init"]
+            args:
+              - serve-managed-sql
+              - --runtime-profile
+              - /etc/rhiza/managed/runtime.json
+              - --identity-file
+              - /var/lib/rhiza/identity.json
+              - --handoff-file
+              - /var/lib/rhiza/bootstrap.json
+              - --listen
+              - 0.0.0.0:8080
+            ports:
+              - name: http
+                containerPort: 8080
+                protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /readyz
+                port: 8080
