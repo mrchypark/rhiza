@@ -89,6 +89,8 @@ jobs:
           platforms: ${{ steps.variant.outputs.platform }}
           push: true
           tags: ${{ steps.image_tag.outputs.image }}
+          cache-from: type=gha,scope=candidate-${{ inputs.image_variant }}
+          cache-to: type=gha,mode=max,scope=candidate-${{ inputs.image_variant }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ inputs.source_sha }}

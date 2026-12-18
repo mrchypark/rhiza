@@ -15,6 +15,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: true
       - name: Install pinned Kind
         run: go install sigs.k8s.io/kind@v0.33.0
       - name: Prepare pinned YAML renderer

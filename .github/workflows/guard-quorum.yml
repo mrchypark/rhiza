@@ -20,11 +20,20 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache: true
+      - name: Cache Kind binary
+        id: kind-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/kind
+          key: kind-v0.33.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install pinned Kind and Kubernetes tools
         shell: sh
         run: |
           set -eu
-          go install sigs.k8s.io/kind@v0.33.0
+          if [ "${{ steps.kind-cache.outputs.cache-hit }}" != "true" ]; then
+            go install sigs.k8s.io/kind@v0.33.0
+          fi
           tools=$(mktemp -d "$RUNNER_TEMP/guard-tools.XXXXXX")
           curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
           printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check

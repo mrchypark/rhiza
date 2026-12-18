@@ -436,7 +436,7 @@ jobs:
           exit 1
 
   go-tests:
-    needs: [changes, go-fast]
+    needs: [changes]
     if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -667,6 +667,8 @@ jobs:
           file: ${{ runner.temp }}/Dockerfile.ci
           push: false
           tags: rhiza:ci
+          cache-from: type=gha,scope=ci-rhiza
+          cache-to: type=gha,mode=max,scope=ci-rhiza
 
       - uses: docker/build-push-action@v6
         if: needs.changes.outputs.containers == 'true'
@@ -675,3 +677,5 @@ jobs:
           file: Dockerfile.operator
           push: false
           tags: rhiza-operator:ci
+          cache-from: type=gha,scope=ci-operator
+          cache-to: type=gha,mode=max,scope=ci-operator

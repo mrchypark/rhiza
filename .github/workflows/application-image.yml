@@ -76,6 +76,8 @@ jobs:
           tags: ${{ steps.source.outputs.image }}
           provenance: true
           sbom: true
+          cache-from: type=gha,scope=application-image
+          cache-to: type=gha,mode=max,scope=application-image
       - name: Verify anonymous pull access for the harness cluster
         run: |
           # The GCS/Chaos harness sets no imagePullSecrets, so the package must be
