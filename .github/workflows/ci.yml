@@ -14,7 +14,59 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip_heavy_go: ${{ steps.classify.outputs.skip_heavy_go }}
+    steps:
+      - name: Checkout for PR diff inspection
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Classify whether heavy Go tests can be skipped
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$HEAD_REF" in
+            feature/prepare-v*|chore/prepare-v*) ;;
+            *)
+              case "$PR_TITLE" in
+                "Prepare synchronized "*) ;;
+                *)
+                  echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                  ;;
+              esac
+              ;;
+          esac
+          changed=$(git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA")
+          if [ -z "$changed" ]; then
+            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          non_release=$(printf '%s\n' "$changed" | grep -Ev '^(README\.md|CHANGELOG\.md|docs/|deploy/|examples/[^/]+/(README\.md|go\.mod)$|sdk/rust/)' || true)
+          if [ -n "$non_release" ]; then
+            echo "heavy_go_triggers=$non_release"
+            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_heavy_go=true" >> "$GITHUB_OUTPUT"
+          fi
+
   managed-retention-process:
+    needs: scope
+    if: needs.scope.outputs.skip_heavy_go != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -41,6 +93,8 @@ jobs:
             /tmp/rhiza-embedded-providers.*/selected-tests.txt
 
   embedded-object-storage-providers:
+    needs: scope
+    if: needs.scope.outputs.skip_heavy_go != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -75,6 +129,8 @@ jobs:
             ${{ runner.temp }}/rhiza-embedded-ffi.*/*
 
   legacy-recovery-rejection:
+    needs: scope
+    if: needs.scope.outputs.skip_heavy_go != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -90,6 +146,8 @@ jobs:
           go test ./cmd/rhiza-operator -run '^TestPhase9InitializerRejectsLegacyAutomaticRecoveryBeforeKubernetes$' -count=1 -timeout=60s
 
   membership-e2e:
+    needs: scope
+    if: needs.scope.outputs.skip_heavy_go != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -337,7 +395,8 @@ jobs:
           exit 1
 
   go-tests:
-    needs: go-fast
+    needs: [scope, go-fast]
+    if: needs.scope.outputs.skip_heavy_go != 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
@@ -510,18 +569,24 @@ jobs:
 
   # Keep the required check red if either matrix fails, is skipped or is cancelled.
   go:
-    if: always()
-    needs: [go-fast, go-tests]
+    if: ${{ !cancelled() }}
+    needs: [scope, go-fast, go-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Require all Go lanes to succeed
         env:
+          SKIP_HEAVY_GO: ${{ needs.scope.outputs.skip_heavy_go }}
           FAST: ${{ needs.go-fast.result }}
           TESTS: ${{ needs.go-tests.result }}
         run: |
-          printf 'go-fast=%s go-tests=%s\n' "$FAST" "$TESTS"
-          test "$FAST" = success && test "$TESTS" = success
+          printf 'skip_heavy_go=%s go-fast=%s go-tests=%s\n' "$SKIP_HEAVY_GO" "$FAST" "$TESTS"
+          test "$FAST" = success
+          if [ "$SKIP_HEAVY_GO" = true ]; then
+            test "$TESTS" = skipped || test "$TESTS" = success
+          else
+            test "$TESTS" = success
+          fi
 
   containers:
     runs-on: ubuntu-latest
