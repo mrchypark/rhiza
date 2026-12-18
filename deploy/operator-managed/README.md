@@ -132,17 +132,17 @@ Both paths require exactly one workload container, even though the CRD
 permits up to 64. Allow UDP traffic on the profile's `PeerPort`. If
 specified, `peer-quic` must match that port and differ from the HTTP port.
 
-- **Reference host:** the workload image must provide `rhiza-ha-init`. Omit
-  `command`, `args` and `env`. The operator supplies `serve-managed-sql` and
-  an exec readiness probe. HTTP defaults to 8080; use the `http` TCP
-  container port to change it.
-- **Embedded application:** set `EmbeddedRuntime: true` in the private profile
-  and use the [application CR](embedded-application.example.yaml). The
-  operator preserves the app image, command and arguments, and adds the app's
+- **Embedded application (default):** use the [application CR](embedded-application.example.yaml).
+  The operator preserves the app image, command and arguments, and adds the app's
   environment to the injected identity variables. Do not redefine those
-  variables. Supply `readinessProbe.httpGet` with your app's path and port.
+  variables. Supply `readinessProbe.httpGet` with your app's path and port
+  (defaults to `/readyz` on the HTTP port if omitted).
   The app opens the managed runtime in-process and should report ready only
   when both the app and Host are ready.
+- **Standalone reference server:** to run `rhiza-ha-init serve-managed-sql`,
+  specify `command: ["/usr/local/bin/rhiza-ha-init"]`,
+  `args: ["serve-managed-sql", ...]` and `readinessProbe.httpGet` explicitly
+  in the container spec.
 
 The standard overlay does not create client or peer Services or
 grant service-controller behavior. Observe the generated Deployment and Pod

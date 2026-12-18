@@ -81,7 +81,7 @@ func openManaged(parent context.Context, input []byte, app bool) []byte {
 	if err != nil {
 		return marshalError("invalid_request", "invalid managed profile")
 	}
-	if guarded != (profile.GuardOnly != nil) || guarded && (!profile.EmbeddedRuntime || profile.GuardOnly.Version != guard) {
+	if guarded != (profile.GuardOnly != nil) || guarded && profile.GuardOnly.Version != guard {
 		return marshalError("invalid_request", "guarded runtime differs from installed profile")
 	}
 	kube, err := operator.NewInCluster(ref.Namespace)

@@ -154,7 +154,7 @@ jobs:
 
   bootstrap:
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - fixture: internal
@@ -275,7 +275,7 @@ jobs:
 
   functional-qualification:
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         scenario: [scale-up, quorum, external-high]
     runs-on: ubuntu-latest

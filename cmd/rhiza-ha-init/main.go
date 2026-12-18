@@ -62,7 +62,6 @@ func run(args []string) error {
 	podUID := flags.String("pod-uid", "", "")
 	persistent := flags.Bool("managed-pvc", false, "")
 	checkPin := flags.Bool("verify-guard-pin-access", false, "")
-	guardSQLSecret := flags.String("guard-sql-secret", "", "")
 	namespace := flags.String("namespace", "", "")
 	crName := flags.String("cr-name", "", "")
 	podName := flags.String("pod-name", "", "")
@@ -74,9 +73,6 @@ func run(args []string) error {
 	cluster, err := types.ManagedClusterID(*crUID, *generation)
 	if err != nil {
 		return err
-	}
-	if !*checkPin && *guardSQLSecret != "" {
-		return errors.New("unexpected guarded SQL Secret")
 	}
 	if *checkPin {
 		ref := operator.V1Alpha2ClusterRef{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("RHIZA_CLUSTER_NAME"), UID: *crUID}
@@ -91,14 +87,8 @@ func run(args []string) error {
 		defer cancel()
 		// Do not emit the public identity report unless this very Pod's
 		// ServiceAccount can read its eventual immutable anchor.
-		var verifyErr error
-		if *guardSQLSecret == "" {
-			verifyErr = operator.VerifyGuardPinAccess(ctx, kube, ref)
-		} else {
-			verifyErr = operator.VerifyGuardHostAccess(ctx, kube, ref, *guardSQLSecret)
-		}
-		if verifyErr != nil {
-			return verifyErr
+		if err := operator.VerifyGuardPinAccess(ctx, kube, ref); err != nil {
+			return err
 		}
 	}
 	if *identityPath == "" || *messagePath == "" || *identityPath == *messagePath {
@@ -206,15 +196,9 @@ func runServe(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if profile.GuardOnly != nil && profile.EmbeddedRuntime {
-		return errors.New("embedded guard profile cannot open the reference server")
-	}
 	cfg, cleanup, err := managedbootstrap.LoadConfig(ctx, managedbootstrap.ConfigRequest{Kube: kube, Ref: ref, PodName: pod, PodUID: podUID, IdentityPath: *identity, BootstrapPath: *handoff, RepairPath: *repairHandoff, Profile: profile})
 	if err != nil {
 		return err
-	}
-	if profile.GuardOnly != nil && profile.GuardOnly.Version == operator.GuardOnlyVersion {
-		return errors.Join(serveManagedGuarded(ctx, cfg, *listen, tlsPaths, kube, profile), cleanup())
 	}
 	return errors.Join(serveManagedWithTLS(ctx, cfg, *listen, tlsPaths), cleanup())
 }

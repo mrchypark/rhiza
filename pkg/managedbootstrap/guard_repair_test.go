@@ -42,7 +42,6 @@ func newGuardBootstrapStatusFixture(t *testing.T) (*guardBootstrapStatusFixture,
 		PeerPort:            19090,
 		EvidenceFormat:      protocol,
 		ProfileSecretName:   "runtime",
-		EmbeddedRuntime:     true,
 		Storage: types.ExecutionConfig{
 			ObjStoreProvider: "s3", ObjStoreEndpoint: "http://127.0.0.1:9000", ObjStoreBucket: "bucket",
 			ObjStoreRegion: "us-east-1", ObjStoreInsecure: true, ObjStoreAccessKey: "test", ObjStoreSecretKey: "test",

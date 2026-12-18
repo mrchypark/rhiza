@@ -127,7 +127,7 @@ func TestV1Alpha2InitializerAPIServerContract(t *testing.T) {
 		t.Fatal("fixed managed candidate ownership/template mismatch")
 	}
 	main := deploy.Spec.Template.Spec.Containers[0]
-	if !sameJSON(main["command"], json.RawMessage("[\"/usr/local/bin/rhiza-ha-init\"]")) || len(main["readinessProbe"]) == 0 || len(main["livenessProbe"]) != 0 {
+	if len(main["command"]) != 0 || len(main["readinessProbe"]) == 0 || len(main["livenessProbe"]) != 0 {
 		t.Fatal("managed main contract missing")
 	}
 	var first V1Alpha2StatusSnapshot

@@ -24,15 +24,9 @@ import (
 // implementations. Only the Kubernetes objects and writer probes are fakes.
 func TestGuardSuccessiveForks(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
-		for _, embedded := range []bool{false, true} {
-			p := factory()
-			p.EmbeddedRuntime = embedded
-			p.Storage.EnableReconfiguration = true
-			if embedded {
-				p.GuardOnly.SQLSecret = nil
-			}
-			t.Run(fmt.Sprintf("%s/embedded=%t", p.GuardOnly.Version, embedded), func(t *testing.T) { testGuardChain(t, p) })
-		}
+		p := factory()
+		p.Storage.EnableReconfiguration = true
+		t.Run(p.GuardOnly.Version, func(t *testing.T) { testGuardChain(t, p) })
 	}
 }
 
@@ -94,7 +88,7 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		ann := asObject(nested(svc, "metadata", "annotations"))
 		ann[guardManual] = ref.UID
 		ann[guardArmed] = "old"
-		intent := &guardIntent{version: p.GuardOnly.Version, embedded: p.EmbeddedRuntime, guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
+		intent := &guardIntent{version: p.GuardOnly.Version, guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
 		if err := intent.bind(svc, ref, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -120,10 +114,11 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		}
 		spec.AutomaticRecovery = "B"
 		spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName, Key: "runtime.json"}
-		app := V1Alpha2Container{Name: "sql", Image: p.GuardOnly.WriterImage}
-		if p.EmbeddedRuntime {
-			app.Ports = []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}}
-			app.ReadinessProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}}
+		app := V1Alpha2Container{
+			Name:           "sql",
+			Image:          p.GuardOnly.WriterImage,
+			Ports:          []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}},
+			ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}},
 		}
 		spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{app}
 		stage, err := guardSourceStage(a.status, spec, p)

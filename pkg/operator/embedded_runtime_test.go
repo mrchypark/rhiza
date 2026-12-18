@@ -13,7 +13,7 @@ func TestEmbeddedRuntimePreservesApplicationAndIdentity(t *testing.T) {
 		Env:            []V1Alpha2EnvVar{{Name: "MODE", Value: &value}},
 		ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Path: "/ready", Port: 8080}},
 	}
-	profile := V1Alpha2RuntimeProfile{EmbeddedRuntime: true, ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
+	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
 	pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, []V1Alpha2Container{c})
 	if err != nil {
 		t.Fatal(err)
@@ -123,21 +123,5 @@ func TestEmbeddedEmptyEnvironmentDefault(t *testing.T) {
 	}
 	if embeddedEnvironmentJSONEqual(json.RawMessage(`[{"name":"EMPTY","value":"nonempty"}]`), want) {
 		t.Fatal("nonempty value must not match")
-	}
-}
-
-func TestReferenceHostRejectsIgnoredApplicationSettings(t *testing.T) {
-	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
-	ref := V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}
-	for name, container := range map[string]V1Alpha2Container{
-		"command": {Name: "app", Image: "app:v1", Command: []string{"app"}},
-		"args":    {Name: "app", Image: "app:v1", Args: []string{"serve"}},
-		"env":     {Name: "app", Image: "app:v1", Env: []V1Alpha2EnvVar{{Name: "APP"}}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := V1Alpha2ManagedSQLPodSpec(ref, profile, []V1Alpha2Container{container}); err == nil {
-				t.Fatal("expected rejection")
-			}
-		})
 	}
 }

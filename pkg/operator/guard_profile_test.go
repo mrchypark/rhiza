@@ -2,7 +2,6 @@ package operator
 
 import (
 	"encoding/json"
-	"net/http"
 	"strings"
 	"testing"
 
@@ -14,7 +13,6 @@ func testGuardProfile() V1Alpha2RuntimeProfile {
 	p.InitImage = "example.com/init@sha256:" + strings.Repeat("1", 64)
 	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck
 	p.GuardOnly = &V1Alpha2GuardOnlyProfile{Version: GuardOnlyVersion, WriterImage: "example.com/host@sha256:" + strings.Repeat("2", 64), Service: "public-sql", Policy: AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
-	p.GuardOnly.SQLSecret = &V1Alpha2GuardSQLSecret{Name: "sql-only", Key: "token", UID: "sql-secret-uid", SHA256: strings.Repeat("a", 64)}
 	return p
 }
 
@@ -76,14 +74,6 @@ func TestGuardWriterContract(t *testing.T) {
 		func(pod object) { asObject(list(pod["containers"])[0])["image"] = "host:legacy" },
 		func(pod object) { asObject(list(pod["containers"])[0])["env"] = nil },
 		func(pod object) { pod["initContainers"] = nil },
-		func(pod object) {
-			for _, entry := range list(pod["volumes"]) {
-				v := asObject(entry)
-				if v["name"] == V1Alpha2GuardSQLSecretVolume {
-					asObject(v["secret"])["secretName"] = "other"
-				}
-			}
-		},
 	} {
 		var live object
 		if err := json.Unmarshal(mustMarshal(spec), &live); err != nil {
@@ -96,13 +86,8 @@ func TestGuardWriterContract(t *testing.T) {
 	}
 	for _, alter := range []func(*V1Alpha2RuntimeProfile){
 		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync },
-		func(p *V1Alpha2RuntimeProfile) { p.EmbeddedRuntime = true },
 		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.WriterImage = "host:latest" },
 		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.Version = "legacy" },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.SQLSecret = nil },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.SQLSecret.Name = p.ProfileSecretName },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.SQLSecret.UID = "" },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.SQLSecret.SHA256 = "bad" },
 	} {
 		q := testGuardProfile()
 		alter(&q)
@@ -143,54 +128,13 @@ func TestGuardAdminBearerValidatedAtAdmission(t *testing.T) {
 	}
 }
 
-func TestAsyncGuardAdminBearerPolicyUnchanged(t *testing.T) {
+func TestAsyncGuardAdminBearerPolicyEnforced(t *testing.T) {
 	for _, token := range []string{"valid token", strings.Repeat("a", 4097)} {
 		p := asyncGuardProfile()
 		p.Storage.AdminToken = token
-		if err := validateGuardProfile(p); err != nil {
-			t.Fatalf("async policy changed: %v", err)
+		if err := validateGuardProfile(p); err == nil {
+			t.Fatalf("invalid async admin token accepted: %q", token)
 		}
-	}
-}
-
-func TestGuardAssignmentBindsSQLSecretAcrossTargets(t *testing.T) {
-	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "source", UID: "source-uid"}
-	p := testGuardProfile()
-	before, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, alter := range []func(*V1Alpha2GuardSQLSecret){
-		func(s *V1Alpha2GuardSQLSecret) { s.Name = "other" },
-		func(s *V1Alpha2GuardSQLSecret) { s.Key = "other" },
-		func(s *V1Alpha2GuardSQLSecret) { s.UID = "recreated" },
-		func(s *V1Alpha2GuardSQLSecret) { s.SHA256 = strings.Repeat("b", 64) },
-	} {
-		other := testGuardProfile()
-		alter(other.GuardOnly.SQLSecret)
-		after, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", other, nil)
-		if err != nil || before.AssignmentID == after.AssignmentID {
-			t.Fatalf("binding not reflected in assignment: %v", err)
-		}
-		if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, other, before, GuardOnlyVersion); err == nil {
-			t.Fatal("mismatched secret accepted for source")
-		}
-	}
-	target := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "target", UID: "target-uid"}
-	plan, _, err := BuildV1Alpha2RuntimePlan(target, "logical", "target-dep", p, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(object{"metadata": object{"name": guardPinName(target), "namespace": target.Namespace}, "immutable": true, "data": object{"assignment": hashJSON(plan), "anchor": strings.Repeat("1", 64)}})
-	})
-	if ok, _, err := ManagedGenerationGuard(t.Context(), k, target, p, plan, GuardOnlyVersion); err != nil || !ok {
-		t.Fatalf("target anchor rejected: %v", err)
-	}
-	changed := testGuardProfile()
-	changed.GuardOnly.SQLSecret.UID = "recreated"
-	if _, _, err := ManagedGenerationGuard(t.Context(), k, target, changed, plan, GuardOnlyVersion); err == nil {
-		t.Fatal("target accepted replaced SQL Secret identity")
 	}
 }
 

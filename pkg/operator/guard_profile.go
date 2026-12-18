@@ -85,7 +85,6 @@ type V1Alpha2GuardOnlyProfile struct {
 	WriterImage string
 	Service     string
 	Policy      AutoPolicy
-	SQLSecret   *V1Alpha2GuardSQLSecret `json:",omitempty"`
 }
 
 func pinnedGuardImage(image string) bool {
@@ -103,10 +102,6 @@ func guardVersionFor(d types.ObjectStoreDurability) string {
 	return ""
 }
 
-func guardRequiresSQLSecret(p V1Alpha2RuntimeProfile) bool {
-	return !p.EmbeddedRuntime && p.GuardOnly != nil && p.GuardOnly.Version == GuardOnlyVersion
-}
-
 func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 	g := p.GuardOnly
 	if g == nil || g.Version == "" || g.Version != guardVersionFor(p.Storage.ObjStoreDurability) ||
@@ -118,14 +113,8 @@ func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay < 0 {
 		return fmt.Errorf("guard-only recovery requires pinned images and a bounded policy")
 	}
-	if guardRequiresSQLSecret(p) && (g.SQLSecret == nil || !validGuardSQLSecret(*g.SQLSecret, p.ProfileSecretName)) {
-		return fmt.Errorf("before-ack guard requires a bound SQL Secret")
-	}
-	if (p.EmbeddedRuntime || g.Version == GuardOnlyVersion) && !ValidGuardBearerToken(p.Storage.AdminToken) {
+	if !ValidGuardBearerToken(p.Storage.AdminToken) {
 		return fmt.Errorf("guard requires a valid admin bearer token")
-	}
-	if !guardRequiresSQLSecret(p) && g.SQLSecret != nil {
-		return fmt.Errorf("SQL Secret is exclusive to the before-ack reference host")
 	}
 	return ValidateV1Alpha2ApplicationProfile(p.ApplicationProtocol, p.EvidenceFormat)
 }
@@ -146,12 +135,6 @@ func validateGuardContainer(c V1Alpha2Container, p V1Alpha2RuntimeProfile) error
 	if c.Image != p.GuardOnly.WriterImage {
 		return fmt.Errorf("guard-only writer image mismatch")
 	}
-	if !p.EmbeddedRuntime {
-		if len(c.Command)+len(c.Args)+len(c.Env) != 0 {
-			return fmt.Errorf("guarded reference host cannot override its invocation")
-		}
-		return nil
-	}
 	if err := validateV1Alpha2Env(c.Env); err != nil {
 		return err
 	}
@@ -163,7 +146,14 @@ func validateGuardContainer(c V1Alpha2Container, p V1Alpha2RuntimeProfile) error
 			return fmt.Errorf("guarded embedded runtime reserves RHIZA_ environment")
 		}
 	}
-	if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil {
+	if c.ReadinessProbe == nil {
+		port := managedHTTPPort(c)
+		if port < 1 || port > 65535 || int(port) == p.PeerPort {
+			return fmt.Errorf("invalid guarded application port")
+		}
+		return nil
+	}
+	if c.ReadinessProbe.HTTPGet == nil {
 		return fmt.Errorf("guarded application requires HTTP readiness")
 	}
 	port := c.ReadinessProbe.HTTPGet.Port
@@ -200,11 +190,7 @@ func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2Runt
 	if indexes := p.Storage.LocalGraphNodePropertyIndexes; len(indexes) != 0 {
 		fields = append(fields, "graph-indexes-v1", hashJSON(indexes))
 	}
-	if p.EmbeddedRuntime {
-		fields = append(fields, "embedded-v1")
-	} else if guardRequiresSQLSecret(p) {
-		fields = append(fields, g.SQLSecret.Name, g.SQLSecret.Key, g.SQLSecret.UID, g.SQLSecret.SHA256)
-	}
+	fields = append(fields, "embedded-v1")
 	return guardAssignmentPrefix + hashJSON(fields)
 }
 

@@ -100,13 +100,9 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 		}
 	}
 	check(true)
-	allowed = false
-	check(false)
 	// Embedded applications must prove the same Pod-bound pin and runtime
-	// permissions but must not depend on access to the reference SQL Secret.
+	// permissions.
 	embedded := testGuardProfile()
-	embedded.EmbeddedRuntime = true
-	embedded.GuardOnly.SQLSecret = nil
 	checkEmbedded := func(want bool) {
 		t.Helper()
 		err := reviewBoundGuardHost(t.Context(), k, ref, embedded, "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")

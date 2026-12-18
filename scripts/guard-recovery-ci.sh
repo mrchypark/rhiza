@@ -223,11 +223,10 @@ client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeo
 client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
 [ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$bucket")" = 200 ]
 jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
- --arg uid "$sql_uid" --arg hash "$sql_hash" --arg scenario "$scenario" \
+ --arg scenario "$scenario" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
  {InitImage:$init,ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
  GuardOnly:{Version:"before-ack-guard-v1",WriterImage:$writer,Service:"rhiza-sql",
- SQLSecret:{Name:"rhiza-sql-client-credential",Key:"token",UID:$uid,SHA256:$hash},
  Policy:{failureGraceSeconds:(if $scenario=="quorum" then 20 else 8 end),cooldownSeconds:60,maxRecoveriesPerDay:1}},
  Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
  objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
@@ -237,7 +236,7 @@ jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg pr
      .GuardOnly.Policy={failureGraceSeconds:12,cooldownSeconds:5,maxRecoveriesPerDay:2,allowDataLoss:($scenario=="restart-async")}
    else . end
  | if $scenario=="restart-async" then
-     .Storage.objstore_durability="async" | .GuardOnly.Version="async-guard-v1" | del(.GuardOnly.SQLSecret)
+     .Storage.objstore_durability="async" | .GuardOnly.Version="async-guard-v1"
    else . end' > "$private/runtime.json"
 stage profile
 jq '{ApplicationProtocol,EvidenceFormat,InitImage,durability:.Storage.objstore_durability,
@@ -257,7 +256,11 @@ stage source
 jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
  {apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},
  spec:{logicalID:$name,genesisIntent:"Create",replicas:3,automaticRecovery:"A",applicationProtocol:$protocol,
- runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer}]}}}}}
+ runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer,
+   command:["/usr/local/bin/rhiza-ha-init"],
+   args:["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json","--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json","--listen","0.0.0.0:8080"],
+   ports:[{name:"http",containerPort:8080,protocol:"TCP"}],
+   readinessProbe:{httpGet:{path:"/readyz",port:8080}}}]}}}}}
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},
    affinity:{podAntiAffinity:{requiredDuringSchedulingIgnoredDuringExecution:[

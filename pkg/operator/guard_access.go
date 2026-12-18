@@ -143,7 +143,7 @@ func (t guardTokenTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 // server's SelfSubjectReview before issuing the target principal's SSARs.
 func reviewBoundGuardHost(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, saUID, podName, podUID, replicaSet, deployment string) error {
 	invalid := fmt.Errorf("target ServiceAccount authorization unavailable")
-	if k == nil || k.Namespace != ref.Namespace || !validNamespace(ref.Namespace) || !validV1Alpha2ProfileSecretName(ref.Name) || !validV1Alpha2ProfileSecretName(podName) || !validV1Alpha2ProfileSecretName(replicaSet) || !validV1Alpha2ProfileSecretName(deployment) || podUID == "" || saUID == "" || validateGuardProfile(profile) != nil || (!profile.EmbeddedRuntime && !guardRequiresSQLSecret(profile)) {
+	if k == nil || k.Namespace != ref.Namespace || !validNamespace(ref.Namespace) || !validV1Alpha2ProfileSecretName(ref.Name) || !validV1Alpha2ProfileSecretName(podName) || !validV1Alpha2ProfileSecretName(replicaSet) || !validV1Alpha2ProfileSecretName(deployment) || podUID == "" || saUID == "" || validateGuardProfile(profile) != nil {
 		return invalid
 	}
 	var issued struct {
@@ -189,11 +189,7 @@ func reviewBoundGuardHost(ctx context.Context, k *Kubernetes, ref V1Alpha2Cluste
 	if u.Username != "system:serviceaccount:"+ref.Namespace+":"+V1Alpha2ManagedHostServiceAccount || u.UID != saUID || len(u.Extra["authentication.kubernetes.io/pod-name"]) != 1 || u.Extra["authentication.kubernetes.io/pod-name"][0] != podName || len(u.Extra["authentication.kubernetes.io/pod-uid"]) != 1 || u.Extra["authentication.kubernetes.io/pod-uid"][0] != podUID {
 		return invalid
 	}
-	if profile.EmbeddedRuntime {
-		if err := VerifyGuardPinAccess(ctx, &target, ref); err != nil {
-			return err
-		}
-	} else if err := VerifyGuardHostAccess(ctx, &target, ref, profile.GuardOnly.SQLSecret.Name); err != nil {
+	if err := VerifyGuardPinAccess(ctx, &target, ref); err != nil {
 		return err
 	}
 	// Startup validates Pod/ReplicaSet/Deployment ownership; ordinary managed

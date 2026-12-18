@@ -187,9 +187,6 @@ func TestReconcileV1Alpha2PartitionReadersValidation(t *testing.T) {
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-1"}
 	profile := V1Alpha2RuntimeProfile{
 		ProfileSecretName: "runtime",
-		GuardOnly: &V1Alpha2GuardOnlyProfile{
-			SQLSecret: &V1Alpha2GuardSQLSecret{Name: "sql-writer-secret"},
-		},
 		Storage: types.ExecutionConfig{
 			ObjStoreDurability: types.ObjectStoreDurabilityAsync,
 		},
@@ -209,22 +206,6 @@ func TestReconcileV1Alpha2PartitionReadersValidation(t *testing.T) {
 	}, profile)
 	if err == nil || !strings.Contains(err.Error(), "runtime profile Secret") {
 		t.Fatalf("expected runtime profile Secret rejection, got %v", err)
-	}
-
-	// Reject mounting GuardOnly SQL writer Secret.
-	err = ReconcileV1Alpha2PartitionReaders(context.Background(), kube, ref, V1Alpha2ClusterSpec{
-		PartitionReaders: []V1Alpha2PartitionReaderSpec{{
-			Name:                  "r1",
-			Partition:             "p1",
-			Table:                 "items",
-			Replicas:              1,
-			Image:                 "img:v1",
-			CredentialsSecretName: "sql-writer-secret",
-			AllowAsyncLossConsent: true,
-		}},
-	}, profile)
-	if err == nil || !strings.Contains(err.Error(), "writer SQL Secret") {
-		t.Fatalf("expected writer SQL Secret rejection, got %v", err)
 	}
 
 	// Reject Async durability without explicit loss consent.

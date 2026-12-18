@@ -126,9 +126,6 @@ func validatePartitionReaderSpecs(ref V1Alpha2ClusterRef, readers []V1Alpha2Part
 		if profile.ProfileSecretName != "" && r.CredentialsSecretName == profile.ProfileSecretName {
 			return fmt.Errorf("partition reader %q must not mount the runtime profile Secret %q", r.Name, r.CredentialsSecretName)
 		}
-		if profile.GuardOnly != nil && profile.GuardOnly.SQLSecret != nil && r.CredentialsSecretName == profile.GuardOnly.SQLSecret.Name {
-			return fmt.Errorf("partition reader %q must not mount the writer SQL Secret %q", r.Name, r.CredentialsSecretName)
-		}
 		if profile.Storage.ObjStoreDurability == types.ObjectStoreDurabilityAsync && !r.AllowAsyncLossConsent {
 			return fmt.Errorf("partition reader %q requires allowAsyncLossConsent under Async durability", r.Name)
 		}

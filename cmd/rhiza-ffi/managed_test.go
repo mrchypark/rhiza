@@ -47,7 +47,6 @@ func TestGuardedFFIOpenRejectedBeforeStartup(t *testing.T) {
 	p.ProfileSecretName = "runtime"
 	p.InitImage = "example.invalid/init@sha256:" + strings.Repeat("a", 64)
 	p.GuardOnly = &operator.V1Alpha2GuardOnlyProfile{Version: operator.GuardOnlyVersion,
-		SQLSecret:   &operator.V1Alpha2GuardSQLSecret{Name: "sql-only", Key: "token", UID: "uid", SHA256: strings.Repeat("c", 64)},
 		WriterImage: "example.invalid/app@sha256:" + strings.Repeat("b", 64), Service: "app",
 		Policy: operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
 	p.Storage.AdminToken = "fixture"

@@ -24,10 +24,6 @@ func TestGuardedEmbeddedStartup(t *testing.T) {
 	}
 	for _, version := range []string{operator.GuardOnlyVersion, operator.AsyncGuardVersion} {
 		req.Profile = operator.V1Alpha2RuntimeProfile{GuardOnly: &operator.V1Alpha2GuardOnlyProfile{Version: version}}
-		if err := validate(req); err == nil {
-			t.Fatal("reference guard accepted as embedded")
-		}
-		req.Profile.EmbeddedRuntime = true
 		if err := validate(req); err != nil {
 			t.Fatal(err)
 		}

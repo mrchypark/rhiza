@@ -97,8 +97,5 @@ func TestGuardPinReviewOnlyForStagedHost(t *testing.T) {
 		if slices.Contains(args, "--verify-guard-pin-access") != (name != "source") {
 			t.Fatalf("guard pin preflight: %s", name)
 		}
-		if slices.Contains(args, "--guard-sql-secret") != (name != "source") || slices.Contains(args, "sql-only") != (name != "source") {
-			t.Fatalf("SQL secret access review missing: %s", name)
-		}
 	}
 }

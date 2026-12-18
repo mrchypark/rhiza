@@ -205,11 +205,6 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if err != nil || !secret.Immutable || secret.Metadata.Name != p.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(installed, p) {
 		return nil, fmt.Errorf("writer profile Secret changed")
 	}
-	if guardRequiresSQLSecret(p) {
-		if err := verifyGuardedSQLSecret(ctx, k, *p.GuardOnly.SQLSecret, p.ProfileSecretName, p.Storage.AdminToken); err != nil {
-			return nil, err
-		}
-	}
 	var dep object
 	base := "/apis/apps/v1/namespaces/" + ref.Namespace
 	if err := k.Get(ctx, base+"/deployments/"+stage.Deployment, &dep); err != nil {
@@ -348,7 +343,7 @@ func checkGuardPod(live, expected object) error {
 	}
 	for _, expectedVolume := range list(expected["volumes"]) {
 		want := asObject(expectedVolume)
-		if want["name"] != V1Alpha2ManagedRuntimeProfileVolume && want["name"] != V1Alpha2GuardSQLSecretVolume {
+		if want["name"] != V1Alpha2ManagedRuntimeProfileVolume {
 			continue
 		}
 		found := false
