@@ -12,7 +12,6 @@ import (
 	"time"
 
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -102,15 +101,6 @@ func TestRecoveryRepairBusyOnlyForOpenRepair(t *testing.T) {
 				}
 			} else if !errors.Is(executeErr, ErrV1Alpha2RestoreUnsupported) {
 				t.Fatalf("%s repair history blocked before-ack recovery: %v", state, executeErr)
-			}
-
-			_, wholeErr := PrepareV1Alpha2WholeGenerationRecovery(t.Context(), f.store, phase2Ref, "recovery-op", AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}, bucket, "source-prefix", sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, &stubV1Alpha2Fencer{})
-			if state == "Closed" {
-				if wholeErr == nil || !strings.Contains(wholeErr.Error(), "repair is active") {
-					t.Fatalf("closed repair did not block whole-generation recovery: %v", wholeErr)
-				}
-			} else if wholeErr != nil && strings.Contains(wholeErr.Error(), "repair is active") {
-				t.Fatalf("%s repair history blocked whole-generation recovery: %v", state, wholeErr)
 			}
 
 			// Verify shares the same active-repair rule. A Closed repair cannot

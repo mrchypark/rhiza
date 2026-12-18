@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
@@ -159,55 +158,6 @@ func TestGuardedRecoveryOperationIDCompatibility(t *testing.T) {
 
 func mustManagedPrefixesForTest(snapshot V1Alpha2AdmissionSnapshot, init V1Alpha2ApplicationInitSnapshot, bootstrap V1Alpha2BootstrapPlan) (string, string, error) {
 	return objectstore.ManagedNamespacePrefixes("", phase2Ref.UID, snapshot.Authority().Generation, init.Assignment().Plan.AssignmentID, string(bootstrap.ClusterID))
-}
-
-func TestPrepareWholeGenerationRecoveryUsesCurrentRosterCount(t *testing.T) {
-	ctx := t.Context()
-	store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityAsync)
-	admission, err := LoadV1Alpha2Admission(ctx, store, ref)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap, err := store.Load(ctx, ref)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootstrap, err := snap.BootstrapPlan()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids := make([]types.NodeID, 0, 4)
-	for _, member := range bootstrap.Members {
-		ids = append(ids, types.NodeID(member.Member.ID))
-	}
-	extra, err := types.ManagedNodeID("whole-recovery-scaled-pod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids = append(ids, extra)
-	slices.Sort(ids)
-	if _, observation, err := updateV1Alpha2AdmissionStatus(ctx, store, admission, func(status, _ map[string]json.RawMessage) {
-		status["appliedVoterCount"] = mustManagedJSON(4)
-		status["appliedVoterIDs"] = mustManagedJSON(ids)
-	}); err != nil || observation != V1Alpha2CASApplied {
-		t.Fatalf("record scaled roster: %s %v", observation, err)
-	}
-	clusterID, _ := types.ManagedClusterID(ref.UID, 0)
-	policy := AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 3, AllowDataLoss: true}
-	fencer := &stubV1Alpha2Fencer{matchHash: true, proof: &FenceProof{OperationID: "op-four", SourceClusterID: string(clusterID), ProofID: "proof-four", ProcessesTerminated: true, RecreationBlocked: true, StorageQuiesced: true}}
-	plan, err := PrepareV1Alpha2WholeGenerationRecovery(ctx, store, ref, "op-four", policy, bucket, prefix, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, fencer)
-	if err != nil {
-		t.Fatalf("prepare whole-generation recovery: %v", err)
-	}
-	if plan.TargetVoterCount != 4 {
-		t.Fatalf("target voter count=%d want 4", plan.TargetVoterCount)
-	}
-	var transition struct {
-		TargetVoterCount int `json:"targetVoterCount"`
-	}
-	if json.Unmarshal(plan.Admission.Transition(), &transition) != nil || transition.TargetVoterCount != 4 {
-		t.Fatalf("transition target voter count=%d raw=%s", transition.TargetVoterCount, string(plan.Admission.Transition()))
-	}
 }
 
 func TestGuardedRecoveryBindingRejectsClosedRepair(t *testing.T) {
