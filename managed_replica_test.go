@@ -378,3 +378,49 @@ func TestManagedReplicaBoundObserver(t *testing.T) {
 		t.Fatalf("served local read after mismatched peer: %v", err)
 	}
 }
+
+func TestManagedReplicaBindingCodecAndPinnedResolver(t *testing.T) {
+	const protocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
+	key := [32]byte{1, 2, 3}
+	members := []Member{{ID: "n1", PeerURL: "127.0.0.1:9001", PublicKey: key}}
+	store := t.TempDir()
+	binding, err := types.ManagedStorageBinding(types.ExecutionConfig{
+		ClusterID: "c1", ObjStoreProvider: "filesystem", ObjStoreDir: store, ObjStorePrefix: "source",
+		ObjStoreArchiveCompression: true, ObjStoreArchiveInline: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := types.ManagedBootstrapPlanDigestForProtocol("c1", members, binding, protocol, ObjectStoreDurabilityBeforeAck, true, protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ManagedReplicaConfig{
+		ReplicaConfig: ReplicaConfig{
+			ClusterID: "c1", ReplicaID: "r1",
+			ObjStoreProvider: "filesystem", ObjStoreDir: store, ObjStorePrefix: "source",
+			AdminToken: "tok", Members: []ReplicaMember{{ID: "n1", PeerURL: "127.0.0.1:9001", PublicKey: key}},
+		},
+		Profile:                    network.ManagedPeerProfile{ApplicationProtocol: protocol, BootstrapPlanDigest: digest},
+		BootstrapMembers:           members,
+		ObjStoreDurability:         ObjectStoreDurabilityBeforeAck,
+		ObjStoreArchiveCompression: true,
+		ObjStoreArchiveInline:      true,
+		EnableReconfiguration:      true,
+	}
+	if _, err := cfg.binding(); err != nil {
+		t.Fatalf("binding with archive compression/inline failed: %v", err)
+	}
+
+	resolver := newManagedPinnedClusterResolver(nil, cfg.Members)
+	filtered := resolver.filter(quepaxa.Cluster{
+		ConfigID: 4,
+		Members: []quepaxa.Member{
+			{ID: "n1", PeerURL: "10.0.0.99:9001", PublicKey: quepaxa.PublicKey(key)},
+			{ID: "n2", PeerURL: "10.0.0.2:9001", PublicKey: quepaxa.PublicKey{9}},
+		},
+	})
+	if filtered.ConfigID != 4 || len(filtered.Members) != 1 || filtered.Members[0].ID != "n1" || filtered.Members[0].PeerURL != "127.0.0.1:9001" {
+		t.Fatalf("unexpected filtered cluster: %+v", filtered)
+	}
+}

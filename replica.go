@@ -390,6 +390,9 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if err != nil {
 		return nil, fmt.Errorf("open replica verifier: %w", err)
 	}
+	if r.managed != nil && r.managed.reconfiguration && r.transport != nil {
+		r.transport.BindCore(newManagedPinnedClusterResolver(r.core, config.Members))
+	}
 	r.core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 		return r.checkpoints.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
 	})

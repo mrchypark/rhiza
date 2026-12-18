@@ -32,10 +32,12 @@ const ReplicaModeManaged ReplicaMode = "managed-read-only"
 // the replica's pinned peer endpoints. No voter private key is required.
 type ManagedReplicaConfig struct {
 	ReplicaConfig
-	Profile               network.ManagedPeerProfile
-	BootstrapMembers      []Member
-	ObjStoreDurability    ObjectStoreDurability
-	EnableReconfiguration bool
+	Profile                    network.ManagedPeerProfile
+	BootstrapMembers           []Member
+	ObjStoreDurability         ObjectStoreDurability
+	ObjStoreArchiveCompression bool
+	ObjStoreArchiveInline      bool
+	EnableReconfiguration      bool
 }
 
 type managedReplica struct {
@@ -47,6 +49,52 @@ type managedReplica struct {
 	policy          sqlpolicy.MaterializationPolicy
 	window          uint64
 	reconfiguration bool
+}
+
+type managedPinnedClusterResolver struct {
+	core   *quepaxa.Core
+	pinned map[quepaxa.NodeID]network.PeerIdentity
+}
+
+func newManagedPinnedClusterResolver(core *quepaxa.Core, peers []network.PeerIdentity) *managedPinnedClusterResolver {
+	pinned := make(map[quepaxa.NodeID]network.PeerIdentity, len(peers))
+	for _, peer := range peers {
+		pinned[peer.ID] = peer
+	}
+	return &managedPinnedClusterResolver{core: core, pinned: pinned}
+}
+
+func (r *managedPinnedClusterResolver) ConfigID() uint { return r.core.ConfigID() }
+
+func (r *managedPinnedClusterResolver) ConfigIDForSlot(slot quepaxa.Slot) uint {
+	return r.core.ConfigIDForSlot(slot)
+}
+
+func (r *managedPinnedClusterResolver) CurrentCluster() quepaxa.Cluster {
+	return r.filter(r.core.CurrentCluster())
+}
+
+func (r *managedPinnedClusterResolver) ClusterForSlot(slot quepaxa.Slot) quepaxa.Cluster {
+	return r.filter(r.core.ClusterForSlot(slot))
+}
+
+func (r *managedPinnedClusterResolver) filter(cluster quepaxa.Cluster) quepaxa.Cluster {
+	members := make([]quepaxa.Member, 0, len(cluster.Members))
+	for _, member := range cluster.Members {
+		peer, ok := r.pinned[member.ID]
+		if !ok {
+			continue
+		}
+		if member.PublicKey != (quepaxa.PublicKey{}) && member.PublicKey != quepaxa.PublicKey(peer.PublicKey) {
+			continue
+		}
+		members = append(members, quepaxa.Member{
+			ID:        peer.ID,
+			PeerURL:   peer.PeerURL,
+			PublicKey: quepaxa.PublicKey(peer.PublicKey),
+		})
+	}
+	return quepaxa.Cluster{ConfigID: cluster.ConfigID, Members: members}
 }
 
 func sameReplicaProfile(a, b *network.ManagedPeerProfile) bool {
@@ -335,6 +383,7 @@ func (cfg ManagedReplicaConfig) binding() (*managedReplica, error) {
 		ObjStoreEndpoint: cfg.ObjStoreEndpoint, ObjStoreRegion: cfg.ObjStoreRegion, ObjStoreBucket: cfg.ObjStoreBucket,
 		ObjStoreDir: cfg.ObjStoreDir, ObjStorePrefix: cfg.ObjStorePrefix, ObjStoreInsecure: cfg.ObjStoreInsecure,
 		ObjStoreAzureConnectionString: cfg.ObjStoreAzureConnectionString, ObjStoreAzureStorageAccount: cfg.ObjStoreAzureStorageAccount,
+		ObjStoreArchiveCompression: cfg.ObjStoreArchiveCompression, ObjStoreArchiveInline: cfg.ObjStoreArchiveInline,
 	})
 	if err != nil {
 		return nil, err
