@@ -1,0 +1,49 @@
+name: S2 evidence
+
+on:
+  push:
+    branches: [feature/s2-managed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Race-test affected packages
+        run: go test -race ./pkg/partition ./pkg/recovery ./pkg/operator ./pkg/managedbootstrap ./pkg/managedsql ./pkg/managedruntime
+
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Measure partition wire and managed archive formats
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./pkg/partition -run '^$' -bench '^BenchmarkPartitionWire$' -benchmem -count=3 | tee "$RUNNER_TEMP/partition.log"
+          for input in snapshot delta noise; do
+            for mode in raw adaptive; do
+              grep -Eq "^BenchmarkPartitionWire/$input/$mode.*wire-B/op" "$RUNNER_TEMP/partition.log"
+            done
+          done
+          go test ./pkg/recovery -run '^$' -bench '^BenchmarkManagedArchiveFormats$' -benchmem -count=3 | tee "$RUNNER_TEMP/archive.log"
+          grep -Eq '^BenchmarkManagedArchiveFormats.*ns/op' "$RUNNER_TEMP/archive.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s2-evidence
+          path: |
+            ${{ runner.temp }}/partition.log
+            ${{ runner.temp }}/archive.log

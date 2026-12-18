@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/s2"
 )
 
 const maxSnapshotBytes = 16 << 20
@@ -168,6 +170,30 @@ func decode(data []byte) (Snapshot, error) {
 	return s, nil
 }
 
+const blockCoding = "x-rhiza-s2"
+
+func adaptiveBlock(body []byte) ([]byte, string) {
+	if len(body) >= 1024 {
+		block := s2.Encode(nil, body)
+		if len(block)+64 < len(body) {
+			return block, blockCoding
+		}
+	}
+	return body, ""
+}
+
+func decodeBlock(block []byte) ([]byte, error) {
+	n, err := s2.DecodedLen(block)
+	if err != nil || n > maxSnapshotBytes || n <= len(block) {
+		return nil, errInvalidSnapshot
+	}
+	body, err := s2.Decode(nil, block)
+	if err != nil {
+		return nil, errInvalidSnapshot
+	}
+	return body, nil
+}
+
 // SnapshotHandler binds one bearer token to one fixed source. Mount on a
 // trusted HTTPS listener. The caller cannot supply a table or partition.
 func SnapshotHandler(token string, source Source) http.Handler {
@@ -205,6 +231,14 @@ func SnapshotHandler(token string, source Source) http.Handler {
 			}
 		}
 		w.Header().Set("Content-Type", kind)
+		if values := r.Header.Values("Accept-Encoding"); len(values) == 1 && values[0] == blockCoding {
+			var coding string
+			body, coding = adaptiveBlock(body)
+			if coding != "" {
+				w.Header().Set("Content-Encoding", coding)
+				kind += ";" + coding
+			}
+		}
 		w.Header().Set("X-Rhiza-Nonce", nonce)
 		w.Header().Set(digestHeader, next.digest)
 		w.Header().Set(macHeader, signature(token, nonce, base, kind, next.digest, body))
@@ -240,6 +274,7 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 			req.Header.Set(baseHeader, prev.digest)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept-Encoding", blockCoding)
 		req.Header.Set("Cache-Control", "no-store, no-cache")
 		req.Header.Set("X-Rhiza-Nonce", nonce)
 		resp, err := client.Do(req)
@@ -259,9 +294,23 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 			return Snapshot{}, err
 		}
 		digest := resp.Header.Get(digestHeader)
-		mac := signature(token, nonce, req.Header.Get(baseHeader), kind, digest, body)
+		signedKind := kind
+		codings := resp.Header.Values("Content-Encoding")
+		if len(codings) > 0 {
+			if len(codings) != 1 || codings[0] != blockCoding {
+				return Snapshot{}, errInvalidSnapshot
+			}
+			signedKind += ";" + blockCoding
+		}
+		mac := signature(token, nonce, req.Header.Get(baseHeader), signedKind, digest, body)
 		if len(body) > maxSnapshotBytes || subtle.ConstantTimeCompare([]byte(mac), []byte(resp.Header.Get(macHeader))) != 1 {
 			return Snapshot{}, errInvalidSnapshot
+		}
+		if len(codings) > 0 {
+			body, err = decodeBlock(body)
+			if err != nil {
+				return Snapshot{}, err
+			}
 		}
 		if kind == deltaType {
 			body, err = expand(prev, body)
