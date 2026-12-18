@@ -287,3 +287,38 @@ jobs:
           path: ${{ runner.temp }}/operator-digests
           if-no-files-found: error
           retention-days: 14
+
+  publish-chart:
+    if: github.event_name == 'release'
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.2
+      - name: Verify chart version matches release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -eu
+          chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
+          app_version=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
+          test "$RELEASE_TAG" = "v$chart_version"
+          test "$RELEASE_TAG" = "$app_version"
+      - name: Package and push Helm chart to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/helm-chart"
+          helm lint --strict deploy/helm/rhiza-operator
+          helm package deploy/helm/rhiza-operator --destination "$RUNNER_TEMP/helm-chart"
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          helm push "$RUNNER_TEMP/helm-chart"/rhiza-operator-*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
