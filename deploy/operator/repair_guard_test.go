@@ -31,8 +31,8 @@ func TestRepairClosedAuthorityLeafGuards(t *testing.T) {
 	if err := yaml.Unmarshal(data, &crd); err != nil {
 		t.Fatal(err)
 	}
-	const message = "closed repair must match authority and cannot overlap a transition"
-	const expected = `!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && !has(self.authority.transition) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)`
+	const message = "closed repair must match authority and cannot overlap a transition except a reserved GuardOnly preemption"
+	const expected = `!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && (!has(self.authority.transition) || (has(self.replicaStep) && has(self.authority.transition.scalePreemption))) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)`
 	count := 0
 	for _, version := range crd.Spec.Versions {
 		if version.Name == "v1alpha2" {
