@@ -5,8 +5,13 @@ on:
     paths:
       - "Dockerfile.operator"
       - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
       - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "internal/**"
       - "deploy/**"
+      - "go.mod"
+      - "go.sum"
       - "sdk/rust/Cargo.toml"
       - "scripts/test-operator-image-test.sh"
       - ".github/workflows/operator-release.yml"

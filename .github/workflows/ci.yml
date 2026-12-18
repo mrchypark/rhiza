@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   pull_request:
   workflow_dispatch:
 
@@ -14,55 +17,56 @@ permissions:
   contents: read
 
 jobs:
-  scope:
+  changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      skip_heavy_go: ${{ steps.classify.outputs.skip_heavy_go }}
+      go: ${{ steps.filter.outputs.go }}
+      rust: ${{ steps.filter.outputs.rust }}
+      containers: ${{ steps.filter.outputs.containers }}
     steps:
-      - name: Checkout for PR diff inspection
+      - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Classify whether heavy Go tests can be skipped
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          HEAD_REF: ${{ github.head_ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - name: Classify changed paths
+        id: filter
+        shell: bash
         run: |
-          set -eu
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "containers=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          case "$HEAD_REF" in
-            feature/prepare-v*|chore/prepare-v*) ;;
-            *)
-              case "$PR_TITLE" in
-                "Prepare synchronized "*) ;;
-                *)
-                  echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
-                  exit 0
-                  ;;
-              esac
-              ;;
-          esac
-          changed=$(git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA")
-          if [ -z "$changed" ]; then
-            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          non_release=$(printf '%s\n' "$changed" | grep -Ev '^(README\.md|CHANGELOG\.md|docs/|deploy/|examples/[^/]+/(README\.md|go\.mod)$|sdk/rust/)' || true)
-          if [ -n "$non_release" ]; then
-            echo "heavy_go_triggers=$non_release"
-            echo "skip_heavy_go=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip_heavy_go=true" >> "$GITHUB_OUTPUT"
-          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          changed=$(git diff --name-only "$base" "$head")
+          go_hit=false
+          rust_hit=false
+          container_hit=false
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              *.go|go.mod|go.sum|.github/workflows/ci.yml|scripts/*|e2e/*)
+                go_hit=true
+                ;;
+            esac
+            case "$f" in
+              sdk/rust/*|cmd/rhiza-ffi/*|*.go|go.mod|go.sum|.github/workflows/ci.yml)
+                rust_hit=true
+                ;;
+            esac
+            case "$f" in
+              Dockerfile*|.dockerignore|*.go|go.mod|go.sum|cmd/*|pkg/*|internal/*|scripts/test-dockerignore-build-context.sh|.github/workflows/ci.yml)
+                container_hit=true
+                ;;
+            esac
+          done <<< "$changed"
+          echo "go=$go_hit" >> "$GITHUB_OUTPUT"
+          echo "rust=$rust_hit" >> "$GITHUB_OUTPUT"
+          echo "containers=$container_hit" >> "$GITHUB_OUTPUT"
 
   managed-retention-process:
     if: github.event_name != 'pull_request'
@@ -143,8 +147,8 @@ jobs:
           go test ./cmd/rhiza-operator -run '^TestPhase9InitializerRejectsLegacyAutomaticRecoveryBeforeKubernetes$' -count=1 -timeout=60s
 
   membership-e2e:
-    needs: scope
-    if: needs.scope.outputs.skip_heavy_go != 'true'
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -234,7 +238,8 @@ jobs:
           go test -race . -run '^TestS3(Membership|VoterIdentity)' -count=1 -timeout=8m
 
   rust-sdk:
-    if: github.event_name != 'pull_request' || matrix.os == 'ubuntu-latest'
+    needs: changes
+    if: (github.event_name != 'pull_request' || matrix.os == 'ubuntu-latest') && needs.changes.outputs.rust == 'true'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -281,6 +286,8 @@ jobs:
           if-no-files-found: warn
 
   go-fast:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
@@ -393,8 +400,8 @@ jobs:
           exit 1
 
   go-tests:
-    needs: [scope, go-fast]
-    if: needs.scope.outputs.skip_heavy_go != 'true'
+    needs: [changes, go-fast]
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     strategy:
@@ -568,32 +575,38 @@ jobs:
   # Keep the required check red if either matrix fails, is skipped or is cancelled.
   go:
     if: ${{ !cancelled() }}
-    needs: [scope, go-fast, go-tests]
+    needs: [changes, go-fast, go-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Require all Go lanes to succeed
         env:
-          SKIP_HEAVY_GO: ${{ needs.scope.outputs.skip_heavy_go }}
+          GO_CHANGED: ${{ needs.changes.outputs.go }}
           FAST: ${{ needs.go-fast.result }}
           TESTS: ${{ needs.go-tests.result }}
         run: |
-          printf 'skip_heavy_go=%s go-fast=%s go-tests=%s\n' "$SKIP_HEAVY_GO" "$FAST" "$TESTS"
-          test "$FAST" = success
-          if [ "$SKIP_HEAVY_GO" = true ]; then
-            test "$TESTS" = skipped || test "$TESTS" = success
-          else
-            test "$TESTS" = success
+          printf 'go_changed=%s go-fast=%s go-tests=%s\n' "$GO_CHANGED" "$FAST" "$TESTS"
+          if [ "$GO_CHANGED" != "true" ]; then
+            echo "No Go changes detected; skipping Go lanes."
+            exit 0
           fi
+          test "$FAST" = success && test "$TESTS" = success
 
   containers:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
+      - name: Skip containers when unchanged
+        if: needs.changes.outputs.containers != 'true'
+        run: echo "No container-relevant changes detected; skipping image builds."
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.containers == 'true'
       - uses: docker/setup-buildx-action@v3
+        if: needs.changes.outputs.containers == 'true'
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: Prepare container test tools
+        if: needs.changes.outputs.containers == 'true'
         run: |
           awk '
             $0 == "RUN CGO_ENABLED=0 GOOS=linux go test ./... && \\" {
@@ -609,8 +622,10 @@ jobs:
             END { if (matched != 1 || skipped_test != 1) exit 1 }
           ' Dockerfile > "$RUNNER_TEMP/Dockerfile.ci"
       - name: Dockerignore build context
+        if: needs.changes.outputs.containers == 'true'
         run: sh scripts/test-dockerignore-build-context.sh
       - uses: docker/build-push-action@v6
+        if: needs.changes.outputs.containers == 'true'
         with:
           context: .
           file: ${{ runner.temp }}/Dockerfile.ci
@@ -618,6 +633,7 @@ jobs:
           tags: rhiza:ci
 
       - uses: docker/build-push-action@v6
+        if: needs.changes.outputs.containers == 'true'
         with:
           context: .
           file: Dockerfile.operator

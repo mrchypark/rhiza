@@ -2,16 +2,24 @@ name: HA v1alpha2 contract
 on:
   pull_request:
     paths:
+      - "cmd/rhiza-operator/**"
       - "pkg/operator/**"
       - "pkg/managedsql/**"
       - "pkg/node/**"
       - "pkg/recovery/**"
+      - "pkg/quepaxa/**"
+      - "internal/types/**"
       - "deploy/operator/**"
+      - "go.mod"
+      - "go.sum"
       - "scripts/test-ha-v1alpha2-contract.sh"
       - "scripts/ci/ha-managed-kv-old-handoff.sh"
       - ".github/workflows/ha-v1alpha2-contract.yml"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
 
 concurrency:
