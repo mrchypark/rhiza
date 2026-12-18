@@ -207,10 +207,6 @@ func TestReconcileV1Alpha2PartitionReadersValidation(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "runtime profile Secret") {
 		t.Fatalf("expected runtime profile Secret rejection, got %v", err)
 	}
-	return
-	if err == nil || !strings.Contains(err.Error(), "writer SQL Secret") {
-		t.Fatalf("expected writer SQL Secret rejection, got %v", err)
-	}
 
 	// Reject Async durability without explicit loss consent.
 	err = ReconcileV1Alpha2PartitionReaders(context.Background(), kube, ref, V1Alpha2ClusterSpec{
