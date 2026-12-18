@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
 // GuardScaleRepairAuthorized permits a guarded repair startup only when the
@@ -177,9 +178,22 @@ func validateGuardContainer(c V1Alpha2Container, p V1Alpha2RuntimeProfile) error
 	return fmt.Errorf("guarded embedded application requires an HTTP port")
 }
 
+func guardArchiveCodec(p V1Alpha2RuntimeProfile) string {
+	if p.Storage.ObjStoreArchiveInline {
+		return recovery.ArchiveCodecInlineS2
+	}
+	if p.Storage.ObjStoreArchiveCompression {
+		return recovery.ArchiveCodecS2
+	}
+	return ""
+}
+
 func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2RuntimeProfile) string {
 	g := p.GuardOnly
 	fields := []string{g.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service}
+	if codec := guardArchiveCodec(p); codec != "" {
+		fields = append(fields, "archive-codec-v1", codec)
+	}
 	if indexes := p.Storage.LocalGraphNodePropertyIndexes; len(indexes) != 0 {
 		fields = append(fields, "graph-indexes-v1", hashJSON(indexes))
 	}

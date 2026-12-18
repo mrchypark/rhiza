@@ -9,6 +9,30 @@ import (
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
+func TestManagedGuardArchiveBindings(t *testing.T) {
+	for _, p := range []V1Alpha2RuntimeProfile{testGuardProfile(), asyncGuardProfile()} {
+		p.EmbeddedRuntime, p.GuardOnly.SQLSecret = true, nil
+		ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "source", UID: "old"}
+		build := func(compression, inline bool) V1Alpha2ApplicationInitPlan {
+			t.Helper()
+			p.Storage.ObjStoreArchiveCompression, p.Storage.ObjStoreArchiveInline = compression, inline
+			a, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
+			if (err != nil) != (inline && !compression) {
+				t.Fatalf("compression=%v inline=%v: %v", compression, inline, err)
+			}
+			return a
+		}
+		build(false, true)
+		base, compressed, inline := build(false, false), build(true, false), build(true, true)
+		for _, pair := range [][2]V1Alpha2ApplicationInitPlan{{base, compressed}, {compressed, inline}, {base, inline}} {
+			a, b := pair[0], pair[1]
+			if a.AssignmentID == b.AssignmentID || a.PhysicalBinding == b.PhysicalBinding || a.BootstrapPlanDigest == b.BootstrapPlanDigest {
+				t.Fatal("guard did not bind archive format")
+			}
+		}
+	}
+}
+
 func TestManagedGraphIndexProfile(t *testing.T) {
 	p := phase9GraphRuntimeProfile()
 	index := types.GraphNodePropertyIndex{Label: "BenchmarkNode", Property: "id"}

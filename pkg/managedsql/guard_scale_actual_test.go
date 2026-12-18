@@ -20,6 +20,7 @@ import (
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
 func TestGuardedHostUsesCommonReplicaStepProposal(t *testing.T) {
@@ -85,18 +86,22 @@ func TestGuardedHostUsesCommonReplicaStepProposal(t *testing.T) {
 func TestGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T) {
 	for _, durability := range []types.ObjectStoreDurability{types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityAsync} {
 		t.Run(string(durability), func(t *testing.T) {
-			runGuardedHostReplicaScaleEnrollRestartAndLeave(t, durability)
+			for _, codec := range []string{"", recovery.ArchiveCodecS2, recovery.ArchiveCodecInlineS2} {
+				t.Run("codec="+codec, func(t *testing.T) {
+					runGuardedHostReplicaScaleEnrollRestartAndLeave(t, durability, codec)
+				})
+			}
 		})
 	}
 }
 
-func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability types.ObjectStoreDurability) {
+func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability types.ObjectStoreDurability, codec string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	const protocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
-	configs, fixture := sqlClusterWithPeerReservationAndDurability(t, protocol, 3, durability, true, func(f *sqlStatusFixture, id types.NodeID, _ int) string {
+	configs, fixture := sqlClusterWithArchiveCodec(t, protocol, 3, durability, true, func(f *sqlStatusFixture, id types.NodeID, _ int) string {
 		return f.reservePeer(t, id)
-	})
+	}, "", "", codec)
 	for i := range configs {
 		configs[i].ExperimentalGenerationGuard = true
 		configs[i].GuardServiceName = "guard-service"

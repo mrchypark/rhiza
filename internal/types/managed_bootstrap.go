@@ -119,16 +119,17 @@ func ManagedMemberConfigDigest(config ExecutionConfig, protocol string) (string,
 		return "", err
 	}
 	data, err := json.Marshal(struct {
-		Cluster             string
-		Node                string
-		Members             []quepaxa.Member
-		Learner             *quepaxa.Member
-		Durability          string
-		Reconfiguration     bool
-		ApplicationProtocol string                   `json:",omitempty"`
-		IdempotencyWindow   uint64                   `json:",omitempty"`
-		GraphIndexes        []GraphNodePropertyIndex `json:",omitempty"`
-	}{string(config.ClusterID), string(config.NodeID), config.Members, config.Learner, string(config.ObjStoreDurability), config.EnableReconfiguration, protocol, window, config.LocalGraphNodePropertyIndexes})
+		Cluster                           string
+		Node                              string
+		Members                           []quepaxa.Member
+		Learner                           *quepaxa.Member
+		Durability                        string
+		Reconfiguration                   bool
+		ApplicationProtocol               string                   `json:",omitempty"`
+		IdempotencyWindow                 uint64                   `json:",omitempty"`
+		GraphIndexes                      []GraphNodePropertyIndex `json:",omitempty"`
+		ArchiveCompression, ArchiveInline bool                     `json:",omitempty"`
+	}{string(config.ClusterID), string(config.NodeID), config.Members, config.Learner, string(config.ObjStoreDurability), config.EnableReconfiguration, protocol, window, config.LocalGraphNodePropertyIndexes, config.ObjStoreArchiveCompression, config.ObjStoreArchiveInline})
 	if err != nil {
 		return "", err
 	}

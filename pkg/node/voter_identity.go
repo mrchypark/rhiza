@@ -123,6 +123,7 @@ type localVoterState struct {
 	identity            *voterIdentity
 	hadWAL              bool
 	openForRegistration func() (*qlog.WAL, error)
+	managedBirth        []byte
 }
 
 // PreparePersistentVoter creates a new disk identity, never a replacement for
@@ -317,8 +318,8 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 		return err
 	}
 	want := voterIdentityForProfile(config, profile)
-	if config.ObjStoreArchiveCompression && (bucket == nil || profile != nil || preparedLearner || enroll || config.Local || len(config.Members) < 2) {
-		return fmt.Errorf("archive compression requires direct HA registration")
+	if config.ObjStoreArchiveCompression && (bucket == nil || (preparedLearner && profile == nil) || enroll || config.Local || len(config.Members) < 2) {
+		return fmt.Errorf("archive compression requires HA registration")
 	}
 	if profile != nil && (profile.ApplicationProtocol == "" || profile.BootstrapPlanDigest == "" || profile.MemberConfigDigest == "" || profile.Generation < 0) {
 		return fmt.Errorf("invalid managed voter profile binding")
@@ -406,7 +407,25 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 	if clusterData == nil && !enroll {
 		// A namespace containing older database state cannot be auto-adopted.
 		occupied := false
+		var options []objstore.IterOption
+		birthKey := path.Join(prefix, "managed-sql-initialization.json")
+		managedGenesis := profile != nil && config.ObjStoreArchiveCompression
+		if managedGenesis {
+			// Managed genesis creates its exact profile-bound birth record
+			// before the first voter registers. No other prior state is valid.
+			birth, err := readVoterRegistration(ctx, bucket, birthKey)
+			if err != nil {
+				return err
+			}
+			if len(local.managedBirth) == 0 || !bytes.Equal(local.managedBirth, birth) {
+				return ErrVoterEnrollmentRequired
+			}
+			options = append(options, objstore.WithRecursiveIter())
+		}
 		if err := bucket.Iter(ctx, path.Join(config.ObjStorePrefix, string(config.ClusterID))+"/", func(key string) error {
+			if managedGenesis && key == birthKey {
+				return nil
+			}
 			if config.ObjStoreArchiveCompression {
 				occupied = true
 				return nil
@@ -415,7 +434,7 @@ func ensureVoterIdentityWithProfile(ctx context.Context, config *types.Execution
 				return ErrVoterEnrollmentRequired
 			}
 			return nil
-		}); err != nil {
+		}, options...); err != nil {
 			return err
 		}
 		if occupied {
