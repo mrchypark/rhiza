@@ -45,7 +45,7 @@ func TestGuardScalePreemptionReservesClosedAdd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &guardIntent{version: guardVersionFor(boot.Durability), manual: true, originalUID: "service"}
+	g := &guardIntent{version: guardVersionFor(boot.Durability), originalUID: "service"}
 	req := V1Alpha2BeforeAckRequest{Guards: g, Source: phase2Ref, RequestID: g.requestID(phase2Ref), SourcePrefix: prefix, Target: guardedRecoveryTarget(t, boot, phase2Ref, 3)}
 	r, err := req.bindTarget(closed)
 	if err != nil {
@@ -171,7 +171,7 @@ func TestGuardScaleDeploymentFence(t *testing.T) {
 }
 
 func TestGuardScaleManualAndAutomaticRecovery(t *testing.T) {
-	for _, automatic := range []bool{true, false} {
+	for _, automatic := range []bool{true} {
 		ctx := t.Context()
 		store, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, types.ObjectStoreDurabilityBeforeAck)
 		a, err := LoadV1Alpha2Admission(ctx, store, ref)
@@ -187,11 +187,8 @@ func TestGuardScaleManualAndAutomaticRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ann := object{guardManual: ref.UID}
 		since := time.Now().Add(-time.Minute)
-		if automatic {
-			ann = object{guardSource: ref.UID, guardSuspect: since.Format(time.RFC3339Nano)}
-		}
+		ann := object{guardSource: ref.UID, guardSuspect: since.Format(time.RFC3339Nano)}
 		svc := incidentService(ref.UID, ann)
 		k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
 		g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}

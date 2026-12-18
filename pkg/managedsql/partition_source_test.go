@@ -3,6 +3,8 @@ package managedsql
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -14,8 +16,13 @@ func TestPartitionSourceID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := hex.DecodeString(want); err != nil || len(raw) != sha256.Size {
-		t.Fatal("expected an opaque SHA-256 digest")
+	prefix := fmt.Sprintf("guard-v1:%s:%d:", id.Member.ClusterUID, id.Member.Generation)
+	digest, ok := strings.CutPrefix(want, prefix)
+	if !ok {
+		t.Fatalf("expected unified prefix %q, got %q", prefix, want)
+	}
+	if raw, err := hex.DecodeString(digest); err != nil || len(raw) != sha256.Size {
+		t.Fatal("expected a SHA-256 digest suffix")
 	}
 	for _, cfg := range configs[1:] {
 		peer, other := sqlSourceNode(t, cfg)

@@ -802,6 +802,8 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 			if snapshot.replicaStep == nil {
 				return nil
 			}
+		} else if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+			return err
 		}
 		return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 	}

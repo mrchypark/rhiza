@@ -39,12 +39,21 @@ func TestAutoDecisionEnum(t *testing.T) {
 	}
 }
 
-func TestBlockedZeroGraceSeconds(t *testing.T) {
+func TestZeroGraceSecondsAllowedAndImmediate(t *testing.T) {
 	p := goodPolicy
 	p.FailureGraceSeconds = 0
-	d, _ := DecideAutoRecovery(p, healthyObs, tBase, tBase, nil)
-	if d != AutoBlocked {
-		t.Fatalf("got %v, want Blocked", d)
+	if d, _ := DecideAutoRecovery(p, healthyObs, tBase, tBase, nil); d != AutoHealthy {
+		t.Fatalf("healthy got %v, want Healthy", d)
+	}
+	noQuorum := healthyObs
+	noQuorum.QuorumVerified = false
+	noQuorum.Reachable = 1
+	if d, _ := DecideAutoRecovery(p, noQuorum, tBase, time.Time{}, nil); d != AutoRecover {
+		t.Fatalf("zero grace without suspect timestamp got %v, want Recover", d)
+	}
+	p.FailureGraceSeconds = -1
+	if d, _ := DecideAutoRecovery(p, healthyObs, tBase, tBase, nil); d != AutoBlocked {
+		t.Fatalf("negative grace got %v, want Blocked", d)
 	}
 }
 

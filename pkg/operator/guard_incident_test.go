@@ -104,7 +104,6 @@ func TestGuardIncidentRecheck(t *testing.T) {
 		mutate func(object)
 	}{
 		{"replaced", 1, func(s object) { asObject(s["metadata"])["uid"] = "replacement" }},
-		{"withdrawn", 1, func(s object) { delete(asObject(nested(s, "metadata", "annotations")), guardManual) }},
 		{"rerouted", 1, func(s object) { asObject(nested(s, "spec", "selector"))[guardClusterLabel] = "other" }},
 		{"post-reservation", 2, func(s object) { asObject(s["metadata"])["uid"] = "replacement" }},
 	} {
@@ -115,7 +114,7 @@ func TestGuardIncidentRecheck(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			service := func() object { return incidentService(ref.UID, object{guardManual: ref.UID}) }
+			service := func() object { return incidentService(ref.UID, object{}) }
 			var gets atomic.Int32
 			k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
 				s := service()
@@ -148,8 +147,8 @@ func TestGuardIncidentRecheck(t *testing.T) {
 			if tc.at == 2 {
 				replacement := service()
 				asObject(replacement["metadata"])["uid"] = "replacement"
-				if err := g.bind(replacement, ref, after.Transition()); err != nil {
-					t.Fatal(err)
+				if err := g.bind(replacement, ref, after.Transition()); err == nil {
+					t.Fatal("replacement accepted after reservation")
 				}
 				if _, err := ExecuteV1Alpha2BeforeAckRecovery(ctx, store, bucket, req); err == nil {
 					t.Fatal("replacement initiated a new seal")
@@ -169,7 +168,7 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := incidentService(ref.UID, object{guardManual: ref.UID})
+	svc := incidentService(ref.UID, object{})
 	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
 	g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
 	if err := g.bind(svc, ref, nil); err != nil {
@@ -201,8 +200,7 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	if err := restored.bind(replacement, ref, reserved.Transition()); err == nil {
 		t.Fatal("silent adoption")
 	}
-	asObject(nested(replacement, "metadata", "annotations"))[guardManual] = ref.UID
-	if err := restored.bind(replacement, ref, reserved.Transition()); err != nil {
+	if err := restored.bind(svc, ref, reserved.Transition()); err != nil {
 		t.Fatal(err)
 	}
 	if restored.originalUID != "original" || restored.requestID(ref) != req.RequestID || restored.reservedTarget != req.Target.Ref.UID {

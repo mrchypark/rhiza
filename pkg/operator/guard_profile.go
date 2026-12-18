@@ -110,7 +110,7 @@ func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 	}
 	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
 		!validNamespace(g.Service) || p.Storage.AdminToken == "" ||
-		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay < 0 {
+		g.Policy.FailureGraceSeconds < 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay < 0 {
 		return fmt.Errorf("guard-only recovery requires pinned images and a bounded policy")
 	}
 	if !ValidGuardBearerToken(p.Storage.AdminToken) {

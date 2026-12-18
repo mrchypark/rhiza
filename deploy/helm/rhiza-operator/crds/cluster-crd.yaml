@@ -253,6 +253,12 @@ spec:
                   type: string
                   enum: ["OFF", A, B]
                   default: "OFF"
+                failureGraceSeconds:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  maximum: 9223372036
+                  default: 30
                 provisionalRetentionSeconds:
                   type: integer
                   format: int64

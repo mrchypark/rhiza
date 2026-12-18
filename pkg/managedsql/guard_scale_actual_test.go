@@ -408,7 +408,7 @@ func installGuardServiceTransport(t *testing.T, store *operator.V1Alpha2StatusSt
 		if req.Method == http.MethodGet && req.URL.Path == "/api/v1/namespaces/"+ref.Namespace+"/services/guard-service" {
 			annotations := map[string]any{}
 			if active != nil && *active {
-				annotations["rhiza.mrchypark.dev/recover-source-uid"] = ref.UID
+				annotations["rhiza.mrchypark.dev/quorum-lost-since"] = "2026-01-01T00:00:00Z"
 			}
 			return repairGateJSON(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "guard-service", "namespace": ref.Namespace, "uid": "guard-service-uid", "annotations": annotations}}), nil
 		}

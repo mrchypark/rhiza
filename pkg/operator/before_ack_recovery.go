@@ -530,7 +530,7 @@ func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerif
 		fields["scalePreemption"] = r.scale.digest
 	}
 	if intent, ok := guards.(*guardIntent); ok {
-		fields["serviceUID"], fields["manual"] = intent.originalUID, intent.manual
+		fields["serviceUID"] = intent.originalUID
 		if intent.version == AsyncGuardVersion {
 			fields["guardVersion"], fields["durability"] = intent.version, r.SourceBootstrap.Durability
 			fields["acceptedUnpublishedTailLoss"] = true
@@ -665,8 +665,8 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 }
 
 func (req V1Alpha2BeforeAckRequest) canPreempt(a V1Alpha2AdmissionSnapshot) bool {
-	g, ok := req.Guards.(*guardIntent)
-	return ok && a.status.replicaStep != nil && (g.manual || req.Automatic != nil || hasV1Alpha2Transition(a.Transition()))
+	_, ok := req.Guards.(*guardIntent)
+	return ok && a.status.replicaStep != nil && (req.Automatic != nil || hasV1Alpha2Transition(a.Transition()))
 }
 
 // Only an open repair or an active replica step owns membership mutation.

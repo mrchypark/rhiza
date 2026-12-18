@@ -86,7 +86,6 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal(err)
 		}
 		ann := asObject(nested(svc, "metadata", "annotations"))
-		ann[guardManual] = ref.UID
 		ann[guardArmed] = "old"
 		intent := &guardIntent{version: p.GuardOnly.Version, guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
 		if err := intent.bind(svc, ref, nil); err != nil {
@@ -170,7 +169,7 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal(err)
 		}
 		applyGuardCutover(svc, reserved, target.Ref, result, history)
-		if ann[guardArmed] != nil || ann[guardManual] != nil || ann[guardSuspect] != nil {
+		if ann[guardArmed] != nil || ann[guardSuspect] != nil {
 			t.Fatal("stale incident")
 		}
 		cutover := ann[guardCutover]

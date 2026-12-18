@@ -18,7 +18,6 @@ import (
 
 const (
 	guardArmed   = "rhiza.mrchypark.dev/embedded-guard-armed"
-	guardManual  = "rhiza.mrchypark.dev/recover-source-uid"
 	guardSuspect = "rhiza.mrchypark.dev/quorum-lost-since"
 	guardSource  = "rhiza.mrchypark.dev/recovery-source"
 )
@@ -176,7 +175,7 @@ func GuardServiceRecoveryActive(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return false, fmt.Errorf("guard recovery Service identity changed")
 	}
 	annotations := asObject(nested(svc, "metadata", "annotations"))
-	return !guardSelector(svc, ref.UID) || annotations[guardManual] != nil || annotations[guardSuspect] != nil, nil
+	return !guardSelector(svc, ref.UID) || annotations[guardSuspect] != nil, nil
 }
 
 func guardRecoveryActive(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (bool, error) {
@@ -188,7 +187,7 @@ func guardRecoveryActive(ctx context.Context, k *Kubernetes, ref V1Alpha2Cluster
 		return false, err
 	}
 	annotations := asObject(nested(svc, "metadata", "annotations"))
-	return annotations[guardManual] != nil || annotations[guardSuspect] != nil, nil
+	return annotations[guardSuspect] != nil, nil
 }
 
 type guardChecks interface {
@@ -208,7 +207,6 @@ type guardIntent struct {
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
-	manual                     bool
 	sourceSpec                 json.RawMessage
 	sourceAuthority            V1Alpha2AuthorityView
 }
@@ -216,21 +214,16 @@ type guardIntent struct {
 func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.RawMessage) error {
 	g.uid = str(nested(svc, "metadata", "uid"))
 	g.rv = str(nested(svc, "metadata", "resourceVersion"))
-	intent := nested(svc, "metadata", "annotations", guardManual)
-	if intent != nil && intent != ref.UID {
-		return fmt.Errorf("invalid manual recovery source")
-	}
-	g.originalUID, g.manual = g.uid, intent == ref.UID
+	g.originalUID = g.uid
 	if hasV1Alpha2Transition(transition) {
 		var saved struct {
 			GuardVersion                string
 			Durability                  string
 			AcceptedUnpublishedTailLoss bool
 			ServiceUID                  string
-			Manual                      *bool
 			TargetClusterUID            string
 		}
-		if json.Unmarshal(transition, &saved) != nil || saved.ServiceUID == "" || saved.Manual == nil || saved.TargetClusterUID == "" {
+		if json.Unmarshal(transition, &saved) != nil || saved.ServiceUID == "" || saved.TargetClusterUID == "" {
 			return fmt.Errorf("missing guarded Service reservation")
 		}
 		if g.version == AsyncGuardVersion {
@@ -240,10 +233,10 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 		} else if saved.GuardVersion != "" || saved.Durability != "" || saved.AcceptedUnpublishedTailLoss {
 			return fmt.Errorf("reserved guard version mismatch")
 		}
-		if (saved.ServiceUID != g.uid || *saved.Manual) && !g.manual {
-			return fmt.Errorf("explicit source intent required to resume recovery")
+		if saved.ServiceUID != g.uid {
+			return fmt.Errorf("recovery Service changed before completion")
 		}
-		g.originalUID, g.manual = saved.ServiceUID, *saved.Manual
+		g.originalUID = saved.ServiceUID
 		g.reservedTarget = saved.TargetClusterUID
 	}
 	return nil
@@ -263,9 +256,8 @@ func (g *guardIntent) check(ctx context.Context, a V1Alpha2AdmissionSnapshot) er
 	if err != nil {
 		return err
 	}
-	intent := nested(live, "metadata", "annotations", guardManual)
 	if str(nested(live, "metadata", "uid")) != g.uid || str(nested(live, "metadata", "resourceVersion")) != g.rv ||
-		!guardSelector(live, a.status.ref.UID) || (g.manual && intent != a.status.ref.UID) || (!g.manual && intent != nil) {
+		!guardSelector(live, a.status.ref.UID) {
 		return fmt.Errorf("recovery Service or intent changed before seal")
 	}
 	return nil
@@ -349,7 +341,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	name := guardTargetPrefix + requestID[:40]
 	// An existing reservation closes normal admission. The common executor
 	// checks the exact operation, source and target before resuming.
-	if annotations[guardManual] != ref.UID && !hasV1Alpha2Transition(admission.Transition()) {
+	if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			return nil
 		}
@@ -371,6 +363,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 		completed := history.completions()
 		policy := guardHistoryPolicy(g.Policy)
+		if spec.FailureGraceSeconds != nil {
+			policy.FailureGraceSeconds = *spec.FailureGraceSeconds
+		}
 		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, policy, true, now, since, completed, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
 		if err != nil {
 			if annotations[guardSuspect] != nil {
@@ -388,6 +383,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 				return nil
 			}
 			return k.Put(ctx, path, svc, nil)
+		}
+		if since.IsZero() {
+			since = now
 		}
 		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
@@ -467,7 +465,6 @@ func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Al
 	annotations := asObject(nested(svc, "metadata", "annotations"))
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: target.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardArmed)
-	delete(annotations, guardManual)
 	delete(annotations, guardSuspect)
 	annotations[guardSource] = source.status.ref.UID
 	annotations[guardCutover] = guardCutoverDigest(svc, source, target.UID, result.OperationID, hex.EncodeToString(result.AnchorHash[:]), history)
