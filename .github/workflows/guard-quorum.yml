@@ -7,6 +7,10 @@ permissions:
   contents: read
 jobs:
   quorum:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [quorum, restart-before-ack, restart-async]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -32,14 +36,15 @@ jobs:
           mv "$tools/linux-amd64/helm" "$tools/helm"
           chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
           echo "$tools" >> "$GITHUB_PATH"
-      - name: BeforeAck Graph automatic recovery on three isolated Kind workers
+      - name: Guarded Graph automatic recovery on three isolated Kind workers
         env:
           RHIZA_RUNNER: ${{ runner.environment }}
+          RHIZA_GUARD_SCENARIO: ${{ matrix.scenario }}
         run: timeout -k 300s 32m sh scripts/guard-quorum-kind.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: guard-quorum-${{ github.run_id }}-${{ github.run_attempt }}
+          name: guard-${{ matrix.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/guard-quorum-evidence
             ${{ runner.temp }}/guard-receipts.*

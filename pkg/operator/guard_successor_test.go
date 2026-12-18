@@ -1,0 +1,266 @@
+package operator
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"path"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
+	"github.com/mrchypark/rhiza/pkg/recovery"
+)
+
+// Use the actual append-only archive, seal, fork, pin and initialization
+// implementations. Only the Kubernetes objects and writer probes are fakes.
+func TestGuardSuccessiveForks(t *testing.T) {
+	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
+		for _, embedded := range []bool{false, true} {
+			p := factory()
+			p.EmbeddedRuntime = embedded
+			p.Storage.EnableReconfiguration = true
+			if embedded {
+				p.GuardOnly.SQLSecret = nil
+			}
+			t.Run(fmt.Sprintf("%s/embedded=%t", p.GuardOnly.Version, embedded), func(t *testing.T) { testGuardChain(t, p) })
+		}
+	}
+}
+
+func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
+	ctx := t.Context()
+	original, ref, bucket, prefix, _, _ := testV1Alpha2ClusterWithArchive(t, p.Storage.ObjStoreDurability)
+	source, err := original.Load(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first object
+	if err := json.Unmarshal(mustMarshal(source.object), &first); err != nil {
+		t.Fatal(err)
+	}
+	const base = "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters"
+	const pins = "/api/v1/namespaces/ns/configmaps"
+	svc := incidentService(ref.UID, object{})
+	asObject(svc["metadata"])["name"] = p.GuardOnly.Service
+	asObject(svc["spec"])["ports"] = []any{object{"port": 8080}}
+	live := map[string]object{base + "/" + ref.Name: first, "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service: svc}
+	rv := 10
+	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		url := r.URL.Path
+		if r.Method == http.MethodGet {
+			if live[url] == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(live[url])
+			return
+		}
+		var body object
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && (url == base || url == pins):
+			url += "/" + str(nested(body, "metadata", "name"))
+		case r.Method == http.MethodPut && strings.HasSuffix(url, "/status"):
+			url = strings.TrimSuffix(url, "/status")
+			rv++
+			asObject(body["metadata"])["resourceVersion"] = fmt.Sprint(rv)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, url)
+			http.NotFound(w, r)
+			return
+		}
+		live[url] = body
+		_ = json.NewEncoder(w).Encode(body)
+	})
+	store := &V1Alpha2StatusStore{Kube: k}
+	var history guardLineage
+	for i := 1; i <= 2; i++ {
+		a, err := LoadV1Alpha2Admission(ctx, store, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ann := asObject(nested(svc, "metadata", "annotations"))
+		ann[guardManual] = ref.UID
+		ann[guardArmed] = "old"
+		intent := &guardIntent{version: p.GuardOnly.Version, embedded: p.EmbeddedRuntime, guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
+		if err := intent.bind(svc, ref, nil); err != nil {
+			t.Fatal(err)
+		}
+		id := intent.requestID(ref)
+		target := stagedBeforeAckTarget(t, a.status)
+		target.Ref = V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + id[:40], UID: fmt.Sprintf("target-%d", i)}
+		depUID := fmt.Sprintf("deployment-%d", i)
+		cluster, err := types.ManagedClusterID(target.Ref.UID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := range target.Bootstrap.Members {
+			m := &target.Bootstrap.Members[n].Member
+			m.PublicKey = quepaxa.PublicKey(network.PeerPublicKey(cluster, m.ID, fmt.Sprintf("next-peer-%d", n)))
+		}
+		target.Assignment, target.Bootstrap, err = BuildV1Alpha2RuntimePlan(target.Ref, "logical", depUID, p, target.Bootstrap.Members)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var spec V1Alpha2ClusterSpec
+		if err := json.Unmarshal(a.status.object["spec"], &spec); err != nil {
+			t.Fatal(err)
+		}
+		spec.AutomaticRecovery = "B"
+		spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName, Key: "runtime.json"}
+		app := V1Alpha2Container{Name: "sql", Image: p.GuardOnly.WriterImage}
+		if p.EmbeddedRuntime {
+			app.Ports = []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}}
+			app.ReadinessProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}}
+		}
+		spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{app}
+		stage, err := guardSourceStage(a.status, spec, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = stageGuardTarget(ctx, k, stage, p, target.Ref.Name, id, ""); !errors.Is(err, ErrV1Alpha2BootstrapPending) {
+			t.Fatal(err)
+		}
+		cr := live[base+"/"+target.Ref.Name]
+		if nested(cr, "spec", "automaticRecovery") != "B" {
+			t.Fatal("lost policy")
+		}
+		asObject(cr["metadata"])["uid"] = target.Ref.UID
+		asObject(cr["metadata"])["resourceVersion"] = "1"
+		if s, err := selectedGuardSuccessor(ctx, k, target.Ref, p); err != nil || s.object != nil {
+			t.Fatal("unselected candidate reconciled", err)
+		}
+		req := V1Alpha2BeforeAckRequest{Source: ref, SourcePrefix: prefix, RequestID: id, Target: target, Guards: intent}
+		result, err := ExecuteV1Alpha2BeforeAckRecovery(ctx, store, bucket, req)
+		if err != nil {
+			t.Fatalf("fork %d: %v", i, err)
+		}
+		if err = VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+			t.Fatal(err)
+		}
+		if err = installGuardPin(ctx, k, p, target, result.AnchorHash); err != nil {
+			t.Fatal(err)
+		}
+		dep, _ := V1Alpha2GenesisDeploymentName(target.Ref.UID)
+		live["/apis/apps/v1/namespaces/ns/deployments/"+dep] = object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": object{"namespace": "ns", "name": dep, "uid": depUID, "resourceVersion": "1", "labels": object{guardClusterLabel: target.Ref.UID, guardGenerationLabel: "0"}, "ownerReferences": []object{{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": target.Ref.Name, "uid": target.Ref.UID, "controller": true}}}}
+		if _, err = InitializeV1Alpha2AuthorityWithBootstrap(ctx, store, target.Ref, dep, target.Assignment, target.Bootstrap); err != nil {
+			t.Fatal(err)
+		}
+		init, err := LoadV1Alpha2ApplicationInit(ctx, store, target.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := mustMarshal(object{"Anchor": hex.EncodeToString(result.AnchorHash[:]), "Application": object{"tip": 1}})
+		if _, _, err = CommitV1Alpha2ApplicationInit(ctx, store, init, target.Assignment, ev); err != nil {
+			t.Fatal(err)
+		}
+		record := recovery.NewMembershipRecord(path.Base(result.TargetPrefix), beforeAckMembers(target.Bootstrap), string(p.Storage.ObjStoreDurability))
+		if err = bucket.Upload(ctx, path.Join(result.TargetPrefix, "voters", "membership.json"), bytes.NewReader(mustMarshal(record))); err != nil {
+			t.Fatal(err)
+		}
+		reserved, err := LoadV1Alpha2Admission(ctx, store, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyGuardCutover(svc, reserved, target.Ref, result, history)
+		if ann[guardArmed] != nil || ann[guardManual] != nil || ann[guardSuspect] != nil {
+			t.Fatal("stale incident")
+		}
+		cutover := ann[guardCutover]
+		delete(ann, guardCutover)
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil {
+			t.Fatal("selector alone admitted")
+		}
+		ann[guardCutover] = cutover
+		transition := asObject(nested(live[base+"/"+ref.Name], "status", "authority", "transition"))
+		transition["changedAfterVerification"] = true
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil {
+			t.Fatal("changed predecessor transition admitted")
+		}
+		delete(transition, "changedAfterVerification")
+		s, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		history, err = guardHistory(s)
+		if err != nil || len(history) != i || history[i-1].SourceUID != ref.UID || history[i-1].OperationID != result.OperationID {
+			t.Fatal("invalid history", history, err)
+		}
+		delete(ann, guardSource)
+		if active, err := GuardServiceRecoveryActive(ctx, k, ref, p.GuardOnly.Service); err != nil || !active {
+			t.Fatal("old source may scale", err)
+		}
+		if active, err := GuardServiceRecoveryActive(ctx, k, target.Ref, p.GuardOnly.Service); err != nil || active {
+			t.Fatal("selected successor frozen", err)
+		}
+		again, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
+		if err != nil || again.ResourceVersion() != s.ResourceVersion() {
+			t.Fatal("replayed cutover", err)
+		}
+		cm := live[pins+"/"+guardPinName(target.Ref)]
+		cm["immutable"] = false
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil {
+			t.Fatal("mutable pin accepted")
+		}
+		cm["immutable"] = true
+		asObject(live[base+"/"+target.Ref.Name]["spec"])["replicas"] = 4
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err != nil {
+			t.Fatal("pending scale blocked successor", err)
+		}
+		ref, prefix = target.Ref, result.TargetPrefix
+	}
+	times := history.completions()
+	if !reflect.DeepEqual(times, []time.Time{history[0].CompletedAt, history[1].CompletedAt}) {
+		t.Fatal("lost completions")
+	}
+}
+
+func TestGuardHistoryPolicy(t *testing.T) {
+	now := time.Now().UTC()
+	s := V1Alpha2StatusSnapshot{ref: V1Alpha2ClusterRef{Name: guardTargetPrefix + "last", UID: fmt.Sprint(guardHistoryLimit)}, object: map[string]json.RawMessage{"status": mustMarshal(object{})}}
+	if _, err := guardHistory(s); err == nil {
+		t.Fatal("missing history treated as genesis")
+	}
+	var h guardLineage
+	for i := range guardHistoryLimit {
+		h = append(h, guardCompletion{SourceUID: fmt.Sprint(i), TargetUID: fmt.Sprint(i + 1), OperationID: fmt.Sprintf("op-%d", i), Anchor: hashJSON(i), CompletedAt: now.Add(-time.Hour)})
+	}
+	s.object["status"] = mustMarshal(object{"recoveryHistory": h})
+	history, err := guardHistory(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := testGuardProfile().GuardOnly.Policy
+	p.MaxRecoveriesPerDay = guardHistoryLimit + 1
+	obs := AutoObservation{Known: true, StoreAvailable: true, Durability: "before-ack", Voters: 3}
+	since := now.Add(-time.Minute)
+	if decision, _ := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, history.completions()); decision != AutoBlocked {
+		t.Fatal("bounded history bypassed daily limit")
+	}
+	p.MaxRecoveriesPerDay = 0
+	if decision, _ := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, history.completions()); decision != AutoRecover {
+		t.Fatal("unlimited policy blocked by history limit")
+	}
+	p.MaxRecoveriesPerDay = guardHistoryLimit + 1
+	history[0].CompletedAt = now.Add(-time.Second)
+	if decision, _ := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, history[:1].completions()); decision != AutoBlocked {
+		t.Fatal("cooldown bypassed")
+	}
+	h[2].SourceUID = "wrong"
+	s.object["status"] = mustMarshal(object{"recoveryHistory": h})
+	if _, err := guardHistory(s); err == nil {
+		t.Fatal("broken chain admitted")
+	}
+}

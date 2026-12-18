@@ -30,8 +30,12 @@ type repairFixture struct {
 
 func repairTestSetup(t *testing.T) (*repairFixture, V1Alpha2AdmissionSnapshot) {
 	t.Helper()
+	return repairTestSetupWithProfile(t, phase9RuntimeProfile())
+}
+
+func repairTestSetupWithProfile(t *testing.T, profile V1Alpha2RuntimeProfile) (*repairFixture, V1Alpha2AdmissionSnapshot) {
+	t.Helper()
 	ctx := context.Background()
-	profile := phase9RuntimeProfile()
 	server, kube := phase9Setup(t, phase9ClusterWithProtocol(profile.ApplicationProtocol), profile)
 	seed, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, phase2Ref, profile)
 	if err != nil {

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -99,41 +98,6 @@ func stringsCompare(a, b string) int {
 		return 1
 	}
 	return 0
-}
-
-func TestGuardReplicaPendingPausesRecoveryOnlyForActiveScale(t *testing.T) {
-	applied := int32(3)
-	ids := []string{"node-a", "node-b", "node-c"}
-	object := replicaStatusWithVoterIDs(t, 4, nil, &applied, ids)
-	snapshot, err := (&V1Alpha2StatusStore{}).snapshot(phase2Ref, object)
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := int32(4)
-	spec := V1Alpha2ClusterSpec{Replicas: &target}
-	if pending, err := guardReplicaPending(snapshot, spec, false, true); err != nil || !pending {
-		t.Fatalf("pending desired count did not pause guard recovery: pending=%t err=%v", pending, err)
-	}
-	if pending, err := guardReplicaPending(snapshot, spec, true, true); err != nil || pending {
-		t.Fatalf("active recovery was blocked by an unapproved desired count: pending=%t err=%v", pending, err)
-	}
-	if _, err := guardReplicaPending(snapshot, spec, false, false); err == nil {
-		t.Fatal("replica change without reconfiguration did not fail closed")
-	}
-	current := int32(3)
-	spec.Replicas = &current
-	if pending, err := guardReplicaPending(snapshot, spec, false, true); err != nil || pending {
-		t.Fatalf("converged roster paused guard recovery: pending=%t err=%v", pending, err)
-	}
-	step := V1Alpha2ReplicaStep{Generation: 2, DeploymentUID: "deployment", DeploymentResourceVersion: "91", ConfigID: 4, From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute)}
-	object = replicaStatusWithVoterIDs(t, 4, &step, nil, ids)
-	snapshot, err = (&V1Alpha2StatusStore{}).snapshot(phase2Ref, object)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := guardReplicaPending(snapshot, spec, true, true); err != nil || !pending {
-		t.Fatalf("active replica step was not isolated from guard recovery: pending=%t err=%v", pending, err)
-	}
 }
 
 func TestGuardScaleRepairAuthorizationRequiresCurrentMemberOrStep(t *testing.T) {

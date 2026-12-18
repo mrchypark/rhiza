@@ -26,6 +26,7 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 // A request ID alone is not a seal owner. Bind both namespaces, bootstrap
 // rosters and assignments so that even a retry with rotated keys is distinct.
 type beforeAckSealRequest struct {
+	scale            *guardScale
 	graphIndexes     []types.GraphNodePropertyIndex
 	archiveCodec     string
 	guardVersion     string
@@ -61,7 +62,7 @@ func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (bef
 		if intent.version == AsyncGuardVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {
 			return beforeAckSealRequest{}, fmt.Errorf("invalid Async recovery intent")
 		}
-		bound, err := bindGuardedTarget(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version)
+		bound, err := bindGuardedTargetForIntent(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version, intent)
 		bound.graphIndexes = slices.Clone(intent.graphIndexes)
 		bound.archiveCodec = intent.archiveCodec
 		return bound, err
@@ -70,16 +71,29 @@ func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (bef
 }
 
 func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget, version string) (beforeAckSealRequest, error) {
+	return bindGuardedTargetForIntent(a, requestID, prefix, sourceRoot, t, version, nil)
+}
+
+func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget, version string, intent *guardIntent) (beforeAckSealRequest, error) {
 	var zero beforeAckSealRequest
 	source, err := a.status.BootstrapPlan()
 	if err != nil {
 		return zero, err
 	}
-	if _, active, err := a.ReplicaStep(); err != nil || active {
-		return zero, errors.Join(fmt.Errorf("active replica step blocks guarded recovery"), err)
+	scale, err := guardScaleState(a.status)
+	if intent == nil && a.status.replicaStep != nil {
+		return zero, fmt.Errorf("active replica step blocks recovery without a GuardOnly Service intent")
 	}
-	if repair, ok := a.Repair(); ok && repair.State == "Closed" {
-		return zero, fmt.Errorf("closed repair blocks guarded recovery")
+	if err != nil {
+		return zero, err
+	}
+	if scale != nil {
+		if !source.Reconfiguration || requestID != intent.requestID(a.status.ref) {
+			return zero, fmt.Errorf("invalid scale preemption binding")
+		}
+		if w, ok := intent.guardChecks.(*guardWriters); ok && !w.source.scale.matches(a.status) {
+			return zero, fmt.Errorf("source scale step changed after inventory verification")
+		}
 	}
 	sourceVoterIDs, err := a.AppliedVoterIDs()
 	if err != nil || !validGuardVoterIDs(sourceVoterIDs) {
@@ -117,6 +131,9 @@ func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoo
 		return zero, err
 	}
 	length, err := a.TargetVoterCount()
+	if scale != nil {
+		length = int(scale.step.From)
+	}
 	if err != nil || length != len(sourceVoterIDs) || length != len(t.Bootstrap.Members) {
 		return zero, fmt.Errorf("unsupported changed voter target")
 	}
@@ -151,7 +168,7 @@ func bindGuardedTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoo
 		// field omitted whenever the certified roster is exactly genesis.
 		requestVoterIDs = nil
 	}
-	request := beforeAckSealRequest{guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source, SourceVoterIDs: requestVoterIDs,
+	request := beforeAckSealRequest{scale: scale, guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source, SourceVoterIDs: requestVoterIDs,
 		Target: t.Ref, TargetPrefix: targetPrefix, TargetAssignment: plan, TargetBootstrap: t.Bootstrap}
 	if _, err := request.operationID(); err != nil {
 		return zero, err
@@ -179,6 +196,9 @@ func (r beforeAckSealRequest) operationID() (string, error) {
 	}
 	if err := validateV1Alpha2BootstrapPlan(r.Target, r.TargetAssignment, r.TargetBootstrap, len(sourceVoterIDs)); err != nil {
 		return "", err
+	}
+	if r.scale != nil {
+		return "managed-" + string(r.SourceBootstrap.Durability) + "/v1/" + hashJSON([]any{r.guardVersion, r, r.scale.digest}), nil
 	}
 	if r.SourceBootstrap.Durability == types.ObjectStoreDurabilityAsync {
 		return "managed-async/v1/" + hashJSON([]any{r.guardVersion, r}), nil
@@ -316,7 +336,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err != nil {
 		return zero, err
 	}
-	if busy {
+	if busy && !req.canPreempt(a) {
 		return zero, fmt.Errorf("managed authority is busy")
 	}
 	if !hasV1Alpha2Transition(a.Transition()) {
@@ -388,6 +408,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		if view.Tip() == 0 {
 			return zero, fmt.Errorf("empty source")
 		}
+		if err := r.verifyMembership(view.CertifiedMembership()); err != nil {
+			return zero, fmt.Errorf("preflight: %w", err)
+		}
 		if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
 			return zero, fmt.Errorf("rehearse managed restore: %w", err)
 		}
@@ -421,6 +444,11 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 				}
 				if err := intent.check(ctx, a); err != nil {
 					return zero, err
+				}
+				if _, controller := intent.guardChecks.(*guardWriters); controller && r.SourceBootstrap.Reconfiguration {
+					if err := fenceGuardScale(ctx, intent.kube, a.status); err != nil {
+						return zero, err
+					}
 				}
 			}
 			pending, hadPending := a.Pending()
@@ -461,6 +489,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err != nil {
 		return zero, err
 	}
+	if err := r.verifyMembership(final.CertifiedMembership()); err != nil {
+		return zero, fmt.Errorf("sealed cut: %w", err)
+	}
 	if err := archive.VerifyRecoverySeal(ctx, owner); err != nil {
 		return zero, err
 	}
@@ -497,6 +528,9 @@ func (r beforeAckSealRequest) guardScope(owner string) V1Alpha2GuardScope {
 
 func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerifier) (json.RawMessage, error) {
 	fields := map[string]any{"operationID": owner, "expectedGeneration": r.Source.Generation, "targetClusterUID": r.Target.UID, "targetAssignment": r.TargetAssignment.AssignmentID}
+	if r.scale != nil {
+		fields["scalePreemption"] = r.scale.digest
+	}
 	if intent, ok := guards.(*guardIntent); ok {
 		fields["serviceUID"], fields["manual"] = intent.originalUID, intent.manual
 		if intent.version == AsyncGuardVersion {
@@ -522,7 +556,7 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 	if err != nil {
 		return err
 	}
-	if busy || !hasV1Alpha2Transition(a.Transition()) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
+	if busy && !req.canPreempt(a) || !hasV1Alpha2Transition(a.Transition()) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
 		return fmt.Errorf("missing or conflicting recovery reservation")
 	}
 	r, err := req.bindTarget(a)
@@ -571,6 +605,9 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 }
 
 func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAckSealRequest, view *recovery.ReadOnlyView, result V1Alpha2BeforeAckResult) error {
+	if err := r.verifyMembership(view.CertifiedMembership()); err != nil {
+		return err
+	}
 	protocol := r.SourceBootstrap.EvidenceFormat
 	head, chain := view.HeadHash(), view.PrefixHash()
 	cut := result.Cut
@@ -627,6 +664,11 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 		return fmt.Errorf("managed reservation changed")
 	}
 	return nil
+}
+
+func (req V1Alpha2BeforeAckRequest) canPreempt(a V1Alpha2AdmissionSnapshot) bool {
+	g, ok := req.Guards.(*guardIntent)
+	return ok && a.status.replicaStep != nil && (g.manual || req.Automatic != nil || hasV1Alpha2Transition(a.Transition()))
 }
 
 // Only an open repair or an active replica step owns membership mutation.

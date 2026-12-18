@@ -38,6 +38,7 @@ type ReadOnlyView struct {
 	checkpointManager    *checkpoint.Manager
 	root                 *checkpoint.Checkpoint
 	verified             bool
+	current, frozen      quepaxa.Cluster
 	expectedPolicy       sqlpolicy.MaterializationPolicy
 	idempotencyWindow    uint64
 	applicationProtocol  string
@@ -386,6 +387,8 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 	if v.prefixHash != expected {
 		return nil, fmt.Errorf("verified archive prefix mismatch")
 	}
+	v.current = core.CurrentCluster()
+	v.frozen, _ = core.PendingReconfiguration()
 	v.verified = true
 	return v, nil
 }
@@ -414,6 +417,18 @@ func verifyMixedReadOnlyCheckpointForPolicy(ctx context.Context, cp *checkpoint.
 		return fmt.Errorf("mixed checkpoint applied tip differs from selected base")
 	}
 	return nil
+}
+
+// CertifiedMembership returns the next-slot configuration at the verified
+// cut, plus any frozen target. A frozen target is not a committed voter set.
+func (v *ReadOnlyView) CertifiedMembership() (current, frozen quepaxa.Cluster) {
+	if v == nil || !v.verified {
+		return current, frozen
+	}
+	current, frozen = v.current, v.frozen
+	current.Members = append([]quepaxa.Member(nil), current.Members...)
+	frozen.Members = append([]quepaxa.Member(nil), frozen.Members...)
+	return current, frozen
 }
 
 func (v *ReadOnlyView) MaterializationPolicy() sqlpolicy.MaterializationPolicy {
