@@ -2,8 +2,6 @@ name: Published operator CR installation
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/operator-cr-deployment]
 
 permissions:
   contents: read
