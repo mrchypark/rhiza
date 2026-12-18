@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -371,7 +372,7 @@ func pruneOrphanedPartitionReaders(ctx context.Context, kube *Kubernetes, ref V1
 		}
 		err := kube.Get(ctx, collection+"?labelSelector="+selector, &list)
 		if err != nil {
-			if apiNotFound(err) {
+			if apiNotFound(err) || (len(desiredNames) == 0 && apiForbidden(err)) {
 				continue
 			}
 			return err
@@ -392,4 +393,9 @@ func pruneOrphanedPartitionReaders(ctx context.Context, kube *Kubernetes, ref V1
 		}
 	}
 	return nil
+}
+
+func apiForbidden(err error) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.StatusCode == http.StatusForbidden
 }
