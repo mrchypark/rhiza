@@ -9,14 +9,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestGuardHostSQLSecretRBACIsNameScoped(t *testing.T) {
+func TestGuardHostHasNoSQLSecretRBACRule(t *testing.T) {
 	f, err := os.Open("guard-only-rbac.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
 	d := yaml.NewDecoder(f)
-	found := false
 	for {
 		var doc struct {
 			Kind     string `yaml:"kind"`
@@ -24,9 +23,7 @@ func TestGuardHostSQLSecretRBACIsNameScoped(t *testing.T) {
 				Name string `yaml:"name"`
 			} `yaml:"metadata"`
 			Rules []struct {
-				Resources     []string `yaml:"resources"`
-				ResourceNames []string `yaml:"resourceNames"`
-				Verbs         []string `yaml:"verbs"`
+				Resources []string `yaml:"resources"`
 			} `yaml:"rules"`
 		}
 		if err := d.Decode(&doc); err == io.EOF {
@@ -38,17 +35,10 @@ func TestGuardHostSQLSecretRBACIsNameScoped(t *testing.T) {
 			continue
 		}
 		for _, rule := range doc.Rules {
-			if !reflect.DeepEqual(rule.Resources, []string{"secrets"}) {
-				continue
+			if reflect.DeepEqual(rule.Resources, []string{"secrets"}) {
+				t.Fatalf("unexpected Secret rule on guard pin reader: %+v", rule)
 			}
-			if found || !reflect.DeepEqual(rule.ResourceNames, []string{"rhiza-sql-client-credential"}) || !reflect.DeepEqual(rule.Verbs, []string{"get"}) {
-				t.Fatalf("unscoped Secret rule: %+v", rule)
-			}
-			found = true
 		}
-	}
-	if !found {
-		t.Fatal("missing named SQL Secret get grant")
 	}
 }
 

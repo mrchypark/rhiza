@@ -113,9 +113,6 @@ func validate(req RuntimeRequest) error {
 	if req.IdentityPath == "" || req.BootstrapPath == "" || req.RepairPath == "" {
 		return errors.New("managed bootstrap paths required")
 	}
-	if req.Profile.GuardOnly != nil && !req.Profile.EmbeddedRuntime {
-		return errors.New("reference guard profile cannot open an embedded runtime")
-	}
 	return nil
 }
 

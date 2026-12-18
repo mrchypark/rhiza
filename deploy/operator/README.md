@@ -2,12 +2,13 @@
 
 ## Responsibilities and deployment shape
 
-This guide covers the NoPVC reference host: two init containers and
-`rhiza-ha-init serve-managed-sql` share an `emptyDir` in each Deployment Pod.
+This guide covers the NoPVC managed host: two init containers and
+the application container share an `emptyDir` in each Deployment Pod.
 For a Go app that opens the managed runtime in its own process, see the
 [embedded app](../../examples/managed-embedded-app/) and
-[Korean operator guide](../../docs/operator-guide-ko.md). Setting
-`EmbeddedRuntime: true` requires an integrated app, not just a library upgrade.
+[Korean operator guide](../../docs/operator-guide-ko.md).
+`rhiza-ha-init serve-managed-sql` can also be run explicitly as a standalone
+reference application container via `command`/`args` in `podTemplate`.
 
 | Component | Current responsibility |
 | --- | --- |

@@ -32,7 +32,6 @@ type V1Alpha2RuntimeProfile struct {
 	EvidenceFormat      string
 	Storage             types.ExecutionConfig
 	ProfileSecretName   string
-	EmbeddedRuntime     bool `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.
@@ -238,11 +237,6 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	}
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret differs from installed profile")
-	}
-	if guardRequiresSQLSecret(profile) {
-		if err := verifyGuardedSQLSecret(ctx, kube, *profile.GuardOnly.SQLSecret, profile.ProfileSecretName, profile.Storage.AdminToken); err != nil {
-			return V1Alpha2StatusSnapshot{}, err
-		}
 	}
 	var account struct {
 		APIVersion, Kind string

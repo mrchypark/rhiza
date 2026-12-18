@@ -84,8 +84,8 @@ func TestManagedInitializationConnected(t *testing.T) {
 						delete(main, "readinessProbe")
 					case "liveness":
 						main["livenessProbe"] = main["readinessProbe"]
-					case "listen changed":
-						main["args"].([]any)[8] = "127.0.0.1:8080"
+					case "image changed":
+						main["image"] = "other:v1"
 					}
 					pods = append(pods, map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": fmt.Sprintf("pod-%d", i), "namespace": "ns", "uid": fmt.Sprintf("poduid-%d", i), "resourceVersion": "4", "ownerReferences": []any{map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs", "uid": "rsuid", "controller": true}}}, "spec": spec, "status": map[string]any{"podIP": fmt.Sprintf("10.0.0.%d", i), "initContainerStatuses": []any{map[string]any{"name": V1Alpha2PrepareIdentityContainer, "state": map[string]any{"terminated": map[string]any{"exitCode": 0, "message": fmt.Sprintf(`{"version":1,"publicKey":%q}`, key)}}}, map[string]any{"name": V1Alpha2AwaitBootstrapContainer, "state": map[string]any{"running": map[string]any{}}}}}})
 				}
@@ -126,14 +126,14 @@ func TestManagedInitializationConnected(t *testing.T) {
 		t.Fatal("dedicated host account omitted")
 	}
 	main := pod["containers"].([]any)[0].(map[string]any)
-	if !sameJSON(mustManagedJSON(main["command"]), json.RawMessage(`["/usr/local/bin/rhiza-ha-init"]`)) || !sameJSON(mustManagedJSON(main["args"]), json.RawMessage(`["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json","--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json","--listen","0.0.0.0:8080"]`)) {
-		t.Fatal("main reference-host contract missing")
+	if main["command"] != nil || main["args"] != nil {
+		t.Fatalf("unexpected injected command/args: command=%v args=%v", main["command"], main["args"])
 	}
-	if !sameJSON(mustManagedJSON(main["readinessProbe"]), json.RawMessage(`{"exec":{"command":["/usr/local/bin/rhiza-ha-init","check-ready","--runtime-profile","/etc/rhiza/managed/runtime.json"]},"periodSeconds":5,"timeoutSeconds":2,"successThreshold":1,"failureThreshold":3}`)) || main["livenessProbe"] != nil {
-		t.Fatal("private readiness-only probe missing")
+	if !sameJSON(mustManagedJSON(main["readinessProbe"]), json.RawMessage(`{"httpGet":{"path":"/readyz","port":8080}}`)) || main["livenessProbe"] != nil {
+		t.Fatal("default HTTP readiness-only probe missing")
 	}
 	ready = true
-	for _, fault := range []string{"missing readiness", "liveness", "listen changed", "wrong account", "token disabled", "token missing"} {
+	for _, fault := range []string{"missing readiness", "liveness", "image changed", "wrong account", "token disabled", "token missing"} {
 		podFault = fault
 		if _, err := reconcile(); !errors.Is(err, ErrV1Alpha2BootstrapPending) || history.puts != 0 {
 			t.Fatalf("accepted Pod main drift %s: %v", fault, err)
@@ -224,6 +224,9 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 		p["topologySpreadConstraints"] = V1Alpha2ManagedTopology(meta.UID)
 		for _, c := range p["containers"].([]any) {
 			cm := c.(map[string]any)
+			delete(cm, "command")
+			delete(cm, "args")
+			cm["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": 8080}}
 			cm["resources"] = V1Alpha2ManagedResources(false)
 			cm["securityContext"] = V1Alpha2ManagedContainerSecurity()
 			mounts := cm["volumeMounts"].([]any)

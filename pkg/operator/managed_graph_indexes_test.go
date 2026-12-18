@@ -11,7 +11,6 @@ import (
 
 func TestManagedGuardArchiveBindings(t *testing.T) {
 	for _, p := range []V1Alpha2RuntimeProfile{testGuardProfile(), asyncGuardProfile()} {
-		p.EmbeddedRuntime, p.GuardOnly.SQLSecret = true, nil
 		ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "source", UID: "old"}
 		build := func(compression, inline bool) V1Alpha2ApplicationInitPlan {
 			t.Helper()
@@ -62,7 +61,6 @@ func TestManagedGraphIndexProfile(t *testing.T) {
 
 func TestManagedGraphIndexGuardBindings(t *testing.T) {
 	for _, p := range []V1Alpha2RuntimeProfile{testGuardProfile(), asyncGuardProfile()} {
-		p.EmbeddedRuntime, p.GuardOnly.SQLSecret = true, nil
 		p.ApplicationProtocol = sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol
 		p.EvidenceFormat = p.ApplicationProtocol
 		for _, ref := range []V1Alpha2ClusterRef{{Namespace: "ns", Name: "source", UID: "old"}, {Namespace: "ns", Name: guardTargetPrefix + "new", UID: "new"}} {

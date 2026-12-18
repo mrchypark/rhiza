@@ -21,7 +21,6 @@ func asyncGuardProfile() V1Alpha2RuntimeProfile {
 	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync
 	p.GuardOnly.Version = AsyncGuardVersion
 	p.GuardOnly.Policy.AllowDataLoss = true
-	p.GuardOnly.SQLSecret = nil
 	return p
 }
 
@@ -33,16 +32,16 @@ func TestAsyncGuardRetainsOriginalAssignmentAndNoSQLSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := p.GuardOnly
-	want := guardAssignmentPrefix + hashJSON([]string{g.Version, ref.Namespace, ref.Name, ref.UID, "dep", p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service})
+	want := guardAssignmentPrefix + hashJSON([]string{g.Version, ref.Namespace, ref.Name, ref.UID, "dep", p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service, "embedded-v1"})
 	if plan.AssignmentID != want {
 		t.Fatal("async assignment changed")
 	}
-	pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: g.WriterImage}})
+	pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: g.WriterImage, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, vol := range pod["volumes"].([]any) {
-		if asObject(vol)["name"] == V1Alpha2GuardSQLSecretVolume {
+		if asObject(vol)["name"] == "rhiza-sql-credential" {
 			t.Fatal("async acquired SQL secret mount")
 		}
 	}

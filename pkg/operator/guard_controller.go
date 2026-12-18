@@ -205,7 +205,6 @@ type guardIntent struct {
 	sourcePods   []object
 	guardChecks
 	version                    string
-	embedded                   bool
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
@@ -340,7 +339,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, embedded: p.EmbeddedRuntime, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
@@ -354,18 +353,16 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			return nil
 		}
-		if p.EmbeddedRuntime || len(history) != 0 {
-			// A Service replacement, assignment change or new application template
-			// must demonstrate a healthy source before any failure clock can start.
-			// Arming attests a specific Service and immutable application, not
-			// a desired count. The roster is revalidated on every probe.
-			stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
-			if annotations[guardArmed] != stamp {
-				if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
-					return err
-				}
-				return k.Put(ctx, path, svc, nil)
+		// A Service replacement, assignment change or new application template
+		// must demonstrate a healthy source before any failure clock can start.
+		// Arming attests a specific Service and immutable application, not
+		// a desired count. The roster is revalidated on every probe.
+		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
+		if annotations[guardArmed] != stamp {
+			if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
+				return err
 			}
+			return k.Put(ctx, path, svc, nil)
 		}
 		now := time.Now().UTC()
 		var since time.Time
@@ -440,7 +437,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	if p.EmbeddedRuntime && !embeddedGuardPodsReady(pods) {
+	if !embeddedGuardPodsReady(pods) {
 		return ErrV1Alpha2BootstrapPending
 	}
 	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {

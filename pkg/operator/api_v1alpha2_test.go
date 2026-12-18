@@ -3,6 +3,7 @@ package operator
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -342,20 +343,23 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 		t.Fatalf("expected HTTP readiness probe: %v", err)
 	}
 
-	// V1Alpha2ManagedSQLPodSpec wires --listen, resources, ports, and readinessProbe timing.
+	// V1Alpha2ManagedSQLPodSpec preserves command, args, ports, and HTTP readinessProbe timing.
 	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "runtime", InitImage: "init:v1", PeerPort: 9090}
-	pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, next.Spec.Workload.PodTemplate.Spec.Containers)
+	containers := append([]V1Alpha2Container(nil), next.Spec.Workload.PodTemplate.Spec.Containers...)
+	containers[0].Command = []string{"/app"}
+	containers[0].Args = []string{"serve"}
+	containers[0].ReadinessProbe.HTTPGet = &V1Alpha2HTTPGet{Port: 8082, Path: "/readyz"}
+	pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, containers)
 	if err != nil {
 		t.Fatalf("build managed SQL pod spec: %v", err)
 	}
 	mainCtr := pod["containers"].([]map[string]any)[0]
-	args := mainCtr["args"].([]string)
-	if args[len(args)-1] != "0.0.0.0:8082" {
-		t.Fatalf("expected --listen 0.0.0.0:8082, got %v", args)
+	if !slices.Equal(mainCtr["command"].([]string), []string{"/app"}) || !slices.Equal(mainCtr["args"].([]string), []string{"serve"}) {
+		t.Fatalf("expected preserved command/args, got command=%v args=%v", mainCtr["command"], mainCtr["args"])
 	}
-	probe := mainCtr["readinessProbe"].(map[string]any)
-	if probe["periodSeconds"] != int32(10) || probe["exec"] == nil {
-		t.Fatalf("expected timing wired with preserved exec check-ready, got %+v", probe)
+	probe := mainCtr["readinessProbe"].(*V1Alpha2Probe)
+	if probe.PeriodSeconds == nil || *probe.PeriodSeconds != 10 || probe.HTTPGet == nil || probe.HTTPGet.Port != 8082 {
+		t.Fatalf("expected timing wired with HTTP readinessProbe, got %+v", probe)
 	}
 	// Mismatched peer-quic vs profile.PeerPort fails closed.
 	if _, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Name: "c", Namespace: "ns", UID: "uid"}, profile, badPeer.Spec.Workload.PodTemplate.Spec.Containers); err == nil {

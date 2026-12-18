@@ -473,10 +473,8 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			if err := intent.check(ctx, a); err != nil {
 				return zero, err
 			}
-			if intent.version == GuardOnlyVersion || intent.embedded {
-				if err := intent.verifyTargetHostLiveAccess(ctx); err != nil {
-					return zero, err
-				}
+			if err := intent.verifyTargetHostLiveAccess(ctx); err != nil {
+				return zero, err
 			}
 		}
 		if err := sealBeforeAckSource(ctx, bucket, r); err != nil {

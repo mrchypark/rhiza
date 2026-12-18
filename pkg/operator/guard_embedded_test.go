@@ -17,8 +17,6 @@ import (
 
 func TestEmbeddedBeforeAckRechecksExistingAnchor(t *testing.T) {
 	p := testGuardProfile()
-	p.EmbeddedRuntime = true
-	p.GuardOnly.SQLSecret = nil
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "dest", UID: "target"}
 	plan, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil)
 	if err != nil {
@@ -65,8 +63,6 @@ func TestEmbeddedBeforeAckRechecksExistingAnchor(t *testing.T) {
 func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
 		p := factory()
-		p.EmbeddedRuntime = true
-		p.GuardOnly.SQLSecret = nil
 		t.Run(p.GuardOnly.Version, func(t *testing.T) {
 			value := "prod"
 			app := V1Alpha2Container{Name: "app", Image: p.GuardOnly.WriterImage, Command: []string{"/app"}, Args: []string{"serve"}, Env: []V1Alpha2EnvVar{{Name: "APP_ENV", Value: &value}}, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8181}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8181, Path: "/readyz"}}}
@@ -81,22 +77,15 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				other, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", factory(), nil)
-				if err != nil || other.AssignmentID == plan.AssignmentID || other.PhysicalBinding == plan.PhysicalBinding {
-					t.Fatalf("reference binding: %v", err)
-				}
-				if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, other, p.GuardOnly.Version); err == nil {
-					t.Fatal("reference assignment accepted")
-				}
-				if ok, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, p.GuardOnly.Version); ok == target || (err == nil) == target {
-					t.Fatalf("target=%v guard=%v err=%v", target, ok, err)
+				if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, p.GuardOnly.Version); (err == nil) == target {
+					t.Fatalf("target=%v err=%v", target, err)
 				}
 				pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{app})
 				if err != nil {
 					t.Fatal(err)
 				}
 				raw := mustMarshal(pod)
-				for _, bad := range []string{"serve-managed-sql", "--guard-sql-secret", V1Alpha2GuardSQLSecretVolume} {
+				for _, bad := range []string{"serve-managed-sql", "--guard-sql-secret", "rhiza-sql-credential"} {
 					if strings.Contains(string(raw), bad) {
 						t.Fatalf("reference setting %s leaked", bad)
 					}
@@ -131,7 +120,7 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 			}
 			for _, change := range []func(*V1Alpha2Container){
 				func(c *V1Alpha2Container) { c.Image = "other" },
-				func(c *V1Alpha2Container) { c.ReadinessProbe = nil },
+				func(c *V1Alpha2Container) { c.ReadinessProbe = &V1Alpha2Probe{} },
 				func(c *V1Alpha2Container) { c.Env = []V1Alpha2EnvVar{{Name: GenerationGuardEnv, Value: &value}} },
 				func(c *V1Alpha2Container) { c.Env = []V1Alpha2EnvVar{{Name: "RHIZA_APP_MODE", Value: &value}} },
 			} {

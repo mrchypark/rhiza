@@ -35,22 +35,6 @@ func serveManaged(ctx context.Context, cfg managedsql.Config, listen string) (re
 }
 
 func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths) (resultErr error) {
-	return serveManagedWithAuth(ctx, cfg, listen, paths, nil)
-}
-
-type guardedSQLAuth struct {
-	kube    *operator.Kubernetes
-	profile operator.V1Alpha2RuntimeProfile
-}
-
-func serveManagedGuarded(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths, kube *operator.Kubernetes, profile operator.V1Alpha2RuntimeProfile) error {
-	if !cfg.ExperimentalGenerationGuard || kube == nil || profile.GuardOnly == nil || profile.GuardOnly.SQLSecret == nil || subtle.ConstantTimeCompare([]byte(cfg.Runtime.AdminToken), []byte(profile.Storage.AdminToken)) != 1 {
-		return errors.New("guarded SQL credential binding required")
-	}
-	return serveManagedWithAuth(ctx, cfg, listen, paths, &guardedSQLAuth{kube, profile})
-}
-
-func serveManagedWithAuth(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths, auth *guardedSQLAuth) (resultErr error) {
 	host, err := managedsql.Open(ctx, cfg)
 	if host != nil {
 		defer func() { resultErr = errors.Join(resultErr, host.Close()) }()
@@ -58,21 +42,7 @@ func serveManagedWithAuth(ctx context.Context, cfg managedsql.Config, listen str
 	if err != nil {
 		return err
 	}
-	var handler http.Handler
-	if auth == nil {
-		handler, err = managedHandler(host, cfg.Runtime.AdminToken)
-	} else {
-		path := operator.V1Alpha2GuardSQLSecretPath + "/token"
-		token, readErr := readGuardSQLToken(path)
-		if readErr != nil {
-			return readErr
-		}
-		check := guardSQLCredentialCheck(auth.kube, auth.profile, path, token)
-		if err := check(ctx); err != nil {
-			return err
-		}
-		handler, err = scopedSQLHandlerWithCheck(host, cfg.Runtime.AdminToken, token, check)
-	}
+	handler, err := managedHandler(host, cfg.Runtime.AdminToken)
 	if err != nil {
 		return err
 	}
@@ -321,6 +291,10 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" && r.Method == http.MethodGet {
+			mux.ServeHTTP(w, r)
+			return
+		}
 		got := r.Header.Get("Authorization")
 		want := "Bearer " + token
 		if !strings.HasPrefix(got, "Bearer ") || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
@@ -329,4 +303,44 @@ func managedHandler(host *managedsql.Host, token string) (http.Handler, error) {
 		}
 		mux.ServeHTTP(w, r)
 	}), nil
+}
+
+func registerScopedSQLManagement(mux *http.ServeMux, host *managedsql.Host) {
+	mux.HandleFunc("/v1/sql/migrate", func(w http.ResponseWriter, r *http.Request) {
+		var req *struct {
+			Migrations *[]managedsql.Migration `json:"migrations"`
+		}
+		if !sqlV1Decode(w, r, &req) {
+			return
+		}
+		if req == nil || req.Migrations == nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if err := host.Migrate(r.Context(), *req.Migrations); err != nil {
+			// A plan is not atomic; do not classify the error as an outcome.
+			managedOperationUnavailable(w, "unknown", errors.New("migration outcome unknown"))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/v1/sql/status", func(w http.ResponseWriter, r *http.Request) {
+		var req *network.RequestStatusRequest
+		if !sqlV1Decode(w, r, &req) {
+			return
+		}
+		if req == nil || req.Kind != "sql" || req.RequestID == "" {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		result, err := host.RequestStatus(r.Context(), *req)
+		if err != nil {
+			managedOperationUnavailable(w, "request-status", err)
+			return
+		}
+		// This is a local retained-history observation, not a commit proof.
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(result)
+	})
 }

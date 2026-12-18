@@ -482,7 +482,7 @@ func TestManagedHandlerAuthenticationAndClosedRoutes(t *testing.T) {
 		path, auth string
 		status     int
 	}{
-		{"/readyz", "", http.StatusUnauthorized}, {"/execute", "Bearer wrong", http.StatusUnauthorized},
+		{"/readyz", "", http.StatusServiceUnavailable}, {"/execute", "Bearer wrong", http.StatusUnauthorized},
 		{"/kv", "Bearer secret", http.StatusNotFound}, {"/graph", "Bearer secret", http.StatusNotFound},
 		{"/execute", "Bearer secret", http.StatusMethodNotAllowed},
 		{"/leave-voter", "", http.StatusUnauthorized}, {"/leave-voter", "Bearer wrong", http.StatusUnauthorized},

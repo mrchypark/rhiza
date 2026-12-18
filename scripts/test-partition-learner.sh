@@ -192,7 +192,7 @@ phase=operator
 jq --arg init "$operator" --arg bucket "$ns" --argjson guard "$guard" --arg writer "$app_image" --arg service "$service" \
  --arg durability "$durability" --arg version "$version" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
- .EmbeddedRuntime=true | .InitImage=$init | .PeerPort=9090 |
+ .InitImage=$init | .PeerPort=9090 |
  if $guard then
    .GuardOnly={Version:$version,WriterImage:$writer,Service:$service,
      Policy:{allowDataLoss:($durability=="async"),failureGraceSeconds:8,cooldownSeconds:60,maxRecoveriesPerDay:1}} |

@@ -94,11 +94,11 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		changed = changed || c.Image != want.Image ||
 			!containerResourcesEqual(c.Resources, want.Resources) ||
 			!normalizedPortsEqual(c.Ports, want.Ports) ||
-			(!profile.EmbeddedRuntime && !normalizedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)) ||
-			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts)
-		if profile.EmbeddedRuntime {
-			changed = changed || !slices.Equal(c.Command, want.Command) || !slices.Equal(c.Args, want.Args) || !embeddedEnvEqual(c.Env, want.Env) || !embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
-		}
+			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts) ||
+			!slices.Equal(c.Command, want.Command) ||
+			!slices.Equal(c.Args, want.Args) ||
+			!embeddedEnvEqual(c.Env, want.Env) ||
+			!embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||

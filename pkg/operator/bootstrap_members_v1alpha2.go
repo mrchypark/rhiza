@@ -26,8 +26,6 @@ const (
 	V1Alpha2ManagedRuntimeProfilePath   = "/etc/rhiza/managed/runtime.json"
 	V1Alpha2ManagedRuntimeProfileKey    = "runtime.json"
 	V1Alpha2ManagedRuntimeProfileVolume = "rhiza-runtime-profile"
-	V1Alpha2GuardSQLSecretVolume        = "rhiza-sql-credential"
-	V1Alpha2GuardSQLSecretPath          = "/etc/rhiza/sql-credential"
 	V1Alpha2BootstrapHandoffPath        = "/var/lib/rhiza/bootstrap.json"
 	V1Alpha2BootstrapHandoffLimit       = 1 << 20
 	V1Alpha2ManagedHostServiceAccount   = "rhiza-managed-host"
@@ -270,9 +268,6 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	if len(containers) != 1 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
 		return nil, fmt.Errorf("managed SQL requires one container and a valid profile Secret name")
 	}
-	if !profile.EmbeddedRuntime && (len(containers[0].Command) > 0 || len(containers[0].Args) > 0 || len(containers[0].Env) > 0) {
-		return nil, fmt.Errorf("reference host does not support application command, args, or environment")
-	}
 	pod, err := V1Alpha2ManagedPodSpec(profile.InitImage, ref.UID, containers, ref.Name)
 	if err != nil {
 		return nil, err
@@ -291,44 +286,18 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		return nil, fmt.Errorf("container http port %d conflicts with runtime profile peerPort %d", httpPort, profile.PeerPort)
 	}
 	main := pod["containers"].([]map[string]any)[0]
-	if profile.EmbeddedRuntime {
-		// True embedding: keep the application image, command, args and probe.
-		// The app opens the managed runtime in-process via pkg/managedruntime.
-		if c.ReadinessProbe == nil || c.ReadinessProbe.HTTPGet == nil {
-			return nil, fmt.Errorf("embedded runtime requires an application HTTP readiness probe")
-		}
-		main["readinessProbe"] = c.ReadinessProbe
-		injected := append([]any{}, init[0]["env"].([]any)...)
-		injected = append(injected, map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
-		main["env"] = append(injected, v1alpha2ContainerEnv(c.Env)...)
+	// True embedding: keep the application image, command, args and probe.
+	// The app opens the managed runtime in-process via pkg/managedruntime.
+	if c.ReadinessProbe == nil {
+		main["readinessProbe"] = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: httpPort, Path: "/readyz"}}
+	} else if c.ReadinessProbe.HTTPGet == nil {
+		return nil, fmt.Errorf("embedded runtime requires an application HTTP readiness probe")
 	} else {
-		main["command"] = []string{"/usr/local/bin/rhiza-ha-init"}
-		main["args"] = []string{"serve-managed-sql", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath, "--identity-file", V1Alpha2BootstrapIdentityPath, "--handoff-file", V1Alpha2BootstrapHandoffPath, "--listen", fmt.Sprintf("0.0.0.0:%d", httpPort)}
-		probeCmd := []string{"/usr/local/bin/rhiza-ha-init", "check-ready", "--runtime-profile", V1Alpha2ManagedRuntimeProfilePath}
-		if httpPort != 8080 {
-			probeCmd = append(probeCmd, "--listen", fmt.Sprintf("http://127.0.0.1:%d/readyz", httpPort))
-		}
-		probe := map[string]any{"exec": map[string]any{"command": probeCmd}, "periodSeconds": 5, "timeoutSeconds": 2, "successThreshold": 1, "failureThreshold": 3}
-		if p := c.ReadinessProbe; p != nil {
-			if p.InitialDelaySeconds != nil {
-				probe["initialDelaySeconds"] = *p.InitialDelaySeconds
-			}
-			if p.PeriodSeconds != nil {
-				probe["periodSeconds"] = *p.PeriodSeconds
-			}
-			if p.TimeoutSeconds != nil {
-				probe["timeoutSeconds"] = *p.TimeoutSeconds
-			}
-			if p.SuccessThreshold != nil {
-				probe["successThreshold"] = *p.SuccessThreshold
-			}
-			if p.FailureThreshold != nil {
-				probe["failureThreshold"] = *p.FailureThreshold
-			}
-		}
-		main["readinessProbe"] = probe
-		main["env"] = append(append([]any{}, init[0]["env"].([]any)...), map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
+		main["readinessProbe"] = c.ReadinessProbe
 	}
+	injected := append([]any{}, init[0]["env"].([]any)...)
+	injected = append(injected, map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
+	main["env"] = append(injected, v1alpha2ContainerEnv(c.Env)...)
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
 	if profile.GuardOnly != nil {
 		if err := validateGuardProfile(profile); err != nil {
@@ -338,16 +307,8 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 			return nil, err
 		}
 		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardOnly.Version})
-		if guardRequiresSQLSecret(profile) {
-			secret := profile.GuardOnly.SQLSecret
-			main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "mountPath": V1Alpha2GuardSQLSecretPath, "readOnly": true})
-			pod["volumes"] = append(pod["volumes"].([]any), map[string]any{"name": V1Alpha2GuardSQLSecretVolume, "secret": map[string]any{"secretName": secret.Name, "defaultMode": 0440, "items": []any{map[string]any{"key": secret.Key, "path": "token"}}}})
-		}
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")
-			if guardRequiresSQLSecret(profile) {
-				init[0]["args"] = append(init[0]["args"].([]string), "--guard-sql-secret", profile.GuardOnly.SQLSecret.Name)
-			}
 		}
 	}
 	main["volumeMounts"] = append(main["volumeMounts"].([]any), map[string]any{"name": V1Alpha2ManagedRuntimeProfileVolume, "mountPath": "/etc/rhiza/managed", "readOnly": true})
@@ -517,7 +478,6 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	expected, _ := json.Marshal(init)
 	var expectedMain map[string]any
 	var expectedProfileVolume json.RawMessage
-	var expectedSQLSecretVolume json.RawMessage
 	if len(profiles) == 1 {
 		pod, err := V1Alpha2ManagedSQLPodSpec(ref, profiles[0], cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 		if err != nil {
@@ -529,16 +489,6 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
-		if guardRequiresSQLSecret(profiles[0]) {
-			for _, raw := range vols {
-				if asObject(raw)["name"] == V1Alpha2GuardSQLSecretVolume {
-					expectedSQLSecretVolume, _ = json.Marshal(raw)
-				}
-			}
-			if len(expectedSQLSecretVolume) == 0 {
-				return nil, fmt.Errorf("missing SQL Secret projection")
-			}
-		}
 	}
 	base := "/apis/apps/v1/namespaces/" + ref.Namespace
 	var dep struct {
@@ -709,7 +659,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		if expectedMain != nil && (p.Spec.ServiceAccountName != V1Alpha2ManagedHostServiceAccount || p.Spec.ServiceAccount != "" && p.Spec.ServiceAccount != V1Alpha2ManagedHostServiceAccount || p.Spec.AutomountServiceAccountToken == nil || !*p.Spec.AutomountServiceAccountToken) {
 			return nil, fmt.Errorf("invalid managed host service account")
 		}
-		dataVolumes, tmpVolumes, profileVolumes, sqlSecretVolumes := 0, 0, 0, 0
+		dataVolumes, tmpVolumes, profileVolumes := 0, 0, 0
 		projectionName := ""
 		seenAuxVolumes := map[string]bool{}
 		for _, raw := range p.Spec.Volumes {
@@ -719,10 +669,6 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			if expectedMain != nil && sameJSON(raw, expectedProfileVolume) {
 				profileVolumes++
-				continue
-			}
-			if len(expectedSQLSecretVolume) != 0 && sameJSON(raw, expectedSQLSecretVolume) {
-				sqlSecretVolumes++
 				continue
 			}
 			var aux struct {
@@ -759,7 +705,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			}
 			projectionName = v.Name
 		}
-		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(expectedSQLSecretVolume) != 0 && sqlSecretVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
+		if dataVolumes != 1 || tmpVolumes > 1 || expectedMain != nil && profileVolumes != 1 || len(seenAuxVolumes) != len(allowedAuxVolumes) {
 			return nil, fmt.Errorf("invalid bootstrap volume")
 		}
 		if expectedMain != nil {
@@ -801,13 +747,13 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 						continue
 					}
 					want, _ := json.Marshal(expectedMain[key])
-					if key == "env" && len(profiles) > 0 && profiles[0].EmbeddedRuntime {
+					if key == "env" && len(profiles) > 0 {
 						if !embeddedEnvironmentJSONEqual(raw, want) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}
 						continue
 					}
-					if key == "readinessProbe" && len(profiles) > 0 && profiles[0].EmbeddedRuntime {
+					if key == "readinessProbe" && len(profiles) > 0 {
 						if !embeddedReadinessJSONEqual(raw, want) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}
@@ -818,14 +764,10 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 					}
 				}
 			}
-			data, tmpMounts, projected, profileMounts, sqlMounts := 0, 0, 0, 0, 0
+			data, tmpMounts, projected, profileMounts := 0, 0, 0, 0
 			matchedAux := make([]bool, len(want.VolumeMounts))
 			auxCount := 0
 			for _, m := range c.VolumeMounts {
-				if len(expectedSQLSecretVolume) != 0 && m.Name == V1Alpha2GuardSQLSecretVolume && m.MountPath == V1Alpha2GuardSQLSecretPath && m.ReadOnly {
-					sqlMounts++
-					continue
-				}
 				if expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
 					profileMounts++
 					continue
@@ -856,7 +798,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				}
 				return nil, fmt.Errorf("invalid managed main mount")
 			}
-			if data != 1 || tmpMounts > 1 || projected > 1 || len(expectedSQLSecretVolume) != 0 && sqlMounts != 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
+			if data != 1 || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
 				return nil, fmt.Errorf("invalid managed main mounts")
 			}
 		}
