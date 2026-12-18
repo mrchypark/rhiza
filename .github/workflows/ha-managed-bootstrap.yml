@@ -1,5 +1,15 @@
 name: HA managed kubelet bootstrap
 on:
+  pull_request:
+    paths:
+      - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
+      - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "deploy/**"
+      - "Dockerfile*"
+      - "scripts/guard-recovery-ci.sh"
+      - ".github/workflows/ha-managed-bootstrap.yml"
   push:
     branches: [main]
     paths-ignore:

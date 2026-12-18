@@ -1,6 +1,18 @@
 name: HA read-only view providers
 
 on:
+  pull_request:
+    paths:
+      - "internal/objstore/**"
+      - "pkg/node/**"
+      - "pkg/network/**"
+      - "pkg/checkpoint/**"
+      - "pkg/recovery/**"
+      - "pkg/managedsql/**"
+      - "pkg/quepaxa/**"
+      - "pkg/materializer/**"
+      - "cmd/rhiza-ha-init/**"
+      - ".github/workflows/ha-readonly-view.yml"
   push:
     branches:
       - main
