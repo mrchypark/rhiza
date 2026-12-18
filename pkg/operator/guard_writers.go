@@ -17,6 +17,7 @@ import (
 )
 
 type guardStage struct {
+	scale                    *guardScale
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
@@ -66,35 +67,62 @@ func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSna
 		return nil, fmt.Errorf("guard probe authority changed")
 	}
 	current, err := s.AppliedVoterIDs()
-	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) {
+	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) || !w.source.scale.matches(s) {
 		return nil, errors.Join(fmt.Errorf("guard probe roster changed"), err)
 	}
 	live, err := w.verifyWriters(ctx, w.source)
 	if err != nil {
 		return nil, err
 	}
-	if err := matchGuardProbePods(g.sourcePods, live); err != nil {
-		return nil, err
-	}
-	return live, nil
+	return guardProbeDestinations(g.sourcePods, live)
 }
 
 // A terminal Pod can retain its old IP. Check current process state only at
 // probe boundaries: staged targets are init-gated and a sealed source need
 // not be running or Ready to resume its reserved transition.
 func guardProbeRunning(pod object) bool {
+	_, state := guardProbeContainer(pod)
+	return asObject(state["running"]) != nil
+}
+
+func guardProbeContainer(pod object) (status, state object) {
 	if nested(pod, "metadata", "deletionTimestamp") != nil || nested(pod, "status", "phase") != "Running" {
-		return false
+		return nil, nil
 	}
 	main := list(nested(pod, "spec", "containers"))
 	statuses := list(nested(pod, "status", "containerStatuses"))
 	if len(main) != 1 || len(statuses) != 1 {
-		return false
+		return nil, nil
 	}
 	name := str(asObject(main[0])["name"])
-	status := asObject(statuses[0])
-	state := asObject(status["state"])
-	return name != "" && status["name"] == name && len(state) == 1 && asObject(state["running"]) != nil
+	status = asObject(statuses[0])
+	state = asObject(status["state"])
+	if name == "" || status["name"] != name || len(state) != 1 {
+		return nil, nil
+	}
+	return status, state
+}
+
+// Only source loss observations reach this path, after writer verification
+// and (for embedded apps) arming. A restart is not proof of fencing. Keep the
+// voter in the certified denominator but never send its retained IP a bearer.
+func guardProbeDestinations(verified, live []object) ([]object, error) {
+	if err := matchGuardProbePods(verified, live); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(live, func(pod object) bool { return !guardProbeRunning(pod) }), nil
+}
+
+func guardProbeRestarting(pod object) bool {
+	status, state := guardProbeContainer(pod)
+	if status["ready"] != false {
+		return false
+	}
+	// A first-start wait or an incomplete status is not a restart.
+	if asObject(state["waiting"]) != nil {
+		return str(nested(status, "lastState", "terminated", "containerID")) != ""
+	}
+	return str(nested(state, "terminated", "containerID")) != ""
 }
 
 func matchGuardProbePods(verified, live []object) error {
@@ -109,7 +137,9 @@ func matchGuardProbePods(verified, live []object) error {
 	for _, pod := range live {
 		uid := str(nested(pod, "metadata", "uid"))
 		old := expected[uid]
-		if uid == "" || old == nil || !guardProbeRunning(pod) || nested(old, "status", "podIP") != nested(pod, "status", "podIP") || podRecoveryProbePort(old) != podRecoveryProbePort(pod) || !reflect.DeepEqual(nested(old, "metadata", "ownerReferences"), nested(pod, "metadata", "ownerReferences")) {
+		if uid == "" || old == nil || (!guardProbeRunning(pod) && !guardProbeRestarting(pod)) ||
+			nested(old, "status", "podIP") != nested(pod, "status", "podIP") || podRecoveryProbePort(old) != podRecoveryProbePort(pod) ||
+			!reflect.DeepEqual(nested(old, "metadata", "ownerReferences"), nested(pod, "metadata", "ownerReferences")) {
 			return invalid
 		}
 		delete(expected, uid)
@@ -177,7 +207,7 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 		return nil, err
 	}
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !guardWriterDeploymentMatches(stage.Spec.Replicas, len(expectedIDs), number(nested(dep, "spec", "replicas"))) {
+		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !stage.matchesDeployment(len(expectedIDs), number(nested(dep, "spec", "replicas"))) {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
 	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))
@@ -220,29 +250,40 @@ func (g *guardWriters) verifyWriters(ctx context.Context, stage guardStage) ([]o
 	if err := k.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/pods"+selector, &pods); err != nil {
 		return nil, err
 	}
-	if pods.Metadata.Continue != "" || len(pods.Items) != len(expectedIDs) {
+	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
+	if pods.Metadata.Continue != "" || (len(pods.Items) != len(expectedIDs) && (!hasLearner || len(pods.Items) != len(expectedIDs)+1)) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
 	roster := make(map[types.NodeID]bool, len(expectedIDs))
 	for _, id := range expectedIDs {
 		roster[id] = true
 	}
+	voters := make([]object, 0, len(expectedIDs))
+	seenLearner := false
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
 		nodeID, idErr := types.ManagedNodeID(uid)
-		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || !roster[types.NodeID(nodeID)] || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
+		id := types.NodeID(nodeID)
+		isVoter := roster[id]
+		isLearner := hasLearner && id == learnerID && !seenLearner
+		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || (!isVoter && !isLearner) || !guardOwner(pod, "ReplicaSet", rsUID) || str(nested(pod, "metadata", "labels", guardGenerationLabel)) != "0" || str(nested(pod, "metadata", "labels", guardClusterLabel)) != ref.UID {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
-		delete(roster, types.NodeID(nodeID))
 		if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 			return nil, err
+		}
+		if isVoter {
+			delete(roster, id)
+			voters = append(voters, pod)
+		} else {
+			seenLearner = true
 		}
 	}
 	if len(roster) != 0 {
 		return nil, fmt.Errorf("certified writer inventory incomplete")
 	}
-	return pods.Items, nil
+	return voters, nil
 }
 
 // A pending CR /scale proposal is not certified membership. Recovery follows

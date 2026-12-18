@@ -39,7 +39,7 @@ var (
 )
 
 const leaderEpochSize Slot = 16
-const frozenRecoveryTimeout = 500 * time.Millisecond
+var frozenRecoveryTimeout = 500 * time.Millisecond
 const readIndexMembershipWait = 10 * time.Second
 
 type leaderTiming struct {

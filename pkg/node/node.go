@@ -215,10 +215,65 @@ func validateVoterMembership(config *types.ExecutionConfig) error {
 
 // Open starts the embedded engine and its private peer transport without serving HTTP.
 func (n *Node) Open(ctx context.Context) error {
+	if err := applyRuntimeTuning(n.config); err != nil {
+		return err
+	}
 	if n.preparedStartup != nil {
 		return n.openPrepared(ctx, *n.preparedStartup)
 	}
 	return n.open(ctx, false)
+}
+
+func applyRuntimeTuning(config *types.ExecutionConfig) error {
+	if config == nil {
+		return nil
+	}
+	if err := config.ValidateTuning(); err != nil {
+		return err
+	}
+	if err := network.ConfigureTuning(network.Tuning{
+		PeerRPCTimeout:           config.PeerRPCTimeout,
+		PeerIdleTimeout:          config.PeerIdleTimeout,
+		CheckpointPrepareTimeout: config.CheckpointPrepareTimeout,
+		RecoveryStatusTimeout:    config.RecoveryStatusTimeout,
+		RecoveryArchiveTimeout:   config.RecoveryArchiveTimeout,
+		MaxRequestBodyBytes:      config.MaxRequestBodyBytes,
+	}); err != nil {
+		return err
+	}
+	if err := recovery.ConfigureTuning(recovery.Tuning{
+		ArchiveSyncTimeout: config.ArchiveSyncTimeout,
+		ForkLeaseDuration:  config.ForkLeaseDuration,
+	}); err != nil {
+		return err
+	}
+	if err := checkpoint.ConfigureLocalRPCTimeout(config.LocalRPCTimeout); err != nil {
+		return err
+	}
+	if err := qlog.ConfigureDefaultSegmentMaxBytes(config.WALSegmentMaxBytes); err != nil {
+		return err
+	}
+	if err := quepaxa.ConfigureTuning(quepaxa.Tuning{
+		MaxRetainedDecisionSlots: config.MaxRetainedDecisionSlots,
+		FrozenRecoveryTimeout:    config.FrozenRecoveryTimeout,
+	}); err != nil {
+		return err
+	}
+	return materializer.ConfigureTuning(materializer.Tuning{
+		MaxSQLBytes:                   config.MaxSQLBytes,
+		MaxSQLStatements:              config.MaxSQLStatements,
+		MaxSQLArgs:                    config.MaxSQLArgs,
+		MaxSQLResultColumns:           config.MaxSQLResultColumns,
+		MaxReturningRows:              config.MaxReturningRows,
+		MaxResultBytes:                config.MaxResultBytes,
+		MaxMutationResultBytes:        config.MaxMutationResultBytes,
+		MaxCellBytes:                  config.MaxCellBytes,
+		MaxGraphReachableDepth:        config.MaxGraphReachableDepth,
+		MaxGraphReachableEdges:        config.MaxGraphReachableEdges,
+		MaxGraphQueryWork:             config.MaxGraphQueryWork,
+		MaxGraphPropertyIndexes:       config.MaxGraphPropertyIndexes,
+		ExperimentalQueryBatchTimeout: config.ExperimentalQueryBatchTimeout,
+	})
 }
 
 func managedMaterializerFilesAbsent(dataDir string) (bool, error) {
@@ -1844,17 +1899,18 @@ func (n *Node) Start(ctx context.Context) error {
 		return errors.Join(fmt.Errorf("listen: %w", err), n.Shutdown())
 	}
 
+	tuning := n.config.TuningOrDefault()
 	httpServer := &http.Server{
 		Handler:      n.server,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		ReadTimeout:  tuning.HTTPReadTimeout,
+		WriteTimeout: tuning.HTTPWriteTimeout,
+		IdleTimeout:  tuning.HTTPIdleTimeout,
 	}
 
 	// Graceful shutdown
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), tuning.ShutdownTimeout)
 		defer cancel()
 		httpServer.Shutdown(shutdownCtx)
 	}()
@@ -2029,8 +2085,9 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	if n.core != nil {
 		n.core.StopPeriodicSync()
 	}
+	tuning := n.config.TuningOrDefault()
 	if n.localBackupReady && n.localBackup != nil && n.core != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), tuning.ShutdownTimeout)
 		shutdownErr = errors.Join(shutdownErr, n.syncLocalBackup(shutdownCtx))
 		cancel()
 	}
@@ -2040,7 +2097,7 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	// make simultaneous or last-voter shutdown depend on peers staying alive.
 	if n.archive != nil {
 		if syncArchive && n.core != nil && (!n.config.EnableReconfiguration || n.core.IsVoter()) {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), tuning.ShutdownTimeout)
 			shutdownErr = errors.Join(shutdownErr, n.archive.SyncThrough(shutdownCtx, n.core, n.core.Tip()))
 			cancel()
 		}
@@ -2065,7 +2122,7 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	}
 
 	if n.localOwner != nil {
-		drainCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		drainCtx, cancel := context.WithTimeout(context.Background(), tuning.DrainTimeout)
 		if n.bucket != nil {
 			if err := n.bucket.DrainMutations(drainCtx); err != nil {
 				n.localOwner.Poison()
@@ -2093,7 +2150,7 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 		n.bucket = nil
 	}
 	if n.localOwner != nil {
-		if err := n.localOwner.Close(30 * time.Second); err != nil {
+		if err := n.localOwner.Close(tuning.DrainTimeout); err != nil {
 			shutdownErr = errors.Join(shutdownErr, err)
 		} else {
 			n.localOwner = nil

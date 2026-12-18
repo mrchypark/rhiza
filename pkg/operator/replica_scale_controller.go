@@ -212,7 +212,7 @@ func ReconcileV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusSto
 	if err != nil {
 		return err
 	}
-	if !enabled {
+	if !enabled || hasV1Alpha2Transition(admission.Transition()) {
 		return nil
 	}
 	step, present, err := admission.ReplicaStep()
@@ -529,6 +529,9 @@ func newV1Alpha2ReplicaCheckID() (string, error) {
 }
 
 func applyV1Alpha2ReplicaScale(ctx context.Context, store *V1Alpha2StatusStore, admission V1Alpha2AdmissionSnapshot, step V1Alpha2ReplicaStep) error {
+	if replicaStepBlocked(admission) {
+		return fmt.Errorf("authority work revoked the replica approval")
+	}
 	ref := admission.status.ref
 	name, err := V1Alpha2GenesisDeploymentName(ref.UID)
 	if err != nil {

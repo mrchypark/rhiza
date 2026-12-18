@@ -26,7 +26,7 @@ const (
 var guardTransport = &http.Transport{DisableKeepAlives: true}
 
 func guardHTTPClient() *http.Client {
-	return &http.Client{Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Timeout: operatorTimeouts().HTTPTimeout, Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*storage.MeteredBucket, error) {
@@ -135,7 +135,11 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 		}
 	}
 	name, err := V1Alpha2GenesisDeploymentName(s.ref.UID)
-	return guardStage{Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
+	if err != nil {
+		return guardStage{}, err
+	}
+	scale, err := guardScaleState(s)
+	return guardStage{scale: scale, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
 }
 
 // GuardServiceRecoveryActive reads the guarded Service intent without
@@ -157,43 +161,7 @@ func GuardServiceRecoveryActive(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return false, fmt.Errorf("guard recovery Service identity changed")
 	}
 	annotations := asObject(nested(svc, "metadata", "annotations"))
-	return annotations[guardManual] != nil || annotations[guardSuspect] != nil, nil
-}
-
-// pauseGuardAutoRecovery disarms automatic recovery during an approved scale
-// while preserving every existing recovery annotation as incident evidence.
-func pauseGuardAutoRecovery(annotations object) bool {
-	if annotations[guardArmed] == nil {
-		return false
-	}
-	delete(annotations, guardArmed)
-	return true
-}
-
-func guardReplicaPending(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, recoveryActive, reconfigurationEnabled bool) (bool, error) {
-	if spec.Replicas == nil {
-		return false, fmt.Errorf("guarded cluster requires replicas")
-	}
-	if s.replicaStep != nil {
-		return true, nil
-	}
-	if s.repair != nil && s.repair.State == "Closed" {
-		return true, nil
-	}
-	if recoveryActive {
-		return false, nil
-	}
-	applied, err := s.AppliedVoterIDs()
-	if err != nil {
-		return false, err
-	}
-	if int(*spec.Replicas) == len(applied) {
-		return false, nil
-	}
-	if !reconfigurationEnabled {
-		return false, fmt.Errorf("guard-only replica changes require reconfiguration")
-	}
-	return true, nil
+	return !guardSelector(svc, ref.UID) || annotations[guardManual] != nil || annotations[guardSuspect] != nil, nil
 }
 
 func guardRecoveryActive(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (bool, error) {
@@ -326,23 +294,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	if !guardSelector(svc, ref.UID) {
-		if str(nested(svc, "metadata", "annotations", guardSource)) == ref.UID {
-			return nil
-		}
 		return fmt.Errorf("unexpected recovery Service selector")
 	}
-	annotations := asObject(nested(svc, "metadata", "annotations"))
-	recoveryActive := annotations[guardManual] != nil || annotations[guardSuspect] != nil
-	pending, err := guardReplicaPending(s, spec, recoveryActive, p.Storage.EnableReconfiguration)
+	history, err := guardHistory(s)
 	if err != nil {
 		return err
 	}
-	if pending {
-		if pauseGuardAutoRecovery(annotations) {
-			return k.Put(ctx, path, svc, nil)
-		}
-		return nil
-	}
+	annotations := asObject(nested(svc, "metadata", "annotations"))
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
@@ -381,10 +339,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			return nil
 		}
-		if p.EmbeddedRuntime {
+		if p.EmbeddedRuntime || len(history) != 0 {
 			// A Service replacement, assignment change or new application template
 			// must demonstrate a healthy source before any failure clock can start.
-			stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload, source.Target.VoterIDs})
+			// Arming attests a specific Service and immutable application, not
+			// a desired count. The roster is revalidated on every probe.
+			stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
 			if annotations[guardArmed] != stamp {
 				if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
 					return err
@@ -397,7 +357,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if str(annotations[guardSource]) == ref.UID {
 			since, _ = time.Parse(time.RFC3339Nano, str(annotations[guardSuspect]))
 		}
-		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, g.Policy, true, now, since, nil, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
+		completed := history.completions()
+		policy := guardHistoryPolicy(g.Policy)
+		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, policy, true, now, since, completed, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
 		if err != nil {
 			if annotations[guardSuspect] != nil {
 				return errors.Join(err, clearGuardClock(ctx, k, path, svc))
@@ -415,7 +377,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			}
 			return k.Put(ctx, path, svc, nil)
 		}
-		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: g.Policy, SuspectedSince: since}
+		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
 	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
 	if err != nil {
@@ -477,16 +439,26 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if json.Unmarshal(target.Evidence(), &evidence) != nil || evidence.Anchor != hex.EncodeToString(result.AnchorHash[:]) || hasV1Alpha2Transition(target.Transition()) || target.Authority().Binding.DeploymentUID != t.Assignment.DeploymentUID || target.Authority().Binding.StorageID != t.Assignment.StorageID || target.Authority().Generation != 0 {
 		return fmt.Errorf("target has not consumed verified recovery evidence")
 	}
+	reserved, err := LoadV1Alpha2Admission(ctx, store, ref)
+	if err != nil {
+		return err
+	}
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
 		return err
 	}
 	// Retain the original Service resourceVersion: a concurrent edit must win.
-	asObject(svc["spec"])["selector"] = object{guardClusterLabel: t.Ref.UID, guardGenerationLabel: "0"}
+	applyGuardCutover(svc, reserved, t.Ref, result, history)
+	return k.Put(ctx, path, svc, nil)
+}
+
+func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Alpha2ClusterRef, result V1Alpha2BeforeAckResult, history guardLineage) {
+	annotations := asObject(nested(svc, "metadata", "annotations"))
+	asObject(svc["spec"])["selector"] = object{guardClusterLabel: target.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardArmed)
 	delete(annotations, guardManual)
 	delete(annotations, guardSuspect)
-	annotations[guardSource] = ref.UID
-	return k.Put(ctx, path, svc, nil)
+	annotations[guardSource] = source.status.ref.UID
+	annotations[guardCutover] = guardCutoverDigest(svc, source, target.UID, result.OperationID, hex.EncodeToString(result.AnchorHash[:]), history)
 }
 
 func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V1Alpha2RuntimeProfile, name, id, reservedTarget string) (guardStage, error) {
@@ -494,14 +466,13 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 	ref := source.Target.Ref
 	base := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + ref.Namespace + "/rhizaclusters"
 	spec := source.Spec
-	spec.AutomaticRecovery = "OFF"
 	// The target is a recovery generation at the currently certified roster
 	// size, not a pending /scale proposal that was never approved for a step.
 	if count := len(guardExpectedVoterIDs(source.Target)); count >= 3 && count <= 64 {
 		replicas := int32(count)
 		spec.Replicas = &replicas
 	}
-	desired := object{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "metadata": object{"name": name, "namespace": ref.Namespace, "annotations": object{guardSource: id}}, "spec": spec}
+	desired := object{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "metadata": object{"name": name, "namespace": ref.Namespace, "annotations": object{guardSource: id, guardParent: ref.Name, guardParentUID: ref.UID}}, "spec": spec}
 	var live object
 	err := k.Get(ctx, base+"/"+name, &live)
 	var api *APIError
@@ -518,7 +489,8 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 	if reservedTarget != "" && targetRef.UID != reservedTarget {
 		return stage, fmt.Errorf("reserved recovery target replaced")
 	}
-	if targetRef.UID == "" || targetRef.UID == ref.UID || str(nested(live, "metadata", "annotations", guardSource)) != id || !sameJSON(mustMarshal(live["spec"]), mustMarshal(spec)) {
+	annotations := asObject(nested(live, "metadata", "annotations"))
+	if targetRef.UID == "" || targetRef.UID == ref.UID || annotations[guardSource] != id || annotations[guardParent] != ref.Name || annotations[guardParentUID] != ref.UID || !sameJSON(mustMarshal(live["spec"]), mustMarshal(spec)) {
 		return stage, fmt.Errorf("guarded target identity or spec mismatch")
 	}
 	requireRoster := len(source.Target.VoterIDs) != 0

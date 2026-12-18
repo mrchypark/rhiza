@@ -267,10 +267,18 @@ spec:
               type: object
               x-kubernetes-preserve-unknown-fields: true
               x-kubernetes-validations:
+                - rule: '!has(oldSelf.recoveryHistory) || (has(self.recoveryHistory) && self.recoveryHistory == oldSelf.recoveryHistory)'
+                  message: completed GuardOnly lineage cannot be changed or removed
+                - rule: '!has(self.recoveryHistory) || (has(self.applicationInit) && self.applicationInit.state == "Consumed" && has(self.authority.owner) && has(self.authority.owner.uid) && self.recoveryHistory[self.recoveryHistory.size()-1].targetUID == self.authority.owner.uid)'
+                  message: GuardOnly lineage must end at the consumed target
                 - rule: '!has(self.replicaStep) || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.generation) && self.replicaStep.generation == self.authority.generation && self.replicaStep.deploymentUID == self.authority.binding.deploymentUID)'
                   message: replica step must bind the current authority
-                - rule: '!has(self.replicaStep) || ((!has(self.authority.transition) || self.authority.transition == null) && (!has(self.authority.pendingWrite) || !self.authority.pendingWrite))'
-                  message: replica step cannot overlap a transition or pending write
+                - rule: '!has(self.replicaStep) || ((!has(self.authority.transition) || self.authority.transition == null || has(self.authority.transition.scalePreemption)) && (!has(self.authority.pendingWrite) || !self.authority.pendingWrite))'
+                  message: replica step cannot overlap a transition or pending write except a reserved GuardOnly preemption
+                - rule: '!has(self.authority.transition) || !has(self.authority.transition.scalePreemption) || (has(self.replicaStep) && has(oldSelf.replicaStep) && self.replicaStep == oldSelf.replicaStep && has(self.replicaCheck) == has(oldSelf.replicaCheck) && (!has(self.replicaCheck) || self.replicaCheck == oldSelf.replicaCheck) && has(self.repair) == has(oldSelf.repair) && (!has(self.repair) || self.repair == oldSelf.repair))'
+                  message: a scale preemption must preserve the exact step, proof and repair evidence
+                - rule: '!has(oldSelf.authority.transition) || !has(oldSelf.authority.transition.scalePreemption) || (has(self.authority.transition) && self.authority.transition == oldSelf.authority.transition)'
+                  message: the source scale preemption reservation is irreversible
                 - rule: '!has(self.replicaStep) || !has(self.repair) || self.repair.state != "Closed" || (has(self.repair.plan) && self.repair.plan.expectedConfigID == self.replicaStep.configID && self.repair.plan.finalVoterIDs.size() == self.replicaStep.to && ((self.replicaStep.to < self.replicaStep.from && self.repair.plan.sequence == "leave") || (self.replicaStep.to > self.replicaStep.from && self.repair.plan.sequence == "add")))'
                   message: closed repair must exactly implement the replica step
                 - rule: '!has(oldSelf.replicaStep) || !has(self.replicaStep) || (self.replicaStep.from == oldSelf.replicaStep.from && self.replicaStep.to == oldSelf.replicaStep.to && self.replicaStep.generation == oldSelf.replicaStep.generation && self.replicaStep.deploymentUID == oldSelf.replicaStep.deploymentUID && self.replicaStep.configID == oldSelf.replicaStep.configID)'
@@ -303,8 +311,8 @@ spec:
                   message: handoff capture requires an existing closed repair operation
                 - rule: '!has(self.repair) || !has(self.repair.preparedHandoff) || (has(self.applicationInit) && self.repair.preparedHandoff.physicalBinding == self.applicationInit.plan.physicalBinding)'
                   message: handoff physical binding must match immutable initialization
-                - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && !has(self.authority.transition) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
-                  message: closed repair must match authority and cannot overlap a transition
+                - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && (!has(self.authority.transition) || (has(self.replicaStep) && has(self.authority.transition.scalePreemption))) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
+                  message: closed repair must match authority and cannot overlap a transition except a reserved GuardOnly preemption
                 - rule: '!has(oldSelf.repair) || !has(self.repair) || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair.plan == oldSelf.repair.plan'
                   message: repair intent is immutable per operation
                 - rule: '!has(oldSelf.repair) || !has(self.repair) || oldSelf.repair.state == "Closed" || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair == oldSelf.repair'
@@ -349,6 +357,20 @@ spec:
                   maxItems: 64
                   items: {type: string, minLength: 1, maxLength: 128}
                 replicas: {type: integer, format: int32, minimum: 0, maximum: 64}
+                recoveryHistory:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items:
+                    type: object
+                    required: [sourceUID, targetUID, operationID, anchor, manual, completedAt]
+                    properties:
+                      sourceUID: {type: string, minLength: 1, maxLength: 256}
+                      targetUID: {type: string, minLength: 1, maxLength: 256}
+                      operationID: {type: string, minLength: 1, maxLength: 256}
+                      anchor: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
+                      manual: {type: boolean}
+                      completedAt: {type: string, format: date-time}
                 selector:
                   type: string
                   maxLength: 307
@@ -405,7 +427,11 @@ spec:
                       properties:
                         deploymentUID: {type: string, maxLength: 256}
                         storageID: {type: string, maxLength: 256}
-                    transition: {type: object, x-kubernetes-preserve-unknown-fields: true}
+                    transition:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                      properties:
+                        scalePreemption: {type: string, pattern: '^[0-9a-f]{64}$'}
                     pendingWrite: {type: boolean}
                     pendingRequest:
                       type: object

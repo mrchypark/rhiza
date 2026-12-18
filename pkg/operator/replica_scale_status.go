@@ -384,7 +384,7 @@ func BeginV1Alpha2ReplicaCheck(ctx context.Context, store *V1Alpha2StatusStore, 
 
 // AbandonV1Alpha2ReplicaCheck clears only the nonce owned by this invocation.
 func AbandonV1Alpha2ReplicaCheck(ctx context.Context, store *V1Alpha2StatusStore, old V1Alpha2AdmissionSnapshot, expected V1Alpha2AuthorityView, checkID string) (V1Alpha2AdmissionSnapshot, V1Alpha2CASObservation, error) {
-	if old.Authority() != expected {
+	if old.Authority() != expected || hasV1Alpha2Transition(old.Transition()) {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("replica check authority mismatch")
 	}
 	check, ok, err := old.ReplicaCheck()
@@ -452,7 +452,7 @@ func AbandonV1Alpha2ReplicaStep(ctx context.Context, store *V1Alpha2StatusStore,
 }
 
 func CommitV1Alpha2ReplicaStep(ctx context.Context, store *V1Alpha2StatusStore, old V1Alpha2AdmissionSnapshot, expected V1Alpha2AuthorityView, next *V1Alpha2ReplicaStep) (V1Alpha2AdmissionSnapshot, V1Alpha2CASObservation, error) {
-	if old.Authority() != expected {
+	if old.Authority() != expected || hasV1Alpha2Transition(old.Transition()) {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("replica step authority mismatch")
 	}
 	proposal, external, err := old.ReplicaProposal()

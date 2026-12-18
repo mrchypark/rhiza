@@ -10,6 +10,12 @@ case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
 esac
 [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
 git diff --quiet HEAD --
+export RHIZA_GUARD_SCENARIO="${RHIZA_GUARD_SCENARIO:-quorum}"
+case "$RHIZA_GUARD_SCENARIO" in
+  quorum) chaos_kind=networkchaos ;;
+  restart-before-ack|restart-async) chaos_kind=podchaos ;;
+  *) exit 2 ;;
+esac
 cluster="rhiza-guard-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 printf '%s\n' "$cluster" | grep -Eq '^rhiza-guard-[0-9]+-[0-9]+$'
 case "$RUNNER_TEMP" in /*) ;; *) exit 2 ;; esac
@@ -43,7 +49,7 @@ cleanup() {
   if [ -n "$uid" ]; then
     if [ "$(k get namespace "$cluster" -o jsonpath='{.metadata.uid}')" = "$uid" ]; then
       k -n "$cluster" get pods -o wide > "$logs/pods.txt" || rc=1
-      k -n "$cluster" get networkchaos -o json | jq -e '.items==[]' >/dev/null || rc=1
+      k -n "$cluster" get "$chaos_kind" -o json | jq -e '.items==[]' >/dev/null || rc=1
       jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
         k delete --raw "/api/v1/namespaces/$cluster" -f - >/dev/null || rc=1
       k wait --for=delete "namespace/$cluster" --timeout=100s || rc=1
@@ -133,37 +139,48 @@ curl -fsS --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$
 printf '%s  %s\n' c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38 "$private/chart.tgz" | sha256sum --check
 k create namespace guard-chaos
 controllers='["awschaos-records","azurechaos-records","blockchaos-records","dnschaos-records","gcpchaos-records","httpchaos-records","iochaos-records","jvmchaos-records","kernelchaos-records","networkchaos-records","physicalmachinechaos-records","podchaos-records","stresschaos-records","timechaos-records","networkchaos-initFinalizers","networkchaos-desiredphase","networkchaos-condition","networkchaos-cleanFinalizers","podnetworkchaos"]'
+if [ "$chaos_kind" = podchaos ]; then
+  controllers=$(printf '%s' "$controllers" | jq -c 'map(select(.!="podnetworkchaos") | sub("^networkchaos-";"podchaos-"))|unique')
+fi
+webhooks=$(jq -cn --arg kind "$chaos_kind" '[$kind]')
 helm template guard "$private/chart.tgz" --namespace guard-chaos --include-crds --no-hooks \
   --set clusterScoped=false --set-string controllerManager.targetNamespace="$cluster" \
   --set controllerManager.replicaCount=1,controllerManager.leaderElection.enabled=false,controllerManager.enableFilterNamespace=false \
   --set-json "controllerManager.enabledControllers=$controllers" \
-  --set-json 'controllerManager.enabledWebhooks=["networkchaos"]' --set-json 'webhook.CRDS=["networkchaos"]' \
+  --set-json "controllerManager.enabledWebhooks=$webhooks" --set-json "webhook.CRDS=$webhooks" \
   --set dashboard.create=false,dnsServer.create=false,prometheus.create=false,bpfki.create=false,enableProfiling=false \
   --set chaosDaemon.runtime=containerd,chaosDaemon.socketPath=/run/containerd/containerd.sock,chaosDaemon.privileged=true > "$private/chart.yaml"
 yq -o=json -I=0 'select(.kind != null)' "$private/chart.yaml" > "$private/chart.jsonl"
-jq -se --arg ns "$cluster" '
+jq -se --arg ns "$cluster" --arg kind "$chaos_kind" '
   map(select(.metadata.labels["app.kubernetes.io/component"]!="chaos-dashboard" and .metadata.name!="chaos-mesh-validation-auth") |
     if (.kind|endswith("WebhookConfiguration")) then
       .webhooks[].namespaceSelector={matchLabels:{"kubernetes.io/metadata.name":$ns}}
+    elif $kind=="podchaos" and .kind=="DaemonSet" and .metadata.name=="chaos-daemon" then
+      .spec.template.spec |= (.hostPID=false |
+        .containers[0].securityContext={privileged:false,allowPrivilegeEscalation:false,capabilities:{drop:["ALL"]}} |
+        (.containers[0].volumeMounts,.volumes) |= map(select(.name!="sys-path" and .name!="lib-modules")))
     elif .kind=="ClusterRole" and (.metadata.name|endswith("-target-namespace")) then
       .rules=[
         {apiGroups:[""],resources:["pods"],verbs:["get","list","watch"]},
         {apiGroups:[""],resources:["events"],verbs:["get","list","watch","create","patch"]},
         {apiGroups:["chaos-mesh.org"],resources:["*"],verbs:["get","list","watch"]},
-        {apiGroups:["chaos-mesh.org"],resources:["networkchaos","networkchaos/status","networkchaos/finalizers","podnetworkchaos","podnetworkchaos/status","podnetworkchaos/finalizers"],verbs:["get","list","watch","create","update","patch","delete"]}
+        {apiGroups:["chaos-mesh.org"],resources:(if $kind=="podchaos" then ["podchaos","podchaos/status","podchaos/finalizers"] else ["networkchaos","networkchaos/status","networkchaos/finalizers","podnetworkchaos","podnetworkchaos/status","podnetworkchaos/finalizers"] end),verbs:["get","list","watch","create","update","patch","delete"]}
       ]
     else . end) |
-  select([.[]|select(.kind|endswith("WebhookConfiguration"))]|length==2 and all(.[].webhooks[].rules[];.resources==["networkchaos"])) |
+  select([.[]|select(.kind|endswith("WebhookConfiguration"))]|length==2 and all(.[].webhooks[].rules[];.resources==[$kind])) |
   select(any(.[];.kind=="RoleBinding" and .metadata.namespace==$ns and (.metadata.name|endswith("-target-namespace")))) |
   {apiVersion:"v1",kind:"List",items:.}' "$private/chart.jsonl" > "$private/chaos.json"
 k create -f "$private/chaos.json"
-k wait --for=condition=Established crd/networkchaos.chaos-mesh.org crd/podnetworkchaos.chaos-mesh.org --timeout=90s
+k wait --for=condition=Established "crd/$chaos_kind.chaos-mesh.org" --timeout=90s
+if [ "$chaos_kind" = networkchaos ]; then
+  k wait --for=condition=Established crd/podnetworkchaos.chaos-mesh.org --timeout=90s
+fi
 k -n guard-chaos rollout status deployment/chaos-controller-manager --timeout=180s
 k -n guard-chaos rollout status daemonset/chaos-daemon --timeout=180s
 k -n guard-chaos get daemonset chaos-daemon -o json | jq -e '.status.numberReady>=3 and .status.numberReady==.status.desiredNumberScheduled' >/dev/null
 export RHIZA_HOST_KUBECONFIG="$KUBECONFIG" RHIZA_HOST_NAMESPACE="$cluster" RHIZA_HOST_NAMESPACE_UID="$uid"
 export RHIZA_RELEASE_IMAGE="$pin" RHIZA_GUARD_WRITER_IMAGE="$pin" RHIZA_GUARD_NAMESPACE_FINALIZER=caller-verified
-export RHIZA_GUARD_MODE=ci RHIZA_GUARD_SCENARIO=quorum RHIZA_MANAGED_FIXTURE_CASE=graph
+export RHIZA_GUARD_MODE=ci RHIZA_MANAGED_FIXTURE_CASE=graph
 stage recovery-test
 sh scripts/guard-recovery-ci.sh
 stage cleanup

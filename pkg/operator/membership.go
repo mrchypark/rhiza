@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -302,7 +301,7 @@ func (c *Controller) membershipStatuses(ctx context.Context, pods map[quepaxa.No
 var ErrMembershipUnauthorized = errors.New("membership management authentication failed")
 
 func (c *Controller) membershipStatus(ctx context.Context, endpoint, admin string) (network.MembershipStatus, error) {
-	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	call, cancel := context.WithTimeout(ctx, operatorTimeouts().ProbeTimeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(call, http.MethodGet, endpoint, nil)
 	req.Header.Set("Authorization", "Bearer "+admin)
@@ -333,7 +332,7 @@ func (c *Controller) membershipMutation(ctx context.Context, pod object, contain
 		return err
 	}
 	data := jsonBytes(change)
-	call, cancel := context.WithTimeout(ctx, 30*time.Second)
+	call, cancel := context.WithTimeout(ctx, operatorTimeouts().HTTPTimeout)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(call, http.MethodPost, endpoint, bytes.NewReader(data))
 	req.Header.Set("Authorization", "Bearer "+admin)

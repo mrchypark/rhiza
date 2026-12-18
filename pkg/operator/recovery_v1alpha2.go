@@ -148,9 +148,11 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		return V1Alpha2QuorumHealth{}, err
 	}
 	var expectedRoster []types.NodeID
+	var scale *guardScale
 	if guard != nil {
-		if writers, ok := guard.guardChecks.(*guardWriters); ok && len(writers.source.Target.VoterIDs) != 0 {
+		if writers, ok := guard.guardChecks.(*guardWriters); ok && (len(writers.source.Target.VoterIDs) != 0 || writers.source.scale != nil) {
 			expectedRoster = guardExpectedVoterIDs(writers.source.Target)
+			scale = writers.source.scale
 		}
 	}
 	reachable, quorumReported, readOnlyNode := v1alpha2ProbeHealth(results, expectedRoster)
@@ -161,7 +163,17 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	if len(targets) > voters {
 		voters = len(targets)
 	}
+	if scale != nil {
+		// An enrollee is not an extra vote. Nor may two incompatible
+		// configurations be pooled to manufacture a quorum.
+		voters, reachable, quorumReported, readOnlyNode = scale.probeHealth(results, expectedRoster)
+	}
 	quorumVerified := quorumReported && voters > 0 && reachable >= voters/2+1
+	if guard != nil && !quorumVerified {
+		if err := guardLossEvidence(results); err != nil {
+			return V1Alpha2QuorumHealth{}, err
+		}
+	}
 	obs := AutoObservation{
 		Known:          listErr == nil,
 		Voters:         voters,
@@ -171,6 +183,16 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		Durability:     string(bootstrap.Durability),
 	}
 	decision, reason := DecideAutoRecovery(policy, obs, now, suspectedSince, completed)
+	if scale != nil && !quorumVerified {
+		for _, result := range results {
+			if result.ok && result.status.Quorum {
+				// Any authenticated ReadIndex success contradicts a failed
+				// quorum. Re-sample after convergence, never count mixed votes.
+				decision, reason = AutoBlocked, "live ReadIndex during replica transition"
+				break
+			}
+		}
+	}
 	return V1Alpha2QuorumHealth{
 		ClusterUID:        ref.UID,
 		Generation:        generation,
@@ -188,6 +210,18 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 type v1alpha2ProbeResult struct {
 	status network.VoterRecoveryStatus
 	ok     bool
+}
+
+// A signed successful ReadIndex from even one current Pod contradicts
+// continuous quorum loss. Do not grant write admission based on it, but
+// reset suspicion, including when the reported membership disagrees.
+func guardLossEvidence(results []v1alpha2ProbeResult) error {
+	for _, r := range results {
+		if r.ok && r.status.Quorum {
+			return fmt.Errorf("guard probe contradicts quorum loss")
+		}
+	}
+	return nil
 }
 
 // v1alpha2ProbeHealth fails closed on mixed configuration or roster answers
@@ -254,7 +288,7 @@ func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
 			return network.VoterRecoveryStatus{}, false
 		}
 		challenge := hex.EncodeToString(nonce[:])
-		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		callCtx, cancel := context.WithTimeout(ctx, operatorTimeouts().ProbeTimeout)
 		defer cancel()
 		port := podRecoveryProbePort(pod)
 		endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + "/recovery/probe?nonce=" + url.QueryEscape(challenge)

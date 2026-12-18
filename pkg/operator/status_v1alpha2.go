@@ -217,6 +217,9 @@ func (s *V1Alpha2StatusStore) snapshot(ref V1Alpha2ClusterRef, obj map[string]js
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
+	if hasV1Alpha2Transition(auth["transition"]) && (snap.replicaStep != nil || snap.repair != nil && snap.repair.State == "Closed") && !matchesScaleReservation(snap, auth["transition"]) {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("repair or replica step overlaps unbound transition")
+	}
 	return snap, nil
 }
 

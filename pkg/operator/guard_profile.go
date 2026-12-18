@@ -17,6 +17,9 @@ import (
 // when an active, approved scale-up step owns the identical closed/terminal
 // add-only enrollment. Ordinary replacements are never authorized here.
 func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID types.NodeID) (bool, error) {
+	if hasV1Alpha2Transition(a.Transition()) {
+		return false, nil
+	}
 	applied, err := a.AppliedVoterIDs()
 	if err != nil {
 		return false, err
@@ -112,7 +115,7 @@ func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 	}
 	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
 		!validNamespace(g.Service) || p.Storage.AdminToken == "" ||
-		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay <= 0 {
+		g.Policy.FailureGraceSeconds <= 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay < 0 {
 		return fmt.Errorf("guard-only recovery requires pinned images and a bounded policy")
 	}
 	if guardRequiresSQLSecret(p) && (g.SQLSecret == nil || !validGuardSQLSecret(*g.SQLSecret, p.ProfileSecretName)) {

@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -56,12 +57,47 @@ func TestBlockedZeroCooldownSeconds(t *testing.T) {
 	}
 }
 
-func TestBlockedZeroMaxRecoveriesPerDay(t *testing.T) {
+func TestUnlimitedZeroMaxRecoveriesPerDay(t *testing.T) {
 	p := goodPolicy
+	p.FailureGraceSeconds = 10
+	p.CooldownSeconds = 60
 	p.MaxRecoveriesPerDay = 0
-	d, _ := DecideAutoRecovery(p, healthyObs, tBase, tBase, nil)
+	suspected := tBase.Add(-60 * time.Second)
+	completed := make([]time.Time, 100)
+	for i := range completed {
+		completed[i] = tBase.Add(-time.Duration(i+1) * time.Minute).Add(-10 * time.Minute)
+	}
+	lostObs := AutoObservation{Known: true, StoreAvailable: true, Durability: "before-ack", Voters: 3}
+	d, reason := DecideAutoRecovery(p, lostObs, tBase, suspected, completed)
+	if d != AutoRecover {
+		t.Fatalf("got %v (%s), want Recover for unlimited MaxRecoveriesPerDay=0", d, reason)
+	}
+	p.MaxRecoveriesPerDay = -1
+	d, _ = DecideAutoRecovery(p, healthyObs, tBase, tBase, nil)
 	if d != AutoBlocked {
-		t.Fatalf("got %v, want Blocked", d)
+		t.Fatalf("got %v, want Blocked for negative MaxRecoveriesPerDay", d)
+	}
+}
+
+func TestAutoPolicyUnmarshalDefaultsAndBounds(t *testing.T) {
+	var p AutoPolicy
+	if err := json.Unmarshal([]byte(`{}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.FailureGraceSeconds != DefaultFailureGraceSeconds || p.CooldownSeconds != DefaultCooldownSeconds || p.MaxRecoveriesPerDay != DefaultMaxRecoveriesPerDay {
+		t.Fatalf("omitted policy = %+v, want defaults (%d, %d, %d)", p, DefaultFailureGraceSeconds, DefaultCooldownSeconds, DefaultMaxRecoveriesPerDay)
+	}
+	if err := json.Unmarshal([]byte(`{"failureGraceSeconds":0,"cooldownSeconds":0,"maxRecoveriesPerDay":0}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.FailureGraceSeconds != 0 || p.CooldownSeconds != 0 || p.MaxRecoveriesPerDay != 0 {
+		t.Fatalf("explicit zeros = %+v, want all 0", p)
+	}
+	if err := json.Unmarshal([]byte(`{"failureGraceSeconds":15,"cooldownSeconds":20,"maxRecoveriesPerDay":5}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.FailureGraceSeconds != 15 || p.CooldownSeconds != 20 || p.MaxRecoveriesPerDay != 5 {
+		t.Fatalf("explicit values = %+v, want (15, 20, 5)", p)
 	}
 }
 

@@ -420,8 +420,8 @@ func parseV1Alpha2Repair(s V1Alpha2StatusSnapshot) (*V1Alpha2RepairRecord, error
 		return nil, fmt.Errorf("repair belongs to a future authority")
 	}
 	if r.State == "Closed" {
-		auth, _ := jsonObject(status["authority"])
-		if r.Completion != nil || !repairMatchesAuthority(r.Plan, s.authority) || hasV1Alpha2Transition(auth["transition"]) {
+		// A transition is checked after the replica proof has been parsed.
+		if r.Completion != nil || !repairMatchesAuthority(r.Plan, s.authority) {
 			return nil, fmt.Errorf("repair overlaps changed authority or transition")
 		}
 	} else if (r.State != "Completed" && r.State != "Aborted") || r.Completion == nil || !validateV1Alpha2RepairCompletion(r.Plan, *r.Completion) || (r.State == "Completed") != (r.Completion.Kind == "Terminal") || (repairSequence(r.Plan) == V1Alpha2RepairAddThenRemove && r.Completion.Kind == "Terminal" && r.AddCompletion == nil) || (repairSequence(r.Plan) == V1Alpha2RepairAddThenRemove && r.Completion.Kind == "Abort" && r.AddCompletion != nil) || (repairSequence(r.Plan) == V1Alpha2RepairAdd && (r.AddCompletion != nil || r.Completion.Kind == "Terminal" && r.PreparedHandoff == nil)) {

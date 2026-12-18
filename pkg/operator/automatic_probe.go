@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"time"
 )
 
 func (c *Controller) automaticQuorumProbe(ctx context.Context, endpoint, token, cluster, node string, excluded ...string) bool {
@@ -23,7 +22,7 @@ func (c *Controller) automaticQuorumProbe(ctx context.Context, endpoint, token, 
 	if len(excluded) > 0 {
 		exclude = excluded[0]
 	}
-	call, cancel := context.WithTimeout(ctx, 3*time.Second)
+	call, cancel := context.WithTimeout(ctx, operatorTimeouts().ProbeTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(call, http.MethodGet, endpoint+"?nonce="+challenge+"&exclude="+url.QueryEscape(exclude), nil)
 	if err != nil {

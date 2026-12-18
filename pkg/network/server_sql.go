@@ -624,7 +624,7 @@ func mutationKind(kind string) (types.MutationKind, bool) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, value any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes())
 	decoder := json.NewDecoder(r.Body)
 	decoder.UseNumber()
 	decoder.DisallowUnknownFields()

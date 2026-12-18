@@ -13,15 +13,15 @@ const (
 	// kept by Core when CompactThrough does not run (for example Managed HA).
 	DefaultMaxRetainedDecisionBytes int64 = 64 << 20
 
-	// DefaultMaxRetainedDecisionSlots bounds the number of hot decided slots
-	// retained in memory per Core when CompactThrough does not run.
-	DefaultMaxRetainedDecisionSlots = 4096
-
 	// coldPrefixStride keeps a sparse anchor in Core.prefixes so any evicted
 	// PrefixHash can be recomputed from cold hashes with bounded hashing.
 	coldPrefixStride        Slot = 256
 	coldLeaderScheduleLimit      = 256
 )
+
+// DefaultMaxRetainedDecisionSlots bounds the number of hot decided slots
+// retained in memory per Core when CompactThrough does not run.
+var DefaultMaxRetainedDecisionSlots = 4096
 
 type coldDecision struct {
 	loc  qlog.EntryLocation

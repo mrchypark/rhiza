@@ -11,7 +11,7 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
-const localRPCTimeout = 30 * time.Second
+var localRPCTimeout = 30 * time.Second
 
 type localOperationKey struct{}
 type localReadbackKey struct{}

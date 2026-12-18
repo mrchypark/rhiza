@@ -57,20 +57,6 @@ func TestGuardSourceStageLegacyAndScaledRoster(t *testing.T) {
 	}
 }
 
-func TestGuardRecoveryAnnotationsSurviveScalePause(t *testing.T) {
-	annotations := object{guardArmed: "stamp", guardManual: "uid", guardSuspect: "since", guardSource: "uid"}
-	if !pauseGuardAutoRecovery(annotations) {
-		t.Fatal("armed auto recovery was not paused")
-	}
-	if annotations[guardArmed] != nil || annotations[guardManual] != "uid" || annotations[guardSuspect] != "since" || annotations[guardSource] != "uid" {
-		t.Fatalf("pause altered recovery evidence: %#v", annotations)
-	}
-	withoutArmed := object{guardManual: "uid", guardSuspect: "since", guardSource: "uid"}
-	if pauseGuardAutoRecovery(withoutArmed) || withoutArmed[guardSuspect] != "since" || withoutArmed[guardSource] != "uid" {
-		t.Fatal("second pause changed recovery evidence")
-	}
-}
-
 func TestGuardServiceRecoveryActiveAnnotations(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

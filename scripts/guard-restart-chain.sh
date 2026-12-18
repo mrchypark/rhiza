@@ -1,0 +1,210 @@
+#!/bin/sh
+# Sourced by guard-recovery-ci.sh after its CI-only Kind, namespace, image,
+# membership, data and operator checks. Never accept a caller's Pod list.
+: "${writer:?}" "${private:?}" "${namespace:?}" "${logs:?}" "${nonce:?}"
+: "${svc_uid:?}" "${durability:?}" "${chaos_kind:?}" "${query:?}"
+
+# Resolve all three Pods back to the original verified roster every time,
+# including the uninjured witness. A restart is NOT a new Pod.
+restart_roster() {
+  k get pods -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json |
+    jq -e --arg writer "$writer" --slurpfile old "$baseline" '
+      [.items[] | select(.metadata.deletionTimestamp==null and .spec.hostNetwork!=true and
+        (.spec.containers|length)==1 and .spec.containers[0].image==$writer and
+        (.status.containerStatuses|length)==1 and .status.containerStatuses[0].name=="sql") |
+        .status.containerStatuses[0] as $c |
+        {name:.metadata.name,uid:.metadata.uid,node:.spec.nodeName,ip:.status.podIP,
+         id:$c.containerID,restarts:$c.restartCount,running:($c.state.running!=null),
+         terminated:($c.state.terminated.containerID//$c.lastState.terminated.containerID)}] |
+      sort_by(.name) | select(map({name,uid,node,ip})==($old[0]|map({name,uid,node,ip})) and
+        .[2].id==$old[0][2].id and .[2].running and .[2].restarts==0)' > "$private/roster"
+}
+
+kill_record() {
+  k get podchaos "$fault" -o json |
+    jq -e --arg ns "$namespace" --rawfile uid "$private/$fault.owned" --slurpfile pods "$before" '
+      ($pods[0][:2]|map(.name)) as $victims |
+      select(.metadata.uid==$uid and .metadata.deletionTimestamp==null and
+        .spec.action=="container-kill" and .spec.mode=="all" and .spec.duration=="30s" and
+        .spec.containerNames==["sql"] and .spec.selector.pods=={($ns):$victims} and
+        any(.status.conditions[]?;.type=="AllInjected" and .status=="True") and
+        ([.status.experiment.containerRecords[].id]|sort)==($victims|map($ns+"/"+.+"/sql")|sort) and
+        all(.status.experiment.containerRecords[];.phase=="Injected" and .injectedCount==1 and .recoveredCount==0)) |
+      {uid:.metadata.uid,spec,records:[.status.experiment.containerRecords[]|{id,phase,injectedCount,recoveredCount}]}' > "$logs/$fault-injected.json"
+}
+
+kill_effect() {
+  restart_roster && jq -e --slurpfile old "$before" '
+    . as $now | all(range(2); . as $i | $now[$i].terminated==$old[0][$i].id and
+      ($now[$i].running==false or ($now[$i].id!=$old[0][$i].id and $now[$i].restarts>$old[0][$i].restarts)))' \
+      "$private/roster" >/dev/null
+}
+
+kill_pair() {
+  fault="kill-$nonce-$hop-$round"
+  before="$logs/$fault-before.json"
+  guard
+  same_operator
+  restart_roster
+  jq -e 'select(all(.[:2][]; .running and (.id|test("^containerd://[a-f0-9]{64}$"))))' "$private/roster" > "$before"
+  jq -n --arg name "$fault" --arg ns "$namespace" --arg id "$nonce" --slurpfile old "$before" '
+    {apiVersion:"chaos-mesh.org/v1alpha1",kind:"PodChaos",
+     metadata:{name:$name,namespace:$ns,labels:{"rhiza-ci-run":$id}},
+     spec:{action:"container-kill",mode:"all",duration:"30s",containerNames:["sql"],
+       selector:{namespaces:[$ns],pods:{($ns):($old[0][:2]|map(.name))}}}}' |
+    k create -f - -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
+  faults="$faults $fault"
+  test -s "$private/$fault.owned"
+  wait_for 18 kill_record
+  wait_for 15 kill_effect
+  cp "$private/roster" "$logs/$fault-effect.json"
+  # container-kill is one-shot. Delete this exact object before another
+  # injection, even if its duration has not expired.
+  guard
+  jq -n --rawfile uid "$private/$fault.owned" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
+    k delete --raw "/apis/chaos-mesh.org/v1alpha1/namespaces/$namespace/podchaos/$fault" -f - >/dev/null
+  k --request-timeout=50s wait --for=delete "podchaos/$fault" --timeout=45s
+  k get podchaos "$fault" --ignore-not-found -o name > "$private/absent"
+  [ ! -s "$private/absent" ]
+  mv "$private/$fault.owned" "$logs/$fault-deleted.uid"
+}
+
+# Keep killing only the same pair as they restart. At least two independent
+# injections must be proven; a timeout or an earlier reservation is a failure.
+lose_pair() {
+  round=0
+  scaled=false
+  stop_at=$(($(date +%s)+180))
+  while [ "$(date +%s)" -lt "$stop_at" ]; do
+    k get rhizacluster "$source_name" -o json | jq -e --arg uid "$uid" '
+      select(.metadata.uid==$uid and .status.replicaStep==null) |
+      {replicas:.spec.replicas,transition:.status.authority.transition}' > "$private/source"
+    if jq -e '.transition!=null' "$private/source" >/dev/null; then
+      [ "$round" -ge 2 ]
+      [ "$scaled" = true ]
+      jq -e --arg svc "$svc_uid" --arg mode "$durability" '
+        select(.replicas==4 and .transition.manual==false and .transition.serviceUID==$svc and
+          (.transition.operationID|length)>0 and (.transition.targetClusterUID|length)>0 and
+          ($mode!="async" or (.transition.guardVersion=="async-guard-v1" and
+            .transition.durability=="async" and .transition.acceptedUnpublishedTailLoss==true)))' \
+        "$private/source" > "$logs/$hop-reserved.json"
+      return 0
+    fi
+    restart_roster
+    if jq -e 'all(.[:2][];.running)' "$private/roster" >/dev/null; then
+      round=$((round+1))
+      [ "$round" -le 7 ]
+      kill_pair
+    fi
+    if [ "$round" -ge 2 ] && [ "$scaled" = false ] &&
+       k get svc rhiza-sql -o json | jq -e --arg uid "$uid" --arg svc "$svc_uid" '
+         select(.metadata.uid==$svc and .spec.selector["rhiza.mrchypark.dev/cluster-uid"]==$uid and
+           .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$uid and
+           .metadata.annotations["rhiza.mrchypark.dev/recover-source-uid"]==null) |
+         .metadata.annotations["rhiza.mrchypark.dev/quorum-lost-since"]|select(length>0)' > "$logs/$hop-suspect.json"; then
+      # A proposal while recovery holds priority must not change membership.
+      guard
+      k scale "rhizacluster/$source_name" --current-replicas=3 --replicas=4
+      scaled=true
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+chain_switched() {
+  k get svc rhiza-sql -o json | jq -e --arg svc "$svc_uid" --arg target "$target" '
+    select(.metadata.uid==$svc and .metadata.annotations["rhiza.mrchypark.dev/recover-source-uid"]==null and
+      .metadata.annotations["rhiza.mrchypark.dev/quorum-lost-since"]==null and
+      .spec.selector=={"rhiza.mrchypark.dev/cluster-uid":$target,"rhiza.mrchypark.dev/generation":"0"}) |
+    {uid:.metadata.uid,selector:.spec.selector}' > "$logs/$hop-service.json"
+}
+
+chain_endpoints() {
+  k get endpointslices -l kubernetes.io/service-name=rhiza-sql -o json |
+    jq -e --slurpfile new "$logs/$hop-new.json" --arg svc "$svc_uid" '
+      select(all(.items[];any(.metadata.ownerReferences[]?;.kind=="Service" and .uid==$svc))) |
+      [.items[].endpoints[] | select(.conditions.ready==true) | .targetRef.uid] | sort |
+      select(.==($new[0]|map(.uid)|sort))' > "$logs/$hop-endpoints.json"
+}
+
+check_generation() {
+  for member in rhiza-sql $(jq -r '.[].ip' "$logs/$hop-new.json"); do
+    rows "$member" "$1"
+    graph_rows "$member" "$2"
+    probe "$member" 200
+  done
+  printf 'hop=%s rows=%s graph=%s service_and_all_voters=verified\n' "$hop" "$1" "$2" >> "$logs/direct.txt"
+}
+
+guard_restart_chain() {
+  [ "$chaos_kind" = podchaos ]
+  baseline=$logs/old.json
+  expected='[[1]]'
+  graph='[["a"],["b"],["c"]]'
+  for hop in ab bc; do
+    stage "$hop-lose-pair"
+    same_operator
+    lose_pair
+    target=$(jq -er '.transition.targetClusterUID' "$logs/$hop-reserved.json")
+    [ "$uid" != "$target" ]
+    stage "$hop-switch"
+    wait_for 180 chain_switched
+    wait_for 90 snapshot "$target" ready "$logs/$hop-new.json"
+    wait_for 45 chain_endpoints
+    k get rhizaclusters -o json | jq -e --arg target "$target" --arg hop "$hop" --slurpfile new "$logs/$hop-new.json" '
+      .items | select(length==(if $hop=="ab" then 2 else 3 end)) | .[] |
+      select(.metadata.uid==$target and .spec.replicas==3 and .spec.automaticRecovery=="A" and
+        .status.replicaStep==null and .status.authority.transition==null and
+        ([.status.bootstrapPlan.members[].podUID]|sort)==($new[0]|map(.uid)|sort)) |
+      {name:.metadata.name,uid:.metadata.uid,anchor:.status.authority.evidence.Anchor} |
+      select(.anchor|test("^[a-f0-9]{64}$"))' > "$logs/$hop-target.json"
+    k get configmaps -o json | jq -e --slurpfile new "$logs/$hop-target.json" '
+      [.items[]|select(.immutable==true and .data.anchor==$new[0].anchor and
+        (.metadata.name|startswith("rhiza-anchor-")))]|length==1' >/dev/null
+    stage "$hop-stale"
+    restart_roster
+    cp "$private/roster" "$logs/$hop-old.json"
+    witness=$(jq -er '.[2].ip' "$private/roster")
+    http "$witness" query "$query" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    http "$witness" execute "{\"request_id\":\"stale-$hop\",\"sql\":\"INSERT INTO guard_ci VALUES (999)\"}" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    printf 'hop=%s surviving_old=%s query=503 execute=503\n' "$hop" "$witness" >> "$logs/direct.txt"
+    restart_roster
+    wait_for 110 verify_restarts
+    cp "$private/roster" "$logs/$hop-restarts.json"
+    stage "$hop-verify"
+    wait_for 30 rows rhiza-sql "$expected"
+    check_generation "$expected" "$graph"
+    if [ "$hop" = ab ]; then
+      write_row rhiza-sql 2
+      graph_write rhiza-sql d
+      expected='[[1],[2]]'
+      graph='[["a"],["b"],["c"],["d"]]'
+      # Wait out the configured 5s cooldown before the next independent incident.
+      sleep 6
+    else
+      write_row rhiza-sql 3
+      graph_write rhiza-sql e
+      expected='[[1],[2],[3]]'
+      graph='[["a"],["b"],["c"],["d"],["e"]]'
+    fi
+    check_generation "$expected" "$graph"
+    chain_switched
+    chain_endpoints
+    snapshot "$target" ready "$private/current"
+    cmp "$private/current" "$logs/$hop-new.json"
+    same_operator
+    baseline=$logs/$hop-new.json
+    source_name=$(jq -er '.name' "$logs/$hop-target.json")
+    uid=$target
+  done
+  jq -se 'map(.transition.operationID)|unique|length==2' "$logs/ab-reserved.json" "$logs/bc-reserved.json" >/dev/null
+}
+
+verify_restarts() {
+  restart_roster && jq -e --slurpfile old "$baseline" '
+    . as $now | all(range(2); . as $i | $now[$i].restarts>=2 and
+      $now[$i].id!=$old[0][$i].id)' "$private/roster" >/dev/null
+}

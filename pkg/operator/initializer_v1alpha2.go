@@ -762,12 +762,28 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 }
 
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
+	var snapshot V1Alpha2StatusSnapshot
+	var err error
 	if profile.GuardOnly != nil && strings.HasPrefix(ref.Name, guardTargetPrefix) {
-		return nil
+		// A generated CR is never a genesis request. Only its predecessor
+		// can release the staged candidate, including after a restart.
+		snapshot, err = selectedGuardSuccessor(ctx, kube, ref, profile)
+		if err != nil || snapshot.object == nil {
+			return err
+		}
+	} else {
+		snapshot, err = ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
+		if err != nil {
+			return err
+		}
 	}
-	snapshot, err := ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
-	if err != nil {
-		return err
+	if profile.GuardOnly != nil {
+		// Never rely on the incident annotation: rearming the current
+		// generation clears it, and the next incident overwrites it.
+		selected, err := guardSelected(ctx, kube, ref, profile)
+		if err != nil || !selected {
+			return err
+		}
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
 		return err
@@ -778,6 +794,9 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	}
 	if profile.GuardOnly != nil {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
+			return err
+		}
+		if selected, err := guardSelected(ctx, kube, ref, profile); err != nil || !selected {
 			return err
 		}
 		if active, err := guardRecoveryActive(ctx, kube, ref, profile); err != nil {

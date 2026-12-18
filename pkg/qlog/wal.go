@@ -136,7 +136,18 @@ func (w *WAL) SetMaxBytes(max int64) error {
 	return nil
 }
 
-const defaultMaxSize = 64 * 1024 * 1024 // 64MB per segment
+var defaultMaxSize int64 = 64 * 1024 * 1024 // 64MB per segment
+
+// ConfigureDefaultSegmentMaxBytes sets the default per-segment WAL size.
+func ConfigureDefaultSegmentMaxBytes(n int64) error {
+	if n < 0 || (n > 0 && (n < 64*1024 || n > 4<<30)) {
+		return fmt.Errorf("wal_segment_max_bytes %d out of range [64KiB, 4GiB]", n)
+	}
+	if n > 0 {
+		defaultMaxSize = n
+	}
+	return nil
+}
 
 // Open opens or creates a WAL in the given directory.
 func Open(dir string) (*WAL, error) {

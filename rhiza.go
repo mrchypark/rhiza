@@ -201,18 +201,18 @@ const (
 	MaxReplicatedMutationBytes = quepaxa.MaxReplicatedValueBytes
 	// MaxHTTPBodyBytes is the optional HTTP adapter's larger JSON envelope limit.
 	MaxHTTPBodyBytes                = network.MaxRequestBodyBytes
-	MaxGraphQueryWork               = materializer.MaxGraphQueryWork
-	MaxGraphReachableDepth          = materializer.MaxGraphReachableDepth
-	MaxGraphReachableResults        = materializer.MaxReturningRows
-	MaxGraphReachableScannedEdges   = materializer.MaxGraphReachableEdges
-	MaxGraphReachableBytes          = materializer.MaxResultBytes
-	MaxLocalGraphPropertyIndexes    = materializer.MaxGraphPropertyIndexes
 	GraphReachableDirectionOutgoing = types.GraphReachableDirectionOutgoing
 	GraphReachableDirectionIncoming = types.GraphReachableDirectionIncoming
 )
 
 var (
-	ErrVoterStateLost          = node.ErrVoterStateLost
+	MaxGraphQueryWork             = materializer.MaxGraphQueryWork
+	MaxGraphReachableDepth        = materializer.MaxGraphReachableDepth
+	MaxGraphReachableResults      = materializer.MaxReturningRows
+	MaxGraphReachableScannedEdges = materializer.MaxGraphReachableEdges
+	MaxGraphReachableBytes        = materializer.MaxResultBytes
+	MaxLocalGraphPropertyIndexes  = materializer.MaxGraphPropertyIndexes
+	ErrVoterStateLost             = node.ErrVoterStateLost
 	ErrVoterEnrollmentRequired = node.ErrVoterEnrollmentRequired
 	ErrNotReady                = network.ErrNotReady
 	ErrOverloaded              = network.ErrOverloaded

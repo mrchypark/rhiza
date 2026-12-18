@@ -33,11 +33,12 @@ const (
 	maxExtentPayload   = maxExtentSize - extentHeaderSize - archiveCRCSize - 8
 	maxHeadSize        = 64 << 10
 	maxArchiveHeadSize = headHeaderSize + 16 + maxExtentPayload + sha256.Size + archiveCRCSize
-	archiveSyncTimeout = 5 * time.Minute
 	maxPublishRetries  = 8
 	maxCachedExtents   = 2
 	archivePinLease    = 2 * time.Minute
 )
+
+var archiveSyncTimeout = 5 * time.Minute
 
 var (
 	ErrArchiveClosed = errors.New("archive manager is closed")

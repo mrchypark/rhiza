@@ -15,7 +15,7 @@ import (
 // SQL result can fit after expired receipts are pruned by an application value.
 // It does not modify receipts or authorize a retry of a rejected request.
 func (m *Materializer) SQLRetentionBarrierTarget(ctx context.Context) (uint64, error) {
-	return m.sqlRetentionBarrierTarget(ctx, maxRetainedSQLResultBytes, MaxMutationResultBytes)
+	return m.sqlRetentionBarrierTarget(ctx, maxRetainedSQLResultBytes, uint64(maxMutationResultBytes()))
 }
 
 func (m *Materializer) sqlRetentionBarrierTarget(ctx context.Context, maxBytes, headroom uint64) (target uint64, planErr error) {

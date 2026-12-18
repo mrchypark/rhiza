@@ -37,12 +37,41 @@ func main() {
 	leaseName := flag.String("lease-name", "rhiza-operator", "Lease name for leader election")
 	identity := flag.String("identity", os.Getenv("POD_NAME"), "unique operator identity")
 	healthListen := flag.String("health-listen", ":8081", "HTTP listen address for health and metrics")
+	defaults := operator.DefaultOperatorTimeouts()
+	httpTimeout := flag.Duration("http-timeout", defaults.HTTPTimeout, "HTTP client timeout for Kubernetes and operator calls")
+	probeTimeout := flag.Duration("probe-timeout", defaults.ProbeTimeout, "per-voter recovery probe HTTP timeout")
+	membershipTimeout := flag.Duration("membership-timeout", defaults.MembershipTimeout, "cluster membership RPC timeout")
+	maxFenceTimeout := flag.Duration("max-fence-timeout", defaults.MaxFenceTimeout, "maximum fencing HTTP timeout")
+	leaseDuration := flag.Duration("lease-duration", defaults.LeaseDuration, "leader election lease duration")
+	renewDeadline := flag.Duration("renew-deadline", defaults.RenewDeadline, "leader election renew deadline")
+	retryPeriod := flag.Duration("retry-period", defaults.RetryPeriod, "leader election retry period")
+	replicaCheckWait := flag.Duration("replica-check-wait", defaults.ReplicaCheckWait, "replica scale check wait timeout")
+	replicaCheckTTL := flag.Duration("replica-check-ttl", defaults.ReplicaCheckTTL, "replica scale check TTL")
+	modePollInterval := flag.Duration("mode-poll-interval", defaults.ModePollInterval, "mode transition controller poll interval")
+	quietWindowMinSeconds := flag.Int64("independent-quiet-window-min-seconds", defaults.IndependentQuietWindowMinSeconds, "minimum quiet window seconds for independent fencing attestation")
+	attestationClockSkew := flag.Duration("attestation-clock-skew", defaults.AttestationClockSkew, "maximum allowed clock skew on fencing attestations")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected operator arguments")
 	}
 	if *poll <= 0 {
 		log.Fatal("poll interval must be positive")
+	}
+	if err := operator.ConfigureOperatorTimeouts(operator.OperatorTimeouts{
+		HTTPTimeout:                      *httpTimeout,
+		ProbeTimeout:                     *probeTimeout,
+		MembershipTimeout:                *membershipTimeout,
+		MaxFenceTimeout:                  *maxFenceTimeout,
+		LeaseDuration:                    *leaseDuration,
+		RenewDeadline:                    *renewDeadline,
+		RetryPeriod:                      *retryPeriod,
+		ReplicaCheckWait:                 *replicaCheckWait,
+		ReplicaCheckTTL:                  *replicaCheckTTL,
+		ModePollInterval:                 *modePollInterval,
+		IndependentQuietWindowMinSeconds: *quietWindowMinSeconds,
+		AttestationClockSkew:             *attestationClockSkew,
+	}); err != nil {
+		log.Fatal(err)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

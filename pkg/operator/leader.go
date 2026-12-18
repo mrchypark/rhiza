@@ -64,7 +64,7 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 				leaderDone = make(chan error, 1)
 				go func() { leaderDone <- leader(leaderCtx) }()
 			}
-		} else if leaderCancel != nil && (err != nil || !acquired) && time.Since(lastRenew) >= operatorRenewDeadline {
+		} else if leaderCancel != nil && (err != nil || !acquired) && time.Since(lastRenew) >= operatorTimeouts().RenewDeadline {
 			leaderCancel()
 			leaderCancel = nil
 			if err != nil {
@@ -80,7 +80,7 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 			default:
 			}
 		}
-		timer := time.NewTimer(operatorRetryPeriod)
+		timer := time.NewTimer(operatorTimeouts().RetryPeriod)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -102,7 +102,7 @@ func renewOperatorLease(ctx context.Context, kube *Kubernetes, base, path, name,
 		now := time.Now().UTC().Format(kubernetesMicroTimeFmt)
 		want := operatorLease{APIVersion: "coordination.k8s.io/v1", Kind: "Lease"}
 		want.Metadata.Name, want.Metadata.Namespace = name, kube.Namespace
-		want.Spec.HolderIdentity, want.Spec.LeaseDurationSeconds = identity, int32(operatorLeaseDuration/time.Second)
+		want.Spec.HolderIdentity, want.Spec.LeaseDurationSeconds = identity, int32(operatorTimeouts().LeaseDuration/time.Second)
 		want.Spec.AcquireTime, want.Spec.RenewTime = now, now
 		if err := kube.Post(ctx, base, want, nil); err != nil {
 			return false, err
@@ -133,7 +133,7 @@ func renewOperatorLease(ctx context.Context, kube *Kubernetes, base, path, name,
 		lease.Spec.AcquireTime = now.Format(kubernetesMicroTimeFmt)
 		lease.Spec.RenewTime = lease.Spec.AcquireTime
 	}
-	lease.Spec.LeaseDurationSeconds = int32(operatorLeaseDuration / time.Second)
+	lease.Spec.LeaseDurationSeconds = int32(operatorTimeouts().LeaseDuration / time.Second)
 	var written operatorLease
 	if err := kube.Put(ctx, path, lease, &written); err != nil {
 		return false, err

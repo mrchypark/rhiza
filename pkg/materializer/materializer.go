@@ -34,24 +34,11 @@ import (
 )
 
 const (
-	MaxSQLBytes            = 256 << 10
-	MaxSQLStatements       = 64
-	MaxSQLArgs             = 999
-	MaxSQLResultColumns    = 2000
-	MaxReturningRows       = 10_000
-	MaxResultBytes         = 16 << 20
 	MaxMutationResultBytes = 1 << 20
-	MaxCellBytes           = 1 << 20
 	maxSQLColumnCharge     = 32
 	maxSQLStatementCharge  = 256
 	maxSQLRowCharge        = 64
 	maxSQLCellCharge       = 64
-	MaxGraphReachableDepth = 64
-	MaxGraphReachableEdges = 1_000_000
-	// MaxGraphQueryWork matches LatticeDB's default per-query execution budget.
-	// It does not bound parsing time or wall-clock duration.
-	MaxGraphQueryWork       = 10_000_000
-	MaxGraphPropertyIndexes = 64
 
 	notificationSubscriberLimit = 64
 	notificationQueueDepth      = 1
@@ -59,6 +46,22 @@ const (
 	recentSQLReceiptLimit       = 4096
 	// ponytail: fixed-size epochs bound memory; saturation only adds SQLite fallbacks.
 	sqlReceiptBloomBytes = 4 << 20
+)
+
+var (
+	MaxSQLBytes            = 256 << 10
+	MaxSQLStatements       = 64
+	MaxSQLArgs             = 999
+	MaxSQLResultColumns    = 2000
+	MaxReturningRows       = 10_000
+	MaxResultBytes         = 16 << 20
+	MaxCellBytes           = 1 << 20
+	MaxGraphReachableDepth = 64
+	MaxGraphReachableEdges = 1_000_000
+	// MaxGraphQueryWork matches LatticeDB's default per-query execution budget.
+	// It does not bound parsing time or wall-clock duration.
+	MaxGraphQueryWork       = 10_000_000
+	MaxGraphPropertyIndexes = 64
 )
 
 const migrationTableDDL = `CREATE TABLE IF NOT EXISTS _rhiza_migrations (
@@ -989,8 +992,9 @@ func encodeSQLResult(result types.SQLCommandResult) ([]byte, error) {
 func writeUint32(dst *bytes.Buffer, value uint32) { _ = binary.Write(dst, binary.BigEndian, value) }
 func writeInt64(dst *bytes.Buffer, value int64)   { _ = binary.Write(dst, binary.BigEndian, value) }
 func writeBytes(dst *bytes.Buffer, value []byte) error {
-	if len(value) > MaxMutationResultBytes-4 || dst.Len() > MaxMutationResultBytes-4-len(value) {
-		return fmt.Errorf("stored SQL result exceeds %d bytes", MaxMutationResultBytes)
+	limit := maxMutationResultBytes()
+	if len(value) > limit-4 || dst.Len() > limit-4-len(value) {
+		return fmt.Errorf("stored SQL result exceeds %d bytes", limit)
 	}
 	writeUint32(dst, uint32(len(value)))
 	dst.Write(value)
@@ -1032,7 +1036,7 @@ func decodeSQLResult(encoded []byte) (types.SQLCommandResult, error) {
 		return types.SQLCommandResult{}, fmt.Errorf("invalid result encoding")
 	}
 	count, err := readUint32(reader)
-	if err != nil || count > MaxSQLStatements {
+	if err != nil || count > uint32(MaxSQLStatements) {
 		return types.SQLCommandResult{}, fmt.Errorf("invalid statement count")
 	}
 	budget := MaxResultBytes - int(count)*maxSQLStatementCharge
@@ -1046,19 +1050,19 @@ func decodeSQLResult(encoded []byte) (types.SQLCommandResult, error) {
 			return types.SQLCommandResult{}, err
 		}
 		columns, readErr := readUint32(reader)
-		if readErr != nil || columns > MaxSQLResultColumns {
+		if readErr != nil || columns > uint32(MaxSQLResultColumns) {
 			return types.SQLCommandResult{}, fmt.Errorf("invalid column count")
 		}
 		statement.Columns = make([]string, 0, columns)
 		for range columns {
-			value, readErr := readBudgetBytes(reader, &budget, maxSQLColumnCharge, MaxMutationResultBytes)
+			value, readErr := readBudgetBytes(reader, &budget, maxSQLColumnCharge, maxMutationResultBytes())
 			if readErr != nil {
 				return types.SQLCommandResult{}, readErr
 			}
 			statement.Columns = append(statement.Columns, string(value))
 		}
 		rowCount, readErr := readUint32(reader)
-		if readErr != nil || rowCount > MaxReturningRows || int(rowCount) > budget/maxSQLRowCharge {
+		if readErr != nil || rowCount > uint32(MaxReturningRows) || int(rowCount) > budget/maxSQLRowCharge {
 			return types.SQLCommandResult{}, fmt.Errorf("invalid row count")
 		}
 		budget -= int(rowCount) * maxSQLRowCharge

@@ -690,7 +690,7 @@ func podEndpoint(pod object, containerName, endpoint string) (string, error) {
 	return "http://" + net.JoinHostPort(ip, port) + endpoint, nil
 }
 func (c *Controller) client() *http.Client {
-	result := http.Client{Timeout: 30 * time.Second}
+	result := http.Client{Timeout: operatorTimeouts().HTTPTimeout}
 	if c.HTTP != nil {
 		result = *c.HTTP
 	}
@@ -711,7 +711,7 @@ func (c *Controller) probe(ctx context.Context, r *Resource, sts object) ([]netw
 		if err != nil {
 			continue
 		}
-		call, cancel := context.WithTimeout(ctx, 3*time.Second)
+		call, cancel := context.WithTimeout(ctx, operatorTimeouts().ProbeTimeout)
 		req, _ := http.NewRequestWithContext(call, http.MethodGet, endpoint, nil)
 		response, err := c.client().Do(req)
 		if err == nil {
@@ -740,7 +740,7 @@ func (c *Controller) captureArchive(ctx context.Context, r *Resource, sts object
 			continue
 		}
 		attempted++
-		call, cancel := context.WithTimeout(ctx, 10*time.Second)
+		call, cancel := context.WithTimeout(ctx, operatorTimeouts().MembershipTimeout)
 		req, _ := http.NewRequestWithContext(call, http.MethodPost, endpoint, nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		response, err := c.client().Do(req)

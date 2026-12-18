@@ -17,7 +17,6 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"time"
 )
 
 const (
@@ -114,7 +113,7 @@ func NewInCluster(namespace string) (*Kubernetes, error) {
 		BaseURL:   "https://" + net.JoinHostPort(host, port),
 		Namespace: namespace,
 		TokenFile: path.Join(serviceAccountDir, "token"),
-		Client:    &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		Client:    &http.Client{Transport: transport, Timeout: operatorTimeouts().HTTPTimeout},
 	}, nil
 }
 
@@ -199,7 +198,7 @@ func (k *Kubernetes) request(ctx context.Context, method, apiPath string, value 
 	}
 	client := k.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: operatorTimeouts().HTTPTimeout}
 	}
 	response, err := client.Do(req)
 	if err != nil {
