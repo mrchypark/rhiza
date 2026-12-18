@@ -264,6 +264,13 @@ jobs:
         run: cargo clippy --manifest-path sdk/rust/Cargo.toml --locked --all-targets -- -D warnings
       - name: Embedded Rust integration
         run: cargo test --manifest-path sdk/rust/Cargo.toml --locked --all-targets
+      - name: Rust managed reader against a Go-certified archive
+        env:
+          RHIZA_TEST_RUST_READER: "1"
+        run: |
+          set -o pipefail
+          go test ./cmd/rhiza-ffi -run '^TestManagedReadReplicaBridge$' -count=1 -timeout=4m -v | tee "$RUNNER_TEMP/managed-reader.log"
+          grep -q '^--- PASS: TestManagedReadReplicaBridge (' "$RUNNER_TEMP/managed-reader.log"
       - name: Standalone crates.io package
         run: |
           sh sdk/rust/scripts/test-package-source-guard.sh

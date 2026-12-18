@@ -78,6 +78,7 @@ type ReplicaHistoryVerificationConfig struct {
 }
 
 type replicaHistoryVerification struct {
+	managed          *managedReplica
 	enabled          bool
 	bootstrapMembers []Member
 }
@@ -102,18 +103,19 @@ type ReplicaStatus struct {
 }
 
 type replicaIdentity struct {
-	ClusterID                    string   `json:"cluster_id"`
-	ConfigID                     uint     `json:"config_id"`
-	ReplicaID                    string   `json:"replica_id"`
-	Voters                       []string `json:"voters"`
-	VerifyReconfigurationHistory bool     `json:"verify_reconfiguration_history,omitempty"`
-	BootstrapMembers             []Member `json:"bootstrap_members,omitempty"`
-	Provider                     string   `json:"provider"`
-	Endpoint                     string   `json:"endpoint"`
-	Bucket                       string   `json:"bucket"`
-	Directory                    string   `json:"directory"`
-	Prefix                       string   `json:"prefix"`
-	Account                      string   `json:"account,omitempty"`
+	ManagedProfile               *network.ManagedPeerProfile `json:"managed_profile,omitempty"`
+	ClusterID                    string                      `json:"cluster_id"`
+	ConfigID                     uint                        `json:"config_id"`
+	ReplicaID                    string                      `json:"replica_id"`
+	Voters                       []string                    `json:"voters"`
+	VerifyReconfigurationHistory bool                        `json:"verify_reconfiguration_history,omitempty"`
+	BootstrapMembers             []Member                    `json:"bootstrap_members,omitempty"`
+	Provider                     string                      `json:"provider"`
+	Endpoint                     string                      `json:"endpoint"`
+	Bucket                       string                      `json:"bucket"`
+	Directory                    string                      `json:"directory"`
+	Prefix                       string                      `json:"prefix"`
+	Account                      string                      `json:"account,omitempty"`
 }
 
 var (
@@ -163,6 +165,7 @@ const (
 // ReadReplica is a non-voting, read-only copy. Reads are local by default.
 // Only fixed learners can request a fresh ReadIndex fence from a voter.
 type ReadReplica struct {
+	managed                 *managedReplica
 	mode                    ReplicaMode
 	config                  ReplicaConfig
 	core                    *quepaxa.Core
@@ -232,7 +235,11 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if _, err := materializer.ValidateLocalGraphNodePropertyIndexes(config.LocalGraphNodePropertyIndexes); err != nil {
 		return nil, err
 	}
-	if err := sqlpolicy.CheckExisting(ctx, path.Join(config.DataDir, "sqlite.db")); err != nil {
+	expected := sqlpolicy.LegacyMaterializationPolicy
+	if verification.managed != nil {
+		expected = verification.managed.policy
+	}
+	if err := sqlpolicy.CheckExistingForPolicy(ctx, path.Join(config.DataDir, "sqlite.db"), expected); err != nil {
 		return nil, err
 	}
 	if config.ClusterID == "" {
@@ -257,7 +264,7 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 			return nil, fmt.Errorf("learner voter %q requires a peer URL and pinned public key", member.ID)
 		}
 	}
-	if verification.enabled {
+	if verification.enabled || verification.managed != nil {
 		if len(verification.bootstrapMembers) == 0 {
 			return nil, fmt.Errorf("reconfiguration history verification requires public bootstrap membership")
 		}
@@ -316,6 +323,7 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	childCtx, cancel := context.WithCancel(ctx)
 	config.Members = slices.Clone(config.Members)
 	r := &ReadReplica{mode: mode, config: config, status: ReplicaStatus{Mode: mode}, ctx: childCtx, cancel: cancel}
+	r.managed = verification.managed
 	defer func() {
 		if resultErr != nil {
 			_ = r.Close()
@@ -333,28 +341,39 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if err != nil {
 		return nil, fmt.Errorf("open replica WAL: %w", err)
 	}
-	r.material, err = materializer.Open(path.Join(config.DataDir, "sqlite.db"), 4)
+	dbPath := path.Join(config.DataDir, "sqlite.db")
+	if r.managed != nil {
+		r.material, err = materializer.OpenManagedSQLKVWithAppendOnlyOriginals(dbPath, 4, r.managed.window)
+	} else {
+		r.material, err = materializer.Open(dbPath, 4)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open replica materializer: %w", err)
 	}
-	if err := r.material.ConfigureLocalGraphNodePropertyIndexes(config.LocalGraphNodePropertyIndexes); err != nil {
-		return nil, fmt.Errorf("configure replica graph indexes: %w", err)
-	}
-	r.bucket, err = objstore.NewBucket(bucketConfig)
-	if err != nil {
-		return nil, fmt.Errorf("open replica object store: %w", err)
-	}
 	prefix := path.Join(config.ObjStorePrefix, config.ClusterID)
-	r.checkpoints = checkpoint.NewManager(r.bucket, prefix, config.DataDir, 1)
-	if err := r.checkpoints.Load(childCtx); err != nil {
-		return nil, fmt.Errorf("load replica checkpoints: %w", err)
-	}
-	r.archive = recovery.NewManager(r.bucket, prefix, 1)
-	if err := r.archive.Load(childCtx); err != nil {
-		return nil, fmt.Errorf("load replica archive: %w", err)
+	if r.managed != nil {
+		if err := r.openManagedSource(childCtx, bucketConfig, prefix); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := r.material.ConfigureLocalGraphNodePropertyIndexes(config.LocalGraphNodePropertyIndexes); err != nil {
+			return nil, fmt.Errorf("configure replica graph indexes: %w", err)
+		}
+		r.bucket, err = objstore.NewBucket(bucketConfig)
+		if err != nil {
+			return nil, fmt.Errorf("open replica object store: %w", err)
+		}
+		r.checkpoints = checkpoint.NewManager(r.bucket, prefix, config.DataDir, 1)
+		if err := r.checkpoints.Load(childCtx); err != nil {
+			return nil, fmt.Errorf("load replica checkpoints: %w", err)
+		}
+		r.archive = recovery.NewManager(r.bucket, prefix, 1)
+		if err := r.archive.Load(childCtx); err != nil {
+			return nil, fmt.Errorf("load replica archive: %w", err)
+		}
 	}
 	voters := make([]quepaxa.Member, 0, len(config.Members))
-	if verification.enabled {
+	if verification.enabled || verification.managed != nil {
 		voters = append(voters, verification.bootstrapMembers...)
 	} else {
 		for _, member := range config.Members {
@@ -362,9 +381,17 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 		}
 	}
 	cluster := quepaxa.Cluster{ConfigID: 1, Members: voters}
-	r.core, err = quepaxa.NewObserver(quepaxa.Config{NodeID: quepaxa.NodeID(config.ReplicaID), Cluster: cluster, WAL: r.wal, EnableReconfiguration: verification.enabled})
+	observer := quepaxa.Config{NodeID: quepaxa.NodeID(config.ReplicaID), Cluster: cluster, WAL: r.wal, EnableReconfiguration: verification.enabled}
+	if r.managed != nil {
+		observer.ValidateValue = types.ValidateManagedKVExecutionPolicy
+		observer.VerifyMembershipAnchor = recovery.MembershipAnchorVerifier(r.managed.source, prefix)
+	}
+	r.core, err = quepaxa.NewObserver(observer)
 	if err != nil {
 		return nil, fmt.Errorf("open replica verifier: %w", err)
+	}
+	if r.managed != nil && r.managed.reconfiguration && r.transport != nil {
+		r.transport.BindCore(newManagedPinnedClusterResolver(r.core, config.Members))
 	}
 	r.core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 		return r.checkpoints.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
@@ -376,26 +403,46 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if quepaxa.Slot(r.material.Tip()) > r.core.Tip() {
 		return nil, fmt.Errorf("replica materialized slot %d is ahead of certified tip %d", r.material.Tip(), r.core.Tip())
 	}
-	objectErr := r.syncObjectStore(childCtx)
-	if errors.Is(objectErr, sqlpolicy.ErrIncompatible) {
-		return nil, objectErr
-	}
-	if mode == ReplicaModeObjectStore {
-		if objectErr != nil {
+	var initialManagedErr error
+	if r.managed != nil {
+		if err := r.syncManaged(childCtx); err != nil {
+			if !errors.Is(err, errManagedArchiveBehind) {
+				return nil, err
+			}
+			initialManagedErr = err
+		}
+	} else {
+		objectErr := r.syncObjectStore(childCtx)
+		if errors.Is(objectErr, sqlpolicy.ErrIncompatible) {
 			return nil, objectErr
 		}
-	} else if peerErr := r.syncPeer(childCtx); errors.Is(peerErr, sqlpolicy.ErrIncompatible) || (peerErr != nil && objectErr != nil) {
-		return nil, errors.Join(objectErr, peerErr)
+		if mode == ReplicaModeObjectStore {
+			if objectErr != nil {
+				return nil, objectErr
+			}
+		} else if peerErr := r.syncPeer(childCtx); errors.Is(peerErr, sqlpolicy.ErrIncompatible) || (peerErr != nil && objectErr != nil) {
+			return nil, errors.Join(objectErr, peerErr)
+		}
 	}
 	r.statusMu.Lock()
 	r.status.AppliedSlot, r.status.LastSync = r.material.Tip(), time.Now()
+	if initialManagedErr != nil {
+		r.status.LastError = initialManagedErr.Error()
+	}
 	r.statusMu.Unlock()
 	r.ready.Store(true)
 	if mode == ReplicaModeLearner {
 		r.nextCheckpointProbe = time.Now().Add(learnerCheckpointProbe)
 	}
-	r.api = network.NewServer(r.core, r.material, types.ClusterID(config.ClusterID), false, nil, r.ready.Load)
-	if mode == ReplicaModeLearner && !verification.enabled {
+	if r.managed != nil {
+		r.api, err = network.NewServerForManagedProfile(r.core, r.material, types.ClusterID(config.ClusterID), false, nil, r.managed.profile, r.ready.Load)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		r.api = network.NewServer(r.core, r.material, types.ClusterID(config.ClusterID), false, nil, r.ready.Load)
+	}
+	if mode == ReplicaModeLearner && !verification.enabled && r.managed == nil {
 		r.fences.request = r.transport.LearnerReadFence
 		r.fences.wake = make(chan struct{}, 1)
 		r.wg.Add(1)
@@ -456,6 +503,9 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 		VerifyReconfigurationHistory: verification.enabled, BootstrapMembers: append([]Member(nil), verification.bootstrapMembers...),
 		Provider: config.ObjStoreProvider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket,
 		Directory: directory, Prefix: path.Clean(config.ObjStorePrefix), Account: config.ObjStoreAzureStorageAccount}
+	if verification.managed != nil {
+		want.ManagedProfile = &verification.managed.profile
+	}
 	manifest := filepath.Join(config.DataDir, "replica-identity.json")
 	data, err := os.ReadFile(manifest)
 	if err == nil {
@@ -463,7 +513,7 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 		if err := json.Unmarshal(data, &got); err != nil {
 			return fmt.Errorf("decode replica identity: %w", err)
 		}
-		if !slices.Equal(got.Voters, want.Voters) || got.ClusterID != want.ClusterID || got.ConfigID != want.ConfigID ||
+		if !sameReplicaProfile(got.ManagedProfile, want.ManagedProfile) || !slices.Equal(got.Voters, want.Voters) || got.ClusterID != want.ClusterID || got.ConfigID != want.ConfigID ||
 			got.VerifyReconfigurationHistory != want.VerifyReconfigurationHistory || !slices.Equal(got.BootstrapMembers, want.BootstrapMembers) ||
 			got.ReplicaID != want.ReplicaID || got.Provider != want.Provider || got.Endpoint != want.Endpoint ||
 			got.Bucket != want.Bucket || got.Directory != want.Directory || got.Prefix != want.Prefix || got.Account != want.Account {
@@ -557,7 +607,9 @@ func (r *ReadReplica) Sync(ctx context.Context) error {
 		return ErrNotReady
 	}
 	var err error
-	if r.mode == ReplicaModeLearner {
+	if r.managed != nil {
+		err = r.syncManaged(ctx)
+	} else if r.mode == ReplicaModeLearner {
 		err = r.syncPeer(ctx)
 		if err == nil {
 			err = r.advanceLearnerCheckpoint(ctx)
@@ -609,6 +661,9 @@ func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot
 		for {
 			response, err := r.fetch(ctx, member.ID, r.core.Tip()+1, 128)
 			if err != nil {
+				if r.managed != nil && !managedSourceUnavailable(err) {
+					return err
+				}
 				if firstErr == nil || (required != 0 && errors.Is(err, quepaxa.ErrCompacted)) {
 					firstErr = err
 				}
@@ -632,6 +687,9 @@ func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot
 				return r.applyCertified(ctx)
 			}
 			if len(response.Decisions) == 0 {
+				if r.managed != nil {
+					return fmt.Errorf("managed peer %s omitted certified slot %d", member.ID, r.core.Tip()+1)
+				}
 				if firstErr == nil {
 					firstErr = fmt.Errorf("peer %s omitted slot %d", member.ID, r.core.Tip()+1)
 				}
@@ -645,8 +703,11 @@ func (r *ReadReplica) syncPeerThrough(ctx context.Context, required quepaxa.Slot
 				}
 			}
 			before := r.core.Tip()
-			for _, decision := range values {
-				if err := types.ValidateExecutionPolicy(decision.Value); err != nil {
+			for i, decision := range values {
+				if r.managed != nil && decision.Slot != before+1+quepaxa.Slot(i) {
+					return fmt.Errorf("managed peer %s returned a discontinuous decision page", member.ID)
+				}
+				if err := r.validateReplicaValue(decision.Value); err != nil {
 					return err
 				}
 			}
@@ -704,30 +765,65 @@ func (r *ReadReplica) Status() ReplicaStatus {
 	return status
 }
 
-func (r *ReadReplica) Handler() http.Handler                              { return r.api }
-func (r *ReadReplica) ServeHTTP(w http.ResponseWriter, req *http.Request) { r.api.ServeHTTP(w, req) }
+func (r *ReadReplica) Handler() http.Handler {
+	if r.managed != nil {
+		return r
+	}
+	return r.api
+}
+func (r *ReadReplica) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if r.managed != nil && !r.Ready() {
+		http.Error(w, ErrNotReady.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	r.api.ServeHTTP(w, req)
+}
 func (r *ReadReplica) Query(ctx context.Context, req QueryRequest) (QueryResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return QueryResponse{}, ErrNotReady
+	}
 	return r.api.Query(ctx, req)
 }
 func (r *ReadReplica) KVGet(ctx context.Context, req KVGetRequest) (KVGetResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return KVGetResponse{}, ErrNotReady
+	}
 	return r.api.KVGet(ctx, req)
 }
 func (r *ReadReplica) GraphQuery(ctx context.Context, req GraphQueryRequest) (GraphResult, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphResult{}, ErrNotReady
+	}
 	return r.api.GraphQuery(ctx, req)
 }
 func (r *ReadReplica) GraphReachable(ctx context.Context, req GraphReachableRequest) (GraphReachableResult, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphReachableResult{}, ErrNotReady
+	}
 	return r.api.GraphReachable(ctx, req)
 }
 func (r *ReadReplica) GraphChanges(ctx context.Context, req GraphStreamReadRequest) (GraphStreamReadResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamReadResponse{}, ErrNotReady
+	}
 	return r.api.GraphChanges(ctx, req)
 }
 func (r *ReadReplica) GraphStreamRead(ctx context.Context, req GraphStreamReadRequest) (GraphStreamReadResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamReadResponse{}, ErrNotReady
+	}
 	return r.api.GraphStreamRead(ctx, req)
 }
 func (r *ReadReplica) GraphStreamOffset(ctx context.Context, req GraphStreamOffsetRequest) (GraphStreamOffsetResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return GraphStreamOffsetResponse{}, ErrNotReady
+	}
 	return r.api.GraphStreamOffset(ctx, req)
 }
 func (r *ReadReplica) RequestStatus(ctx context.Context, req RequestStatusRequest) (RequestStatusResponse, error) {
+	if r.managed != nil && !r.Ready() {
+		return RequestStatusResponse{}, ErrNotReady
+	}
 	return r.api.RequestStatus(ctx, req)
 }
 func (r *ReadReplica) ObjectStoreStats() ObjectStoreStats { return r.bucket.Stats() }

@@ -28,7 +28,13 @@ mkdir -p "$scratch/crate/native/cmd/rhiza-ffi" "$scratch/crate/native/vendor"
 : > "$scratch/crate/native/go.mod"
 : > "$scratch/crate/native/cmd/rhiza-ffi/main.go"
 : > "$scratch/crate/native/vendor/modules.txt"
+if run_build; then
+    echo 'FAIL prebuilt override hid missing managed_replica.go' >&2; exit 1
+fi
+grep -F 'bundled native Go sources are missing' "$scratch/err" >/dev/null
+: > "$scratch/crate/native/managed_replica.go"
 run_build
+grep -Fx "cargo:rerun-if-changed=$scratch/crate/native/managed_replica.go" "$scratch/out" >/dev/null
 grep -F 'cargo:rustc-link-lib=static=rhiza_ffi' "$scratch/out" >/dev/null
 if DOCS_RS=1 sh "$sdk/scripts/stage-crate.sh" HEAD > "$scratch/out" 2> "$scratch/err"; then
     echo 'FAIL staging accepted DOCS_RS bypass' >&2; exit 1
