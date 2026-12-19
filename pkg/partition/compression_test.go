@@ -3,7 +3,6 @@ package partition
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	pseudorand "math/rand/v2"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"testing/quick"
 )
 
 func TestEncodingProbe(t *testing.T) {
@@ -35,7 +35,8 @@ func TestEncodingProbe(t *testing.T) {
 
 func TestAdaptiveBlock(t *testing.T) {
 	noise := make([]byte, 8192)
-	rand.Read(noise)
+	stream := pseudorand.NewChaCha8([32]byte{1})
+	stream.Read(noise)
 	for _, raw := range [][]byte{noise, make([]byte, 1023)} {
 		if got, c := adaptiveBlock(raw); c != "" || !bytes.Equal(got, raw) {
 			t.Fatal("unexpected compression")
@@ -109,7 +110,8 @@ func BenchmarkPartitionWire(b *testing.B) {
 		b.Fatal(err)
 	}
 	noise := make([]byte, len(next.body))
-	rand.Read(noise)
+	stream := pseudorand.NewChaCha8([32]byte{2})
+	stream.Read(noise)
 	for name, raw := range map[string][]byte{"snapshot": next.body, "delta": delta(base, next), "noise": noise} {
 		if len(raw) == 0 {
 			b.Fatal(name)
@@ -140,4 +142,43 @@ func BenchmarkPartitionWire(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestAdaptiveBlockRoundTripProperty(t *testing.T) {
+	cfg := &quick.Config{MaxCount: 200}
+	err := quick.Check(func(raw []byte) bool {
+		if len(raw) > 64<<10 {
+			raw = raw[:64<<10]
+		}
+		body, coding := adaptiveBlock(raw)
+		if coding == "" {
+			return bytes.Equal(body, raw)
+		}
+		if coding != blockCoding {
+			return false
+		}
+		decoded, err := decodeBlock(body)
+		return err == nil && bytes.Equal(decoded, raw)
+	}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func FuzzDecodeBlock(f *testing.F) {
+	block, _ := adaptiveBlock(make([]byte, 8192))
+	f.Add([]byte(nil))
+	f.Add([]byte{255})
+	f.Add(binary.AppendUvarint(nil, maxSnapshotBytes+1))
+	f.Add(block)
+	f.Add(block[:len(block)-1])
+	f.Fuzz(func(t *testing.T, data []byte) {
+		decoded, err := decodeBlock(data)
+		if err != nil {
+			return
+		}
+		if len(decoded) > maxSnapshotBytes {
+			t.Fatalf("decoded length %d exceeds maxSnapshotBytes %d", len(decoded), maxSnapshotBytes)
+		}
+	})
 }
