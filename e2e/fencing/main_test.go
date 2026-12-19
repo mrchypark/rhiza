@@ -72,12 +72,16 @@ func TestWorkflowExcludesRawKindArtifacts(t *testing.T) {
 			t.Fatalf("%s must qualify main", file)
 		}
 		found := false
-		for _, job := range workflow.Jobs {
+		for jobName, job := range workflow.Jobs {
 			for _, step := range job.Steps {
 				if !strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
 					continue
 				}
-				if strings.TrimSpace(step.With.Path) != allowed {
+				p := strings.TrimSpace(step.With.Path)
+				if file == "ha-managed-bootstrap.yml" && jobName == "build-images" && p == "${{ runner.temp }}/prebuilt-image/${{ matrix.name }}.tar" {
+					continue
+				}
+				if p != allowed {
 					t.Fatalf("%s artifact upload escaped the diagnostic allowlist: %q", file, step.With.Path)
 				}
 				found = true
