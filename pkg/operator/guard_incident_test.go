@@ -220,3 +220,55 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	}
 	checkPending(after)
 }
+
+func TestClearGuardClockWhenDisabled(t *testing.T) {
+	ctx := t.Context()
+	const clusterUID = "cluster-uid"
+	since := time.Now().UTC().Format(time.RFC3339Nano)
+
+	t.Run("noop without suspect annotation", func(t *testing.T) {
+		svc := incidentService(clusterUID, object{"other": "preserved"})
+		called := false
+		k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			t.Errorf("unexpected HTTP %s %s", r.Method, r.URL.Path)
+		})
+		if err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc); err != nil {
+			t.Fatal(err)
+		}
+		if called {
+			t.Fatal("expected no API calls when quorum-lost-since is absent")
+		}
+	})
+
+	t.Run("clears stale clock and preserves other annotations", func(t *testing.T) {
+		svc := incidentService(clusterUID, object{guardSource: clusterUID, guardSuspect: since, "other": "preserved"})
+		puts := make(chan object, 1)
+		k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				var updated object
+				if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+					t.Error(err)
+				}
+				puts <- updated
+				return
+			}
+			live := incidentService(clusterUID, object{guardSource: clusterUID, guardSuspect: since, "other": "preserved"})
+			asObject(live["metadata"])["resourceVersion"] = "12"
+			_ = json.NewEncoder(w).Encode(live)
+		})
+		if err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case updated := <-puts:
+			meta := asObject(updated["metadata"])
+			ann := asObject(meta["annotations"])
+			if meta["resourceVersion"] != "12" || ann["other"] != "preserved" || ann[guardSource] != nil || ann[guardSuspect] != nil {
+				t.Fatalf("unexpected updated metadata: %+v", meta)
+			}
+		default:
+			t.Fatal("expected PUT clearing stale quorum-lost-since")
+		}
+	})
+}
