@@ -65,14 +65,9 @@ type V1Alpha2PartitionReaderSpec struct {
 	Indexes                []V1Alpha2PartitionIndexSpec `json:"indexes,omitempty"`
 }
 
-// ManagedPVC pairs per-ordinal claims with the managed application protocol.
+// ManagedPVC pairs per-ordinal claims with a persistent voter cluster.
 func (s V1Alpha2ClusterSpec) ManagedPVC() bool {
-	return s.PersistentVolume != nil && s.ApplicationProtocol != ""
-}
-
-// FixedPVC keeps the direct embedded application on its original disk-bound roster.
-func (s V1Alpha2ClusterSpec) FixedPVC() bool {
-	return s.PersistentVolume != nil && s.ApplicationProtocol == ""
+	return s.PersistentVolume != nil
 }
 
 // V1Alpha2PersistentVolume requests one retained claim per voter.
@@ -88,7 +83,7 @@ type V1Alpha2RuntimeProfileRef struct {
 }
 
 // Only this intentionally narrow template subset is supported. Unknown pod
-// fields, including volumes, environment and init containers, are rejected.
+// fields and init containers are rejected.
 type V1Alpha2Workload struct {
 	PodTemplate V1Alpha2PodTemplate `json:"podTemplate"`
 }
@@ -173,22 +168,19 @@ type V1Alpha2Target struct {
 
 var v1alpha2Name = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 var v1alpha2EnvName = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
+var pvcSize = regexp.MustCompile("^[1-9][0-9]{0,5}(Mi|Gi|Ti)$")
 
 // Match Go's Unicode whitespace set explicitly so admission can use the same rule.
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
 
 func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
-	if c.Spec.FixedPVC() {
-		if err := validatePVCSpec(c.Spec); err != nil {
-			return err
-		}
-	} else if c.Spec.ManagedPVC() {
+	if c.Spec.ManagedPVC() {
 		v := c.Spec.PersistentVolume
 		if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
 			return fmt.Errorf("invalid persistent volume size or storage class")
 		}
 		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) != 1 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
-			return fmt.Errorf("managed persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
+			return fmt.Errorf("persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
 		}
 	}
 	if ref := c.Spec.RuntimeProfileRef; ref != nil {
@@ -499,11 +491,14 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 		return err
 	}
 	previous := old.Spec
+	comparableNext := next.Spec
 	if previous.ManagedPVC() && next.Spec.ManagedPVC() {
-		previous.Replicas = next.Spec.Replicas
-		previous.PartitionReaders = next.Spec.PartitionReaders
+		previous = normalizePVCDefaults(previous)
+		comparableNext = normalizePVCDefaults(comparableNext)
+		previous.Replicas = comparableNext.Replicas
+		previous.PartitionReaders = comparableNext.PartitionReaders
 	}
-	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, next.Spec) {
+	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, comparableNext) {
 		return fmt.Errorf("persistent voter configuration is immutable")
 	}
 	if *old.Spec.Replicas != *next.Spec.Replicas {
@@ -512,10 +507,28 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			return fmt.Errorf("replicas cannot change before genesis")
 		}
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !sameContainerImages(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil
+}
+
+func normalizePVCDefaults(s V1Alpha2ClusterSpec) V1Alpha2ClusterSpec {
+	if s.AutomaticRecovery == "" {
+		s.AutomaticRecovery = "OFF"
+	}
+	if s.FailureGraceSeconds == nil {
+		v := int64(30)
+		s.FailureGraceSeconds = &v
+	}
+	if s.DeletionPolicy == "" {
+		s.DeletionPolicy = "Orphan"
+	}
+	if s.ProvisionalRetentionSeconds == nil {
+		v := int64(172800)
+		s.ProvisionalRetentionSeconds = &v
+	}
+	return s
 }
 
 func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
@@ -525,7 +538,8 @@ func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
 	return old.Name == next.Name && runtimeProfileKey(old) == runtimeProfileKey(next)
 }
 
-func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
+// compatibleWorkloadUpdate enforces fixed container count, names, and peer-quic port.
+func compatibleWorkloadUpdate(old, next V1Alpha2Workload) bool {
 	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
 	if len(a) != len(b) {
 		return false
@@ -535,6 +549,19 @@ func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
 			return false
 		}
 		if peerPortOf(a[i].Ports) != peerPortOf(b[i].Ports) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameContainerImages(old, next V1Alpha2Workload) bool {
+	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Image != b[i].Image {
 			return false
 		}
 	}

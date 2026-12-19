@@ -27,7 +27,10 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return err
 	}
 	_, pending := admission.Pending()
-	_, scaling, _ := admission.ReplicaStep()
+	_, scaling, err := admission.ReplicaStep()
+	if err != nil {
+		return err
+	}
 	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling {
 		return nil
 	}
@@ -90,6 +93,9 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		want := wantTpl.Spec.Containers[i]
 		if c.Name != want.Name {
 			return fmt.Errorf("managed image upgrade container identity changed")
+		}
+		if !cluster.Spec.ManagedPVC() && c.Image != want.Image {
+			return fmt.Errorf("in-place image upgrade is unsupported for NoPVC clusters; use blue-green replacement")
 		}
 		wantProbe := want.ReadinessProbe
 		if wantProbe == nil {

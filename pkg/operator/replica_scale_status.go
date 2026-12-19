@@ -36,7 +36,7 @@ type V1Alpha2ReplicaCheck struct {
 }
 
 func validateV1Alpha2ReplicaGenesis(c V1Alpha2Cluster) error {
-	if c.Spec.FixedPVC() || c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
+	if c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
 		return fmt.Errorf("managed genesis requires replicas between 3 and 64")
 	}
 	return nil

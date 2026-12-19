@@ -48,26 +48,20 @@ spec:
               message: new genesis requires an unused initialization assignment
             - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.everApplicationReserved) || !oldSelf.status.authority.everApplicationReserved || (has(self.status) && has(self.status.authority) && has(self.status.authority.everApplicationReserved) && self.status.authority.everApplicationReserved)'
               message: application reservation history cannot be removed or reset
-            - rule: '!has(self.status) || !has(self.status.replicaStep) || (has(self.status.genesis) && (!has(self.spec.persistentVolume) || has(self.spec.applicationProtocol)))'
+            - rule: '!has(self.status) || !has(self.status.replicaStep) || has(self.status.genesis)'
               message: only managed clusters with genesis may record replica steps
             - rule: 'self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))'
               message: replicas cannot change before genesis
             - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.bootstrapPlan) && size(self.status.bootstrapPlan.members) == self.spec.replicas)'
               message: initial bootstrap roster must match replicas
-            - rule: '!has(oldSelf.status) || !has(oldSelf.status.persistentRoster) || (has(self.status) && has(self.status.persistentRoster) && self.status.persistentRoster == oldSelf.status.persistentRoster && has(self.status.persistentClaims) && self.status.persistentClaims == oldSelf.status.persistentClaims)'
-              message: persistent voter roster cannot be changed or removed
-            - rule: '!has(self.status) || (has(self.status.persistentClaims) == has(self.status.persistentRoster) && (!has(self.status.persistentClaims) || size(self.status.persistentClaims) == self.spec.replicas))'
-              message: persistent roster must bind every voter claim
-            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.spec.applicationProtocol) && !has(self.status.genesis) && !has(self.status.authority))'
-              message: persistent roster requires dedicated storage without managed authority
           properties:
             spec:
               type: object
               required: [logicalID, replicas, workload]
               x-kubernetes-validations:
-                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || (!has(self.applicationProtocol) ? self == oldSelf : (self.persistentVolume == oldSelf.persistentVolume && self.workload == oldSelf.workload && has(self.automaticRecovery) == has(oldSelf.automaticRecovery) && (!has(self.automaticRecovery) || self.automaticRecovery == oldSelf.automaticRecovery) && has(self.deletionPolicy) == has(oldSelf.deletionPolicy) && (!has(self.deletionPolicy) || self.deletionPolicy == oldSelf.deletionPolicy) && has(self.provisionalRetentionSeconds) == has(oldSelf.provisionalRetentionSeconds) && (!has(self.provisionalRetentionSeconds) || self.provisionalRetentionSeconds == oldSelf.provisionalRetentionSeconds))))'
-                  message: persistent voter configuration is immutable except for managed replicas
-                - rule: '!has(self.persistentVolume) || (has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
+                - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || (self.persistentVolume == oldSelf.persistentVolume && self.workload == oldSelf.workload && (has(self.automaticRecovery) ? self.automaticRecovery : "OFF") == (has(oldSelf.automaticRecovery) ? oldSelf.automaticRecovery : "OFF") && (has(self.failureGraceSeconds) ? self.failureGraceSeconds : 30) == (has(oldSelf.failureGraceSeconds) ? oldSelf.failureGraceSeconds : 30) && (has(self.deletionPolicy) ? self.deletionPolicy : "Orphan") == (has(oldSelf.deletionPolicy) ? oldSelf.deletionPolicy : "Orphan") && (has(self.provisionalRetentionSeconds) ? self.provisionalRetentionSeconds : 172800) == (has(oldSelf.provisionalRetentionSeconds) ? oldSelf.provisionalRetentionSeconds : 172800)))'
+                  message: persistent voter configuration is immutable except for managed replicas and partitionReaders
+                - rule: '!has(self.persistentVolume) || (has(self.applicationProtocol) && has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) == 1)'
                   message: persistent voters require one app, recovery OFF and genesis with a runtime profile
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
@@ -384,12 +378,6 @@ spec:
                 - rule: '!has(self.applicationInit) || (self.applicationInit.plan.clusterUID == self.genesis.ownerUID && self.applicationInit.plan.intentHash == self.genesis.intentHash && self.applicationInit.plan.deploymentUID == self.genesis.deploymentUID && self.applicationInit.plan.storageID == self.genesis.storageID)'
                   message: initialization assignment must match genesis
               properties:
-                persistentRoster: {type: string, minLength: 1, maxLength: 8192}
-                persistentClaims:
-                  type: array
-                  minItems: 3
-                  maxItems: 64
-                  items: {type: string, minLength: 1, maxLength: 128}
                 replicas: {type: integer, format: int32, minimum: 0, maximum: 64}
                 recoveryHistory:
                   type: array

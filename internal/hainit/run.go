@@ -21,7 +21,7 @@ import (
 // served by the multi-call rhiza-operator / rhiza-ha-init binary.
 func IsInitCommand(cmd string) bool {
 	switch cmd {
-	case "prepare-pvc", "await-pvc", "check-ready", "await-bootstrap-plan", "prepare-identity":
+	case "check-ready", "await-bootstrap-plan", "prepare-identity":
 		return true
 	default:
 		return false
@@ -31,12 +31,6 @@ func IsInitCommand(cmd string) bool {
 // Run executes a managed Pod init/readiness command. It returns an error when
 // the command fails or is not a valid init command.
 func Run(args []string) error {
-	if len(args) == 1 && args[0] == "prepare-pvc" {
-		return PreparePVC("/data/rhiza", "/dev/termination-log")
-	}
-	if len(args) == 1 && args[0] == "await-pvc" {
-		return AwaitPVC("/data/rhiza", "/roster/roster.json", "/handoff/config.json")
-	}
 	EnsureWritableTempDir(operator.V1Alpha2BootstrapDataDir)
 	if len(args) > 0 && args[0] == "check-ready" {
 		return runCheckReady(args[1:])
