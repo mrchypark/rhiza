@@ -82,7 +82,7 @@ type archiveHead struct {
 	InlineFormat  bool           `json:"-"`
 	Inline        []byte         `json:"-"`
 	Maintenance   *archiveGCLock `json:"-"`
-	ConfigID      uint `json:"config_id"`
+	ConfigID      uint           `json:"config_id"`
 	Generation    uint64
 	Base          quepaxa.Slot            `json:"base"`
 	BasePrefix    [32]byte                `json:"base_prefix"`
@@ -153,33 +153,33 @@ type Manager struct {
 
 	requireExistingHead bool
 
-	appendOnly   bool
-	bucket       objstore.Bucket
-	prefix       string
-	configID     uint
-	mu           sync.Mutex
-	transitionMu sync.Mutex
-	extents      []Extent // Immutable external prefix; copy the replaceable inline tail under mu.
-	chainChecked bool     // Every join back to BasePrefix was checked.
-	cache        map[extentObject]Extent
-	cacheLRU     []extentObject
-	cacheMu      sync.Mutex
-	head         archiveHead
-	tip          quepaxa.Slot
+	appendOnly        bool
+	bucket            objstore.Bucket
+	prefix            string
+	configID          uint
+	mu                sync.Mutex
+	transitionMu      sync.Mutex
+	extents           []Extent // Immutable external prefix; copy the replaceable inline tail under mu.
+	chainChecked      bool     // Every join back to BasePrefix was checked.
+	cache             map[extentObject]Extent
+	cacheLRU          []extentObject
+	cacheMu           sync.Mutex
+	head              archiveHead
+	tip               quepaxa.Slot
 	headCAS           *objstore.ObjectVersion
 	cachedFreePubLock *archiveGCLock
 	cas               bool
-	batchMu      sync.Mutex
-	batch        *syncBatch
-	ctx          context.Context
-	cancel       context.CancelFunc
-	batchWG      sync.WaitGroup
-	groupDelay   time.Duration
-	closed       bool
-	gcMu         sync.Mutex
-	readMu       sync.Mutex
-	readCond     *sync.Cond
-	readers      int
+	batchMu           sync.Mutex
+	batch             *syncBatch
+	ctx               context.Context
+	cancel            context.CancelFunc
+	batchWG           sync.WaitGroup
+	groupDelay        time.Duration
+	closed            bool
+	gcMu              sync.Mutex
+	readMu            sync.Mutex
+	readCond          *sync.Cond
+	readers           int
 }
 
 // NewAppendOnlyManager opens an HA namespace without online deletion.
@@ -2855,10 +2855,6 @@ func archiveDecisionsEqual(a, b *quepaxa.DecidedValue) bool {
 
 func archiveAnchorsEqual(a, b *archiveAnchorRef) bool {
 	return a == nil && b == nil || a != nil && b != nil && *a == *b
-}
-
-func (m *Manager) extentAtLocked(ctx context.Context, index int) (Extent, error) {
-	return m.extentForRef(ctx, m.extents[index])
 }
 
 func (m *Manager) extentForRef(ctx context.Context, ref Extent) (Extent, error) {

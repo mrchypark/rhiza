@@ -636,10 +636,6 @@ func TestCheckpointCostPublisherClaimLifetime(t *testing.T) {
 	})
 }
 
-func checkpointCostGraphSource(t *testing.T, size int64) Source {
-	return checkpointCostGraphSourceVariant(t, size, "rhiza-checkpoint-cost")
-}
-
 func checkpointCostGraphSourceVariant(t *testing.T, size int64, variant string) Source {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "graph-data-*.db")

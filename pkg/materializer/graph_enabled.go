@@ -174,10 +174,6 @@ type graphJournalEntry struct {
 	Hash [32]byte
 }
 
-func openGraph(path string, sqliteTip, idempotencyWindow uint64) (*graphState, error) {
-	return openGraphForPolicy(path, sqliteTip, idempotencyWindow, false)
-}
-
 func openGraphForPolicy(path string, sqliteTip, idempotencyWindow uint64, originals bool) (*graphState, error) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return nil, err

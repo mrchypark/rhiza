@@ -1,13 +1,9 @@
 package managedsql
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"net/http"
 
-	"github.com/mrchypark/rhiza/internal/types"
-	"github.com/mrchypark/rhiza/pkg/network"
 	"testing"
 	"time"
 
@@ -85,49 +81,5 @@ func waitSQLCertifiedApplication(t *testing.T, ctx context.Context, h *Host, thr
 			t.Fatalf("normal certified catch-up did not reach original slot=%d certified=%d applied=%d recorder=%d: %v", through, state.CertifiedTip, state.AppliedTip, state.RecorderTip, ctx.Err())
 		case <-tick.C:
 		}
-	}
-}
-
-// The original is committed on its origin while actual certificate delivery to
-// the target is held. Recovery must not invent a result or submit it again.
-func testManagedSQLSubmittedUnknown(t *testing.T, ctx context.Context, configs []Config, hosts []*Host, _ *sqlStatusFixture, pushSeen, pullSeen <-chan struct{}, release func()) {
-	t.Helper()
-	req := ExecuteRequest{RequestID: "certified-gap-original", SQL: "CREATE TABLE certified_gap_original(id INTEGER PRIMARY KEY)"}
-	ack, err := hosts[0].Execute(ctx, req)
-	if err != nil || ack.Status != types.MutationCommitted || ack.Slot == 0 {
-		t.Fatal("original durable ACK", ack, err)
-	}
-	for _, seen := range []<-chan struct{}{pushSeen, pullSeen} {
-		select {
-		case <-seen:
-		case <-ctx.Done():
-			t.Fatal("actual delivery gap not observed", ctx.Err())
-		}
-	}
-	state, err := hosts[1].node.ManagedState()
-	if err != nil || state.RecorderTip < ack.Slot || state.CertifiedTip >= ack.Slot || state.AppliedTip >= ack.Slot {
-		t.Fatalf("missing actual certified gap: state=%+v slot=%d error=%v", state, ack.Slot, err)
-	}
-	before, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
-	if err != nil {
-		t.Fatal(err)
-	}
-	count := hostApplicationDecisionCount(t, ctx, configs[0])
-	selector := network.RequestStatusRequest{Kind: "sql", RequestID: req.RequestID}
-	if _, err := hosts[1].RecoverRequest(ctx, selector); !errors.Is(err, network.ErrCommitUnknown) || errors.Is(err, ErrSQLNotSubmitted) {
-		t.Fatalf("uncertified original recovery must remain UNKNOWN: %v", err)
-	}
-	release()
-	waitSQLCertifiedApplication(t, ctx, hosts[1], ack.Slot)
-	result, err := hosts[1].RecoverRequest(ctx, selector)
-	if err != nil || result.SQL == nil || result.SQL.Slot != ack.Slot || result.SQL.Status != ack.Status {
-		t.Fatalf("retained original after actual catch-up: %+v %v", result, err)
-	}
-	if got := hostApplicationDecisionCount(t, ctx, configs[0]); got != count {
-		t.Fatalf("recovery resubmitted: %d -> %d", count, got)
-	}
-	after, err := operator.LoadV1Alpha2Admission(ctx, configs[0].Store, configs[0].Ref)
-	if err != nil || after.ResourceVersion() != before.ResourceVersion() || !bytes.Equal(after.Evidence(), before.Evidence()) {
-		t.Fatal("recovery mutated CR authority", err)
 	}
 }

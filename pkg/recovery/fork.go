@@ -362,10 +362,6 @@ func verifyForkSnapshot(ctx context.Context, snapshot *RecoverySnapshot, seal qu
 	return verifyForkSnapshotWithMode(ctx, snapshot, seal, decision, checkpoints, quepaxa.Cluster{ConfigID: 1, Members: members}, false)
 }
 
-func verifyForkSnapshotConfig(ctx context.Context, snapshot *RecoverySnapshot, seal quepaxa.CheckpointSeal, decision quepaxa.DecidedValue, checkpoints *checkpoint.Manager, bootstrap quepaxa.Cluster) ([32]byte, error) {
-	return verifyForkSnapshotWithMode(ctx, snapshot, seal, decision, checkpoints, bootstrap, seal.Membership != nil)
-}
-
 func verifyForkSnapshotWithMode(ctx context.Context, snapshot *RecoverySnapshot, seal quepaxa.CheckpointSeal, decision quepaxa.DecidedValue, checkpoints *checkpoint.Manager, bootstrap quepaxa.Cluster, reconfiguration bool) ([32]byte, error) {
 	var zero [32]byte
 	dir, err := os.MkdirTemp("", "rhiza-fork-verify-*")
