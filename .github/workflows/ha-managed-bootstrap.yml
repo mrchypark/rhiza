@@ -66,6 +66,10 @@ jobs:
 
   actual-operator-autoscale:
     needs: build-images
+    strategy:
+      fail-fast: true
+      matrix:
+        controller: [hpa, keda]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -170,6 +174,7 @@ jobs:
         env:
           RHIZA_MANAGED_PREBUILT_IMAGE_TAR: ${{ runner.temp }}/prebuilt-image/operator.tar
           RHIZA_AUTOSCALE_APPROVED: "yes"
+          RHIZA_AUTOSCALE_CONTROLLERS: ${{ matrix.controller }}
           RHIZA_METRICS_MANIFEST: ${{ runner.temp }}/operator-autoscale-tools/metrics.yaml
           RHIZA_METRICS_SHA256: 0d955e966cec8f86d66c8b365bc8f4de646ec1c8fb2983421ba26ec74a37bf76
           RHIZA_KEDA_MANIFEST: ${{ runner.temp }}/operator-autoscale-tools/keda.yaml
@@ -204,7 +209,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-operator-autoscale-${{ github.run_id }}-${{ github.run_attempt }}
+          name: actual-operator-autoscale-${{ matrix.controller }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ha-managed-bootstrap
           if-no-files-found: error
           retention-days: 14
