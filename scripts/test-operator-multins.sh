@@ -239,10 +239,10 @@ for tenant in a b; do
   printf '%s\n' "$bucket_exit" > "$bucket_probe.exit"
   [ "$bucket_exit" -eq 0 ] || exit "$bucket_exit"
   http_status_oracle 200 "$bucket_exit" "$bucket_probe.http-code"
-  jq -n --arg image "$image" --arg token "$admin" --arg ns "$ns" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" --arg tenant "$tenant" --arg nonce "$nonce" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:("versity."+$ns+".svc.cluster.local:9000"),objstore_bucket:$bucket,objstore_prefix:("cluster-"+$nonce),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/$tenant-runtime.json"
+  jq -n --arg image "$image" --arg token "$admin" --arg ns "$ns" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" --arg tenant "$tenant" --arg nonce "$nonce" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,WriterImage:$image,Service:"rhiza-sql",Policy:{failureGraceSeconds:30,cooldownSeconds:60,maxRecoveriesPerDay:1},PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:("runtime-"+$tenant),Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:("versity."+$ns+".svc.cluster.local:9000"),objstore_bucket:$bucket,objstore_prefix:("cluster-"+$nonce),objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/$tenant-runtime.json"
   key=runtime.json
   [ "$tenant" != b ] || key=profile.json
-  k -n "$ns" create secret generic "runtime-$tenant" --from-file="$key=$private/$tenant-runtime.json"
+  k -n "$ns" create secret generic "runtime-$tenant" --from-file="$key=$private/$tenant-runtime.json" --dry-run=client -o json | jq '.immutable=true' | k -n "$ns" apply -f -
 done
 
 # Preserve the actual response before asserting it, including a successful own-credential control.
