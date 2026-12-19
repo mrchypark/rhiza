@@ -8,19 +8,20 @@ metadata:
 spec:
   failurePolicy: Fail
   matchConstraints:
-    objectSelector:
-      matchExpressions:
-        - key: rhiza.mrchypark.dev/cluster-uid
-          operator: Exists
     resourceRules:
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
         operations: ["UPDATE"]
         resources: ["deployments", "deployments/scale"]
+  matchConditions:
+    - name: rhiza-managed-writer
+      expression: >-
+        (has(object.metadata.labels) && 'rhiza.mrchypark.dev/cluster-uid' in object.metadata.labels) ||
+        (request.subResource == 'scale' && object.metadata.name.matches('^rhiza-[0-9a-f]{20}-g[0-9]+$'))
   validations:
     - expression: >-
-        !has(object.spec.replicas) || !has(oldObject.spec.replicas) ||
-        object.spec.replicas == oldObject.spec.replicas ||
+        (has(object.spec.replicas) ? object.spec.replicas : 0) ==
+        (has(oldObject.spec.replicas) ? oldObject.spec.replicas : 0) ||
         request.userInfo.username == 'system:serviceaccount:rhiza:rhiza-operator'
       message: >-
         Direct modification of spec.replicas on Rhiza-managed Deployments is
