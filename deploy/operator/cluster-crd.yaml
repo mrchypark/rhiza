@@ -54,12 +54,6 @@ spec:
               message: replicas cannot change before genesis
             - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.bootstrapPlan) && size(self.status.bootstrapPlan.members) == self.spec.replicas)'
               message: initial bootstrap roster must match replicas
-            - rule: '!has(oldSelf.status) || !has(oldSelf.status.persistentRoster) || (has(self.status) && has(self.status.persistentRoster) && self.status.persistentRoster == oldSelf.status.persistentRoster && has(self.status.persistentClaims) && self.status.persistentClaims == oldSelf.status.persistentClaims)'
-              message: persistent voter roster cannot be changed or removed
-            - rule: '!has(self.status) || (has(self.status.persistentClaims) == has(self.status.persistentRoster) && (!has(self.status.persistentClaims) || size(self.status.persistentClaims) == self.spec.replicas))'
-              message: persistent roster must bind every voter claim
-            - rule: '!has(self.status) || !has(self.status.persistentRoster) || (has(self.spec.persistentVolume) && !has(self.spec.applicationProtocol) && !has(self.status.genesis) && !has(self.status.authority))'
-              message: persistent roster requires dedicated storage without managed authority
           properties:
             spec:
               type: object
@@ -384,12 +378,6 @@ spec:
                 - rule: '!has(self.applicationInit) || (self.applicationInit.plan.clusterUID == self.genesis.ownerUID && self.applicationInit.plan.intentHash == self.genesis.intentHash && self.applicationInit.plan.deploymentUID == self.genesis.deploymentUID && self.applicationInit.plan.storageID == self.genesis.storageID)'
                   message: initialization assignment must match genesis
               properties:
-                persistentRoster: {type: string, minLength: 1, maxLength: 8192}
-                persistentClaims:
-                  type: array
-                  minItems: 3
-                  maxItems: 64
-                  items: {type: string, minLength: 1, maxLength: 128}
                 replicas: {type: integer, format: int32, minimum: 0, maximum: 64}
                 recoveryHistory:
                   type: array

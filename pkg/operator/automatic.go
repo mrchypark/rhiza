@@ -133,7 +133,7 @@ type autoIntent struct {
 }
 
 func (c *Controller) clusterPath(name string) string {
-	p := "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/" + url.PathEscape(c.Kube.Namespace) + "/rhizaclusters"
+	p := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + url.PathEscape(c.Kube.Namespace) + "/rhizaclusters"
 	if name != "" {
 		p += "/" + url.PathEscape(name)
 	}

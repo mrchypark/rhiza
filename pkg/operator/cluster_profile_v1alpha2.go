@@ -89,15 +89,17 @@ func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 		return empty, fmt.Errorf("cluster runtime profile requires a live same-namespace Secret")
 	}
 	data := secret.Data[runtimeProfileKey(profileRef)]
-	if cluster.Spec.FixedPVC() {
-		if persistent == nil || !secret.Immutable || len(secret.Data["RHIZA_PVC_PEER_TOKEN"]) < 32 {
-			return empty, fmt.Errorf("persistent voters require namespaced initialization and an immutable Secret")
-		}
-		*persistent = cluster
-		return decodePVCProfile(data, profileRef.Name)
-	}
 	profile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(data))
-	if err != nil || profile.ProfileSecretName != profileRef.Name || profile.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
+	if err != nil {
+		return empty, fmt.Errorf("cluster runtime profile Secret identity or contents mismatch")
+	}
+	if profile.ProfileSecretName == "" {
+		profile.ProfileSecretName = profileRef.Name
+	}
+	if profile.ApplicationProtocol == "" {
+		profile.ApplicationProtocol = cluster.Spec.ApplicationProtocol
+	}
+	if profile.ProfileSecretName != profileRef.Name || profile.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
 		return empty, fmt.Errorf("cluster runtime profile Secret identity or contents mismatch")
 	}
 	return profile, nil
@@ -129,13 +131,9 @@ func initializeV1Alpha2Namespaces(ctx context.Context, kube *Kubernetes, namespa
 		err := initializeV1Alpha2ListWith(ctx, &listing, func(ref V1Alpha2ClusterRef) error {
 			scoped := *kube
 			scoped.Namespace = ref.Namespace
-			var persistent V1Alpha2Cluster
-			profile, err := loadClusterProfile(ctx, &scoped, ref, &persistent)
+			profile, err := loadClusterProfile(ctx, &scoped, ref, nil)
 			if err != nil {
 				return err
-			}
-			if persistent.Spec.FixedPVC() {
-				return reconcilePVC(ctx, &scoped, ref, persistent, profile)
 			}
 			return reconcileV1Alpha2ManagedCluster(ctx, &scoped, ref, profile)
 		})

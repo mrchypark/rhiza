@@ -39,8 +39,8 @@ CRDs. Never delete a CRD to refresh its schema.
 
 ```sh
 kubectl diff -f "$chart/crds"
-# After review and approval:
-kubectl apply -f "$chart/crds"
+# After review and approval (server-side apply keeps CRD schemas in sync on upgrade):
+kubectl apply --server-side -f "$chart/crds"
 helm upgrade rhiza "$chart" -n rhiza --wait
 ```
 
@@ -55,4 +55,5 @@ in `crds/` so the chart works outside the checkout. After changing either
 canonical file, refresh its copy and run `sh scripts/check-operator-chart.sh`
 from the repository root with Helm, kubectl, Mike Farah yq v4 and jq.
 This compares rendered resources, including the operator image, with the
-managed overlay except for namespace handling and the Node grant name.
+managed overlay except for namespace handling, the Node grant name, and
+ValidatingAdmissionPolicy/Binding names and ServiceAccount usernames.

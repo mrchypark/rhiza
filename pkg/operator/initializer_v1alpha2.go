@@ -148,9 +148,6 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	if c.Spec.FixedPVC() {
-		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
-	}
 	if !c.Spec.ManagedPVC() {
 		if !profile.HasGuardProfile() {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("NoPVC managed clusters require pinned writer, service, and policy in runtime profile")

@@ -7,5 +7,3 @@ images:
   - name: rhiza-operator
     newName: ghcr.io/mrchypark/rhiza-operator
     newTag: v0.47.1
-patches:
-  - path: operator-profile.yaml

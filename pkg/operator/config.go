@@ -46,7 +46,7 @@ func (c *Controller) stsPath(name string) string {
 	return "/apis/apps/v1/namespaces/" + url.PathEscape(c.Kube.Namespace) + "/statefulsets/" + url.PathEscape(name)
 }
 func (c *Controller) resourcePath(name string) string {
-	p := "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/" + url.PathEscape(c.Kube.Namespace) + "/rhizarecoveries"
+	p := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + url.PathEscape(c.Kube.Namespace) + "/rhizarecoveries"
 	if name != "" {
 		p += "/" + url.PathEscape(name)
 	}

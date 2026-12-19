@@ -753,7 +753,7 @@ func newCompactionFixture(t *testing.T) *compactionFixture {
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		switch {
-		case q.URL.Path == "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/default/rhizaclusters/root/status" && q.Method == http.MethodPut:
+		case q.URL.Path == "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/default/rhizaclusters/root/status" && q.Method == http.MethodPut:
 			var next ClusterResource
 			_ = json.NewDecoder(q.Body).Decode(&next)
 			_ = json.NewEncoder(w).Encode(next)

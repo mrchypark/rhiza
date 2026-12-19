@@ -94,6 +94,9 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		if c.Name != want.Name {
 			return fmt.Errorf("managed image upgrade container identity changed")
 		}
+		if !cluster.Spec.ManagedPVC() && c.Image != want.Image {
+			return fmt.Errorf("in-place image upgrade is unsupported for NoPVC clusters; use blue-green replacement")
+		}
 		wantProbe := want.ReadinessProbe
 		if wantProbe == nil {
 			wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
