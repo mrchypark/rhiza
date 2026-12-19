@@ -95,6 +95,7 @@ type Node struct {
 	managedInitiallyAdmitted     atomic.Bool
 	managedApplicationStartMu    sync.Mutex
 	managedApplicationStartDone  atomic.Bool
+	managedArchiveHeadObserved   atomic.Bool
 	managedGraphPublisherStarted atomic.Bool
 	managedGraphPublisherBinding atomic.Pointer[internalApplicationBinding]
 	managedGraphInitialRootDone  chan struct{}
