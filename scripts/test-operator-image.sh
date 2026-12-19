@@ -65,7 +65,7 @@ jq -e --arg arch "$arch" --arg revision "$revision" --arg version "$version" '
 ' "$work/image.json" >/dev/null
 files_id=$(create_owned --name "$files" "$image")
 for binary in rhiza-operator rhiza-ha-init; do
-    docker cp "$files_id:/usr/local/bin/$binary" "$work/$binary"
+    docker cp -L "$files_id:/usr/local/bin/$binary" "$work/$binary"
     magic=$(od -An -tx1 -N6 "$work/$binary" | tr -d ' \n')
     [ "$magic" = 7f454c460201 ] || { echo "not a little-endian ELF64 binary: $binary" >&2; exit 1; }
     actual=$(od -An -tu1 -j18 -N2 "$work/$binary" | awk '{$1=$1;print}')

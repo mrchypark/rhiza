@@ -39,11 +39,12 @@ case "$1:$2" in
         done
         case "$name" in
             *-files-*) id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
-            *-runtime-*) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+            rhiza-operator-runtime-*) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+            rhiza-ha-init-runtime-*) id=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd ;;
             *) exit 99 ;;
         esac
         case "$MOCK_CASE:$name" in
-            collision-files:*-files-*|collision-runtime:*-runtime-*)
+            collision-files:*-files-*|collision-runtime:rhiza-operator-runtime-*|collision-init:rhiza-ha-init-runtime-*)
                 id=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
                 touch "$MOCK_ROOT/container-$id"
                 printf '%s\n' "$id" > "$MOCK_ROOT/name-$name"
@@ -59,6 +60,9 @@ case "$1:$2" in
         printf '%s\n' "$id"
         ;;
     cp:*)
+        if [ "${2-}" = -L ]; then
+            shift
+        fi
         case "$2" in
             */rhiza-ha-init) [ "$MOCK_CASE" != missing ] || exit 1 ;;
         esac
@@ -101,7 +105,7 @@ DOCKER
 chmod +x "$work/bin/docker" "$work/bin/timeout"
 revision=0123456789abcdef0123456789abcdef01234567
 for arch in amd64 arm64; do
-    for scenario in success platform user revision version elf missing runtime collision-files collision-runtime; do
+    for scenario in success platform user revision version elf missing runtime collision-files collision-runtime collision-init; do
         run="$work/$arch-$scenario"
         mkdir "$run"
         if PATH="$work/bin:$PATH" MOCK_ROOT="$run" MOCK_ARCH="$arch" MOCK_CASE="$scenario" MOCK_REVISION="$revision" \
@@ -165,4 +169,4 @@ for mutation in missing wrong-subject fake-architecture duplicate-architecture; 
         exit 1
     fi
 done
-printf 'operator image smoke regression passed: both architectures, seven rejection paths, two preserved name collisions and four attestation-index rejections\n'
+printf 'operator image smoke regression passed: both architectures, seven rejection paths, three preserved name collisions and four attestation-index rejections\n'
