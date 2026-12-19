@@ -357,7 +357,7 @@ func TestQualificationApplicationProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{`let adjacent = manifest_dir.join("../..");`, `let repo = if adjacent.join("cmd/rhiza-ffi").is_dir()`, `.current_dir(&repo)`, `.args(["build", "-buildmode=c-archive", "-o"])`, `.arg("./cmd/rhiza-ffi")`} {
+	for _, required := range []string{`let adjacent = manifest_dir.join("../..");`, `let repo = if adjacent.join("cmd/rhiza-ffi").is_dir()`, `.current_dir(&repo)`, `"-buildmode=c-archive"`, `"-trimpath"`, `"-ldflags=-s -w"`, `.arg("./cmd/rhiza-ffi")`} {
 		if !bytes.Contains(build, []byte(required)) {
 			t.Fatalf("Rust contract must link this checkout's actual Go C archive: %s", required)
 		}

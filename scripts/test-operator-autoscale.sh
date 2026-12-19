@@ -440,7 +440,13 @@ kind get clusters > "$logs/clusters-before.txt"
 if grep -Fx "$cluster" "$logs/clusters-before.txt" >/dev/null; then exit 1; fi
 mark_phase image-build
 built=1
-docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
+if [ -n "${RHIZA_MANAGED_PREBUILT_IMAGE_TAR-}" ]; then
+  loaded_ref=$(docker load -i "$RHIZA_MANAGED_PREBUILT_IMAGE_TAR" | awk '/Loaded image:/ {print $3; exit}')
+  [ -n "$loaded_ref" ]
+  docker tag "$loaded_ref" "$image" > "$logs/build.log" 2>&1
+else
+  docker build -f Dockerfile.operator -t "$image" . > "$logs/build.log" 2>&1
+fi
 mark_phase kind-create
 owned=1
 autoscale_prepare_audit_log

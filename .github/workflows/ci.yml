@@ -297,14 +297,26 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
-      - uses: rui314/setup-mold@v1
+      - name: Install mold linker (Linux)
         if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
       - name: Rust format
         run: cargo fmt --manifest-path sdk/rust/Cargo.toml --check
+      - name: Cache shared native archive
+        id: native-archive-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-native
+          key: rhiza-ffi-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'cmd/rhiza-ffi/**') }}
       - name: Build shared native archive once
+        env:
+          GOWORK: "off"
         run: |
-          mkdir -p "$RUNNER_TEMP/rhiza-native"
-          go build -buildmode=c-archive -o "$RUNNER_TEMP/rhiza-native/librhiza_ffi.a" ./cmd/rhiza-ffi
+          mkdir -p "$RUNNER_TEMP/rhiza-native" "$HOME/.local/share/rhiza-native"
+          if [ "${{ steps.native-archive-cache.outputs.cache-hit }}" != "true" ]; then
+            go build -trimpath -buildmode=c-archive -ldflags='-s -w' -o "$HOME/.local/share/rhiza-native/librhiza_ffi.a" ./cmd/rhiza-ffi
+          fi
+          cp "$HOME/.local/share/rhiza-native/librhiza_ffi.a" "$HOME/.local/share/rhiza-native/librhiza_ffi.h" "$RUNNER_TEMP/rhiza-native/"
       - name: Rust lint
         env:
           RHIZA_NATIVE_LIB_DIR: ${{ runner.temp }}/rhiza-native
@@ -343,6 +355,10 @@ jobs:
           go-version-file: go.mod
           cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sdk/rust
+          cache-on-failure: true
       - name: Standalone crates.io package
         run: |
           sh sdk/rust/scripts/test-package-source-guard.sh
