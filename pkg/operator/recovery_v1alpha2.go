@@ -340,41 +340,6 @@ func v1alpha2DeploymentName(clusterUID string, generation int64) (string, error)
 	return fmt.Sprintf("rhiza-%s-g%d", clusterUID, generation), nil
 }
 
-func scaleV1Alpha2DeploymentZero(ctx context.Context, kube *Kubernetes, namespace, deploymentName string) error {
-	if !validNamespace(namespace) || deploymentName == "" {
-		return fmt.Errorf("invalid namespace or deployment name for scale")
-	}
-	scalePath := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + url.PathEscape(deploymentName) + "/scale"
-	var scale map[string]json.RawMessage
-	if err := kube.Get(ctx, scalePath, &scale); err != nil {
-		return fmt.Errorf("read generation deployment scale: %w", err)
-	}
-	var scaleMeta struct {
-		Kind     string `json:"kind"`
-		Metadata struct {
-			Name      string `json:"name"`
-			Namespace string `json:"namespace"`
-		} `json:"metadata"`
-	}
-	rawScale, _ := json.Marshal(scale)
-	if json.Unmarshal(rawScale, &scaleMeta) != nil || scaleMeta.Kind != "Scale" || scaleMeta.Metadata.Name != deploymentName || (scaleMeta.Metadata.Namespace != "" && scaleMeta.Metadata.Namespace != namespace) {
-		return fmt.Errorf("unexpected deployment scale identity")
-	}
-	scale["spec"] = json.RawMessage(`{"replicas":0}`)
-	var written struct {
-		Spec struct {
-			Replicas *int32 `json:"replicas"`
-		} `json:"spec"`
-	}
-	if err := kube.Put(ctx, scalePath, scale, &written); err != nil {
-		return fmt.Errorf("scale generation deployment to zero: %w", err)
-	}
-	if written.Spec.Replicas == nil || *written.Spec.Replicas != 0 {
-		return fmt.Errorf("deployment scale readback did not confirm replicas=0")
-	}
-	return nil
-}
-
 func listV1Alpha2GenerationPods(ctx context.Context, kube *Kubernetes, namespace, clusterUID, deploymentName string, generation int64) ([]object, error) {
 	if !validNamespace(namespace) {
 		return nil, fmt.Errorf("invalid namespace")

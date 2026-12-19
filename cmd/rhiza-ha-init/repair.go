@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/operator"
@@ -29,10 +30,6 @@ func writeGateFile(identity, output string, value any) error {
 
 func writeImmutableRepairFile(identity, output string, value repairGateFile) error {
 	return managedbootstrap.WriteImmutableRepairFile(identity, output, value)
-}
-
-func writeImmutableGateFile(identity, output string, value any) error {
-	return managedbootstrap.WriteImmutableGateFile(identity, output, value)
 }
 
 func readGateFile(path string, dst any, limit int64, private bool) error {

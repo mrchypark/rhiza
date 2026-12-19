@@ -156,15 +156,3 @@ func validateV1Alpha2RepairPodBinding(ctx context.Context, cache *v1alpha2GetCac
 	binding.ReplicaSetName, binding.ReplicaSetUID = owner.Name, owner.UID
 	return binding, nil
 }
-
-// validateV1Alpha2RepairPodIdentity accepts the stable init identity after a
-// same-Pod restart. The initial repair authorization's stricter main-container
-// gate remains in repair_v1alpha2.go.
-func validateV1Alpha2RepairPodIdentity(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, p V1Alpha2RepairPlan) error {
-	return validateV1Alpha2RepairPodIdentityWithCache(ctx, newV1Alpha2GetCache(store.Kube), ref, p)
-}
-
-func validateV1Alpha2RepairPodIdentityWithCache(ctx context.Context, cache *v1alpha2GetCache, ref V1Alpha2ClusterRef, p V1Alpha2RepairPlan) error {
-	_, err := validateV1Alpha2RepairPodBinding(ctx, cache, ref, p)
-	return err
-}

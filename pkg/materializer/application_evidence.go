@@ -504,12 +504,6 @@ func inspectApplicationTransaction(ctx context.Context, tx *sql.Tx, stateTip, mi
 	return SQLApplicationState{Digest: digest, FreshEmpty: userObjects == 0 && receipts == 0 && kv == 0 && migrations == 0 && stateTip == 0}, nil
 }
 
-// hashSQLApplicationEvidence emits exactly encoding/json's historical v1 bytes.
-// BLOB ordering is bytewise, matching sort.Strings on canonical row JSON.
-func hashSQLApplicationEvidence(ctx context.Context, tx *sql.Tx, objectCount int) ([32]byte, error) {
-	return hashApplicationEvidence(ctx, tx, objectCount, "rhiza-sql-state-v1")
-}
-
 func hashApplicationEvidence(ctx context.Context, tx *sql.Tx, objectCount int, version string) ([32]byte, error) {
 	var digest [32]byte
 	h := sha256.New()

@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"io"
 	"math"
 	"net/url"
@@ -23,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/safeapply"
@@ -1148,37 +1149,6 @@ func readInt64(reader *bytes.Reader) (int64, error) {
 	var value int64
 	err := binary.Read(reader, binary.BigEndian, &value)
 	return value, err
-}
-func readBytes(reader *bytes.Reader) ([]byte, error) {
-	size, err := readUint32(reader)
-	if err != nil || uint64(size) > uint64(reader.Len()) {
-		return nil, io.ErrUnexpectedEOF
-	}
-	value := make([]byte, size)
-	_, err = io.ReadFull(reader, value)
-	return value, err
-}
-func readSQLValue(reader *bytes.Reader) (any, error) {
-	tag, err := reader.ReadByte()
-	if err != nil {
-		return nil, err
-	}
-	switch tag {
-	case 0:
-		return nil, nil
-	case 1:
-		return readInt64(reader)
-	case 2:
-		bits, err := readInt64(reader)
-		return math.Float64frombits(uint64(bits)), err
-	case 3:
-		value, err := readBytes(reader)
-		return string(value), err
-	case 4:
-		return readBytes(reader)
-	default:
-		return nil, fmt.Errorf("invalid SQL value tag %d", tag)
-	}
 }
 
 func insertReceiptsIfAbsent(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, kind types.MutationKind, receipts []pendingSQLReceipt) (bool, error) {

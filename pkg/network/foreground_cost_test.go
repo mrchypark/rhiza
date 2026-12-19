@@ -73,23 +73,6 @@ type foregroundLearnObservation struct {
 	count int
 }
 
-func (o *foregroundLearnObservation) capture(event string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.first == "" && strings.HasPrefix(event, "network:foreground-learn-failure:") {
-		o.first = event
-	}
-	if strings.HasPrefix(event, "network:foreground-learn-failure:") {
-		o.count++
-	}
-}
-
-func (o *foregroundLearnObservation) eventCount() int {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.count
-}
-
 func (o *foregroundLearnObservation) firstEvent() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()

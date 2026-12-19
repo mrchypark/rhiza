@@ -172,10 +172,6 @@ func VerifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket
 	return verifyGenerationAnchorForPolicy(ctx, bucket, prefix, expectedMembership, expectedAnchorHash, nil, expected, indexes...)
 }
 
-func verifyGenerationAnchor(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead) (GenerationAnchor, error) {
-	return verifyGenerationAnchorForPolicy(ctx, bucket, prefix, expectedMembership, expectedAnchorHash, fixedHead, sqlpolicy.LegacyMaterializationPolicy)
-}
-
 func verifyGenerationAnchorForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, expectedMembership MembershipRecord, expectedAnchorHash [32]byte, fixedHead *archiveHead, expected sqlpolicy.MaterializationPolicy, indexes ...types.GraphNodePropertyIndex) (GenerationAnchor, error) {
 	if err := expected.Validate(); err != nil {
 		return GenerationAnchor{}, err

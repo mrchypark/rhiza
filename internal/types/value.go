@@ -1,7 +1,6 @@
 package types
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 
@@ -117,18 +116,6 @@ type KVCommand struct {
 	TTLMS            int64  `json:"ttl_ms,omitempty"`
 	ExpiresAtUnixMS  int64  `json:"expires_at_unix_ms,omitempty"`
 	ObservedAtUnixMS int64  `json:"observed_at_unix_ms,omitempty"`
-}
-
-// KVRequestMatches compares client intent, excluding first-admission time.
-func KVRequestMatches(stored, request KVCommand) bool {
-	ttl := stored.TTLMS
-	if ttl == 0 && stored.ExpiresAtUnixMS > stored.ObservedAtUnixMS {
-		ttl = stored.ExpiresAtUnixMS - stored.ObservedAtUnixMS
-	}
-	return stored.RequestID == request.RequestID && stored.Operation == request.Operation &&
-		stored.Key == request.Key && bytes.Equal(stored.Value, request.Value) &&
-		bytes.Equal(stored.Expected, request.Expected) && stored.ExpectedExists == request.ExpectedExists &&
-		ttl == request.TTLMS
 }
 
 type KVCommandResult struct {
@@ -316,16 +303,6 @@ type Proposal struct {
 
 	// Payload contains the encoded commands (SQL, Graph, KV).
 	Payload []byte
-}
-
-// Hash returns the SHA-256 hash of the proposal.
-func (p *Proposal) Hash() ValueHash {
-	h := sha256.New()
-	h.Write([]byte(p.RequestID))
-	h.Write(p.Payload)
-	var out ValueHash
-	copy(out[:], h.Sum(nil))
-	return out
 }
 
 // SlotValue is a decided value bound to a specific slot.

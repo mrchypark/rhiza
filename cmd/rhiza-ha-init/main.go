@@ -17,10 +17,6 @@ import (
 	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
-func ensureWritableTempDir(fallbackParent string) {
-	hainit.EnsureWritableTempDir(fallbackParent)
-}
-
 func run(args []string) error {
 	if len(args) > 0 && args[0] == "serve-managed-sql" {
 		hainit.EnsureWritableTempDir(operator.V1Alpha2BootstrapDataDir)

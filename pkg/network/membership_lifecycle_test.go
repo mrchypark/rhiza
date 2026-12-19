@@ -19,28 +19,6 @@ type membershipCallback struct {
 	called  chan struct{}
 }
 
-func newMembershipCallback() *membershipCallback {
-	return &membershipCallback{
-		unblock: make(chan struct{}),
-		called:  make(chan struct{}),
-	}
-}
-
-// handler returns a callback that signals called when entered, then blocks on
-// unblock or ctx.  Calling close(cb.unblock) lets it return nil; if the
-// context is cancelled first it returns ctx.Err().
-func (cb *membershipCallback) handler() func(context.Context, MembershipChange) error {
-	return func(ctx context.Context, _ MembershipChange) error {
-		close(cb.called)
-		select {
-		case <-cb.unblock:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
 func validChangeJSON(t *testing.T) string {
 	t.Helper()
 	b, err := json.Marshal(MembershipChange{
