@@ -133,16 +133,25 @@ jobs:
   legacy-recovery-rejection:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        lane: [fencing, engine, operator-reject]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
-      - name: Retain fencing protocol and engine regressions
-        run: go test -race ./pkg/fencing ./pkg/operator ./pkg/node ./pkg/network ./internal/objstore ./e2e/fencing -count=1 -timeout=5m
+      - name: Retain fencing protocol regressions
+        if: matrix.lane == 'fencing'
+        run: go test -race ./pkg/fencing ./e2e/fencing -count=1 -timeout=5m
+      - name: Retain engine regressions under race
+        if: matrix.lane == 'engine'
+        run: go test -race ./pkg/operator ./pkg/node ./pkg/network ./internal/objstore -count=1 -timeout=5m
       - name: Reject unsupported legacy recovery before side effects
+        if: matrix.lane == 'operator-reject'
         run: |
           go test ./cmd/rhiza-operator -run '^TestPhase9InitializerRejectsLegacyAutomaticRecoveryBeforeKubernetes$' -count=1 -timeout=60s
 
@@ -312,15 +321,34 @@ jobs:
           set -o pipefail
           go test ./cmd/rhiza-ffi -run '^TestManagedReadReplicaBridge$' -count=1 -timeout=4m -v | tee "$RUNNER_TEMP/managed-reader.log"
           grep -q '^--- PASS: TestManagedReadReplicaBridge (' "$RUNNER_TEMP/managed-reader.log"
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+  rust-crate-package:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: 1
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
       - name: Standalone crates.io package
         run: |
           sh sdk/rust/scripts/test-package-source-guard.sh
           sh sdk/rust/scripts/ci-package-artifact_test.sh
           sh sdk/rust/scripts/publish-verified-crate_test.sh
           sh sdk/rust/scripts/ci-package-artifact.sh "$(git rev-parse HEAD)" "$RUNNER_TEMP/crate-package"
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats || true
       - name: Verified source crate (Ubuntu only)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
@@ -458,7 +486,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]' || '["test","race","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]') }}
+        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]' || '["test","race-core","race-rest","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]') }}
     steps:
       - *go-checkout
       - *go-setup
@@ -470,7 +498,7 @@ jobs:
           CGO_ENABLED: 0
         run: go test ./...
       - name: Race detector
-        if: matrix.lane == 'race' || matrix.lane == 'race-ha-init'
+        if: matrix.lane == 'race-core' || matrix.lane == 'race-rest' || matrix.lane == 'race-ha-init'
         env:
           CGO_ENABLED: 1
           LANE: ${{ matrix.lane }}
@@ -481,19 +509,27 @@ jobs:
           isolated=github.com/mrchypark/rhiza/cmd/rhiza-ha-init
           packages=$(go list -race -mod=readonly ./...)
           matches=0
-          others=()
+          core=()
+          rest=()
           while IFS= read -r pkg; do
-            if [[ "$pkg" == "$isolated" ]]; then
-              matches=$((matches + 1))
-            else
-              others+=("$pkg")
-            fi
+            case "$pkg" in
+              "$isolated")
+                matches=$((matches + 1))
+                ;;
+              github.com/mrchypark/rhiza/pkg/node|github.com/mrchypark/rhiza/pkg/network|github.com/mrchypark/rhiza/pkg/managedsql|github.com/mrchypark/rhiza/pkg/operator)
+                core+=("$pkg")
+                ;;
+              *)
+                rest+=("$pkg")
+                ;;
+            esac
           done <<< "$packages"
-          printf 'race packages: ha-init=%d others=%d\n' "$matches" "${#others[@]}"
-          (( matches == 1 && ${#others[@]} > 0 ))
+          printf 'race packages: ha-init=%d core=%d rest=%d\n' "$matches" "${#core[@]}" "${#rest[@]}"
+          (( matches == 1 && ${#core[@]} > 0 && ${#rest[@]} > 0 ))
           case "$LANE" in
             race-ha-init) go test -race "$isolated" ;;
-            race) go test -race "${others[@]}" ;;
+            race-core) go test -race "${core[@]}" ;;
+            race-rest) go test -race "${rest[@]}" ;;
             *) exit 1 ;;
           esac
       - name: Learner checkpoint adoption crash and lease boundaries
@@ -643,21 +679,21 @@ jobs:
           fi
           test "$FAST" = success && test "$TESTS" = success
 
-  containers:
+  containers-build:
     needs: changes
+    if: needs.changes.outputs.containers == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [rhiza, operator]
     steps:
-      - name: Skip containers when unchanged
-        if: needs.changes.outputs.containers != 'true'
-        run: echo "No container-relevant changes detected; skipping image builds."
       - uses: actions/checkout@v4
-        if: needs.changes.outputs.containers == 'true'
       - uses: docker/setup-buildx-action@v3
-        if: needs.changes.outputs.containers == 'true'
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: Prepare container test tools
-        if: needs.changes.outputs.containers == 'true'
+        if: matrix.image == 'rhiza'
         run: |
           awk '
             $0 == "RUN CGO_ENABLED=0 GOOS=linux go test ./... && \\" {
@@ -673,10 +709,10 @@ jobs:
             END { if (matched != 1 || skipped_test != 1) exit 1 }
           ' Dockerfile > "$RUNNER_TEMP/Dockerfile.ci"
       - name: Dockerignore build context
-        if: needs.changes.outputs.containers == 'true'
+        if: matrix.image == 'rhiza'
         run: sh scripts/test-dockerignore-build-context.sh
       - uses: docker/build-push-action@v6
-        if: needs.changes.outputs.containers == 'true'
+        if: matrix.image == 'rhiza'
         with:
           context: .
           file: ${{ runner.temp }}/Dockerfile.ci
@@ -684,9 +720,8 @@ jobs:
           tags: rhiza:ci
           cache-from: type=gha,scope=ci-rhiza
           cache-to: type=gha,mode=max,scope=ci-rhiza
-
       - uses: docker/build-push-action@v6
-        if: needs.changes.outputs.containers == 'true'
+        if: matrix.image == 'operator'
         with:
           context: .
           file: Dockerfile.operator
@@ -694,3 +729,21 @@ jobs:
           tags: rhiza-operator:ci
           cache-from: type=gha,scope=ci-operator
           cache-to: type=gha,mode=max,scope=ci-operator
+
+  containers:
+    if: ${{ !cancelled() }}
+    needs: [changes, containers-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require container builds to succeed
+        env:
+          CONTAINERS_CHANGED: ${{ needs.changes.outputs.containers }}
+          BUILD_RESULT: ${{ needs.containers-build.result }}
+        run: |
+          printf 'containers_changed=%s build_result=%s\n' "$CONTAINERS_CHANGED" "$BUILD_RESULT"
+          if [ "$CONTAINERS_CHANGED" != "true" ]; then
+            echo "No container-relevant changes detected; skipping image builds."
+            exit 0
+          fi
+          test "$BUILD_RESULT" = success
