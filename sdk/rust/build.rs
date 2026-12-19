@@ -87,7 +87,13 @@ fn main() {
                 .env("GOWORK", "off")
                 .env("GOOS", go_os)
                 .env("GOARCH", go_arch)
-                .args(["build", "-trimpath", "-buildmode=c-archive", "-ldflags=-s -w", "-o"])
+                .args([
+                    "build",
+                    "-trimpath",
+                    "-buildmode=c-archive",
+                    "-ldflags=-s -w",
+                    "-o",
+                ])
                 .arg(&archive)
                 .arg("./cmd/rhiza-ffi")
                 .status()
