@@ -896,24 +896,38 @@ func (n *Node) canWaitForInitialArchiveHead() bool {
 		n.archive.Tip() == 0
 }
 
+const initialArchiveHeadPollInterval = 100 * time.Millisecond
+
+// Wait for a peer fresh voter's initial archive HEAD publication until it
+// appears, waiting is no longer permitted, a non-missing error occurs, or ctx
+// ends. Matches waitMigrationAdmission: no arbitrary wall-clock cap that could
+// abort restart #0 into an existingRegisteredWAL crash loop.
 func (n *Node) waitForInitialArchiveHead(ctx context.Context, missing error) error {
+	return waitForInitialArchiveHeadWith(ctx, missing, initialArchiveHeadPollInterval, n.canWaitForInitialArchiveHead, func(ctx context.Context) error {
+		return n.checkManagedGeneration(ctx, 0)
+	})
+}
+
+func waitForInitialArchiveHeadWith(ctx context.Context, missing error, interval time.Duration, canWait func() bool, check func(context.Context) error) error {
 	lastErr := missing
-	for range 30 {
-		timer := time.NewTimer(100 * time.Millisecond)
+	for {
+		if !canWait() {
+			return lastErr
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if lastErr = n.checkManagedGeneration(ctx, 0); lastErr == nil {
+		if lastErr = check(ctx); lastErr == nil {
 			return nil
 		}
 		if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
 			return lastErr
 		}
 	}
-	return lastErr
 }
 
 func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slot quepaxa.Slot) error {

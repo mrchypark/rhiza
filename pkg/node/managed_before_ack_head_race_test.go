@@ -1,7 +1,10 @@
 package node
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/recovery"
@@ -67,6 +70,69 @@ func TestCanWaitForInitialArchiveHead(t *testing.T) {
 		}
 		if n.canWaitForInitialArchiveHead() {
 			t.Fatal("expected unguarded node to skip initial HEAD wait")
+		}
+	})
+}
+
+func TestWaitForInitialArchiveHeadWith(t *testing.T) {
+	alwaysWait := func() bool { return true }
+
+	t.Run("succeeds once HEAD appears without arbitrary wall-clock cap", func(t *testing.T) {
+		calls := 0
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, alwaysWait, func(context.Context) error {
+			calls++
+			if calls < 5 {
+				return recovery.ErrArchiveHeadMissing
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected nil after HEAD appeared, got %v", err)
+		}
+		if calls != 5 {
+			t.Fatalf("expected 5 polls, got %d", calls)
+		}
+	})
+
+	t.Run("stops immediately on non-missing error", func(t *testing.T) {
+		sentinel := errors.New("generation sealed")
+		calls := 0
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, alwaysWait, func(context.Context) error {
+			calls++
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected %v, got %v", sentinel, err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 poll, got %d", calls)
+		}
+	})
+
+	t.Run("fails closed immediately when waiting is no longer allowed", func(t *testing.T) {
+		allowed := true
+		calls := 0
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, func() bool { return allowed }, func(context.Context) error {
+			calls++
+			allowed = false
+			return recovery.ErrArchiveHeadMissing
+		})
+		if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
+			t.Fatalf("expected ErrArchiveHeadMissing, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 poll before failing closed, got %d", calls)
+		}
+	})
+
+	t.Run("returns context error when cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := waitForInitialArchiveHeadWith(ctx, recovery.ErrArchiveHeadMissing, time.Hour, alwaysWait, func(context.Context) error {
+			return recovery.ErrArchiveHeadMissing
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
 }
