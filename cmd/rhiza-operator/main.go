@@ -23,7 +23,7 @@ func main() {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err := runCommand(ctx, os.Args[2:])
 		cancel()
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Fatal(err)
 		}
 		return

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -391,28 +392,33 @@ func reconcileV1Alpha2ReplicaDown(ctx context.Context, store *V1Alpha2StatusStor
 	}
 	proven, provenObservation, err := waitV1Alpha2ReplicaCheck(attemptCtx, store, ref, withCheck, pinned, check)
 	if err != nil {
-		_, _, _ = AbandonV1Alpha2ReplicaCheck(ctx, store, withCheck, admission.Authority(), check.ID)
-		return err
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, withCheck, admission.Authority(), check.ID)
+		return errors.Join(err, abandonErr)
 	}
 	if replicaStepBlocked(proven) {
-		_, _, _ = AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
-		return fmt.Errorf("replica mutation is blocked by authority work")
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(fmt.Errorf("replica mutation is blocked by authority work"), abandonErr)
 	}
 	if !replicaObservationStable(provenObservation, pinned.From) || provenObservation.DeploymentResourceVersion != check.DeploymentResourceVersion {
-		return fmt.Errorf("downscale workload changed before scale")
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(fmt.Errorf("downscale workload changed before scale"), abandonErr)
 	}
 	currentStep, ok, err := proven.ReplicaStep()
 	if err != nil || !ok || currentStep.CheckID != check.ID {
-		return fmt.Errorf("downscale proof changed before scale")
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(fmt.Errorf("downscale proof changed before scale"), abandonErr)
 	}
 	if err := validateV1Alpha2ReplicaProof(proven, pinned, check, time.Now()); err != nil {
-		return err
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(err, abandonErr)
 	}
 	if err := replicaAttemptBeforeScale(attemptCtx, check, currentStep); err != nil {
-		return err
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(err, abandonErr)
 	}
 	if err := applyV1Alpha2ReplicaScale(attemptCtx, store, proven, currentStep); err != nil {
-		return err
+		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
+		return errors.Join(err, abandonErr)
 	}
 	observation, err = observeV1Alpha2ReplicaDeployment(ctx, store, proven, admission.Authority())
 	if err != nil {
