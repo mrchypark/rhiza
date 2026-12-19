@@ -100,9 +100,6 @@ func replicaWorkloadPath(admission V1Alpha2AdmissionSnapshot, name string) (path
 	if err := json.Unmarshal(admission.status.object["spec"], &spec); err != nil {
 		return "", "", nil, fmt.Errorf("decode replica workload: %w", err)
 	}
-	if spec.FixedPVC() {
-		return "", "", nil, fmt.Errorf("fixed PVC roster cannot be scaled")
-	}
 	kind, resource := spec.managedWorkload()
 	path = "/apis/apps/v1/namespaces/" + url.PathEscape(admission.status.ref.Namespace) + "/" + resource + "/" + url.PathEscape(name)
 	return path, kind, spec.PersistentVolume, nil

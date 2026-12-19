@@ -65,14 +65,9 @@ type V1Alpha2PartitionReaderSpec struct {
 	Indexes                []V1Alpha2PartitionIndexSpec `json:"indexes,omitempty"`
 }
 
-// ManagedPVC pairs per-ordinal claims with the managed application protocol.
+// ManagedPVC pairs per-ordinal claims with a persistent voter cluster.
 func (s V1Alpha2ClusterSpec) ManagedPVC() bool {
-	return s.PersistentVolume != nil && s.ApplicationProtocol != ""
-}
-
-// FixedPVC keeps the direct embedded application on its original disk-bound roster.
-func (s V1Alpha2ClusterSpec) FixedPVC() bool {
-	return s.PersistentVolume != nil && s.ApplicationProtocol == ""
+	return s.PersistentVolume != nil
 }
 
 // V1Alpha2PersistentVolume requests one retained claim per voter.
@@ -173,22 +168,19 @@ type V1Alpha2Target struct {
 
 var v1alpha2Name = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 var v1alpha2EnvName = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
+var pvcSize = regexp.MustCompile("^[1-9][0-9]{0,5}(Mi|Gi|Ti)$")
 
 // Match Go's Unicode whitespace set explicitly so admission can use the same rule.
 var v1alpha2NonBlank = regexp.MustCompile(`[^\t\n\v\f\r \x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]`)
 
 func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
-	if c.Spec.FixedPVC() {
-		if err := validatePVCSpec(c.Spec); err != nil {
-			return err
-		}
-	} else if c.Spec.ManagedPVC() {
+	if c.Spec.ManagedPVC() {
 		v := c.Spec.PersistentVolume
 		if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
 			return fmt.Errorf("invalid persistent volume size or storage class")
 		}
 		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) != 1 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
-			return fmt.Errorf("managed persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
+			return fmt.Errorf("persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
 		}
 	}
 	if ref := c.Spec.RuntimeProfileRef; ref != nil {

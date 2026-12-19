@@ -28,7 +28,7 @@ func TestManagedPVCScaleContract(t *testing.T) {
 	if err := ValidateV1Alpha2Cluster(c); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Spec.ManagedPVC() || c.Spec.FixedPVC() {
+	if !c.Spec.ManagedPVC() {
 		t.Fatal("wrong membership contract")
 	}
 	next := c
