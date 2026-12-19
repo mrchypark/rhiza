@@ -897,7 +897,31 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 		}
 		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
 			if err := n.syncInitialGuardedBarriers(ctx, tip, err); err != nil {
-				return err
+				// Another fresh original voter may have already proposed the
+				// first migration slot and still be uploading the initial HEAD.
+				// Wait briefly for that live HEAD to appear before failing closed.
+				if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
+					return err
+				}
+				var lastErr = err
+				for range 30 {
+					timer := time.NewTimer(100 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return ctx.Err()
+					case <-timer.C:
+					}
+					if lastErr = n.checkManagedGeneration(ctx, 0); lastErr == nil {
+						break
+					}
+					if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
+						return lastErr
+					}
+				}
+				if lastErr != nil {
+					return lastErr
+				}
 			}
 		}
 	}
