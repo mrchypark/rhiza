@@ -2,22 +2,31 @@
 FROM mirror.gcr.io/library/golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -o rhiza-operator ./cmd/rhiza-operator
-RUN CGO_ENABLED=0 GOOS=linux go build -o rhiza-ha-init ./cmd/rhiza-ha-init
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -o rhiza-operator ./cmd/rhiza-operator
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -o rhiza-ha-init ./cmd/rhiza-ha-init
 
 # SDK build.rs accepts linux-gnu, not musl. Digest verified at the official
 # registry library/rust manifest endpoint (1.98.0-bookworm).
 FROM mirror.gcr.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-builder
 COPY --from=builder /usr/local/go /usr/local/go
+COPY --from=builder /go/pkg/mod /go/pkg/mod
 ENV PATH="/usr/local/go/bin:${PATH}"
 WORKDIR /app
 COPY . .
-RUN CGO_ENABLED=1 go test -tags rhiza_local_testhooks -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi
-RUN CGO_ENABLED=1 go test -c -o rhiza-managed-materializer-contract ./pkg/materializer
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go test -tags rhiza_local_testhooks -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go test -c -o rhiza-managed-materializer-contract ./pkg/materializer
 # This links the actual adjacent Go C archive, not a prebuilt substitute.
-RUN cargo build --manifest-path sdk/rust/Cargo.toml --locked --release --example managed_ha_contract
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/sdk/rust/target \
+    cargo build --manifest-path sdk/rust/Cargo.toml --locked --release --example managed_ha_contract && \
+    cp /app/sdk/rust/target/release/examples/managed_ha_contract /app/rhiza-rust-managed-contract
 
 FROM mirror.gcr.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
 # CI-only fixed GCS emulator route, inherited by init, Go FFI, Rust and runtime.
@@ -29,7 +38,7 @@ COPY --from=builder /app/rhiza-operator /usr/local/bin/rhiza-operator
 COPY --from=builder /app/rhiza-ha-init /usr/local/libexec/rhiza-ha-init
 COPY --from=rust-builder /app/rhiza-managed-ffi-contract /usr/local/libexec/rhiza-managed-ffi-contract
 COPY --from=rust-builder /app/rhiza-managed-materializer-contract /usr/local/libexec/rhiza-managed-materializer-contract
-COPY --from=rust-builder /app/sdk/rust/target/release/examples/managed_ha_contract /usr/local/libexec/rhiza-rust-managed-contract
+COPY --from=rust-builder /app/rhiza-rust-managed-contract /usr/local/libexec/rhiza-rust-managed-contract
 COPY --chmod=0755 scripts/managed-ffi-contract-entrypoint.sh /usr/local/bin/rhiza-ha-init
 USER 65532:65532
 ENTRYPOINT ["rhiza-operator"]
