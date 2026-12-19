@@ -284,6 +284,49 @@ func clearGuardClock(ctx context.Context, k *Kubernetes, path string, svc object
 	return k.Put(ctx, path, live, nil)
 }
 
+func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, stage guardStage) (bool, error) {
+	expectedIDs := guardExpectedVoterIDs(stage.Target)
+	if len(expectedIDs) < 3 || len(expectedIDs) > 64 {
+		return false, nil
+	}
+	depPath := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments/" + stage.Deployment
+	var dep object
+	if err := k.Get(ctx, depPath, &dep); err != nil {
+		return false, err
+	}
+	if !guardOwner(dep, "RhizaCluster", ref.UID) ||
+		str(nested(dep, "metadata", "uid")) != stage.Target.Assignment.DeploymentUID ||
+		nested(dep, "metadata", "deletionTimestamp") != nil ||
+		number(nested(dep, "metadata", "generation")) < 1 ||
+		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" {
+		return false, nil
+	}
+	rawReplicas := nested(dep, "spec", "replicas")
+	depReplicas := number(rawReplicas)
+	if rawReplicas == nil || depReplicas <= 0 || stage.matchesDeployment(len(expectedIDs), depReplicas) {
+		return false, nil
+	}
+	wantReplicas := int64(len(expectedIDs))
+	if stage.scale != nil && int(stage.scale.step.From) == len(expectedIDs) && stage.scale.step.To > 0 {
+		wantReplicas = int64(stage.scale.step.To)
+	}
+	scalePath := depPath + "/scale"
+	scaleObj := object{
+		"apiVersion": "autoscaling/v1",
+		"kind":       "Scale",
+		"metadata": object{
+			"name":            stage.Deployment,
+			"namespace":       ref.Namespace,
+			"resourceVersion": str(nested(dep, "metadata", "resourceVersion")),
+		},
+		"spec": object{"replicas": wantReplicas},
+	}
+	if err := k.Put(ctx, scalePath, scaleObj, nil); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
@@ -320,6 +363,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
 		return err
+	}
+	if !hasV1Alpha2Transition(admission.Transition()) {
+		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
+			return err
+		} else if corrected {
+			return nil
+		}
 	}
 	writers := &guardWriters{kube: k, profile: p, source: source}
 	sourcePods, err := writers.verifySourceWriters(ctx, source)

@@ -160,6 +160,116 @@ func TestGuardWritersSourceAllowsExplicitScaleToZero(t *testing.T) {
 	}
 }
 
+func TestReconcileGuardSourceDeploymentReplicas(t *testing.T) {
+	p := testGuardProfile()
+	p.Storage.AdminToken = "admin-token-0123456789"
+	replicas := int32(3)
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "sql", UID: "c1"}
+	spec := V1Alpha2ClusterSpec{
+		LogicalID:           "logical",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+		Replicas:            &replicas,
+	}
+	members := make([]V1Alpha2BootstrapMember, 0, 3)
+	for i := 1; i <= 3; i++ {
+		pod := fmt.Sprintf("pod-%d", i)
+		var key quepaxa.PublicKey
+		key[0] = byte(i)
+		members = append(members, V1Alpha2BootstrapMember{
+			PodUID: pod,
+			Member: quepaxa.Member{
+				ID:        mustManagedNodeID(t, pod),
+				PeerURL:   fmt.Sprintf("quic://127.0.0.%d:1234", i),
+				PublicKey: key,
+			},
+		})
+	}
+	slices.SortFunc(members, func(a, b V1Alpha2BootstrapMember) int {
+		if a.Member.ID < b.Member.ID {
+			return -1
+		}
+		if a.Member.ID > b.Member.ID {
+			return 1
+		}
+		return 0
+	})
+	plan, boot, err := BuildV1Alpha2RuntimePlan(ref, spec.LogicalID, "dep-uid", p, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := guardStage{
+		Spec:       spec,
+		Deployment: "dep",
+		Target: V1Alpha2BeforeAckTarget{
+			Ref:        ref,
+			Assignment: plan,
+			Bootstrap:  boot,
+		},
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("test-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		live      int64
+		wantCall  bool
+		wantCount int64
+	}{
+		{name: "matching 3", live: 3, wantCall: false},
+		{name: "zero triggers DR path untouched", live: 0, wantCall: false},
+		{name: "drift 3 to 2 restored to 3", live: 2, wantCall: true, wantCount: 3},
+		{name: "drift 3 to 5 restored to 3", live: 5, wantCall: true, wantCount: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPut bool
+			var gotReplicas int64
+			var gotRV string
+			mux := http.NewServeMux()
+			mux.HandleFunc("/apis/apps/v1/namespaces/ns/deployments/dep", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(object{
+					"metadata": object{
+						"uid":             "dep-uid",
+						"resourceVersion": "42",
+						"generation":      2,
+						"annotations":     object{"deployment.kubernetes.io/revision": "1"},
+						"ownerReferences": []any{object{"kind": "RhizaCluster", "uid": ref.UID, "controller": true}},
+					},
+					"spec": object{"replicas": tc.live},
+				})
+			})
+			mux.HandleFunc("/apis/apps/v1/namespaces/ns/deployments/dep/scale", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut {
+					t.Errorf("expected PUT on /scale, got %s", r.Method)
+				}
+				var body object
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				gotPut = true
+				gotReplicas = number(nested(body, "spec", "replicas"))
+				gotRV = str(nested(body, "metadata", "resourceVersion"))
+				_ = json.NewEncoder(w).Encode(body)
+			})
+			srv := httptest.NewTLSServer(mux)
+			defer srv.Close()
+			kube := &Kubernetes{BaseURL: srv.URL, Client: srv.Client(), Namespace: "ns", TokenFile: tokenFile}
+			corrected, err := reconcileGuardSourceDeploymentReplicas(t.Context(), kube, ref, stage)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if corrected != tc.wantCall || gotPut != tc.wantCall {
+				t.Fatalf("corrected=%v gotPut=%v want=%v", corrected, gotPut, tc.wantCall)
+			}
+			if tc.wantCall && (gotReplicas != tc.wantCount || gotRV != "42") {
+				t.Fatalf("got replicas=%d rv=%q, want replicas=%d rv=42", gotReplicas, gotRV, tc.wantCount)
+			}
+		})
+	}
+}
+
 func mustManagedNodeID(t *testing.T, podUID string) quepaxa.NodeID {
 	t.Helper()
 	id, err := types.ManagedNodeID(podUID)
