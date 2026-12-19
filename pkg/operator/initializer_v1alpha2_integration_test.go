@@ -51,7 +51,9 @@ func TestV1Alpha2InitializerAPIServerContract(t *testing.T) {
 			t.Errorf("cleanup owned host ServiceAccount: %v %s", err, out)
 		}
 	})
-	cluster := fmt.Sprintf(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"initializer-contract","namespace":%q},"spec":{"logicalID":"initializer","genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}}}`, ns)
+	profile := phase9RuntimeProfile()
+	profile.ProfileSecretName = "initializer-contract-runtime"
+	cluster := fmt.Sprintf(`{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"initializer-contract","namespace":%q},"spec":{"logicalID":"initializer","genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1","runtimeProfileRef":{"name":%q},"replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":%q}]}}}}}`, ns, profile.ProfileSecretName, profile.WriterImage)
 	var created struct {
 		Metadata struct {
 			UID string `json:"uid"`
@@ -81,10 +83,8 @@ func TestV1Alpha2InitializerAPIServerContract(t *testing.T) {
 	// controlled public status, not kubelet execution of the reference image.
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	profile := phase9RuntimeProfile()
-	profile.ProfileSecretName = "initializer-contract-runtime"
 	profileJSON, _ := json.Marshal(profile)
-	secret := map[string]any{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": ns}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: profileJSON}}
+	secret := map[string]any{"apiVersion": "v1", "kind": "Secret", "immutable": true, "metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": ns}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: profileJSON}}
 	kubectl(string(mustManagedJSON(secret)), "create", "-f", "-")
 	t.Cleanup(func() {
 		args := []string{"--kubeconfig", required("RHIZA_CONTRACT_KUBECONFIG"), "--context", required("RHIZA_CONTRACT_CONTEXT"), "--namespace", ns, "--request-timeout=10s", "delete", "secret", profile.ProfileSecretName, "--wait=false"}
