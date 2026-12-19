@@ -10,14 +10,14 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator
-RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o rhiza-ha-init ./cmd/rhiza-ha-init
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator && \
+    mkdir -p /out/usr/local/bin && \
+    cp rhiza-operator /out/usr/local/bin/rhiza-operator && \
+    ln -s rhiza-operator /out/usr/local/bin/rhiza-ha-init
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
-COPY --from=builder /app/rhiza-operator /usr/local/bin/rhiza-operator
-COPY --from=builder /app/rhiza-ha-init /usr/local/bin/rhiza-ha-init
+COPY --from=builder /out/usr/local/bin/ /usr/local/bin/
 
 USER 65532:65532
 

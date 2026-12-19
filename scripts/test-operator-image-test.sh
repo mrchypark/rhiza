@@ -59,6 +59,9 @@ case "$1:$2" in
         printf '%s\n' "$id"
         ;;
     cp:*)
+        if [ "${2-}" = -L ]; then
+            shift
+        fi
         case "$2" in
             */rhiza-ha-init) [ "$MOCK_CASE" != missing ] || exit 1 ;;
         esac

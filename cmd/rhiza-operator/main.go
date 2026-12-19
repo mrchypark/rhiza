@@ -8,13 +8,22 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/hainit"
 	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == "rhiza-ha-init" || (len(os.Args) > 1 && hainit.IsInitCommand(os.Args[1])) {
+		if err := hainit.Run(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "transition" || os.Args[1] == "mode-controller") {
 		runCommand := runTransition
 		if os.Args[1] == "mode-controller" {
