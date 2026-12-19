@@ -1065,15 +1065,33 @@ managed_functional_quorum() {
 }
 
 managed_functional_ops_combined() {
-  # 1. Verify ValidatingAdmissionPolicy blocks external /scale mutation while
-  # allowing non-scale Deployment UPDATEs (e.g. rollout restart) where
+  # 1. Bind the shipped ValidatingAdmissionPolicy to the isolated test
+  # namespace and verify it blocks external /scale mutation while allowing
+  # non-scale Deployment UPDATEs (e.g. rollout restart) where
   # request.subResource is omitted.
+  ops_vap_expr=$(k get validatingadmissionpolicy rhiza-protect-writer-replicas -o json | jq --arg ns "$namespace" '.spec.validations[0].expression | gsub("system:serviceaccount:rhiza:rhiza-operator"; "system:serviceaccount:\($ns):rhiza-operator")') || return 1
+  k patch validatingadmissionpolicy rhiza-protect-writer-replicas --type=json \
+    -p="[{\"op\":\"replace\",\"path\":\"/spec/validations/0/expression\",\"value\":$ops_vap_expr}]" >/dev/null || return 1
+  k patch validatingadmissionpolicybinding rhiza-protect-writer-replicas --type=merge \
+    -p="{\"spec\":{\"matchResources\":{\"namespaceSelector\":{\"matchLabels\":{\"kubernetes.io/metadata.name\":\"$namespace\"}}}}}" >/dev/null || return 1
   ops_dep=$(k -n "$namespace" get deployments -l "$selector" -o jsonpath='{.items[0].metadata.name}') || return 1
   [ -n "$ops_dep" ] || { echo 'FAIL: missing writer Deployment for ops-combined' >&2; return 1; }
-  if k -n "$namespace" scale "deployment/$ops_dep" --replicas=2 --dry-run=server > "$logs/ops-vap-scale.stdout" 2> "$logs/ops-vap-scale.stderr"; then
-    echo 'FAIL: ValidatingAdmissionPolicy allowed external deployment /scale mutation' >&2
-    return 1
-  fi
+  ops_vap_deadline=$(( $(date +%s) + 15 ))
+  while :; do
+    if ! k -n "$namespace" scale "deployment/$ops_dep" --replicas=2 --dry-run=server > "$logs/ops-vap-scale.stdout" 2> "$logs/ops-vap-scale.stderr"; then
+      if grep -q 'rhiza-protect-writer-replicas' "$logs/ops-vap-scale.stderr"; then
+        break
+      fi
+      echo 'FAIL: external deployment /scale failed for unexpected reason' >&2
+      cat "$logs/ops-vap-scale.stderr" >&2 || true
+      return 1
+    fi
+    [ "$(date +%s)" -lt "$ops_vap_deadline" ] || {
+      echo 'FAIL: ValidatingAdmissionPolicy allowed external deployment /scale mutation' >&2
+      return 1
+    }
+    sleep 1
+  done
   if ! k -n "$namespace" rollout restart "deployment/$ops_dep" --dry-run=server > "$logs/ops-vap-restart.stdout" 2> "$logs/ops-vap-restart.stderr"; then
     echo 'FAIL: ValidatingAdmissionPolicy rejected non-scale rollout restart UPDATE' >&2
     cat "$logs/ops-vap-restart.stderr" >&2 || true
