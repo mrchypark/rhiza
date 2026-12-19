@@ -288,6 +288,16 @@ func clearGuardClock(ctx context.Context, k *Kubernetes, path string, svc object
 	return k.Put(ctx, path, live, nil)
 }
 
+// clearGuardClockWhenDisabled removes any leftover quorum-lost-since annotation
+// when automaticRecovery is OFF so switching from A/B to OFF cannot leave a
+// stale clock blocking replacement Pods on closed-candidate-blocked.
+func clearGuardClockWhenDisabled(ctx context.Context, k *Kubernetes, path string, svc object) error {
+	if asObject(nested(svc, "metadata", "annotations"))[guardSuspect] == nil {
+		return nil
+	}
+	return clearGuardClock(ctx, k, path, svc)
+}
+
 func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, stage guardStage) (bool, error) {
 	expectedIDs := guardExpectedVoterIDs(stage.Target)
 	if len(expectedIDs) < 3 || len(expectedIDs) > 64 {
@@ -410,7 +420,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	// checks the exact operation, source and target before resuming.
 	if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
-			return nil
+			return clearGuardClockWhenDisabled(ctx, k, path, svc)
 		}
 		// A Service replacement, assignment change or new application template
 		// must demonstrate a healthy source before any failure clock can start.
