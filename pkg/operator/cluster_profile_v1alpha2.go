@@ -97,7 +97,16 @@ func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 		return decodePVCProfile(data, profileRef.Name)
 	}
 	profile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(data))
-	if err != nil || profile.ProfileSecretName != profileRef.Name || profile.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
+	if err != nil {
+		return empty, fmt.Errorf("cluster runtime profile Secret identity or contents mismatch")
+	}
+	if profile.ProfileSecretName == "" {
+		profile.ProfileSecretName = profileRef.Name
+	}
+	if profile.ApplicationProtocol == "" {
+		profile.ApplicationProtocol = cluster.Spec.ApplicationProtocol
+	}
+	if profile.ProfileSecretName != profileRef.Name || profile.ApplicationProtocol != cluster.Spec.ApplicationProtocol {
 		return empty, fmt.Errorf("cluster runtime profile Secret identity or contents mismatch")
 	}
 	return profile, nil

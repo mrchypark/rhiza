@@ -104,7 +104,7 @@ func (c *Controller) advanceAutomatic(ctx context.Context, r *ClusterResource, s
 		if intent.RecoveryUID != "" {
 			return block("journaled recovery resource was deleted; refusing new execution authority")
 		}
-		child = Resource{APIVersion: "rhiza.mrchypark.dev/v1alpha1", Kind: "RhizaRecovery", Metadata: object{"name": intent.RecoveryName, "namespace": c.Kube.Namespace, "annotations": object{automaticOwner: state.BindingUID, automaticLogical: r.Spec.LogicalID}}, Spec: desired}
+		child = Resource{APIVersion: "rhiza.mrchypark.dev/v1alpha2", Kind: "RhizaRecovery", Metadata: object{"name": intent.RecoveryName, "namespace": c.Kube.Namespace, "annotations": object{automaticOwner: state.BindingUID, automaticLogical: r.Spec.LogicalID}}, Spec: desired}
 		// Automatic children cannot dispatch until their exact UID and specification
 		// have been committed to the remote control record.
 		if err := c.Kube.Post(ctx, c.resourcePath(""), &child, &child); err != nil {
