@@ -215,7 +215,15 @@ autoscale_start_watch
 # Expire the preceding scale-up policy window before reversing direction so
 # net rate accounting cannot permit a two-Pod downscale. Keep exact roster gates.
 jq -n '{scaleUp:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]},scaleDown:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]}}' > "$logs/behavior.json"
-for controller in hpa keda; do
+autoscale_controllers=${RHIZA_AUTOSCALE_CONTROLLERS:-hpa keda}
+case "$autoscale_controllers" in
+  hpa) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1; expected_rows=6 ;;
+  keda) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1; expected_rows=6 ;;
+  "hpa keda") expected_progress='3 4 5 4 3 4 5 4 3'; expected_scale_writes=8; expected_hpa_deletes=2; expected_rows=11 ;;
+  *) echo "unsupported RHIZA_AUTOSCALE_CONTROLLERS: $autoscale_controllers" >&2; exit 1 ;;
+esac
+direct_hpa_uid=""
+for controller in $autoscale_controllers; do
   mark_phase "$controller-metrics"
   snapshot_state
   capture_metrics
@@ -270,20 +278,20 @@ for controller in hpa keda; do
     '{controller:$controller,hpaUID:$uid,hpaName:$name,ownerUID:$owner,createdAt:$created,deletedAt:$deleted,upAt:$upAt,downAt:$downAt,initial:$initial[0],up:$up[0],down:$down[0],events:$events[0].items}' >> "$logs/hpa-windows.jsonl"
 done
 autoscale_stop_watch
-managed_functional_replica_progress_oracle "$functional_replica_watch_log" "$logs/progress.json" '3 4 5 4 3 4 5 4 3'
+managed_functional_replica_progress_oracle "$functional_replica_watch_log" "$logs/progress.json" "$expected_progress"
 mark_phase audit
 # The API audit backend batches appends; wait for its final successful scale write, not another scenario attempt.
 deadline=$(( $(date +%s) + 15 ))
-until jq -s -e 'map(select(.stage=="ResponseComplete" and .responseStatus.code>=200 and .responseStatus.code<300)) | ([.[]|select(.objectRef.resource=="deployments" and .objectRef.subresource=="scale")]|length>=8) and ([.[]|select(.objectRef.resource=="horizontalpodautoscalers" and .verb=="delete")]|length==2)' "$logs/audit/audit.log" >/dev/null; do
+until jq -s -e --argjson writes "$expected_scale_writes" --argjson deletes "$expected_hpa_deletes" 'map(select(.stage=="ResponseComplete" and .responseStatus.code>=200 and .responseStatus.code<300)) | ([.[]|select(.objectRef.resource=="deployments" and .objectRef.subresource=="scale")]|length>=$writes) and ([.[]|select(.objectRef.resource=="horizontalpodautoscalers" and .verb=="delete")]|length==$deletes)' "$logs/audit/audit.log" >/dev/null; do
   [ "$(date +%s)" -lt "$deadline" ]; sleep 1
 done
 cp "$logs/audit/audit.log" "$logs/audit-final.jsonl"
 scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" "$deployment_name" "$logs/hpa-windows.jsonl" > "$logs/scale-writers.json"
 mark_phase final-readback
-autoscale_expected_rows "$logs/committed-rows.jsonl" > "$logs/final-expected-rows.json"
+autoscale_expected_rows "$logs/committed-rows.jsonl" "$expected_rows" > "$logs/final-expected-rows.json"
 client_begin final-all-rows
 post final-all-rows query '{"sql":"SELECT id,value FROM autoscale ORDER BY id","consistency":"linearizable"}'
-autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json"
+autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json" "$expected_rows"
 client_end
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete

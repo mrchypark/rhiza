@@ -32,10 +32,9 @@ map(select(.stage=="ResponseComplete" and .responseStatus.code>=200 and .respons
 | [$cr[]|select(.subresource=="scale")] as $crscale
 | [$dep[]|select(.subresource=="scale")] as $depscale
 | [$all[]|select(.objectRef.resource=="horizontalpodautoscalers")] as $controllers
-| if ($windows|length)!=2 or ($windows|map(.controller))!=["hpa","keda"] or
+| if (($windows|map(.controller)) != ["hpa","keda"] and ($windows|map(.controller)) != ["hpa"] and ($windows|map(.controller)) != ["keda"]) or
      ([$controllers[]|select(.verb=="create")|.responseObject.metadata.uid]|sort)!=($windows|map(.hpaUID)|sort) or
-     $windows[0].hpaUID==$windows[1].hpaUID or
-     ($windows[0].deletedAt|epoch)>($windows[1].createdAt|epoch) or
+     (($windows|length)==2 and ($windows[0].hpaUID==$windows[1].hpaUID or ($windows[0].deletedAt|epoch)>($windows[1].createdAt|epoch))) or
      (all($depscale[];.actor=="system:serviceaccount:rhiza:rhiza-operator")|not) or
      (all($crscale[];(.actor==$actor and (.userAgent|startswith("kube-controller-manager/"))) or
        (.actor=="system:serviceaccount:keda:keda-operator" and .from==3 and .to==3))|not)

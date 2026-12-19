@@ -217,10 +217,10 @@ autoscale_failure_capture_body() (
   exit "$diag_archive_exit"
 )
 autoscale_expected_rows() {
-  jq -se 'if length==11 and map(.[0])==[range(1;12)] and (map(.[1])|unique|length)==11 then . else error("expected eleven distinct committed phase rows in ID order") end' "$1"
+  jq -se --argjson count "${2:-11}" 'if length==$count and map(.[0])==[range(1;$count+1)] and (map(.[1])|unique|length)==$count then . else error("expected \($count) distinct committed phase rows in ID order") end' "$1"
 }
 autoscale_final_rows_oracle() {
-  jq -e --slurpfile expected "$2" '($expected|length)==1 and ($expected[0]|length)==11 and .rows==$expected[0]' "$1" >/dev/null
+  jq -e --slurpfile expected "$2" --argjson count "${3:-11}" '($expected|length)==1 and ($expected[0]|length)==$count and .rows==$expected[0]' "$1" >/dev/null
 }
 memory_thresholds() {
   jq --slurpfile pods "$2" '
