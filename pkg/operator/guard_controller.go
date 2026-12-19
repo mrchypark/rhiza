@@ -331,6 +331,9 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
+	if isNoPVCImageUpgrade(spec, p) {
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec)
+	}
 	if err := validateGuardWorkload(spec, p); err != nil {
 		return err
 	}

@@ -1,0 +1,103 @@
+package operator
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestPlannedNoPVCImageUpgradeTarget(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example/sql@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "runtime"
+	nextImg := "example/sql@sha256:" + strings.Repeat("2", 64)
+	reqID := strings.Repeat("b", 64)
+
+	spec := V1Alpha2ClusterSpec{
+		LogicalID:           "sql",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: "runtime"},
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{
+					Containers: []V1Alpha2Container{{
+						Name:  "app",
+						Image: nextImg,
+						Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9090, Protocol: "UDP"}},
+					}},
+				},
+			},
+		},
+	}
+
+	if !isNoPVCImageUpgrade(spec, p) {
+		t.Fatal("expected image upgrade detection for new digest on NoPVC")
+	}
+
+	sourceSpec, targetProfile, targetSpec, err := plannedNoPVCImageUpgradeTarget(spec, p, reqID)
+	if err != nil {
+		t.Fatalf("plannedNoPVCImageUpgradeTarget: %v", err)
+	}
+	if sourceSpec.Workload.PodTemplate.Spec.Containers[0].Image != p.WriterImage {
+		t.Fatalf("sourceSpec image mismatch: got %q", sourceSpec.Workload.PodTemplate.Spec.Containers[0].Image)
+	}
+	if targetProfile.WriterImage != nextImg || targetSpec.RuntimeProfileRef.Name != targetProfile.ProfileSecretName {
+		t.Fatalf("target profile/spec mismatch: %+v %+v", targetProfile, targetSpec.RuntimeProfileRef)
+	}
+
+	// Mutable tag must be rejected.
+	bad := spec
+	bad.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:  "app",
+		Image: "example/sql:v2",
+		Ports: spec.Workload.PodTemplate.Spec.Containers[0].Ports,
+	}}
+	if _, _, _, err := plannedNoPVCImageUpgradeTarget(bad, p, reqID); err == nil {
+		t.Fatal("expected mutable tag rejection for NoPVC blue-green upgrade")
+	}
+}
+
+func TestEnsureNoPVCTargetProfileSecretIdempotent(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example/sql@sha256:" + strings.Repeat("2", 64)
+	p.InitImage = "example/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile-" + strings.Repeat("b", 40)
+
+	var stored map[string]any
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		switch r.Method {
+		case http.MethodPost:
+			if stored != nil {
+				return phase2Response(409, `{"reason":"AlreadyExists"}`), nil
+			}
+			if err := json.NewDecoder(r.Body).Decode(&stored); err != nil {
+				return phase2Response(400, err.Error()), nil
+			}
+			stored["metadata"].(map[string]any)["uid"] = "sec-uid"
+			return phase2Response(201, "{}"), nil
+		case http.MethodGet:
+			if stored == nil {
+				return phase2Response(404, ""), nil
+			}
+			b, _ := json.Marshal(stored)
+			return phase2Response(200, string(b)), nil
+		}
+		return phase2Response(405, ""), nil
+	}).Kube
+
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	if err := ensureNoPVCTargetProfileSecret(context.Background(), kube, ref, V1Alpha2ManagedRuntimeProfileKey, p); err != nil {
+		t.Fatalf("create target Secret: %v", err)
+	}
+	// Second call hits 409 Conflict and validates readback.
+	if err := ensureNoPVCTargetProfileSecret(context.Background(), kube, ref, V1Alpha2ManagedRuntimeProfileKey, p); err != nil {
+		t.Fatalf("idempotent 409 readback: %v", err)
+	}
+}
