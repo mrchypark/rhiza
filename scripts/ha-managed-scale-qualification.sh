@@ -1092,7 +1092,10 @@ managed_functional_ops_combined() {
     }
     sleep 1
   done
-  if ! k -n "$namespace" rollout restart "deployment/$ops_dep" --dry-run=server > "$logs/ops-vap-restart.stdout" 2> "$logs/ops-vap-restart.stderr"; then
+  ops_restarted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if ! k -n "$namespace" patch "deployment/$ops_dep" --type=strategic --dry-run=server \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"kubectl.kubernetes.io/restartedAt\":\"$ops_restarted_at\"}}}}}" \
+    > "$logs/ops-vap-restart.stdout" 2> "$logs/ops-vap-restart.stderr"; then
     echo 'FAIL: ValidatingAdmissionPolicy rejected non-scale rollout restart UPDATE' >&2
     cat "$logs/ops-vap-restart.stderr" >&2 || true
     return 1
@@ -1118,7 +1121,7 @@ managed_functional_ops_combined() {
   ops_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   k -n "$namespace" annotate service rhiza-sql \
     "rhiza.mrchypark.dev/quorum-lost-since=$ops_now" \
-    "rhiza.mrchypark.dev/quorum-lost-source=$uid" --overwrite > "$logs/ops-stale-annotate.txt" || { managed_functional_stop_replica_watch; return 1; }
+    "rhiza.mrchypark.dev/recovery-source=$uid" --overwrite > "$logs/ops-stale-annotate.txt" || { managed_functional_stop_replica_watch; return 1; }
   ops_victim=$(k -n "$namespace" get pods -l "$selector" -o jsonpath='{.items[0].metadata.name}') || { managed_functional_stop_replica_watch; return 1; }
   k -n "$namespace" delete pod "$ops_victim" --wait=false > "$logs/ops-delete-victim.txt" || { managed_functional_stop_replica_watch; return 1; }
   ops_deadline=$(( $(date +%s) + 180 ))
