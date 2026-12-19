@@ -306,6 +306,16 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	annotations := asObject(nested(svc, "metadata", "annotations"))
+	admission, err := parseV1Alpha2Admission(s)
+	if err != nil {
+		return err
+	}
+	// An operator-committed 1-Pod replacement (Closed repair with no replicaStep)
+	// must be allowed to finish when no recovery transition is reserved.
+	if !hasV1Alpha2Transition(admission.Transition()) && s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
+		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+		return nil
+	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
@@ -326,10 +336,6 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		meta["annotations"] = annotations
 	}
 	var auto *V1Alpha2AutomaticAttempt
-	admission, err := parseV1Alpha2Admission(s)
-	if err != nil {
-		return err
-	}
 	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)

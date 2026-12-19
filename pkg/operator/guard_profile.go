@@ -52,6 +52,14 @@ func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2Replic
 	if slices.Contains(applied, nodeID) {
 		return guardScaleRestartPlanMatches(saved, nodeID)
 	}
+	if !active && repairOK && reflect.DeepEqual(repair.Plan, saved) &&
+		(saved.Sequence == V1Alpha2RepairAddThenRemove || saved.Sequence == V1Alpha2RepairRemoveThenAdd) &&
+		saved.Replacement.NodeID == nodeID && slices.Contains(saved.FinalVoterIDs, nodeID) {
+		if repair.State == "Closed" {
+			return true
+		}
+		return repair.State == "Completed" && repair.Completion != nil && repair.Completion.Kind == "Terminal" && slices.Contains(repair.Completion.FinalVoterIDs, nodeID)
+	}
 	if !active || step.To != step.From+1 || saved.Sequence != V1Alpha2RepairAdd ||
 		saved.Generation != step.Generation || saved.DeploymentUID != step.DeploymentUID ||
 		saved.ExpectedConfigID != step.ConfigID || len(saved.FinalVoterIDs) != int(step.To) ||
