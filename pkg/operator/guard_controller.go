@@ -317,6 +317,7 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 		"metadata": object{
 			"name":            stage.Deployment,
 			"namespace":       ref.Namespace,
+			"uid":             stage.Target.Assignment.DeploymentUID,
 			"resourceVersion": str(nested(dep, "metadata", "resourceVersion")),
 		},
 		"spec": object{"replicas": wantReplicas},
@@ -374,9 +375,6 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	writers := &guardWriters{kube: k, profile: p, source: source}
 	sourcePods, err := writers.verifySourceWriters(ctx, source)
 	if err != nil {
-		if nested(svc, "metadata", "annotations", guardSuspect) != nil && nested(svc, "metadata", "annotations", guardSource) == ref.UID {
-			return errors.Join(err, clearGuardClock(ctx, k, path, svc))
-		}
 		return err
 	}
 	meta := asObject(svc["metadata"])
@@ -414,7 +412,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		now := time.Now().UTC()
 		var since time.Time
 		if str(annotations[guardSource]) == ref.UID {
-			since, _ = time.Parse(time.RFC3339Nano, str(annotations[guardSuspect]))
+			if parsed, parseErr := time.Parse(time.RFC3339Nano, str(annotations[guardSuspect])); parseErr == nil {
+				since = parsed
+			}
 		}
 		completed := history.completions()
 		policy := guardHistoryPolicy(p.Policy)
@@ -423,9 +423,6 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, policy, true, now, since, completed, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
 		if err != nil {
-			if annotations[guardSuspect] != nil {
-				return errors.Join(err, clearGuardClock(ctx, k, path, svc))
-			}
 			return err
 		}
 		if h.Decision != AutoRecover {
@@ -597,7 +594,10 @@ func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfil
 		return err
 	}
 	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, p.GuardVersion())
-	if err != nil || !guarded || pin != hash {
+	if err != nil {
+		return err
+	}
+	if !guarded || pin != hash {
 		return fmt.Errorf("immutable recovery pin mismatch")
 	}
 	return nil
