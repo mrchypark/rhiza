@@ -335,9 +335,9 @@ func TestQualificationApplicationProvenance(t *testing.T) {
 		`FROM mirror.gcr.io/library/golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder`,
 		`FROM mirror.gcr.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-builder`,
 		`FROM mirror.gcr.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55`,
-		`CGO_ENABLED=0 GOOS=linux go build -o rhiza-operator ./cmd/rhiza-operator`,
-		`CGO_ENABLED=0 GOOS=linux go build -o rhiza-ha-init ./cmd/rhiza-ha-init`,
-		`CGO_ENABLED=1 go test -tags rhiza_local_testhooks -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi`,
+		`CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator`,
+		`CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o rhiza-ha-init ./cmd/rhiza-ha-init`,
+		`CGO_ENABLED=1 go test -trimpath -ldflags='-s -w' -tags rhiza_local_testhooks -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi`,
 		`cargo build --manifest-path sdk/rust/Cargo.toml --locked --release --example managed_ha_contract`,
 		`COPY --from=rust-builder /app/rhiza-rust-managed-contract /usr/local/libexec/rhiza-rust-managed-contract`,
 	} {

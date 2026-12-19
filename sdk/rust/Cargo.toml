@@ -32,3 +32,7 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+[profile.release]
+strip = true
+lto = "thin"
