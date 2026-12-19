@@ -491,11 +491,14 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 		return err
 	}
 	previous := old.Spec
+	comparableNext := next.Spec
 	if previous.ManagedPVC() && next.Spec.ManagedPVC() {
-		previous.Replicas = next.Spec.Replicas
-		previous.PartitionReaders = next.Spec.PartitionReaders
+		previous = normalizePVCDefaults(previous)
+		comparableNext = normalizePVCDefaults(comparableNext)
+		previous.Replicas = comparableNext.Replicas
+		previous.PartitionReaders = comparableNext.PartitionReaders
 	}
-	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, next.Spec) {
+	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, comparableNext) {
 		return fmt.Errorf("persistent voter configuration is immutable")
 	}
 	if *old.Spec.Replicas != *next.Spec.Replicas {
@@ -504,10 +507,28 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			return fmt.Errorf("replicas cannot change before genesis")
 		}
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || !sameContainerImages(old.Spec.Workload, next.Spec.Workload) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !sameContainerImages(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil
+}
+
+func normalizePVCDefaults(s V1Alpha2ClusterSpec) V1Alpha2ClusterSpec {
+	if s.AutomaticRecovery == "" {
+		s.AutomaticRecovery = "OFF"
+	}
+	if s.FailureGraceSeconds == nil {
+		v := int64(30)
+		s.FailureGraceSeconds = &v
+	}
+	if s.DeletionPolicy == "" {
+		s.DeletionPolicy = "Orphan"
+	}
+	if s.ProvisionalRetentionSeconds == nil {
+		v := int64(172800)
+		s.ProvisionalRetentionSeconds = &v
+	}
+	return s
 }
 
 func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
@@ -517,7 +538,8 @@ func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
 	return old.Name == next.Name && runtimeProfileKey(old) == runtimeProfileKey(next)
 }
 
-func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
+// compatibleWorkloadUpdate enforces fixed container count, names, and peer-quic port.
+func compatibleWorkloadUpdate(old, next V1Alpha2Workload) bool {
 	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
 	if len(a) != len(b) {
 		return false

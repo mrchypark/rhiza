@@ -80,7 +80,6 @@ func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 		Data             map[string][]byte
-		Immutable        bool
 	}
 	if err := kube.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/secrets/"+profileRef.Name, &secret); err != nil {
 		return empty, fmt.Errorf("cluster runtime profile Secret unavailable")
