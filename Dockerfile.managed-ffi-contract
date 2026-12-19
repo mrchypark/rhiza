@@ -1,4 +1,6 @@
 # Disposable CI-only variant of Dockerfile.operator. No extra cluster/provider.
+FROM mirror.gcr.io/library/golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS go-toolchain
+
 FROM mirror.gcr.io/library/golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -12,7 +14,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 # SDK build.rs accepts linux-gnu, not musl. Digest verified at the official
 # registry library/rust manifest endpoint (1.98.0-bookworm).
 FROM mirror.gcr.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-builder
-COPY --from=builder /usr/local/go /usr/local/go
+COPY --from=go-toolchain /usr/local/go /usr/local/go
 ENV PATH="/usr/local/go/bin:${PATH}" GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/root/.cache/go-build
 WORKDIR /app
 COPY . .

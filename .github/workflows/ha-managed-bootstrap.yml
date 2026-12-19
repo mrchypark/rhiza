@@ -57,8 +57,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
+        id: buildx
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - name: Cache BuildKit mount directories
+        id: buildkit-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/buildkit-ffi-cache
+          key: ${{ runner.os }}-ffi-contract-buildkit-v1-${{ hashFiles('go.sum', 'sdk/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ffi-contract-buildkit-v1-
+      - name: Inject and extract BuildKit cache mounts
+        uses: reproducible-containers/buildkit-cache-dance@v3
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: |
+            {
+              "${{ runner.temp }}/buildkit-ffi-cache/go-mod": "/go/pkg/mod",
+              "${{ runner.temp }}/buildkit-ffi-cache/go-build": "/root/.cache/go-build",
+              "${{ runner.temp }}/buildkit-ffi-cache/cargo-registry": "/usr/local/cargo/registry",
+              "${{ runner.temp }}/buildkit-ffi-cache/cargo-git": "/usr/local/cargo/git",
+              "${{ runner.temp }}/buildkit-ffi-cache/rust-target": "/app/sdk/rust/target"
+            }
+          skip-extraction: ${{ steps.buildkit-cache.outputs.cache-hit }}
       - uses: docker/build-push-action@v6
         with:
           context: .
