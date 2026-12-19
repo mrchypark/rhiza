@@ -189,6 +189,10 @@ curl_test() { k exec test-client -- curl -q -sS --noproxy '*' --connect-timeout 
 curl_test --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
 [ "$(curl_test -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$ns")" = 200 ]
 phase=operator
+profile_template=deploy/operator-managed/profile.example.json
+if [ "$guard" = true ]; then
+  profile_template=deploy/operator-managed/profile.nopvc.example.json
+fi
 jq --arg init "$operator" --arg bucket "$ns" --argjson guard "$guard" --arg writer "$app_image" --arg service "$service" \
  --arg durability "$durability" --arg version "$version" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
@@ -199,7 +203,7 @@ jq --arg init "$operator" --arg bucket "$ns" --argjson guard "$guard" --arg writ
    .Storage.objstore_sync_interval=1000000000 | .Storage.objstore_durability=$durability
  else . end |
  .Storage += {admin_token:$admin,objstore_endpoint:"versity:9000",objstore_bucket:$bucket,
-   objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret}' deploy/operator-managed/profile.example.json > "$private/runtime.json"
+   objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret}' "$profile_template" > "$private/runtime.json"
 jq -e 'all(.. | strings; startswith("REPLACE_WITH_") | not)' "$private/runtime.json" >/dev/null
 secret runtime --from-file="$private/runtime.json"
 ctl kustomize deploy/operator-managed > "$private/install.yaml"

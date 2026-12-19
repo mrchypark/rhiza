@@ -170,11 +170,22 @@ func TestReconcileV1Alpha2ManagedImageUpgrade(t *testing.T) {
 		return phase2Response(404, ""), nil
 	}).Kube
 
+	if err := ReconcileV1Alpha2ManagedImageUpgrade(context.Background(), kube, phase2Ref, profile); err == nil || !strings.Contains(err.Error(), "NoPVC") {
+		t.Fatalf("expected NoPVC in-place image upgrade rejection, got %v", err)
+	}
+	if putCount != 0 {
+		t.Fatalf("expected 0 Deployment PUTs for rejected NoPVC image upgrade, got %d", putCount)
+	}
+
+	// Same-image rollout/strategy restart on NoPVC remains allowed.
+	dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"] = []any{
+		map[string]any{"name": "sql", "image": profile.WriterImage},
+	}
 	if err := ReconcileV1Alpha2ManagedImageUpgrade(context.Background(), kube, phase2Ref, profile); err != nil {
-		t.Fatalf("ReconcileV1Alpha2ManagedImageUpgrade: %v", err)
+		t.Fatalf("expected same-image NoPVC restart/strategy update to succeed: %v", err)
 	}
 	if putCount != 1 {
-		t.Fatalf("expected 1 Deployment PUT for rolling image upgrade, got %d", putCount)
+		t.Fatalf("expected 1 Deployment PUT for same-image NoPVC update, got %d", putCount)
 	}
 }
 
