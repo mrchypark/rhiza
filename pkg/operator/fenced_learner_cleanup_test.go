@@ -139,7 +139,7 @@ func TestStoppingDeletesOnlyFencedStandaloneLearner(t *testing.T) {
 					}
 					w.WriteHeader(http.StatusOK)
 					return
-				case "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/default/rhizaclusters":
+				case "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/default/rhizaclusters":
 					_ = json.NewEncoder(w).Encode(struct {
 						Items []ClusterResource `json:"items"`
 					}{[]ClusterResource{*root}})

@@ -49,10 +49,10 @@ func ParseV1Alpha2WatchNamespaces(raw, ownNamespace string) ([]string, error) {
 
 // LoadV1Alpha2ClusterRuntimeProfile never falls back to another cluster's credentials.
 func LoadV1Alpha2ClusterRuntimeProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef) (V1Alpha2RuntimeProfile, error) {
-	return loadClusterProfile(ctx, kube, ref, nil)
+	return loadClusterProfile(ctx, kube, ref)
 }
 
-func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, persistent *V1Alpha2Cluster) (V1Alpha2RuntimeProfile, error) {
+func loadClusterProfile(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef) (V1Alpha2RuntimeProfile, error) {
 	var empty V1Alpha2RuntimeProfile
 	base, err := (&V1Alpha2StatusStore{Kube: kube}).path(ref)
 	if err != nil {
@@ -131,7 +131,7 @@ func initializeV1Alpha2Namespaces(ctx context.Context, kube *Kubernetes, namespa
 		err := initializeV1Alpha2ListWith(ctx, &listing, func(ref V1Alpha2ClusterRef) error {
 			scoped := *kube
 			scoped.Namespace = ref.Namespace
-			profile, err := loadClusterProfile(ctx, &scoped, ref, nil)
+			profile, err := loadClusterProfile(ctx, &scoped, ref)
 			if err != nil {
 				return err
 			}

@@ -829,12 +829,12 @@ func (a *operatorAPI) serve(w http.ResponseWriter, q *http.Request) {
 	defer a.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch q.URL.Path {
-	case "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/default/rhizarecoveries":
+	case "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/default/rhizarecoveries":
 		if q.Method == "GET" {
 			json.NewEncoder(w).Encode(recoveryList{Items: []Resource{*a.r}})
 			return
 		}
-	case "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/default/rhizarecoveries/recover/status":
+	case "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/default/rhizarecoveries/recover/status":
 		if q.Method == "PUT" {
 			if a.failStatus > 0 {
 				a.failStatus--

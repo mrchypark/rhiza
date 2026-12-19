@@ -49,12 +49,13 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 	}()
 	lastRenew := time.Time{}
 	for {
+		attemptStart := time.Now()
 		acquired, err := renewOperatorLease(ctx, kube, base, path, leaseName, identity)
 		if err != nil && leaderCancel == nil {
 			log.Printf("operator leader election retry: %v", err)
 		}
 		if err == nil && acquired {
-			lastRenew = time.Now()
+			lastRenew = attemptStart
 			if leaderCancel == nil {
 				leaderCtx, cancel := context.WithCancel(ctx)
 				leaderCancel = cancel

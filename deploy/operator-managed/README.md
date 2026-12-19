@@ -83,7 +83,9 @@ Each managed CR selects its own same-namespace profile Secret; the
 operator no longer needs a copy of all profiles mounted in its Pod. Neither overlay nor base creates a
 RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
 
-1. Copy `profile.example.json` to a private file outside the repository. Replace
+1. Copy `profile.example.json` (or `profile.nopvc.example.json` for NoPVC
+   clusters with pinned digests, `Service`, and recovery `Policy`) to a private
+   file outside the repository. Replace
    every `REPLACE_WITH_` value with your existing storage configuration and a
    private admin token; do not commit the resulting file. The example is a
    schema illustration, not usable credentials or an automatically provisioned

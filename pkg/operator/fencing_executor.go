@@ -318,7 +318,7 @@ func (e *FencingExecutor) validateLearnerBinding(ctx context.Context, pod object
 	var roots struct {
 		Items []ClusterResource `json:"items"`
 	}
-	if err := e.Kube.Get(ctx, "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/"+url.PathEscape(e.Kube.Namespace)+"/rhizaclusters", &roots); err != nil {
+	if err := e.Kube.Get(ctx, "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/"+url.PathEscape(e.Kube.Namespace)+"/rhizaclusters", &roots); err != nil {
 		return err
 	}
 	found := false

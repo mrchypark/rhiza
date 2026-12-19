@@ -12,7 +12,7 @@ spec:
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
         operations: ["UPDATE"]
-        resources: ["deployments", "deployments/scale"]
+        resources: ["deployments", "deployments/scale", "statefulsets", "statefulsets/scale"]
   matchConditions:
     - name: rhiza-managed-writer
       expression: >-

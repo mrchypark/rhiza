@@ -314,17 +314,28 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 		t.Fatalf("validate base cluster: %v", err)
 	}
 
-	// Updating resources, http port, and readinessProbe timing is allowed.
+	// Updating resources, http port, and readinessProbe timing with the same image is allowed.
 	next := base
 	next.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
 		Name:           "app",
-		Image:          "img:v2",
+		Image:          base.Spec.Workload.PodTemplate.Spec.Containers[0].Image,
 		Resources:      json.RawMessage(`{"requests":{"cpu":"500m"}}`),
 		Ports:          []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9090, Protocol: "UDP"}},
 		ReadinessProbe: &V1Alpha2Probe{PeriodSeconds: &period},
 	}}
 	if err := ValidateV1Alpha2ClusterUpdate(base, next); err != nil {
 		t.Fatalf("expected resources/http/probe update to pass, got: %v", err)
+	}
+
+	// Changing image in place on NoPVC is rejected.
+	badImage := next
+	badImage.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
+		Name:  "app",
+		Image: "img:v2",
+		Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9090, Protocol: "UDP"}},
+	}}
+	if err := ValidateV1Alpha2ClusterUpdate(base, badImage); err == nil {
+		t.Fatal("expected in-place image change on NoPVC update to fail")
 	}
 
 	// Modifying peer-quic port after creation is rejected.

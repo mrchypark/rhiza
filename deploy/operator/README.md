@@ -26,13 +26,12 @@ The managed CLI loads each CR's same-namespace runtime profile Secret.
 An unavailable profile blocks that cluster before deployment, without stopping
 other managed clusters. The library initializer can create a zero-replica candidate when
 given an explicit provider; that is not the managed database startup path.
-The base manifest still references `rhiza-config` and `rhiza-object-store`;
-the managed overlay replaces those dependencies with the profile Secret.
+The base manifest uses the same-namespace profile Secret directly without
+`rhiza-config` or `rhiza-object-store`.
 
 ## Installing the managed reference host
 
-The base Deployment requires its own ConfigMap and Secret. Without a
-profile file or watch overrides, the CLI watches the control namespace
+Without a profile file or watch overrides, the CLI watches the control namespace
 and resolves each CR's profile reference. Use the
 [managed overlay](../operator-managed/) or the [Helm chart](../helm/rhiza-operator/)
 for a single namespace. With Helm, follow the chart installation instructions

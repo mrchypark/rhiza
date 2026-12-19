@@ -83,7 +83,7 @@ type V1Alpha2RuntimeProfileRef struct {
 }
 
 // Only this intentionally narrow template subset is supported. Unknown pod
-// fields, including volumes, environment and init containers, are rejected.
+// fields and init containers are rejected.
 type V1Alpha2Workload struct {
 	PodTemplate V1Alpha2PodTemplate `json:"podTemplate"`
 }
@@ -504,7 +504,7 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			return fmt.Errorf("replicas cannot change before genesis")
 		}
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !managedImageOnlyUpdate(old.Spec.Workload, next.Spec.Workload) || (!old.Spec.ManagedPVC() && !sameContainerImages(old.Spec.Workload, next.Spec.Workload)) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil
@@ -527,6 +527,19 @@ func managedImageOnlyUpdate(old, next V1Alpha2Workload) bool {
 			return false
 		}
 		if peerPortOf(a[i].Ports) != peerPortOf(b[i].Ports) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameContainerImages(old, next V1Alpha2Workload) bool {
+	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Image != b[i].Image {
 			return false
 		}
 	}

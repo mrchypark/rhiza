@@ -1554,7 +1554,7 @@ func (a *clusterAPI) serve(w http.ResponseWriter, q *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(a.service)
-	case strings.HasPrefix(q.URL.Path, "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/default/rhizaclusters/") && strings.HasSuffix(q.URL.Path, "/status") && q.Method == http.MethodPut:
+	case strings.HasPrefix(q.URL.Path, "/apis/rhiza.mrchypark.dev/v1alpha1/namespaces/default/rhizaclusters/") && strings.HasSuffix(q.URL.Path, "/status") && q.Method == http.MethodPut:
 		var next ClusterResource
 		if json.NewDecoder(q.Body).Decode(&next) == nil {
 			_ = json.NewEncoder(w).Encode(next)
