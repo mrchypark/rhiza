@@ -210,8 +210,12 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if err := k.Get(ctx, base+"/deployments/"+stage.Deployment, &dep); err != nil {
 		return nil, err
 	}
+	rawReplicas := nested(dep, "spec", "replicas")
+	depReplicas := number(rawReplicas)
+	replicasOK := stage.matchesDeployment(len(expectedIDs), depReplicas) ||
+		(allowSourceReplacements && rawReplicas != nil && depReplicas == 0)
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !stage.matchesDeployment(len(expectedIDs), number(nested(dep, "spec", "replicas"))) {
+		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !replicasOK {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
 	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))

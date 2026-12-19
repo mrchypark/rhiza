@@ -1,0 +1,39 @@
+# Prevent external actors from mutating spec.replicas on Rhiza-managed child
+# Deployments (including via deployments/scale). Only the rhiza-operator
+# ServiceAccount may change replicas; users should scale via RhizaCluster CR.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: rhiza-protect-writer-replicas
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    objectSelector:
+      matchExpressions:
+        - key: rhiza.mrchypark.dev/cluster-uid
+          operator: Exists
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["deployments", "deployments/scale"]
+  validations:
+    - expression: >-
+        !has(object.spec.replicas) || !has(oldObject.spec.replicas) ||
+        object.spec.replicas == oldObject.spec.replicas ||
+        request.userInfo.username == 'system:serviceaccount:rhiza:rhiza-operator'
+      message: >-
+        Direct modification of spec.replicas on Rhiza-managed Deployments is
+        forbidden; control scaling through the RhizaCluster CR.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: rhiza-protect-writer-replicas
+spec:
+  policyName: rhiza-protect-writer-replicas
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: rhiza
