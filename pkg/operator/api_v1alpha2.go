@@ -507,7 +507,7 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			return fmt.Errorf("replicas cannot change before genesis")
 		}
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !sameContainerImages(old.Spec.Workload, next.Spec.Workload) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !validNoPVCImageUpdate(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil
@@ -555,13 +555,13 @@ func compatibleWorkloadUpdate(old, next V1Alpha2Workload) bool {
 	return true
 }
 
-func sameContainerImages(old, next V1Alpha2Workload) bool {
+func validNoPVCImageUpdate(old, next V1Alpha2Workload) bool {
 	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Image != b[i].Image {
+		if a[i].Image != b[i].Image && !pinnedGuardImage(b[i].Image) {
 			return false
 		}
 	}
