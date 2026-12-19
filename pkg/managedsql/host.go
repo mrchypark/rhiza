@@ -804,8 +804,15 @@ func (h *Host) closedRepair(ctx context.Context, repairID string) (operator.V1Al
 	}
 	if h.cfg.ExperimentalGenerationGuard {
 		step, active, err := a.ReplicaStep()
-		if err != nil || !active || !replicaStepPlanMatches(step, r.Plan) {
+		if err != nil {
 			return operator.V1Alpha2RepairRecord{}, errors.Join(errGuardMembership, err)
+		}
+		if active {
+			if !replicaStepPlanMatches(step, r.Plan) {
+				return operator.V1Alpha2RepairRecord{}, errGuardMembership
+			}
+		} else if r.Plan.Sequence != operator.V1Alpha2RepairAddThenRemove && r.Plan.Sequence != operator.V1Alpha2RepairRemoveThenAdd {
+			return operator.V1Alpha2RepairRecord{}, errGuardMembership
 		}
 	}
 	if err := validateRepairSequenceProfile(r.Plan.Sequence, h.cfg.Plan.ApplicationProtocol); err != nil {
