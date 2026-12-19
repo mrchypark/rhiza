@@ -217,9 +217,9 @@ autoscale_start_watch
 jq -n '{scaleUp:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]},scaleDown:{stabilizationWindowSeconds:0,policies:[{type:"Pods",value:1,periodSeconds:60}]}}' > "$logs/behavior.json"
 autoscale_controllers=${RHIZA_AUTOSCALE_CONTROLLERS:-hpa keda}
 case "$autoscale_controllers" in
-  hpa) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1 ;;
-  keda) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1 ;;
-  "hpa keda") expected_progress='3 4 5 4 3 4 5 4 3'; expected_scale_writes=8; expected_hpa_deletes=2 ;;
+  hpa) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1; expected_rows=6 ;;
+  keda) expected_progress='3 4 5 4 3'; expected_scale_writes=4; expected_hpa_deletes=1; expected_rows=6 ;;
+  "hpa keda") expected_progress='3 4 5 4 3 4 5 4 3'; expected_scale_writes=8; expected_hpa_deletes=2; expected_rows=11 ;;
   *) echo "unsupported RHIZA_AUTOSCALE_CONTROLLERS: $autoscale_controllers" >&2; exit 1 ;;
 esac
 direct_hpa_uid=""
@@ -288,10 +288,10 @@ done
 cp "$logs/audit/audit.log" "$logs/audit-final.jsonl"
 scale_audit_oracle "$logs/audit-final.jsonl" "$uid" "$deployment_uid" "$hpa_actor" "$deployment_name" "$logs/hpa-windows.jsonl" > "$logs/scale-writers.json"
 mark_phase final-readback
-autoscale_expected_rows "$logs/committed-rows.jsonl" > "$logs/final-expected-rows.json"
+autoscale_expected_rows "$logs/committed-rows.jsonl" "$expected_rows" > "$logs/final-expected-rows.json"
 client_begin final-all-rows
 post final-all-rows query '{"sql":"SELECT id,value FROM autoscale ORDER BY id","consistency":"linearizable"}'
-autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json"
+autoscale_final_rows_oracle "$logs/final-all-rows.json" "$logs/final-expected-rows.json" "$expected_rows"
 client_end
 [ "$(git rev-parse HEAD)" = "$head" ] && [ -z "$(git status --porcelain)" ]
 mark_phase complete
