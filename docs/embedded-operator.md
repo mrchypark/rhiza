@@ -42,7 +42,7 @@ profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 �
 v0.37.0에서 도입한 `managedruntime.OpenAppFromEnvironment`를 사용하면 같은 앱에서
 직접 실행과 관리형 실행을 선택할 수 있다. 애플리케이션과 Rhiza는 같은
 프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
-앱의 Rhiza 의존성, 운영자 이미지와 프로필의 `InitImage`를 모두 v0.47.1으로 맞춘다.
+앱의 Rhiza 의존성, 운영자 이미지와 프로필의 `InitImage`를 모두 v0.48.0으로 맞춘다.
 자체 앱의 Kubernetes 복구 절차는 별도로 검증해야 한다. 독립 Go 모듈로 구성한
 [예제 앱과 빌드 안내](../examples/managed-embedded-app/README.md)를 참고한다.
 
