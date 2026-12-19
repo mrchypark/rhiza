@@ -896,17 +896,29 @@ func (n *Node) canWaitForInitialArchiveHead() bool {
 		n.archive.Tip() == 0
 }
 
+const (
+	initialArchiveHeadWaitLimit    = 30 * time.Second
+	initialArchiveHeadPollInterval = 100 * time.Millisecond
+)
+
 func (n *Node) waitForInitialArchiveHead(ctx context.Context, missing error) error {
+	return waitForInitialArchiveHeadWith(ctx, missing, initialArchiveHeadWaitLimit, initialArchiveHeadPollInterval, func(ctx context.Context) error {
+		return n.checkManagedGeneration(ctx, 0)
+	})
+}
+
+func waitForInitialArchiveHeadWith(ctx context.Context, missing error, limit, interval time.Duration, check func(context.Context) error) error {
+	deadline := time.Now().Add(limit)
 	lastErr := missing
-	for range 30 {
-		timer := time.NewTimer(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if lastErr = n.checkManagedGeneration(ctx, 0); lastErr == nil {
+		if lastErr = check(ctx); lastErr == nil {
 			return nil
 		}
 		if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
