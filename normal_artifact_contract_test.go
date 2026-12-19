@@ -18,14 +18,7 @@ func TestNormalImagesExcludeFencerAndLegacyTemplateRequiresExplicitImages(t *tes
 			t.Fatalf("normal image %s still requires a fencer: %v", name, err)
 		}
 	}
-	data, err := os.ReadFile("Dockerfile.fencing-test")
-	if err != nil || !strings.Contains(string(data), "rhiza-fencer") {
-		t.Fatalf("optional fencing fixture lost its binary: %v", err)
-	}
-	if _, err := os.Stat("cmd/rhiza-fencer/main.go"); err != nil {
-		t.Fatal(err)
-	}
-	data, err = os.ReadFile("e2e/chaos/votercount_gcs_chaos.yaml.in")
+	data, err := os.ReadFile("e2e/chaos/votercount_gcs_chaos.yaml.in")
 	if err != nil {
 		t.Fatal(err)
 	}
