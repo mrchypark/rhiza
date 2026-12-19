@@ -868,7 +868,7 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 // voter that observed a missing HEAD. Require the entire local prefix to be
 // certified, applied read barriers. This does not record application start.
 func (n *Node) syncInitialGuardedBarriers(ctx context.Context, through quepaxa.Slot, missing error) error {
-	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync || through == 0 || n.core.Tip() != through || n.core.RecorderTip() != through || n.material == nil || n.material.Tip() != uint64(through) {
+	if (n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync && n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck) || through == 0 || n.core.Tip() != through || n.core.RecorderTip() != through || n.material == nil || n.material.Tip() != uint64(through) {
 		return missing
 	}
 	for slot := through; slot > 0; slot-- {
