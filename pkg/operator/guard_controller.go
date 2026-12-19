@@ -204,6 +204,7 @@ type guardIntent struct {
 	sourcePods   []object
 	guardChecks
 	version                    string
+	upgradeDigest              string
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
@@ -243,6 +244,9 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 }
 
 func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
+	if g.upgradeDigest != "" {
+		return hashJSON([]string{g.version, g.originalUID, ref.UID, "bluegreen", g.upgradeDigest})
+	}
 	return hashJSON([]string{g.version, g.originalUID, ref.UID})
 }
 
@@ -331,11 +335,11 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
-	if isNoPVCImageUpgrade(spec, p) {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec)
-	}
-	if err := validateGuardWorkload(spec, p); err != nil {
-		return err
+	upgrade := isNoPVCImageUpgrade(spec, p)
+	if !upgrade {
+		if err := validateGuardWorkload(spec, p); err != nil {
+			return err
+		}
 	}
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	svc, err := guardedService(ctx, k, path)
@@ -362,6 +366,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if !hasV1Alpha2Transition(admission.Transition()) && s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
 		return nil
+	}
+	if upgrade {
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec)
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)

@@ -26,6 +26,7 @@ type guardStage struct {
 type guardWriters struct {
 	kube           *Kubernetes
 	profile        V1Alpha2RuntimeProfile
+	sourceProfile  *V1Alpha2RuntimeProfile
 	source, target guardStage
 }
 
@@ -175,6 +176,9 @@ func (g *guardWriters) verifySourceWriters(ctx context.Context, stage guardStage
 // Init-gated Deployment replacement Pods so scaling and GuardOnly DR remain live.
 func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, allowSourceReplacements bool) ([]object, error) {
 	k, p := g.kube, g.profile
+	if allowSourceReplacements && g.sourceProfile != nil {
+		p = *g.sourceProfile
+	}
 	t := stage.Target
 	ref := t.Ref
 	if err := validateGuardWorkload(stage.Spec, p); err != nil {

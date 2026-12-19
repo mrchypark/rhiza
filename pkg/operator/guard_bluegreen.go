@@ -79,13 +79,6 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 		"metadata": object{
 			"name":      targetProfile.ProfileSecretName,
 			"namespace": ref.Namespace,
-			"ownerReferences": []object{{
-				"apiVersion": V1Alpha2APIVersion,
-				"kind":       "RhizaCluster",
-				"name":       ref.Name,
-				"uid":        ref.UID,
-				"controller": false,
-			}},
 		},
 		"data": map[string][]byte{key: payload},
 	}
@@ -150,6 +143,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	intent := &guardIntent{
 		sourcePods:      sourcePods,
 		version:         p.GuardVersion(),
+		upgradeDigest:   spec.Workload.PodTemplate.Spec.Containers[0].Image,
 		guardChecks:     sourceWriters,
 		kube:            k,
 		path:            path,
@@ -176,7 +170,8 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	targetWriters := &guardWriters{kube: k, profile: targetProfile, source: source, target: stage}
+	sourceProfileCopy := p
+	targetWriters := &guardWriters{kube: k, profile: targetProfile, sourceProfile: &sourceProfileCopy, source: source, target: stage}
 	intent.guardChecks = targetWriters
 	t := stage.Target
 	_, prefix, err := storage.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))

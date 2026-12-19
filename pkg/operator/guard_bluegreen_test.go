@@ -100,4 +100,17 @@ func TestEnsureNoPVCTargetProfileSecretIdempotent(t *testing.T) {
 	if err := ensureNoPVCTargetProfileSecret(context.Background(), kube, ref, V1Alpha2ManagedRuntimeProfileKey, p); err != nil {
 		t.Fatalf("idempotent 409 readback: %v", err)
 	}
+	if _, hasOwners := stored["metadata"].(map[string]any)["ownerReferences"]; hasOwners {
+		t.Fatal("target profile Secret must not be owned solely by the retired source CR")
+	}
+}
+
+func TestGuardIntentRequestIDSeparatesDRAndBlueGreen(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	dr := guardIntent{version: "before-ack-guard-v1", originalUID: "svc-uid"}
+	bg1 := guardIntent{version: "before-ack-guard-v1", originalUID: "svc-uid", upgradeDigest: "example/sql@sha256:" + strings.Repeat("2", 64)}
+	bg2 := guardIntent{version: "before-ack-guard-v1", originalUID: "svc-uid", upgradeDigest: "example/sql@sha256:" + strings.Repeat("3", 64)}
+	if dr.requestID(ref) == bg1.requestID(ref) || bg1.requestID(ref) == bg2.requestID(ref) {
+		t.Fatal("DR and blue-green requestIDs must be distinct")
+	}
 }
