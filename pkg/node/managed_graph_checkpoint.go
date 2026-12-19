@@ -292,6 +292,13 @@ func (n *Node) advanceManagedGraphCheckpointCut(ctx context.Context) error {
 	return op.err
 }
 
+// Pending values are resolved by ordinary consensus at their original slots.
+// Once an owner is selected, its own certified barrier and replay are required.
+func (n *Node) waitManagedAppendOnlyControl(ctx context.Context, binding *internalApplicationBinding) error {
+	_, err := n.managedControlProof(ctx, binding, false)
+	return err
+}
+
 // Only the first normal admission round has another recovery opportunity
 // if a fresh recorder gap appears after the certificate recheck.
 func (n *Node) waitManagedAppendOnlyControlProof(ctx context.Context, binding *internalApplicationBinding) (quepaxa.Slot, error) {
@@ -496,6 +503,11 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 	n.managedGraphControlMu.Unlock()
 }
 
+func (n *Node) waitManagedAppendOnlyBarrier(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) error {
+	_, err := n.waitManagedAppendOnlyBarrierProof(ctx, target, op, done)
+	return err
+}
+
 var errManagedControlShortProof = errors.New("certified control barrier below observed recorder target")
 
 func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) (slot quepaxa.Slot, err error) {
@@ -536,6 +548,10 @@ func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target que
 		return 0, errManagedControlShortProof
 	}
 	return op.slot, nil
+}
+
+func (n *Node) refuseManagedGraphAdmissionAt(target quepaxa.Slot, progress quepaxa.RuntimeProgress) error {
+	return n.refuseManagedGraphAdmissionAtReason("unclassified", target, progress)
 }
 
 func (n *Node) refuseManagedGraphAdmissionAtReason(reason string, target quepaxa.Slot, progress quepaxa.RuntimeProgress) error {
