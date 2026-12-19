@@ -417,8 +417,9 @@ func reconcileV1Alpha2ReplicaDown(ctx context.Context, store *V1Alpha2StatusStor
 		return errors.Join(err, abandonErr)
 	}
 	if err := applyV1Alpha2ReplicaScale(attemptCtx, store, proven, currentStep); err != nil {
-		_, _, abandonErr := AbandonV1Alpha2ReplicaCheck(ctx, store, proven, admission.Authority(), check.ID)
-		return errors.Join(err, abandonErr)
+		// Leave the in-flight check intact on PUT/readback errors because the
+		// scale mutation may already have landed; the next reconcile re-observes.
+		return err
 	}
 	observation, err = observeV1Alpha2ReplicaDeployment(ctx, store, proven, admission.Authority())
 	if err != nil {

@@ -61,7 +61,7 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 				leaderDone = make(chan error, 1)
 				go func() { leaderDone <- leader(leaderCtx) }()
 			}
-		} else if leaderCancel != nil && (err != nil || !acquired) && time.Since(lastRenew) >= operatorTimeouts().RenewDeadline {
+		} else if leaderCancel != nil && ((err == nil && !acquired) || (err != nil && time.Since(lastRenew) >= operatorTimeouts().RenewDeadline)) {
 			leaderCancel()
 			<-leaderDone
 			leaderCancel = nil
