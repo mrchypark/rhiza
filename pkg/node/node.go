@@ -1262,7 +1262,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 				return n.syncLocalBackupThrough(ctx, slot)
 			}
 			started = time.Now()
-			err = n.archive.SyncThrough(ctx, core, slot)
+			err = n.syncBeforeAckArchive(ctx, core, slot)
 			if n.managedStartup != nil {
 				observeManagedControlBeforeAck(managedControlArchive, started, err)
 			}
