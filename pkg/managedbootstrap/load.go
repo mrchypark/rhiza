@@ -24,9 +24,9 @@ type ConfigRequest struct {
 func LoadConfig(ctx context.Context, r ConfigRequest) (managedsql.Config, func() error, error) {
 	// Check before resolving any PVC or learner handoff. The original voter
 	// path additionally verifies the live assignment and recovery anchor.
-	guard := r.Profile.GuardOnly
+	guarded, guardVersion := r.Profile.HasGuardProfile(), r.Profile.GuardVersion()
 	env := os.Getenv(operator.GenerationGuardEnv)
-	if (guard == nil && env != "") || (guard != nil && (env == "" || env != guard.Version)) {
+	if (!guarded && env != "") || (guarded && (env == "" || env != guardVersion)) {
 		return managedsql.Config{}, func() error { return nil }, errors.New("managed writer guard differs from installed profile")
 	}
 	ctx, r, err := r.resolvePVC(ctx)

@@ -33,10 +33,8 @@ func newGuardBootstrapStatusFixture(t *testing.T) (*guardBootstrapStatusFixture,
 	const protocol = sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol
 	ref := operator.V1Alpha2ClusterRef{Name: "cluster", Namespace: "ns", UID: "guard-uid"}
 	profile := operator.V1Alpha2RuntimeProfile{
-		GuardOnly: &operator.V1Alpha2GuardOnlyProfile{
-			Version: operator.GuardOnlyVersion, WriterImage: "app@sha256:" + strings.Repeat("a", 64), Service: "guard-service",
-			Policy: operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1},
-		},
+		WriterImage: "app@sha256:" + strings.Repeat("a", 64), Service: "guard-service",
+		Policy: operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1},
 		ApplicationProtocol: protocol,
 		InitImage:           "init@sha256:" + strings.Repeat("b", 64),
 		PeerPort:            19090,
@@ -77,7 +75,7 @@ func newGuardBootstrapStatusFixture(t *testing.T) (*guardBootstrapStatusFixture,
 		"metadata": map[string]any{"name": ref.Name, "namespace": ref.Namespace, "uid": ref.UID, "resourceVersion": "1"},
 		"spec": map[string]any{
 			"logicalID": "logical", "genesisIntent": "Create", "applicationProtocol": protocol, "replicas": 3,
-			"workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": profile.GuardOnly.WriterImage}}}}},
+			"workload": map[string]any{"podTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": profile.WriterImage}}}}},
 		},
 		"status": map[string]any{},
 	}

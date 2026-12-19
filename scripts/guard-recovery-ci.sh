@@ -225,22 +225,22 @@ client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http:/
 jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
  --arg scenario "$scenario" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
- {InitImage:$init,ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
- GuardOnly:{Version:"before-ack-guard-v1",WriterImage:$writer,Service:"rhiza-sql",
- Policy:{failureGraceSeconds:(if $scenario=="quorum" then 20 else 8 end),cooldownSeconds:60,maxRecoveriesPerDay:1}},
+ {InitImage:$init,WriterImage:$writer,Service:"rhiza-sql",
+ Policy:{failureGraceSeconds:(if $scenario=="quorum" then 20 else 8 end),cooldownSeconds:60,maxRecoveriesPerDay:1},
+ ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
  Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
  objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
  objstore_secret_key:$secret,objstore_durability:"before-ack"}}
  | if $scenario!="operator" then .Storage.local_graph_node_property_indexes=[{label:"Item",property:"key"}] else . end
  | if $scenario|startswith("restart-") then
-     .GuardOnly.Policy={failureGraceSeconds:12,cooldownSeconds:5,maxRecoveriesPerDay:2,allowDataLoss:($scenario=="restart-async")}
+     .Policy={failureGraceSeconds:12,cooldownSeconds:5,maxRecoveriesPerDay:2,allowDataLoss:($scenario=="restart-async")}
    else . end
  | if $scenario=="restart-async" then
-     .Storage.objstore_durability="async" | .GuardOnly.Version="async-guard-v1"
+     .Storage.objstore_durability="async"
    else . end' > "$private/runtime.json"
 stage profile
 jq '{ApplicationProtocol,EvidenceFormat,InitImage,durability:.Storage.objstore_durability,
-  indexes:.Storage.local_graph_node_property_indexes,guard:.GuardOnly.Version,policy:.GuardOnly.Policy}' "$private/runtime.json" > "$logs/profile.json"
+  indexes:.Storage.local_graph_node_property_indexes,guard:(if .Storage.objstore_durability=="async" then "async-guard-v1" else "before-ack-guard-v1" end),policy:.Policy}' "$private/runtime.json" > "$logs/profile.json"
 secret runtime --from-file="$private/runtime.json"
 stage operator
 kctl kustomize deploy/operator-managed > "$private/install.yaml"

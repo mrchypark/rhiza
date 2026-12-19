@@ -60,6 +60,9 @@ func TestManagedPVCBootstrapBindings(t *testing.T) {
 	c := managedPVCFixture(t)
 	_, store, name := phase8Setup(t, phase9CurrentManagedCluster(), "")
 	profile := phase9RuntimeProfile()
+	profile.WriterImage = ""
+	profile.Service = ""
+	profile.Policy = AutoPolicy{}
 	ref := phase2Ref
 	clusterPath, err := store.path(ref)
 	if err != nil {

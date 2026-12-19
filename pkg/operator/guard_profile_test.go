@@ -12,7 +12,9 @@ func testGuardProfile() V1Alpha2RuntimeProfile {
 	p := phase9RuntimeProfile()
 	p.InitImage = "example.com/init@sha256:" + strings.Repeat("1", 64)
 	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck
-	p.GuardOnly = &V1Alpha2GuardOnlyProfile{Version: GuardOnlyVersion, WriterImage: "example.com/host@sha256:" + strings.Repeat("2", 64), Service: "public-sql", Policy: AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
+	p.WriterImage = "example.com/host@sha256:" + strings.Repeat("2", 64)
+	p.Service = "public-sql"
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
 	return p
 }
 
@@ -28,7 +30,9 @@ func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
 		t.Fatalf("guarded genesis: %v", err)
 	}
 	legacy := p
-	legacy.GuardOnly = nil
+	legacy.WriterImage = ""
+	legacy.Service = ""
+	legacy.Policy = AutoPolicy{}
 	old, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", legacy, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +62,7 @@ func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
 func TestGuardWriterContract(t *testing.T) {
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "test", UID: "uid"}
 	p := testGuardProfile()
-	spec, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.GuardOnly.WriterImage}})
+	spec, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +90,8 @@ func TestGuardWriterContract(t *testing.T) {
 	}
 	for _, alter := range []func(*V1Alpha2RuntimeProfile){
 		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.WriterImage = "host:latest" },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.Version = "legacy" },
+		func(p *V1Alpha2RuntimeProfile) { p.WriterImage = "host:latest" },
+		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = "legacy" },
 	} {
 		q := testGuardProfile()
 		alter(&q)

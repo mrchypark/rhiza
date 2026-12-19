@@ -68,14 +68,14 @@ func VerifyGuardHostAccess(ctx context.Context, k *Kubernetes, ref V1Alpha2Clust
 
 func (g *guardWriters) verifyActivationAccess(ctx context.Context) error {
 	k, ref := g.kube, g.target.Target.Ref
-	if k == nil || g.profile.GuardOnly == nil || k.Namespace != ref.Namespace || !validNamespace(g.profile.GuardOnly.Service) || ref.Name == "" || ref.UID == "" {
+	if k == nil || !g.profile.HasGuardProfile() || k.Namespace != ref.Namespace || !validNamespace(g.profile.Service) || ref.Name == "" || ref.UID == "" {
 		return fmt.Errorf("missing guard access scope")
 	}
 	pin := guardPinName(ref)
 	for _, item := range []struct{ group, resource, verb, name string }{
 		{"", "configmaps", "create", ""},
 		{"", "configmaps", "get", pin},
-		{"", "services", "update", g.profile.GuardOnly.Service},
+		{"", "services", "update", g.profile.Service},
 		{"rhiza.mrchypark.dev", "rhizaclusters/status", "update", ref.Name},
 		{"policy", "poddisruptionbudgets", "create", ""},
 		{"policy", "poddisruptionbudgets", "get", g.target.Deployment + "-pdb"},

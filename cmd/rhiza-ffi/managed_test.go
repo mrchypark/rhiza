@@ -46,9 +46,9 @@ func TestGuardedFFIOpenRejectedBeforeStartup(t *testing.T) {
 	p.PeerPort = 9090
 	p.ProfileSecretName = "runtime"
 	p.InitImage = "example.invalid/init@sha256:" + strings.Repeat("a", 64)
-	p.GuardOnly = &operator.V1Alpha2GuardOnlyProfile{Version: operator.GuardOnlyVersion,
-		WriterImage: "example.invalid/app@sha256:" + strings.Repeat("b", 64), Service: "app",
-		Policy: operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}}
+	p.WriterImage = "example.invalid/app@sha256:" + strings.Repeat("b", 64)
+	p.Service = "app"
+	p.Policy = operator.AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
 	p.Storage.AdminToken = "fixture"
 	p.Storage.ObjStoreDurability = "before-ack"
 	p.Storage.ObjStoreProvider = "s3"

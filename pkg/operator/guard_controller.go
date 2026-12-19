@@ -179,10 +179,10 @@ func GuardServiceRecoveryActive(ctx context.Context, kube *Kubernetes, ref V1Alp
 }
 
 func guardRecoveryActive(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (bool, error) {
-	if p.GuardOnly == nil {
+	if !p.HasGuardProfile() {
 		return false, nil
 	}
-	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.GuardOnly.Service)
+	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.Service)
 	if err != nil {
 		return false, err
 	}
@@ -290,13 +290,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err := validateGuardWorkload(spec, p); err != nil {
 		return err
 	}
-	g := p.GuardOnly
-	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + g.Service
+	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	svc, err := guardedService(ctx, k, path)
 	if err != nil {
 		return err
 	}
-	if err := validateGuardService(svc, g.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
 		return err
 	}
 	if !guardSelector(svc, ref.UID) {
@@ -307,6 +306,16 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	annotations := asObject(nested(svc, "metadata", "annotations"))
+	admission, err := parseV1Alpha2Admission(s)
+	if err != nil {
+		return err
+	}
+	// An operator-committed 1-Pod replacement (Closed repair with no replicaStep)
+	// must be allowed to finish when no recovery transition is reserved.
+	if !hasV1Alpha2Transition(admission.Transition()) && s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
+		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+		return nil
+	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
@@ -327,11 +336,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		meta["annotations"] = annotations
 	}
 	var auto *V1Alpha2AutomaticAttempt
-	admission, err := parseV1Alpha2Admission(s)
-	if err != nil {
-		return err
-	}
-	intent := &guardIntent{sourcePods: sourcePods, version: g.Version, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
@@ -362,7 +367,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			since, _ = time.Parse(time.RFC3339Nano, str(annotations[guardSuspect]))
 		}
 		completed := history.completions()
-		policy := guardHistoryPolicy(g.Policy)
+		policy := guardHistoryPolicy(p.Policy)
 		if spec.FailureGraceSeconds != nil {
 			policy.FailureGraceSeconds = *spec.FailureGraceSeconds
 		}
@@ -541,7 +546,7 @@ func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfil
 	if err != nil && (!errors.As(err, &api) || api.StatusCode != http.StatusConflict) {
 		return err
 	}
-	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, p.GuardOnly.Version)
+	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, p.GuardVersion())
 	if err != nil || !guarded || pin != hash {
 		return fmt.Errorf("immutable recovery pin mismatch")
 	}

@@ -52,6 +52,14 @@ func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2Replic
 	if slices.Contains(applied, nodeID) {
 		return guardScaleRestartPlanMatches(saved, nodeID)
 	}
+	if !active && repairOK && reflect.DeepEqual(repair.Plan, saved) &&
+		(saved.Sequence == V1Alpha2RepairAddThenRemove || saved.Sequence == V1Alpha2RepairRemoveThenAdd) &&
+		saved.Replacement.NodeID == nodeID && slices.Contains(saved.FinalVoterIDs, nodeID) {
+		if repair.State == "Closed" {
+			return true
+		}
+		return repair.State == "Completed" && repair.Completion != nil && repair.Completion.Kind == "Terminal" && slices.Contains(repair.Completion.FinalVoterIDs, nodeID)
+	}
 	if !active || step.To != step.From+1 || saved.Sequence != V1Alpha2RepairAdd ||
 		saved.Generation != step.Generation || saved.DeploymentUID != step.DeploymentUID ||
 		saved.ExpectedConfigID != step.ConfigID || len(saved.FinalVoterIDs) != int(step.To) ||
@@ -77,14 +85,16 @@ const (
 	guardGenerationLabel  = "rhiza.mrchypark.dev/generation"
 )
 
-// V1Alpha2GuardOnlyProfile selects a fixed reference or embedded writer deployment.
-// The installer must trust both image digests and isolate storage credentials
-// to this writer set. A mutable tag is never a capability assertion.
-type V1Alpha2GuardOnlyProfile struct {
-	Version     string
-	WriterImage string
-	Service     string
-	Policy      AutoPolicy
+// HasGuardProfile reports whether the runtime profile carries NoPVC
+// generation-guard settings (writer image, stable Service, or recovery policy).
+func (p V1Alpha2RuntimeProfile) HasGuardProfile() bool {
+	return p.WriterImage != "" || p.Service != "" || p.Policy != (AutoPolicy{})
+}
+
+// GuardVersion returns the generation-guard protocol version derived from
+// Storage.ObjStoreDurability.
+func (p V1Alpha2RuntimeProfile) GuardVersion() string {
+	return guardVersionFor(p.Storage.ObjStoreDurability)
 }
 
 func pinnedGuardImage(image string) bool {
@@ -103,14 +113,14 @@ func guardVersionFor(d types.ObjectStoreDurability) string {
 }
 
 func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
-	g := p.GuardOnly
-	if g == nil || g.Version == "" || g.Version != guardVersionFor(p.Storage.ObjStoreDurability) ||
-		g.Policy.AllowDataLoss != (g.Version == AsyncGuardVersion) {
+	version := p.GuardVersion()
+	if !p.HasGuardProfile() || version == "" ||
+		p.Policy.AllowDataLoss != (version == AsyncGuardVersion) {
 		return fmt.Errorf("guard version, explicit durability and loss policy must match")
 	}
-	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(g.WriterImage) ||
-		!validNamespace(g.Service) || p.Storage.AdminToken == "" ||
-		g.Policy.FailureGraceSeconds < 0 || g.Policy.FailureGraceSeconds > maxPolicySeconds || g.Policy.CooldownSeconds <= 0 || g.Policy.CooldownSeconds > maxPolicySeconds || g.Policy.MaxRecoveriesPerDay < 0 {
+	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(p.WriterImage) ||
+		!validNamespace(p.Service) || p.Storage.AdminToken == "" ||
+		p.Policy.FailureGraceSeconds < 0 || p.Policy.FailureGraceSeconds > maxPolicySeconds || p.Policy.CooldownSeconds <= 0 || p.Policy.CooldownSeconds > maxPolicySeconds || p.Policy.MaxRecoveriesPerDay < 0 {
 		return fmt.Errorf("guard-only recovery requires pinned images and a bounded policy")
 	}
 	if !ValidGuardBearerToken(p.Storage.AdminToken) {
@@ -132,7 +142,7 @@ func validateGuardWorkload(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) e
 }
 
 func validateGuardContainer(c V1Alpha2Container, p V1Alpha2RuntimeProfile) error {
-	if c.Image != p.GuardOnly.WriterImage {
+	if c.Image != p.WriterImage {
 		return fmt.Errorf("guard-only writer image mismatch")
 	}
 	if err := validateV1Alpha2Env(c.Env); err != nil {
@@ -182,8 +192,7 @@ func guardArchiveCodec(p V1Alpha2RuntimeProfile) string {
 }
 
 func guardAssignmentID(ref V1Alpha2ClusterRef, deployment string, p V1Alpha2RuntimeProfile) string {
-	g := p.GuardOnly
-	fields := []string{g.Version, ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service}
+	fields := []string{p.GuardVersion(), ref.Namespace, ref.Name, ref.UID, deployment, p.InitImage, p.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, p.Service}
 	if codec := guardArchiveCodec(p); codec != "" {
 		fields = append(fields, "archive-codec-v1", codec)
 	}
@@ -200,7 +209,7 @@ func guardPinName(ref V1Alpha2ClusterRef) string { return "rhiza-anchor-" + hash
 // immutable genesis assignment. A replacement may never fall back to E0.
 func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, plan V1Alpha2ApplicationInitPlan, env string) (bool, [32]byte, error) {
 	var pin [32]byte
-	if p.GuardOnly == nil {
+	if !p.HasGuardProfile() {
 		if env != "" || strings.HasPrefix(plan.AssignmentID, guardAssignmentPrefix) {
 			return false, pin, fmt.Errorf("generation guard profile missing")
 		}
@@ -209,7 +218,7 @@ func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if err := validateGuardProfile(p); err != nil {
 		return false, pin, err
 	}
-	if env != p.GuardOnly.Version || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != guardAssignmentID(ref, plan.DeploymentUID, p) {
+	if env != p.GuardVersion() || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != guardAssignmentID(ref, plan.DeploymentUID, p) {
 		return false, pin, fmt.Errorf("guard-only process differs from original deployment")
 	}
 	if !strings.HasPrefix(ref.Name, guardTargetPrefix) {

@@ -36,7 +36,19 @@ type phase9Server struct {
 }
 
 func phase9RuntimeProfile() V1Alpha2RuntimeProfile {
-	return V1Alpha2RuntimeProfile{InitImage: "reference:v1", PeerPort: 9090, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ProfileSecretName: "runtime", Storage: types.ExecutionConfig{AdminToken: "private-admin", ObjStoreProvider: "s3", ObjStoreBucket: "bucket", ObjStoreEndpoint: "s3.example.test"}}
+	const digest = "1111111111111111111111111111111111111111111111111111111111111111"
+	const img = "image@sha256:" + digest
+	return V1Alpha2RuntimeProfile{
+		WriterImage:         img,
+		Service:             "public-sql",
+		Policy:              AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1},
+		InitImage:           img,
+		PeerPort:            9090,
+		EvidenceFormat:      sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol,
+		ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol,
+		ProfileSecretName:   "runtime",
+		Storage:             types.ExecutionConfig{AdminToken: "private-admin", ObjStoreProvider: "s3", ObjStoreBucket: "bucket", ObjStoreEndpoint: "s3.example.test", ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck},
+	}
 }
 
 func phase9CurrentManagedCluster() string {
@@ -181,7 +193,7 @@ func (s *phase9Server) roundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if strings.Contains(r.URL.Path, "/secrets/") {
 		b, _ := json.Marshal(s.runtimeProfile)
-		return respond(map[string]any{"metadata": map[string]any{"name": "runtime", "namespace": "ns", "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
+		return respond(map[string]any{"immutable": true, "metadata": map[string]any{"name": "runtime", "namespace": "ns", "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
 	}
 	if strings.Contains(r.URL.Path, "/replicasets/") {
 		name, _ := V1Alpha2GenesisDeploymentName(phase2Ref.UID)
@@ -581,20 +593,19 @@ func TestPhase9InitializerCreateConflictAndLostResponse(t *testing.T) {
 
 func TestPhase9InitializerImagePullDefaults(t *testing.T) {
 	for _, test := range []struct{ image, policy string }{
-		{"example/image", "Always"},
-		{"example/image:latest", "Always"},
-		{"example/image:v1", "IfNotPresent"},
 		{"example/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "IfNotPresent"},
-		{"registry.example:5000/image", "Always"},
+		{"registry.example:5000/image@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "IfNotPresent"},
 	} {
 		for _, valid := range []bool{true, false} {
 			t.Run(test.image+"/valid="+strconv.FormatBool(valid), func(t *testing.T) {
-				cluster := strings.Replace(phase9CurrentManagedCluster(), `"image":"image"`, `"image":`+strconv.Quote(test.image), 1)
+				cluster := strings.Replace(phase9CurrentManagedCluster(), `"image":"image@sha256:1111111111111111111111111111111111111111111111111111111111111111"`, `"image":`+strconv.Quote(test.image), 1)
 				if cluster == phase9CurrentManagedCluster() {
 					t.Fatal("cluster image mutation did not apply")
 				}
-				s, kube := phase9Setup(t, cluster)
-				if _, err := ReconcileV1Alpha2ManagedInitialization(context.Background(), kube, phase2Ref, phase9RuntimeProfile()); err != nil {
+				profile := phase9RuntimeProfile()
+				profile.WriterImage = test.image
+				s, kube := phase9Setup(t, cluster, profile)
+				if _, err := ReconcileV1Alpha2ManagedInitialization(context.Background(), kube, phase2Ref, profile); err != nil {
 					t.Fatal(err)
 				}
 				var obj map[string]any
@@ -619,7 +630,7 @@ func TestPhase9InitializerImagePullDefaults(t *testing.T) {
 					t.Fatal("policy mutation did not apply")
 				}
 				s.deployment, s.cluster, s.posts, s.puts = string(b), cluster, 0, 0
-				_, err = ReconcileV1Alpha2ManagedInitialization(context.Background(), kube, phase2Ref, phase9RuntimeProfile())
+				_, err = ReconcileV1Alpha2ManagedInitialization(context.Background(), kube, phase2Ref, profile)
 				if (err == nil) != valid {
 					t.Fatalf("policy %s: %v", policy, err)
 				}
@@ -813,7 +824,9 @@ func TestPhase9InitializerGenesisCASConflictAndLostResponse(t *testing.T) {
 
 func TestPhase9InitializerRefusesSpecChangeBeforeCAS(t *testing.T) {
 	s, kube := phase9Setup(t, phase9CurrentManagedCluster())
-	s.onCreate = func() { s.cluster = strings.Replace(s.cluster, `"image":"image"`, `"image":"changed"`, 1) }
+	s.onCreate = func() {
+		s.cluster = strings.Replace(s.cluster, `"image":"image@sha256:1111111111111111111111111111111111111111111111111111111111111111"`, `"image":"changed"`, 1)
+	}
 	if _, err := ReconcileV1Alpha2ManagedInitialization(context.Background(), kube, phase2Ref, phase9RuntimeProfile()); err == nil || s.puts != 0 {
 		t.Fatalf("changed spec accepted: %v puts=%d", err, s.puts)
 	}

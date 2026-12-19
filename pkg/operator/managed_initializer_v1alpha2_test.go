@@ -24,7 +24,9 @@ func TestManagedInitializationConnected(t *testing.T) {
 	ready := false
 	podFault := ""
 	posts := 0
-	profile := V1Alpha2RuntimeProfile{ProfileSecretName: "rhiza-runtime", InitImage: "example/init:v1", PeerPort: 9090, EvidenceFormat: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, ApplicationProtocol: sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, Storage: types.ExecutionConfig{AdminToken: "admin-must-not-leak", ObjStoreBucket: "test", ObjStorePrefix: "managed", ObjStoreProvider: "s3", ObjStoreEndpoint: "s3.example.test", ObjStoreSecretKey: "credential-must-not-leak"}}
+	profile := phase9RuntimeProfile()
+	profile.Storage.AdminToken = "admin-must-not-leak"
+	profile.Storage.ObjStoreSecretKey = "credential-must-not-leak"
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		respond := func(v any) { w.Header().Set("Content-Type", "application/json"); _ = json.NewEncoder(w).Encode(v) }
 		switch {
@@ -32,7 +34,7 @@ func TestManagedInitializationConnected(t *testing.T) {
 			respond(managedFixtureServiceAccount(phase2Ref))
 		case strings.Contains(r.URL.Path, "/secrets/"):
 			b, _ := json.Marshal(profile)
-			respond(map[string]any{"metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": "ns", "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
+			respond(map[string]any{"immutable": true, "metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": "ns", "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/deployments"):
 			posts++
 			if deployment != nil {
@@ -226,6 +228,9 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 			cm := c.(map[string]any)
 			delete(cm, "command")
 			delete(cm, "args")
+			cm["image"] = "image@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+			env, _ := cm["env"].([]any)
+			cm["env"] = append(env, map[string]any{"name": GenerationGuardEnv, "value": GuardOnlyVersion})
 			cm["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": 8080}}
 			cm["resources"] = V1Alpha2ManagedResources(false)
 			cm["securityContext"] = V1Alpha2ManagedContainerSecurity()
@@ -234,6 +239,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 		}
 		for _, c := range p["initContainers"].([]any) {
 			cm := c.(map[string]any)
+			cm["image"] = "image@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 			cm["resources"] = V1Alpha2ManagedResources(true)
 			cm["securityContext"] = V1Alpha2ManagedContainerSecurity()
 		}
@@ -270,8 +276,17 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 	}
 	_ = json.Unmarshal(cluster["spec"], &spec)
 	profile := phase9RuntimeProfile()
-	profile.InitImage = spec.Workload.PodTemplate.Spec.Containers[0].Image
+	profile.InitImage = "image@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	profile.WriterImage = profile.InitImage
 	cluster = managedCapturedClusterForProfile(t, cluster, profile.ApplicationProtocol)
+	cluster["spec"] = mustManagedJSON(func() map[string]any {
+		var sp map[string]any
+		_ = json.Unmarshal(cluster["spec"], &sp)
+		sp["runtimeProfileRef"] = map[string]any{"name": profile.ProfileSecretName, "key": V1Alpha2ManagedRuntimeProfileKey}
+		cs := sp["workload"].(map[string]any)["podTemplate"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		cs[0].(map[string]any)["image"] = profile.InitImage
+		return sp
+	}())
 	puts := 0
 	podGets := 0
 	store := phase2Store(t, func(r *http.Request) (*http.Response, error) {
@@ -283,7 +298,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 			return respond(managedFixtureServiceAccount(ref))
 		case strings.Contains(r.URL.Path, "/secrets/"):
 			b, _ := json.Marshal(profile)
-			return respond(map[string]any{"metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": ref.Namespace, "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
+			return respond(map[string]any{"immutable": true, "metadata": map[string]any{"name": profile.ProfileSecretName, "namespace": ref.Namespace, "uid": "secretuid"}, "data": map[string][]byte{V1Alpha2ManagedRuntimeProfileKey: b}})
 		case strings.Contains(r.URL.Path, "/deployments/"):
 			return respond(deployment)
 		case strings.Contains(r.URL.Path, "/replicasets/"):

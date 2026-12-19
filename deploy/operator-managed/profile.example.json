@@ -1,6 +1,13 @@
 {
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
   "InitImage": "ghcr.io/mrchypark/rhiza-operator:v0.46.0",
+  "WriterImage": "REPLACE_WITH_PINNED_WRITER_IMAGE@sha256:REPLACE_WITH_64_HEX_DIGEST",
+  "Service": "rhiza-sql",
+  "Policy": {
+    "failureGraceSeconds": 30,
+    "cooldownSeconds": 60,
+    "maxRecoveriesPerDay": 1
+  },
   "PeerPort": 9000,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "runtime",

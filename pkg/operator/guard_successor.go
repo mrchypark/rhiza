@@ -95,7 +95,7 @@ func guardCutoverDigest(svc object, source V1Alpha2AdmissionSnapshot, target, op
 }
 
 func guardSelected(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (bool, error) {
-	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.GuardOnly.Service)
+	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.Service)
 	if err != nil {
 		return false, err
 	}
@@ -104,7 +104,7 @@ func guardSelected(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p
 
 func selectedGuardSuccessor(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, error) {
 	var zero V1Alpha2StatusSnapshot
-	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.GuardOnly.Service)
+	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.Service)
 	if err != nil || !guardSelector(svc, ref.UID) {
 		return zero, err
 	}
@@ -120,7 +120,7 @@ func selectedGuardSuccessor(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if err := validateGuardWorkload(spec, p); err != nil {
 		return zero, err
 	}
-	if err := validateGuardService(svc, p.GuardOnly.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
 		return zero, err
 	}
 	init, err := parseV1Alpha2ApplicationInit(a.status)
@@ -136,7 +136,7 @@ func selectedGuardSuccessor(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if err != nil || plan != init.Plan || !reflect.DeepEqual(boot, want) {
 		return zero, fmt.Errorf("guarded successor runtime differs from committed plan")
 	}
-	guarded, pin, err := ManagedGenerationGuard(ctx, k, ref, p, plan, p.GuardOnly.Version)
+	guarded, pin, err := ManagedGenerationGuard(ctx, k, ref, p, plan, p.GuardVersion())
 	if err != nil {
 		return zero, err
 	}
@@ -198,7 +198,7 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 		!validInitString(transition.OperationID) || !validInitString(transition.ServiceUID) || source.Authority().Owner.LogicalID != a.Authority().Owner.LogicalID {
 		return zero, fmt.Errorf("guarded predecessor reservation differs from selected successor")
 	}
-	intent := guardIntent{version: p.GuardOnly.Version, originalUID: transition.ServiceUID}
+	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
 	if digest == "" || intent.requestID(parent) != id || nested(svc, "metadata", "annotations", guardCutover) != digest {
 		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence")

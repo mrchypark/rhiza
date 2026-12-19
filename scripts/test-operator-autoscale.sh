@@ -422,6 +422,7 @@ cleanup() {
     docker image rm "$image" > "$logs/image-cleanup.log" 2>&1 || cleanup_failed=1
     if docker image inspect "$image" >/dev/null 2>&1; then cleanup_failed=1; fi
   fi
+  if [ -n "${reg_name-}" ]; then managed_local_registry_cleanup "$reg_name" || cleanup_failed=1; fi
   case "$private" in "${TMPDIR:-/tmp}"/rhiza-autoscale-private.*) rm -rf "$private" || cleanup_failed=1 ;; *) cleanup_failed=1 ;; esac
   [ ! -e "$private" ] || cleanup_failed=1
   result=$(cleanup_result "$original_exit" "$cleanup_failed")
@@ -453,7 +454,11 @@ autoscale_prepare_audit_log
 jq -n '{apiVersion:"audit.k8s.io/v1",kind:"Policy",omitStages:["RequestReceived"],rules:[{level:"RequestResponse",namespaces:["rhiza"],verbs:["create","update","patch","delete"],resources:[{group:"rhiza.mrchypark.dev",resources:["rhizaclusters","rhizaclusters/scale","rhizaclusters/status"]},{group:"apps",resources:["deployments","deployments/scale","deployments/status"]},{group:"autoscaling",resources:["horizontalpodautoscalers","horizontalpodautoscalers/status"]}]},{level:"None"}]}' > "$private/audit-policy.json"
 jq -n --arg policy "$private/audit-policy.json" --arg audit "$logs/audit" '{kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",nodes:[{role:"control-plane",extraMounts:[{hostPath:$policy,containerPath:"/etc/kubernetes/audit-policy.json",readOnly:true},{hostPath:$audit,containerPath:"/var/log/kubernetes"}],kubeadmConfigPatches:["kind: ClusterConfiguration\napiServer:\n  extraArgs:\n    audit-policy-file: /etc/kubernetes/audit-policy.json\n    audit-log-path: /var/log/kubernetes/audit.log\n    audit-log-maxage: \"1\"\n    audit-log-maxbackup: \"1\"\n    audit-log-maxsize: \"100\"\n  extraVolumes:\n    - name: audit-policy\n      hostPath: /etc/kubernetes/audit-policy.json\n      mountPath: /etc/kubernetes/audit-policy.json\n      readOnly: true\n      pathType: File\n    - name: audit-logs\n      hostPath: /var/log/kubernetes\n      mountPath: /var/log/kubernetes\n      readOnly: false\n      pathType: DirectoryOrCreate"]}]}' > "$logs/kind-config.json"
 kind create cluster --name "$cluster" --image "$node_image" --config "$logs/kind-config.json" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1
-kind load docker-image --name "$cluster" "$image" > "$logs/load.log" 2>&1
+. scripts/ha-managed-local-registry.sh
+reg_name="rhiza-autoscale-reg-${nonce}"
+reg_port=$(managed_local_registry_start "$reg_name")
+managed_local_registry_connect "$reg_name" "$reg_port" "$cluster"
+image=$(managed_local_registry_push "$image" "$reg_port" "rhiza-managed")
 mark_phase controllers
 k apply -f "$logs/metrics-install.yaml" > "$logs/metrics-apply.log"
 k create namespace keda > "$logs/keda-namespace.txt"
@@ -468,7 +473,8 @@ k wait --for=condition=Established --timeout=90s crd/scaledobjects.keda.sh > "$l
 k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
 k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
 k create namespace "$namespace" > "$logs/namespace.txt"
-kubectl kustomize deploy/operator-managed | yq -o=json -I=0 '.' > "$private/install.jsonl"
+kubectl kustomize deploy/operator-managed > "$logs/operator-install.yaml"
+yq -N -o=json -I=0 '.' "$logs/operator-install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"
 managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false |
   jq '(.items[]|select(.kind=="Deployment")|.spec.template.spec.containers[]|select(.name=="operator")|.args)=["--namespace=rhiza","--poll-interval=1s"]' > "$logs/operator-install.json"
 k apply --validate=strict -f "$logs/operator-install.json"
@@ -489,12 +495,13 @@ storage_port=$forward_port storage_forward_pid=$forward_pid
 if curl -q --silent --show-error --noproxy '*' --max-time 15 --config "$private/s3.curl" --request PUT --dump-header "$logs/bucket.headers" --output "$logs/bucket.body" --write-out '%{http_code}' "http://127.0.0.1:$forward_port/$bucket" > "$logs/bucket.http-code" 2> "$logs/bucket.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$logs/bucket.exit"
 [ "$rc" = 0 ] && [ "$(cat "$logs/bucket.http-code")" = 200 ]
-jq -n --arg image "$image" --arg token "$admin" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:"versity.rhiza.svc.cluster.local:9000",objstore_bucket:$bucket,objstore_prefix:"cluster",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
-k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json"
+jq -n --arg image "$image" --arg token "$admin" --arg bucket "$bucket" --arg access "$access" --arg secret "$secret" '{ApplicationProtocol:"rhiza-managed-request-append-only/v1",InitImage:$image,WriterImage:$image,Service:"rhiza-sql",Policy:{failureGraceSeconds:30,cooldownSeconds:60,maxRecoveriesPerDay:1},PeerPort:9090,EvidenceFormat:"rhiza-managed-request-append-only/v1",ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$token,objstore_provider:"s3",objstore_endpoint:"versity.rhiza.svc.cluster.local:9000",objstore_bucket:$bucket,objstore_prefix:"cluster",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,objstore_secret_key:$secret,objstore_durability:"before-ack"}}' > "$private/runtime.json"
+k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json" --dry-run=client -o json | jq '.immutable=true' | k -n "$namespace" apply -f -
 jq -n --arg image "$image" '{apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:"sql"},spec:{logicalID:"autoscale",genesisIntent:"Create",applicationProtocol:"rhiza-managed-request-append-only/v1",runtimeProfileRef:{name:"runtime"},replicas:3,workload:{podTemplate:{spec:{containers:[{name:"sql",image:$image,command:["/usr/local/bin/rhiza-ha-init"],args:["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json","--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json","--listen","0.0.0.0:8080"],ports:[{name:"http",containerPort:8080,protocol:"TCP"}],readinessProbe:{httpGet:{path:"/readyz",port:8080}}}]}}}}}' > "$logs/requested-cluster.json"
 k apply --validate=strict -n "$namespace" -f "$logs/requested-cluster.json"
 uid=$(k -n "$namespace" get rhizacluster sql -o jsonpath='{.metadata.uid}')
 nsuid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')
 selector="rhiza.mrchypark.dev/cluster-uid=$uid"
+jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{name:"http",port:8080,targetPort:"http",protocol:"TCP"}]}}' | k -n "$namespace" apply -f -
 jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"bootstrap-client"},spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid},ports:[{port:8080,targetPort:8080}]}}' | k -n "$namespace" apply -f -
 . scripts/ha-operator-autoscale-phases.sh

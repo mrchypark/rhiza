@@ -59,7 +59,7 @@ func TestPhase8BootstrapPlanValidation(t *testing.T) {
 	}
 }
 
-const phase8Cluster = `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"47","labels":{"keep":"yes"}},"spec":{"logicalID":"logical","genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1","replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image"}]}}}},"status":{"unrelated":{"keep":true}}}`
+const phase8Cluster = `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"cluster","namespace":"ns","uid":"uid","resourceVersion":"47","labels":{"keep":"yes"}},"spec":{"logicalID":"logical","genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1","runtimeProfileRef":{"name":"runtime","key":"runtime.json"},"replicas":3,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"image@sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}}}},"status":{"unrelated":{"keep":true}}}`
 
 func phase8Deployment(name string) string {
 	return fmt.Sprintf(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":%q,"namespace":"ns","uid":"deployment","resourceVersion":"91","labels":{"rhiza.mrchypark.dev/cluster-uid":"uid","rhiza.mrchypark.dev/generation":"0"},"ownerReferences":[{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","name":"cluster","uid":"uid","controller":true}]}}`, name)
