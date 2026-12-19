@@ -886,13 +886,53 @@ func (n *Node) syncInitialGuardedBarriers(ctx context.Context, through quepaxa.S
 	return n.checkManagedGeneration(ctx, through)
 }
 
+func (n *Node) canWaitForInitialArchiveHead() bool {
+	return n.managedStartup != nil &&
+		n.managedStartup.ExperimentalGenerationGuard &&
+		n.managedStartup.Identity.Fresh &&
+		!n.managedStartup.existingRegisteredWAL &&
+		!n.managedApplicationStartDone.Load() &&
+		n.archive != nil &&
+		n.archive.Tip() == 0
+}
+
+func (n *Node) waitForInitialArchiveHead(ctx context.Context, missing error) error {
+	lastErr := missing
+	for range 30 {
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if lastErr = n.checkManagedGeneration(ctx, 0); lastErr == nil {
+			return nil
+		}
+		if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
+func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slot quepaxa.Slot) error {
+	err := n.archive.SyncThrough(ctx, core, slot)
+	if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHead() {
+		return err
+	}
+	if err := n.waitForInitialArchiveHead(ctx, err); err != nil {
+		return err
+	}
+	return n.archive.SyncThrough(ctx, core, slot)
+}
+
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 	if err := n.checkManagedGeneration(ctx, 0); err != nil {
 		// Only a verified, freshly initialized original voter can originate
 		// the very first publication. Never apply this exception to an ACK,
 		// receipt, linearizable read, retained WAL or previously seen HEAD.
-		if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.managedStartup.Identity.Fresh ||
-			n.managedStartup.existingRegisteredWAL || n.managedApplicationStartDone.Load() || n.archive.Tip() != 0 {
+		if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHead() {
 			return err
 		}
 		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
@@ -903,24 +943,8 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 				if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
 					return err
 				}
-				var lastErr = err
-				for range 30 {
-					timer := time.NewTimer(100 * time.Millisecond)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						return ctx.Err()
-					case <-timer.C:
-					}
-					if lastErr = n.checkManagedGeneration(ctx, 0); lastErr == nil {
-						break
-					}
-					if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
-						return lastErr
-					}
-				}
-				if lastErr != nil {
-					return lastErr
+				if err := n.waitForInitialArchiveHead(ctx, err); err != nil {
+					return err
 				}
 			}
 		}
