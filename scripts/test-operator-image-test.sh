@@ -105,7 +105,7 @@ DOCKER
 chmod +x "$work/bin/docker" "$work/bin/timeout"
 revision=0123456789abcdef0123456789abcdef01234567
 for arch in amd64 arm64; do
-    for scenario in success platform user revision version elf missing runtime collision-files collision-runtime; do
+    for scenario in success platform user revision version elf missing runtime collision-files collision-runtime collision-init; do
         run="$work/$arch-$scenario"
         mkdir "$run"
         if PATH="$work/bin:$PATH" MOCK_ROOT="$run" MOCK_ARCH="$arch" MOCK_CASE="$scenario" MOCK_REVISION="$revision" \
@@ -169,4 +169,4 @@ for mutation in missing wrong-subject fake-architecture duplicate-architecture; 
         exit 1
     fi
 done
-printf 'operator image smoke regression passed: both architectures, seven rejection paths, two preserved name collisions and four attestation-index rejections\n'
+printf 'operator image smoke regression passed: both architectures, seven rejection paths, three preserved name collisions and four attestation-index rejections\n'
