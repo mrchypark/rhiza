@@ -61,7 +61,7 @@ jobs:
           trap 'status=$?; printf "%s\n" "$status" > "$evidence/preparation.exit"; exit "$status"' EXIT
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           printf 'head=%s\nevent=%s\nrun=%s\nattempt=%s\n' "$EXPECTED_HEAD" "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/source.txt"
-          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
           printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
           curl --fail --silent --show-error --location --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
           printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
@@ -152,50 +152,35 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  bootstrap:
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - fixture: internal
-            provider: s3
-          - fixture: internal
-            provider: gcs
-          - fixture: internal
-            provider: azure
-          - fixture: graph
-            provider: s3
-          - fixture: graph
-            provider: gcs
-          - fixture: graph
-            provider: azure
+  static-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
-      - name: Cache Kind binary
-        id: kind-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin/kind
-          key: kind-v0.33.0-${{ runner.os }}-${{ runner.arch }}
-      - name: Install kind
-        if: steps.kind-cache.outputs.cache-hit != 'true'
-        run: go install sigs.k8s.io/kind@v0.33.0
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
+      - name: Cache pinned yq binary
+        id: yq-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-ci-yq
+          key: yq-v4.45.1-654d2943-${{ runner.os }}-${{ runner.arch }}
       - name: Prepare pinned YAML renderer
         shell: sh
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/ha-managed-tools"
-          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$RUNNER_TEMP/ha-managed-tools/yq"
-          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$RUNNER_TEMP/ha-managed-tools/yq" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ha-managed-tools" "$HOME/.local/share/rhiza-ci-yq"
+          cached="$HOME/.local/share/rhiza-ci-yq/yq"
+          if [ ! -f "$cached" ]; then
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$cached"
+          fi
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$cached" | sha256sum --check
+          cp "$cached" "$RUNNER_TEMP/ha-managed-tools/yq"
           chmod 0755 "$RUNNER_TEMP/ha-managed-tools/yq"
           printf '%s\n' "$RUNNER_TEMP/ha-managed-tools" >> "$GITHUB_PATH"
       - name: Static harness checks
@@ -218,9 +203,140 @@ jobs:
           sh scripts/ha-managed-scale-qualification.sh --self-test
           sh -n scripts/ha-managed-bucket-setup
       - name: Test standalone embedded application module
-        if: matrix.fixture == 'internal' && matrix.provider == 's3'
         working-directory: examples/managed-embedded-app
         run: go test -mod=readonly ./...
+      - name: Remove owned YAML renderer
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          if [ -d "$RUNNER_TEMP/ha-managed-tools" ]; then
+            rm -f "$RUNNER_TEMP/ha-managed-tools/yq"
+            rmdir "$RUNNER_TEMP/ha-managed-tools"
+            test ! -e "$RUNNER_TEMP/ha-managed-tools"
+          fi
+
+  embedded-app-bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cache Kind binary
+        id: kind-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/kind
+          key: kind-v0.33.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install kind
+        if: steps.kind-cache.outputs.cache-hit != 'true'
+        run: go install sigs.k8s.io/kind@v0.33.0
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - name: Cache pinned yq binary
+        id: yq-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-ci-yq
+          key: yq-v4.45.1-654d2943-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare pinned YAML renderer
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/ha-managed-tools" "$HOME/.local/share/rhiza-ci-yq"
+          cached="$HOME/.local/share/rhiza-ci-yq/yq"
+          if [ ! -f "$cached" ]; then
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$cached"
+          fi
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$cached" | sha256sum --check
+          cp "$cached" "$RUNNER_TEMP/ha-managed-tools/yq"
+          chmod 0755 "$RUNNER_TEMP/ha-managed-tools/yq"
+          printf '%s\n' "$RUNNER_TEMP/ha-managed-tools" >> "$GITHUB_PATH"
+      - name: Real in-process embedded application Chaos Mesh qualification
+        env:
+          RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
+          RHIZA_MANAGED_TEST_DOCKERFILE: Dockerfile.operator
+          RHIZA_MANAGED_FIXTURE_CASE: internal
+          RHIZA_MANAGED_FIXTURE_PROVIDER: s3
+          RHIZA_MANAGED_EMBEDDED_APP: 'true'
+        run: sh scripts/test-ha-managed-bootstrap.sh
+      - name: Preserve non-secret diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha-managed-embedded-app-s3-${{ github.run_id }}
+          path: ${{ runner.temp }}/ha-managed-bootstrap
+      - name: Remove owned YAML renderer
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          if [ -d "$RUNNER_TEMP/ha-managed-tools" ]; then
+            rm -f "$RUNNER_TEMP/ha-managed-tools/yq"
+            rmdir "$RUNNER_TEMP/ha-managed-tools"
+            test ! -e "$RUNNER_TEMP/ha-managed-tools"
+          fi
+
+  bootstrap:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - fixture: internal
+            provider: s3
+          - fixture: internal
+            provider: gcs
+          - fixture: internal
+            provider: azure
+          - fixture: graph
+            provider: s3
+          - fixture: graph
+            provider: gcs
+          - fixture: graph
+            provider: azure
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cache Kind binary
+        id: kind-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/kind
+          key: kind-v0.33.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install kind
+        if: steps.kind-cache.outputs.cache-hit != 'true'
+        run: go install sigs.k8s.io/kind@v0.33.0
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - name: Cache pinned yq binary
+        id: yq-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-ci-yq
+          key: yq-v4.45.1-654d2943-${{ runner.os }}-${{ runner.arch }}
+      - name: Prepare pinned YAML renderer
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/ha-managed-tools" "$HOME/.local/share/rhiza-ci-yq"
+          cached="$HOME/.local/share/rhiza-ci-yq/yq"
+          if [ ! -f "$cached" ]; then
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$cached"
+          fi
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$cached" | sha256sum --check
+          cp "$cached" "$RUNNER_TEMP/ha-managed-tools/yq"
+          chmod 0755 "$RUNNER_TEMP/ha-managed-tools/yq"
+          printf '%s\n' "$RUNNER_TEMP/ha-managed-tools" >> "$GITHUB_PATH"
       - name: Real managed bootstrap
         env:
           RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
@@ -228,34 +344,6 @@ jobs:
           RHIZA_MANAGED_FIXTURE_CASE: ${{ matrix.fixture }}
           RHIZA_MANAGED_FIXTURE_PROVIDER: ${{ matrix.provider }}
         run: sh scripts/test-ha-managed-bootstrap.sh
-      - name: Real in-process embedded application Chaos Mesh qualification
-        if: matrix.fixture == 'internal' && matrix.provider == 's3'
-        env:
-          RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
-          RHIZA_MANAGED_TEST_DOCKERFILE: Dockerfile.operator
-          RHIZA_MANAGED_FIXTURE_CASE: internal
-          RHIZA_MANAGED_FIXTURE_PROVIDER: s3
-          RHIZA_MANAGED_EMBEDDED_APP: 'true'
-        run: |
-          set -eu
-          export RUNNER_TEMP="$RUNNER_TEMP/embedded-app"
-          mkdir -p "$RUNNER_TEMP"
-          sh scripts/test-ha-managed-bootstrap.sh
-      - name: Collect embedded application non-secret diagnostics
-        if: always() && matrix.fixture == 'internal' && matrix.provider == 's3'
-        shell: sh
-        run: |
-          set -eu
-          # The driver keeps credentials and unfiltered runtime observations in
-          # its separate ha-managed-private directory. Collect only its existing
-          # non-secret diagnostic output, never the surrounding scratch tree.
-          source="$RUNNER_TEMP/embedded-app/ha-managed-bootstrap"
-          destination="$RUNNER_TEMP/ha-managed-bootstrap/embedded-app"
-          if [ -d "$source" ]; then
-            mkdir -p "$RUNNER_TEMP/ha-managed-bootstrap"
-            test ! -e "$destination"
-            mv "$source" "$destination"
-          fi
       - name: Preserve non-secret diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -298,13 +386,23 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
+      - name: Cache pinned yq binary
+        id: yq-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-ci-yq
+          key: yq-v4.45.1-654d2943-${{ runner.os }}-${{ runner.arch }}
       - name: Prepare pinned YAML renderer
         shell: sh
         run: |
           set -eu
-          mkdir -p "$RUNNER_TEMP/ha-managed-tools"
-          curl --fail --silent --show-error --location --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$RUNNER_TEMP/ha-managed-tools/yq"
-          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$RUNNER_TEMP/ha-managed-tools/yq" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ha-managed-tools" "$HOME/.local/share/rhiza-ci-yq"
+          cached="$HOME/.local/share/rhiza-ci-yq/yq"
+          if [ ! -f "$cached" ]; then
+            curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$cached"
+          fi
+          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$cached" | sha256sum --check
+          cp "$cached" "$RUNNER_TEMP/ha-managed-tools/yq"
           chmod 0755 "$RUNNER_TEMP/ha-managed-tools/yq"
           printf '%s\n' "$RUNNER_TEMP/ha-managed-tools" >> "$GITHUB_PATH"
       - name: Functional harness self-test
