@@ -79,7 +79,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.source.outputs.version }}
           cache-from: type=gha,scope=operator-${{ matrix.arch }}
           cache-to: type=gha,scope=operator-${{ matrix.arch }},mode=max
-      - name: Verify the actual image and all three binaries
+      - name: Verify the actual image and multi-call binary
         env:
           ARCH: ${{ matrix.arch }}
           REVISION: ${{ steps.source.outputs.revision }}

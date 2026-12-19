@@ -18,7 +18,9 @@ import (
 	"github.com/mrchypark/rhiza/pkg/node"
 )
 
-func preparePVC(dir, message string) error {
+// PreparePVC initializes or validates a persistent voter directory and writes
+// its node ID to message.
+func PreparePVC(dir, message string) error {
 	id, err := node.PrepareOrInspectPersistentVoter(dir)
 	if err != nil {
 		return err
@@ -26,7 +28,9 @@ func preparePVC(dir, message string) error {
 	return os.WriteFile(message, []byte(id), 0o600)
 }
 
-func awaitPVC(dir, roster, output string) error {
+// AwaitPVC waits for the frozen roster and writes the persistent voter config
+// handoff to output.
+func AwaitPVC(dir, roster, output string) error {
 	deadline := time.Now().Add(5 * time.Minute)
 	raw, err := os.ReadFile(roster)
 	for errors.Is(err, os.ErrNotExist) && time.Now().Before(deadline) {

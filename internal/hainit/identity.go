@@ -12,7 +12,14 @@ import (
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
 )
 
-func prepareIdentityFile(filename, clusterID, nodeID string) (string, error) {
+// PrepareIdentityFile writes and fsyncs an immutable Pod identity file.
+func PrepareIdentityFile(filename, clusterID, nodeID string) (string, error) {
+	return PrepareIdentityFileWithHook(filename, clusterID, nodeID, nil)
+}
+
+// PrepareIdentityFileWithHook writes and fsyncs an immutable Pod identity file,
+// invoking hook at publication checkpoints for tests.
+func PrepareIdentityFileWithHook(filename, clusterID, nodeID string, hook func(string) error) (token string, resultErr error) {
 	if clusterID == "" || nodeID == "" {
 		return "", errors.New("cluster and node identity are required")
 	}
@@ -30,7 +37,6 @@ func prepareIdentityFile(filename, clusterID, nodeID string) (string, error) {
 		return "", fmt.Errorf("create temporary identity: %w", err)
 	}
 	tmp := f.Name()
-	var resultErr error
 	defer func() { resultErr = errors.Join(resultErr, os.Remove(tmp)) }()
 	_, writeErr := f.Write(data)
 	if writeErr == nil {
@@ -39,10 +45,20 @@ func prepareIdentityFile(filename, clusterID, nodeID string) (string, error) {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return "", fmt.Errorf("persist identity: %w", err)
 	}
+	if hook != nil {
+		if err := hook("before-link"); err != nil {
+			return "", err
+		}
+	}
 	if err := os.Link(tmp, filename); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", fmt.Errorf("publish identity: %w", err)
 	}
-	token, err := managedbootstrap.ReadIdentityFile(filename, clusterID, nodeID)
+	if hook != nil {
+		if err := hook("after-link"); err != nil {
+			return "", err
+		}
+	}
+	token, err = managedbootstrap.ReadIdentityFile(filename, clusterID, nodeID)
 	if err != nil {
 		return "", err
 	}
@@ -53,5 +69,5 @@ func prepareIdentityFile(filename, clusterID, nodeID string) (string, error) {
 	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
 		return "", fmt.Errorf("sync identity directory: %w", err)
 	}
-	return token, resultErr
+	return token, nil
 }

@@ -10,19 +10,22 @@ import (
 	"time"
 )
 
-type managedTLSPaths struct {
+// ManagedTLSPaths locates optional TLS certificate, key, and CA files.
+type ManagedTLSPaths struct {
 	CertFile     string
 	KeyFile      string
 	ClientCAFile string
 }
 
-func (p managedTLSPaths) enabled() bool {
+// Enabled reports whether any TLS path is configured.
+func (p ManagedTLSPaths) Enabled() bool {
 	return p.CertFile != "" || p.KeyFile != "" || p.ClientCAFile != ""
 }
 
-func managedReadyClient(paths managedTLSPaths, caFile, serverName string) (*http.Client, error) {
+// ManagedReadyClient builds an HTTP client for readiness probes.
+func ManagedReadyClient(paths ManagedTLSPaths, caFile, serverName string) (*http.Client, error) {
 	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if caFile == "" && !paths.enabled() {
+	if caFile == "" && !paths.Enabled() {
 		return client, nil
 	}
 	if caFile == "" {
@@ -52,7 +55,8 @@ func managedReadyClient(paths managedTLSPaths, caFile, serverName string) (*http
 	return client, nil
 }
 
-func checkReady(ctx context.Context, client *http.Client, endpoint, token string) error {
+// CheckReady verifies the managed host readiness endpoint returns 204.
+func CheckReady(ctx context.Context, client *http.Client, endpoint, token string) error {
 	if token == "" {
 		return errors.New("private API authentication token required")
 	}

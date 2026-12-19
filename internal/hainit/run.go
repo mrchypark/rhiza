@@ -32,12 +32,12 @@ func IsInitCommand(cmd string) bool {
 // the command fails or is not a valid init command.
 func Run(args []string) error {
 	if len(args) == 1 && args[0] == "prepare-pvc" {
-		return preparePVC("/data/rhiza", "/dev/termination-log")
+		return PreparePVC("/data/rhiza", "/dev/termination-log")
 	}
 	if len(args) == 1 && args[0] == "await-pvc" {
-		return awaitPVC("/data/rhiza", "/roster/roster.json", "/handoff/config.json")
+		return AwaitPVC("/data/rhiza", "/roster/roster.json", "/handoff/config.json")
 	}
-	ensureWritableTempDir(operator.V1Alpha2BootstrapDataDir)
+	EnsureWritableTempDir(operator.V1Alpha2BootstrapDataDir)
 	if len(args) > 0 && args[0] == "check-ready" {
 		return runCheckReady(args[1:])
 	}
@@ -107,7 +107,7 @@ func Run(args []string) error {
 	if err != nil {
 		return err
 	}
-	token, err := prepareIdentityFile(*identityPath, string(cluster), string(node))
+	token, err := PrepareIdentityFile(*identityPath, string(cluster), string(node))
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,9 @@ func Run(args []string) error {
 	return errors.Join(writeErr, f.Close())
 }
 
-func ensureWritableTempDir(fallbackParent string) {
+// EnsureWritableTempDir sets TMPDIR to fallbackParent/.tmp when the default
+// temp directory is not writable.
+func EnsureWritableTempDir(fallbackParent string) {
 	if probe, err := os.MkdirTemp("", "rhiza-tmp-probe-*"); err == nil {
 		_ = os.RemoveAll(probe)
 		return
@@ -180,11 +182,11 @@ func runCheckReady(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	client, err := managedReadyClient(managedTLSPaths{CertFile: *tlsCert, KeyFile: *tlsKey, ClientCAFile: *caFile}, *caFile, *serverName)
+	client, err := ManagedReadyClient(ManagedTLSPaths{CertFile: *tlsCert, KeyFile: *tlsKey, ClientCAFile: *caFile}, *caFile, *serverName)
 	if err != nil {
 		return err
 	}
-	return checkReady(ctx, client, *listen, profile.Storage.AdminToken)
+	return CheckReady(ctx, client, *listen, profile.Storage.AdminToken)
 }
 
 func runAwait(args []string) error {

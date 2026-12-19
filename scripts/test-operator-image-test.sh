@@ -39,11 +39,12 @@ case "$1:$2" in
         done
         case "$name" in
             *-files-*) id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
-            *-runtime-*) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+            rhiza-operator-runtime-*) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+            rhiza-ha-init-runtime-*) id=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd ;;
             *) exit 99 ;;
         esac
         case "$MOCK_CASE:$name" in
-            collision-files:*-files-*|collision-runtime:*-runtime-*)
+            collision-files:*-files-*|collision-runtime:rhiza-operator-runtime-*|collision-init:rhiza-ha-init-runtime-*)
                 id=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
                 touch "$MOCK_ROOT/container-$id"
                 printf '%s\n' "$id" > "$MOCK_ROOT/name-$name"

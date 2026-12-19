@@ -4,6 +4,7 @@ on:
     paths:
       - "cmd/rhiza-operator/**"
       - "cmd/rhiza-ha-init/**"
+      - "internal/hainit/**"
       - "pkg/operator/**"
       - "pkg/managedbootstrap/**"
       - "deploy/**"

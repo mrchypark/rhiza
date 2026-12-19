@@ -49,7 +49,7 @@ jobs:
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             case "$f" in
-              *.go|go.mod|go.sum|.github/workflows/ci.yml|scripts/*|e2e/*)
+              *.go|go.mod|go.sum|Dockerfile|.github/workflows/ci.yml|scripts/*|e2e/*)
                 go_hit=true
                 ;;
             esac
