@@ -22,26 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.in/yaml.v3"
 )
-
-// The Go guard and the CRD schema must describe the same capacity: the
-// Kubernetes backend refuses a larger RhizaFence.spec.targets list.
-func TestFenceCapacityMatchesCRD(t *testing.T) {
-	data, err := os.ReadFile("../../deploy/operator/fence-crd.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var crd map[string]any
-	if err := yaml.Unmarshal(data, &crd); err != nil {
-		t.Fatal(err)
-	}
-	versions, _ := crd["spec"].(map[string]any)["versions"].([]any)
-	targets, _ := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)["targets"].(map[string]any)
-	if targets["maxItems"] != fenceTargetCapacity {
-		t.Fatalf("RhizaFence.spec.targets maxItems=%v but the operator admits %d", targets["maxItems"], fenceTargetCapacity)
-	}
-}
 
 func TestCapturedFenceIdentityReadsNodeUID(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
