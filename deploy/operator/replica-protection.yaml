@@ -1,5 +1,5 @@
 # Prevent external actors from mutating spec.replicas on Rhiza-managed child
-# Deployments (including via deployments/scale). Only the rhiza-operator
+# Deployments and StatefulSets (including via /scale). Only the rhiza-operator
 # ServiceAccount may change replicas; users should scale via RhizaCluster CR.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -24,8 +24,8 @@ spec:
         (request.subResource == 'scale' ? (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 0) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 0) : (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 1) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 1)) ||
         request.userInfo.username == 'system:serviceaccount:rhiza:rhiza-operator'
       message: >-
-        Direct modification of spec.replicas on Rhiza-managed Deployments is
-        forbidden; control scaling through the RhizaCluster CR.
+        Direct modification of spec.replicas on Rhiza-managed Deployments and
+        StatefulSets is forbidden; control scaling through the RhizaCluster CR.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

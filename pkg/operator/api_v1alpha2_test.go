@@ -342,7 +342,7 @@ func TestV1Alpha2ContainerStandardFieldsAndImmutablePeerPort(t *testing.T) {
 	badPeer := next
 	badPeer.Spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
 		Name:  "app",
-		Image: "img:v2",
+		Image: base.Spec.Workload.PodTemplate.Spec.Containers[0].Image,
 		Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8082, Protocol: "TCP"}, {Name: "peer-quic", ContainerPort: 9091, Protocol: "UDP"}},
 	}}
 	if err := ValidateV1Alpha2ClusterUpdate(base, badPeer); err == nil {
