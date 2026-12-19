@@ -363,8 +363,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	// An operator-committed 1-Pod replacement (Closed repair with no replicaStep)
 	// must be allowed to finish when no recovery transition is reserved.
+	// If a stale quorum-lost-since annotation is still present, fall through so
+	// a healthy quorum automatically clears it instead of deadlocking the
+	// replacement Pod on closed-candidate-blocked.
 	if !hasV1Alpha2Transition(admission.Transition()) && s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
-		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) &&
+		annotations[guardSuspect] == nil {
 		return nil
 	}
 	if upgrade {

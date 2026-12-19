@@ -18,10 +18,10 @@ spec:
       expression: >-
         (has(object.metadata.labels) && 'rhiza.mrchypark.dev/cluster-uid' in object.metadata.labels) ||
         (has(oldObject.metadata.labels) && 'rhiza.mrchypark.dev/cluster-uid' in oldObject.metadata.labels) ||
-        (request.subResource == 'scale' && object.metadata.name.matches('^rhiza-[0-9a-f]{20}-g[0-9]+$'))
+        (has(request.subResource) && request.subResource == 'scale' && object.metadata.name.matches('^rhiza-[0-9a-f]{20}-g[0-9]+$'))
   validations:
     - expression: >-
-        (request.subResource == 'scale' ? (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 0) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 0) : (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 1) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 1)) ||
+        ((has(request.subResource) && request.subResource == 'scale') ? (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 0) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 0) : (has(object.spec) && has(object.spec.replicas) ? object.spec.replicas : 1) == (has(oldObject.spec) && has(oldObject.spec.replicas) ? oldObject.spec.replicas : 1)) ||
         request.userInfo.username == 'system:serviceaccount:rhiza:rhiza-operator'
       message: >-
         Direct modification of spec.replicas on Rhiza-managed Deployments and
