@@ -44,6 +44,12 @@ jobs:
       - name: Install pinned Kind
         if: steps.kind-cache.outputs.cache-hit != 'true'
         run: go install sigs.k8s.io/kind@v0.33.0
+      - name: Cache pinned autoscale tools
+        id: autoscale-tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/rhiza-autoscale-tools
+          key: autoscale-tools-v1-yq4.45.1-k8s1.35.8-helm4.3.2-ms0.9.1-keda2.21.1-${{ runner.os }}-${{ runner.arch }}
       - name: Prepare pinned controller inputs and tools
         shell: sh
         env:
@@ -51,35 +57,39 @@ jobs:
         run: |
           set -eu
           tools="$RUNNER_TEMP/operator-autoscale-tools"
+          cache="$HOME/.local/share/rhiza-autoscale-tools"
           evidence="$RUNNER_TEMP/ha-managed-bootstrap"
           export TMPDIR="$RUNNER_TEMP/operator-autoscale-tmp"
           export HELM_CACHE_HOME="$tools/helm-cache" HELM_CONFIG_HOME="$tools/helm-config" HELM_DATA_HOME="$tools/helm-data"
-          mkdir -p "$tools" "$evidence" "$TMPDIR"
+          mkdir -p "$tools" "$cache" "$evidence" "$TMPDIR"
           chmod 700 "$tools" "$TMPDIR"
           printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
           exec > "$evidence/preparation.log" 2>&1
           trap 'status=$?; printf "%s\n" "$status" > "$evidence/preparation.exit"; exit "$status"' EXIT
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           printf 'head=%s\nevent=%s\nrun=%s\nattempt=%s\n' "$EXPECTED_HEAD" "$GITHUB_EVENT_NAME" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/source.txt"
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o "$tools/yq"
-          printf '%s  %s\n' 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049 "$tools/yq" | sha256sum --check
-          curl --fail --silent --show-error --location --max-time 60 https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl -o "$tools/kubectl"
-          printf '%s  %s\n' 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf "$tools/kubectl" | sha256sum --check
-          curl --fail --silent --show-error --location --max-time 60 https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz -o "$tools/helm.tgz"
-          printf '%s  %s\n' d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983 "$tools/helm.tgz" | sha256sum --check
+          fetch_cached() {
+            url=$1; file=$2; sha=$3
+            if [ ! -f "$cache/$file" ]; then
+              curl --fail --silent --show-error --location --retry 3 --retry-all-errors --retry-delay 2 --max-time 60 "$url" -o "$cache/$file"
+            fi
+            printf '%s  %s\n' "$sha" "$cache/$file" | sha256sum --check
+            cp "$cache/$file" "$tools/$file"
+          }
+          fetch_cached https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 yq 654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049
+          fetch_cached https://dl.k8s.io/release/v1.35.8/bin/linux/amd64/kubectl kubectl 874d5e72dbb819f43cff16bcd1e4f8bac5b7f2361fe1e55049b0a6c676fb0cbf
+          fetch_cached https://get.helm.sh/helm-v4.3.2-linux-amd64.tar.gz helm.tgz d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
           tar -xzf "$tools/helm.tgz" -C "$tools" linux-amd64/helm
           mv "$tools/linux-amd64/helm" "$tools/helm"
           chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
           printf '%s\n' "$tools" >> "$GITHUB_PATH"
           export PATH="$tools:$PATH"
           test "$(command -v kubectl)" = "$tools/kubectl"
-          curl --fail --silent --show-error --location --max-time 60 https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml -o "$tools/metrics-original.yaml"
-          printf '%s  %s\n' 3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1 "$tools/metrics-original.yaml" | sha256sum --check
+          fetch_cached https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml metrics-original.yaml 3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1
           # Only this disposable Kind test disables kubelet certificate verification.
           "$tools/yq" '(select(.kind == "Deployment" and .metadata.name == "metrics-server").spec.template.spec.containers[] | select(.name == "metrics-server").args) += ["--kubelet-insecure-tls"]' "$tools/metrics-original.yaml" > "$tools/metrics.yaml"
           printf '%s  %s\n' 0d955e966cec8f86d66c8b365bc8f4de646ec1c8fb2983421ba26ec74a37bf76 "$tools/metrics.yaml" | sha256sum --check
-          curl --fail --silent --show-error --location --max-time 60 https://kedacore.github.io/charts/keda-2.21.1.tgz -o "$tools/keda.tgz"
-          printf '%s  %s\n' 76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e "$tools/keda.tgz" | sha256sum --check
+          fetch_cached https://kedacore.github.io/charts/keda-2.21.1.tgz keda.tgz 76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e
           "$tools/helm" template keda "$tools/keda.tgz" --namespace keda --kube-version 1.35.8 --include-crds > "$tools/keda.yaml"
           printf '%s  %s\n' a44f2fd15555384cb5f303a8c4fccf99cfbfacc023b3fdba953fd96f49de94f3 "$tools/keda.yaml" | sha256sum --check
           {
