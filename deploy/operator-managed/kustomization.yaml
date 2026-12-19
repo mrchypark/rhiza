@@ -6,4 +6,4 @@ resources:
 images:
   - name: rhiza-operator
     newName: ghcr.io/mrchypark/rhiza-operator
-    newTag: v0.48.2
+    newTag: v0.48.3
