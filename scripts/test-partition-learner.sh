@@ -194,8 +194,8 @@ jq --arg init "$operator" --arg bucket "$ns" --argjson guard "$guard" --arg writ
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
  .InitImage=$init | .PeerPort=9090 |
  if $guard then
-   .GuardOnly={Version:$version,WriterImage:$writer,Service:$service,
-     Policy:{allowDataLoss:($durability=="async"),failureGraceSeconds:8,cooldownSeconds:60,maxRecoveriesPerDay:1}} |
+   .WriterImage=$writer | .Service=$service |
+   .Policy={allowDataLoss:($durability=="async"),failureGraceSeconds:8,cooldownSeconds:60,maxRecoveriesPerDay:1} |
    .Storage.objstore_sync_interval=1000000000 | .Storage.objstore_durability=$durability
  else . end |
  .Storage += {admin_token:$admin,objstore_endpoint:"versity:9000",objstore_bucket:$bucket,

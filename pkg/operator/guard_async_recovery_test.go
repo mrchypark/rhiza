@@ -19,8 +19,7 @@ import (
 func asyncGuardProfile() V1Alpha2RuntimeProfile {
 	p := testGuardProfile()
 	p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityAsync
-	p.GuardOnly.Version = AsyncGuardVersion
-	p.GuardOnly.Policy.AllowDataLoss = true
+	p.Policy.AllowDataLoss = true
 	return p
 }
 
@@ -31,12 +30,11 @@ func TestAsyncGuardRetainsOriginalAssignmentAndNoSQLSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := p.GuardOnly
-	want := guardAssignmentPrefix + hashJSON([]string{g.Version, ref.Namespace, ref.Name, ref.UID, "dep", p.InitImage, g.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, g.Service, "embedded-v1"})
+	want := guardAssignmentPrefix + hashJSON([]string{p.GuardVersion(), ref.Namespace, ref.Name, ref.UID, "dep", p.InitImage, p.WriterImage, p.ProfileSecretName, p.ApplicationProtocol, p.Service, "embedded-v1"})
 	if plan.AssignmentID != want {
 		t.Fatal("async assignment changed")
 	}
-	pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: g.WriterImage, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}}}})
+	pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: p.WriterImage, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,8 +54,8 @@ func TestAsyncGuardRetainsOriginalAssignmentAndNoSQLSecret(t *testing.T) {
 func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 	ctx := t.Context()
 	for _, change := range []func(*V1Alpha2RuntimeProfile){
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.Policy.AllowDataLoss = false },
-		func(p *V1Alpha2RuntimeProfile) { p.GuardOnly.Version = GuardOnlyVersion },
+		func(p *V1Alpha2RuntimeProfile) { p.Policy.AllowDataLoss = false },
+		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = "legacy" },
 		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = types.ObjectStoreDurabilityBeforeAck },
 		func(p *V1Alpha2RuntimeProfile) { p.Storage.ObjStoreDurability = "" },
 	} {
@@ -80,7 +78,9 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 		t.Fatalf("original: %v", err)
 	}
 	legacy := p
-	legacy.GuardOnly = nil
+	legacy.WriterImage = ""
+	legacy.Service = ""
+	legacy.Policy = AutoPolicy{}
 	old, _, err := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", legacy, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: p.GuardOnly.WriterImage}})
+	spec, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "sql", Image: p.WriterImage}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestGuardAsyncPublishedCut(t *testing.T) {
 				t.Fatal("mixed durability")
 			}
 			if mode == "automatic" {
-				req.Automatic = &V1Alpha2AutomaticAttempt{Authority: a.Authority(), AdminToken: "admin", Policy: asyncGuardProfile().GuardOnly.Policy, SuspectedSince: time.Now().Add(-time.Minute)}
+				req.Automatic = &V1Alpha2AutomaticAttempt{Authority: a.Authority(), AdminToken: "admin", Policy: asyncGuardProfile().Policy, SuspectedSince: time.Now().Add(-time.Minute)}
 			}
 			probe := func(context.Context, object, types.ClusterID, quepaxa.NodeID, string) (network.VoterRecoveryStatus, bool) {
 				return network.VoterRecoveryStatus{}, false

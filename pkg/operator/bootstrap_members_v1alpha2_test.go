@@ -32,7 +32,7 @@ func TestCollectBootstrapValidOwnedPods(t *testing.T) {
 		spec := raw.(map[string]any)["spec"].(map[string]any)
 		spec["securityContext"] = V1Alpha2ManagedPodSecurity()
 		spec["topologySpreadConstraints"] = V1Alpha2ManagedTopology("uid")
-		spec["containers"] = []any{map[string]any{"name": "app", "image": "image", "resources": V1Alpha2ManagedResources(false), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "kube-api-access-abc", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true}}}}
+		spec["containers"] = []any{map[string]any{"name": "app", "image": "image@sha256:1111111111111111111111111111111111111111111111111111111111111111", "resources": V1Alpha2ManagedResources(false), "volumeMounts": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir}, map[string]any{"name": "kube-api-access-abc", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true}}}}
 	}
 	depName, _ := V1Alpha2GenesisDeploymentName("uid")
 	dep := phase8Deployment(depName)

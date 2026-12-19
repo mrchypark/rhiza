@@ -25,9 +25,11 @@ import (
 // may contain credentials: keep its JSON in a private file/Secret, never status
 // or logs. Only the reference main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
-	GuardOnly           *V1Alpha2GuardOnlyProfile `json:",omitempty"`
-	ApplicationProtocol string                    `json:",omitempty"`
+	ApplicationProtocol string     `json:",omitempty"`
 	InitImage           string
+	WriterImage         string     `json:",omitempty"`
+	Service             string     `json:",omitempty"`
+	Policy              AutoPolicy `json:",omitempty"`
 	PeerPort            int
 	EvidenceFormat      string
 	Storage             types.ExecutionConfig
@@ -126,7 +128,7 @@ func ReconcileV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernete
 }
 
 func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, stage *guardStage) (V1Alpha2StatusSnapshot, error) {
-	if profile.GuardOnly != nil && strings.HasPrefix(ref.Name, guardTargetPrefix) && stage == nil {
+	if profile.HasGuardProfile() && strings.HasPrefix(ref.Name, guardTargetPrefix) && stage == nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("guarded replacement requires a verified recovery cut")
 	}
 	if err := ValidateV1Alpha2ApplicationProfile(profile.ApplicationProtocol, profile.EvidenceFormat); err != nil {
@@ -149,7 +151,10 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if c.Spec.FixedPVC() {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persistent voters require namespaced initialization")
 	}
-	if profile.GuardOnly != nil {
+	if !c.Spec.ManagedPVC() {
+		if !profile.HasGuardProfile() {
+			return V1Alpha2StatusSnapshot{}, fmt.Errorf("NoPVC managed clusters require pinned writer, service, and policy in runtime profile")
+		}
 		if err := validateGuardWorkload(c.Spec, profile); err != nil {
 			return V1Alpha2StatusSnapshot{}, err
 		}
@@ -232,7 +237,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("managed profile Secret unavailable")
 	}
 	secretProfile, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[runtimeProfileKey(c.Spec.RuntimeProfileRef)]))
-	if profile.GuardOnly != nil && !secret.Immutable {
+	if profile.HasGuardProfile() && !secret.Immutable {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("guard-only requires an immutable profile Secret")
 	}
 	if err != nil || secret.Metadata.Name != profile.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(secretProfile, profile) {
@@ -501,7 +506,7 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	}
 	hash := sha256.Sum256([]byte("rhiza-assignment-v1\x00" + ref.UID + "\x00" + deploymentUID))
 	id := fmt.Sprintf("init-%x", hash)
-	if profile.GuardOnly != nil {
+	if profile.HasGuardProfile() {
 		if err := validateGuardProfile(profile); err != nil {
 			return assignment, plan, err
 		}
@@ -758,7 +763,7 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
 	var snapshot V1Alpha2StatusSnapshot
 	var err error
-	if profile.GuardOnly != nil && strings.HasPrefix(ref.Name, guardTargetPrefix) {
+	if profile.HasGuardProfile() && strings.HasPrefix(ref.Name, guardTargetPrefix) {
 		// A generated CR is never a genesis request. Only its predecessor
 		// can release the staged candidate, including after a restart.
 		snapshot, err = selectedGuardSuccessor(ctx, kube, ref, profile)
@@ -771,7 +776,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 			return err
 		}
 	}
-	if profile.GuardOnly != nil {
+	if profile.HasGuardProfile() {
 		// Never rely on the incident annotation: rearming the current
 		// generation clears it, and the next incident overwrites it.
 		selected, err := guardSelected(ctx, kube, ref, profile)
@@ -789,7 +794,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
 		return err
 	}
-	if profile.GuardOnly != nil {
+	if profile.HasGuardProfile() {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
 			return err
 		}
@@ -806,12 +811,6 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 			return err
 		}
 		return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
-	}
-	// Persistent workloads have an immutable template and no Deployment.
-	if !spec.ManagedPVC() {
-		if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
-			return err
-		}
 	}
 	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 }

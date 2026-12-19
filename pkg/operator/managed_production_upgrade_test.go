@@ -130,7 +130,8 @@ func TestReconcileV1Alpha2ManagedProductionPolicies(t *testing.T) {
 func TestReconcileV1Alpha2ManagedImageUpgrade(t *testing.T) {
 	depName, _ := V1Alpha2GenesisDeploymentName("uid")
 	profile := phase9RuntimeProfile()
-	rawCluster := seededManagedClusterJSON(t, "", "example/sql:v2")
+	profile.WriterImage = "example/sql@sha256:" + strings.Repeat("2", 64)
+	rawCluster := seededManagedClusterJSON(t, "", profile.WriterImage)
 
 	dep := map[string]any{
 		"apiVersion": "apps/v1", "kind": "Deployment",

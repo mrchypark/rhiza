@@ -5,6 +5,8 @@ cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 # Every bootstrap validates the initial target before applying its CR, even
 # when no subsequent functional scale scenario was requested.
 . scripts/ha-managed-scale-qualification.sh
+. scripts/ha-managed-local-registry.sh
+reg_name="rhiza-reg-${nonce-$$}"
 k() {
   case " $* " in
     *" get rhizacluster sql --watch -o json "*)
@@ -377,6 +379,7 @@ cleanup() {
   fi
   cleanup_managed_private || result=1
   printf '%s\n' "$result" > "$logs/driver.exit"
+  if command -v managed_local_registry_cleanup >/dev/null 2>&1 && [ -n "${reg_name-}" ]; then managed_local_registry_cleanup "$reg_name"; fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -394,7 +397,10 @@ if [ "$published_install_only" = false ]; then
   else
     docker build -f "${RHIZA_MANAGED_TEST_DOCKERFILE:-Dockerfile.operator}" -t "$image" . > "$logs/build.txt" 2>&1
   fi
-  kind load docker-image --name "$cluster" "$image" > "$logs/load.txt" 2>&1
+  reg_name="rhiza-reg-${nonce}"
+  reg_port=$(managed_local_registry_start "$reg_name")
+  managed_local_registry_connect "$reg_name" "$reg_port" "$cluster"
+  image=$(managed_local_registry_push "$image" "$reg_port" "rhiza-managed")
   if [ "$embedded_app" = true ]; then
     if [ -n "${RHIZA_MANAGED_PREBUILT_APP_IMAGE_TAR-}" ]; then
       loaded_app=$(docker load -i "$RHIZA_MANAGED_PREBUILT_APP_IMAGE_TAR" | awk '/Loaded image:/ {print $3; exit}')
@@ -406,7 +412,7 @@ if [ "$published_install_only" = false ]; then
     app_built=1
     docker image inspect "$app_image" > "$logs/app-image.json"
     jq -e 'length==1 and .[0].Config.Entrypoint==["/managed-embedded-app"]' "$logs/app-image.json" >/dev/null
-    kind load docker-image --name "$cluster" "$app_image" > "$logs/app-load.txt" 2>&1
+    app_image=$(managed_local_registry_push "$app_image" "$reg_port" "managed-embedded-app")
   fi
 fi
 k create namespace "$namespace"

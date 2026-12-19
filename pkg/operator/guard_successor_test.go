@@ -26,7 +26,7 @@ func TestGuardSuccessiveForks(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
 		p := factory()
 		p.Storage.EnableReconfiguration = true
-		t.Run(p.GuardOnly.Version, func(t *testing.T) { testGuardChain(t, p) })
+		t.Run(p.GuardVersion(), func(t *testing.T) { testGuardChain(t, p) })
 	}
 }
 
@@ -44,9 +44,9 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 	const base = "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters"
 	const pins = "/api/v1/namespaces/ns/configmaps"
 	svc := incidentService(ref.UID, object{})
-	asObject(svc["metadata"])["name"] = p.GuardOnly.Service
+	asObject(svc["metadata"])["name"] = p.Service
 	asObject(svc["spec"])["ports"] = []any{object{"port": 8080}}
-	live := map[string]object{base + "/" + ref.Name: first, "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service: svc}
+	live := map[string]object{base + "/" + ref.Name: first, "/api/v1/namespaces/ns/services/" + p.Service: svc}
 	rv := 10
 	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
 		url := r.URL.Path
@@ -87,7 +87,7 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		}
 		ann := asObject(nested(svc, "metadata", "annotations"))
 		ann[guardArmed] = "old"
-		intent := &guardIntent{version: p.GuardOnly.Version, guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.GuardOnly.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
+		intent := &guardIntent{version: p.GuardVersion(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}, kube: k, path: "/api/v1/namespaces/ns/services/" + p.Service, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
 		if err := intent.bind(svc, ref, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +115,7 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName, Key: "runtime.json"}
 		app := V1Alpha2Container{
 			Name:           "sql",
-			Image:          p.GuardOnly.WriterImage,
+			Image:          p.WriterImage,
 			Ports:          []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}},
 			ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8080, Path: "/readyz"}},
 		}
@@ -193,10 +193,10 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal("invalid history", history, err)
 		}
 		delete(ann, guardSource)
-		if active, err := GuardServiceRecoveryActive(ctx, k, ref, p.GuardOnly.Service); err != nil || !active {
+		if active, err := GuardServiceRecoveryActive(ctx, k, ref, p.Service); err != nil || !active {
 			t.Fatal("old source may scale", err)
 		}
-		if active, err := GuardServiceRecoveryActive(ctx, k, target.Ref, p.GuardOnly.Service); err != nil || active {
+		if active, err := GuardServiceRecoveryActive(ctx, k, target.Ref, p.Service); err != nil || active {
 			t.Fatal("selected successor frozen", err)
 		}
 		again, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
@@ -236,7 +236,7 @@ func TestGuardHistoryPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := testGuardProfile().GuardOnly.Policy
+	p := testGuardProfile().Policy
 	p.MaxRecoveriesPerDay = guardHistoryLimit + 1
 	obs := AutoObservation{Known: true, StoreAvailable: true, Durability: "before-ack", Voters: 3}
 	since := now.Add(-time.Minute)

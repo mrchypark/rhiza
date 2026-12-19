@@ -299,14 +299,14 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	injected = append(injected, map[string]any{"name": "RHIZA_CLUSTER_UID", "value": ref.UID})
 	main["env"] = append(injected, v1alpha2ContainerEnv(c.Env)...)
 	main["securityContext"] = V1Alpha2ManagedContainerSecurity()
-	if profile.GuardOnly != nil {
+	if profile.HasGuardProfile() {
 		if err := validateGuardProfile(profile); err != nil {
 			return nil, err
 		}
 		if err := validateGuardContainer(c, profile); err != nil {
 			return nil, err
 		}
-		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardOnly.Version})
+		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardVersion()})
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")
 		}
@@ -484,7 +484,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			return nil, err
 		}
 		expectedMain = pod["containers"].([]map[string]any)[0]
-		if profiles[0].GuardOnly != nil {
+		if profiles[0].HasGuardProfile() {
 			expected, _ = json.Marshal(pod["initContainers"])
 		}
 		vols := pod["volumes"].([]any)

@@ -116,8 +116,8 @@ func ManagedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref op
 		return result, err
 	}
 	guardService := ""
-	if profile.GuardOnly != nil {
-		guardService = profile.GuardOnly.Service
+	if profile.HasGuardProfile() {
+		guardService = profile.Service
 	}
 	return managedsql.Config{StorageRoot: root, Runtime: cfg, Store: store, Ref: ref, Plan: init.Assignment().Plan, PodUID: podUID, ExperimentalGenerationGuard: guard, GuardServiceName: guardService, RecoveryAnchorHash: pin}, nil
 }

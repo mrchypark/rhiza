@@ -85,7 +85,7 @@ func TestClusterProfileNamespaceCredentialsAndSecretKey(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s profile was not isolated: %v", namespace, err)
 		}
-		pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Namespace: namespace, Name: "cluster", UID: namespace + "-uid"}, got, []V1Alpha2Container{{Name: "app", Image: "app:v1"}}, "profile.json")
+		pod, err := V1Alpha2ManagedSQLPodSpec(V1Alpha2ClusterRef{Namespace: namespace, Name: "cluster", UID: namespace + "-uid"}, got, []V1Alpha2Container{{Name: "app", Image: got.WriterImage}}, "profile.json")
 		if err != nil {
 			t.Fatal(err)
 		}

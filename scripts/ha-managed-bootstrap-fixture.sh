@@ -448,7 +448,9 @@ umask 077
 printf '%s' "$admin" > "$private/admin.token"
 fixture_gcs_credentials=/dev/null
 if [ "$fixture_provider" = gcs ]; then fixture_gcs_credentials=$private/gcs-emulator.json; fi
-jq -n --arg image "$image" --rawfile admin "$private/admin.token" --rawfile gcs "$fixture_gcs_credentials" --arg provider "$fixture_provider" --arg bucket "$bucket" --arg root "ci-$nonce" --arg protocol "$fixture_protocol" --arg evidence "$fixture_evidence" '{InitImage:$image,PeerPort:9090,EvidenceFormat:$evidence,ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:$provider,objstore_bucket:$bucket,objstore_prefix:$root,objstore_durability:"before-ack"}} | .Storage += (if $provider=="s3" then {objstore_endpoint:"floci:4566",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:"rhiza-local-test",objstore_secret_key:"rhiza-local-test"} elif $provider=="gcs" then {objstore_insecure:false,objstore_service_account:$gcs} else {objstore_insecure:false,objstore_azure_storage_account:"rhizatest",objstore_azure_connection_string:("DefaultEndpointsProtocol=http;AccountName=rhizatest;AccountKey="+("rhiza-local-test-key-only-32bytes!"|@base64)+";BlobEndpoint=http://floci:4577/rhizatest;")} end) | if $protocol=="" then . else .ApplicationProtocol=$protocol end' > "$private/runtime.json"
+writer_image=$image
+if [ "${embedded_app-false}" = true ]; then writer_image=$app_image; fi
+jq -n --arg image "$image" --arg writer "$writer_image" --arg published "${published_install_only-false}" --rawfile admin "$private/admin.token" --rawfile gcs "$fixture_gcs_credentials" --arg provider "$fixture_provider" --arg bucket "$bucket" --arg root "ci-$nonce" --arg protocol "$fixture_protocol" --arg evidence "$fixture_evidence" '{InitImage:$image,PeerPort:9090,EvidenceFormat:$evidence,ProfileSecretName:"runtime",Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:$provider,objstore_bucket:$bucket,objstore_prefix:$root,objstore_durability:"before-ack"}} | if $published=="true" then . else .WriterImage=$writer | .Service="rhiza-sql" | .Policy={failureGraceSeconds:30,cooldownSeconds:60,maxRecoveriesPerDay:1} end | .Storage += (if $provider=="s3" then {objstore_endpoint:"floci:4566",objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:"rhiza-local-test",objstore_secret_key:"rhiza-local-test"} elif $provider=="gcs" then {objstore_insecure:false,objstore_service_account:$gcs} else {objstore_insecure:false,objstore_azure_storage_account:"rhizatest",objstore_azure_connection_string:("DefaultEndpointsProtocol=http;AccountName=rhizatest;AccountKey="+("rhiza-local-test-key-only-32bytes!"|@base64)+";BlobEndpoint=http://floci:4577/rhizatest;")} end) | if $protocol=="" then . else .ApplicationProtocol=$protocol end' > "$private/runtime.json"
 if [ "$fixture_family" = graph ]; then
   # This exercises the real policy10 product worker, not a test-only publisher.
   jq '.Storage.checkpoint_interval=1000000000 | .Storage.checkpoint_tail_bytes=1' "$private/runtime.json" > "$private/runtime.graph.json"
@@ -456,11 +458,15 @@ if [ "$fixture_family" = graph ]; then
 fi
 printf 'header = "Authorization: Bearer %s"\n' "$admin" > "$private/curl.conf"
 unset admin
-k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json"
+k -n "$namespace" create secret generic runtime --from-file="runtime.json=$private/runtime.json" --dry-run=client -o json | jq '.immutable=true' | k -n "$namespace" apply -f -
 # Consume the public managed overlay, not a test-owned operator Deployment.
 # CRDs and the isolated namespace were already installed by the driver.
 kubectl kustomize deploy/operator-managed > "$logs/managed-install.yaml"
-yq -o=json -I=0 '.' "$logs/managed-install.yaml" > "$private/managed-install.jsonl"
+if [ "${published_install_only-false}" = false ]; then
+  yq -N -o=json -I=0 '.' "$logs/managed-install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/managed-install.jsonl"
+else
+  yq -o=json -I=0 '.' "$logs/managed-install.yaml" > "$private/managed-install.jsonl"
+fi
 managed_fixture_render_install "$private/managed-install.jsonl" "$namespace" "$image" "${published_install_only-false}" > "$logs/managed-install.json"
 if [ "${managed_manual_proof-}" = direct-host ]; then
   project_direct_overlay "$logs/managed-install.json" > "$private/managed-install-direct.json"
@@ -485,6 +491,9 @@ if [ "${managed_manual_proof-}" = direct-host ]; then
 else
   k -n "$namespace" apply --validate=strict -f "$logs/requested-cluster.json"
   uid=$(k -n "$namespace" get rhizacluster sql -o jsonpath='{.metadata.uid}')
+fi
+if [ "${published_install_only-false}" = false ]; then
+  jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{name:"http",port:8080,targetPort:"http",protocol:"TCP"}]}}' | k -n "$namespace" apply -f -
 fi
 selector="rhiza.mrchypark.dev/cluster-uid=$uid"
 attempt=0

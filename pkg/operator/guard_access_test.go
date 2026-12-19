@@ -89,7 +89,7 @@ func TestGuardPinReviewOnlyForStagedHost(t *testing.T) {
 	p := testGuardProfile()
 	for _, name := range []string{"source", guardTargetPrefix + "staged"} {
 		ref := V1Alpha2ClusterRef{Namespace: "ns", Name: name, UID: "uid"}
-		pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.GuardOnly.WriterImage}})
+		pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
 		if err != nil {
 			t.Fatal(err)
 		}

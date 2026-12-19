@@ -63,9 +63,9 @@ func TestEmbeddedBeforeAckRechecksExistingAnchor(t *testing.T) {
 func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
 		p := factory()
-		t.Run(p.GuardOnly.Version, func(t *testing.T) {
+		t.Run(p.GuardVersion(), func(t *testing.T) {
 			value := "prod"
-			app := V1Alpha2Container{Name: "app", Image: p.GuardOnly.WriterImage, Command: []string{"/app"}, Args: []string{"serve"}, Env: []V1Alpha2EnvVar{{Name: "APP_ENV", Value: &value}}, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8181}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8181, Path: "/readyz"}}}
+			app := V1Alpha2Container{Name: "app", Image: p.WriterImage, Command: []string{"/app"}, Args: []string{"serve"}, Env: []V1Alpha2EnvVar{{Name: "APP_ENV", Value: &value}}, Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8181}}, ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8181, Path: "/readyz"}}}
 			spec := V1Alpha2ClusterSpec{ApplicationProtocol: p.ApplicationProtocol, RuntimeProfileRef: &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName}}
 			spec.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{app}
 			if err := validateGuardWorkload(spec, p); err != nil {
@@ -77,7 +77,7 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, p.GuardOnly.Version); (err == nil) == target {
+				if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, p.GuardVersion()); (err == nil) == target {
 					t.Fatalf("target=%v err=%v", target, err)
 				}
 				pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{app})
@@ -105,7 +105,7 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 					e := asObject(entry)
 					env[str(e["name"])] = str(e["value"])
 				}
-				if env[GenerationGuardEnv] != p.GuardOnly.Version || env["RHIZA_CLUSTER_NAME"] != ref.Name || env["RHIZA_CLUSTER_UID"] != ref.UID || env["APP_ENV"] != value || main["image"] != app.Image || list(main["command"])[0] != "/app" || list(main["args"])[0] != "serve" {
+				if env[GenerationGuardEnv] != p.GuardVersion() || env["RHIZA_CLUSTER_NAME"] != ref.Name || env["RHIZA_CLUSTER_UID"] != ref.UID || env["APP_ENV"] != value || main["image"] != app.Image || list(main["command"])[0] != "/app" || list(main["args"])[0] != "serve" {
 					t.Fatal("wrong application or identity")
 				}
 				get := asObject(nested(main, "readinessProbe", "httpGet"))
@@ -131,10 +131,10 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 				}
 			}
 			port := object{"port": float64(80), "targetPort": "http"}
-			svc := object{"metadata": object{"name": p.GuardOnly.Service}, "spec": object{"ports": []any{port}}}
+			svc := object{"metadata": object{"name": p.Service}, "spec": object{"ports": []any{port}}}
 			for _, v := range []any{"http", float64(8181), float64(8080), "peer-quic", nil} {
 				port["targetPort"] = v
-				if (validateGuardService(svc, p.GuardOnly.Service, app) == nil) != (v == "http" || v == float64(8181)) {
+				if (validateGuardService(svc, p.Service, app) == nil) != (v == "http" || v == float64(8181)) {
 					t.Fatalf("targetPort=%v", v)
 				}
 			}
@@ -202,7 +202,7 @@ func TestGuardProbeInventory(t *testing.T) {
 func TestGuardUnknownInventoryNeverProbed(t *testing.T) {
 	for _, factory := range []func() V1Alpha2RuntimeProfile{testGuardProfile, asyncGuardProfile} {
 		p := factory()
-		t.Run(p.GuardOnly.Version, func(t *testing.T) {
+		t.Run(p.GuardVersion(), func(t *testing.T) {
 			ctx := t.Context()
 			store, ref, _, _, _, _ := testV1Alpha2ClusterWithArchive(t, p.Storage.ObjStoreDurability)
 			a, err := LoadV1Alpha2Admission(ctx, store, ref)
@@ -215,11 +215,11 @@ func TestGuardUnknownInventoryNeverProbed(t *testing.T) {
 			}
 			now := time.Now()
 			since := now.Add(-time.Minute)
-			intent := &guardIntent{version: p.GuardOnly.Version, sourceAuthority: a.Authority(), guardChecks: &guardWriters{profile: p}}
-			if h, err := assessV1Alpha2Quorum(ctx, store, ref, "admin", p.GuardOnly.Policy, true, now, since, nil, probe, intent); err == nil || h.Decision == AutoRecover {
+			intent := &guardIntent{version: p.GuardVersion(), sourceAuthority: a.Authority(), guardChecks: &guardWriters{profile: p}}
+			if h, err := assessV1Alpha2Quorum(ctx, store, ref, "admin", p.Policy, true, now, since, nil, probe, intent); err == nil || h.Decision == AutoRecover {
 				t.Fatal("initial sample counted unverified loss")
 			}
-			req := V1Alpha2BeforeAckRequest{Source: ref, Guards: intent, Automatic: &V1Alpha2AutomaticAttempt{Authority: a.Authority(), AdminToken: "admin", Policy: p.GuardOnly.Policy, SuspectedSince: since}}
+			req := V1Alpha2BeforeAckRequest{Source: ref, Guards: intent, Automatic: &V1Alpha2AutomaticAttempt{Authority: a.Authority(), AdminToken: "admin", Policy: p.Policy, SuspectedSince: since}}
 			if err := req.authorize(ctx, store, a, probe); !errors.Is(err, errGuardObservationReset) {
 				t.Fatalf("preseal sample: %v", err)
 			}
