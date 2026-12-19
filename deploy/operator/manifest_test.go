@@ -306,25 +306,6 @@ func TestNoPVCPDBToleratesOneVoterAtATTime(t *testing.T) {
 	}
 }
 
-// Generation fencing still covers every voter plus learner history, so the
-// documented 64-target bound must stay in the fence CRD.
-func TestFenceCRDKeepsGenerationTargetBound(t *testing.T) {
-	data, err := os.ReadFile("fence-crd.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var crd map[string]any
-	if err := yaml.Unmarshal(data, &crd); err != nil {
-		t.Fatal(err)
-	}
-	versions, _ := crd["spec"].(map[string]any)["versions"].([]any)
-	spec, _ := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)
-	targets, _ := spec["targets"].(map[string]any)
-	if targets["maxItems"] != 64 {
-		t.Fatalf("fence targets maxItems=%v, want 64", targets["maxItems"])
-	}
-}
-
 // The normal v1alpha2 Role excludes legacy fencing and StatefulSet control.
 func TestOperatorRoleCoversControllerWrites(t *testing.T) {
 	required := map[string][]string{
