@@ -75,15 +75,11 @@ func TestCanWaitForInitialArchiveHead(t *testing.T) {
 }
 
 func TestWaitForInitialArchiveHeadWith(t *testing.T) {
-	t.Run("default wait limit covers cold initial HEAD publication", func(t *testing.T) {
-		if initialArchiveHeadWaitLimit < 30*time.Second {
-			t.Fatalf("initialArchiveHeadWaitLimit=%s is too short for cold bootstrap HEAD publication", initialArchiveHeadWaitLimit)
-		}
-	})
+	alwaysWait := func() bool { return true }
 
-	t.Run("succeeds after repeated missing HEAD polls", func(t *testing.T) {
+	t.Run("succeeds once HEAD appears without arbitrary wall-clock cap", func(t *testing.T) {
 		calls := 0
-		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, 200*time.Millisecond, 5*time.Millisecond, func(context.Context) error {
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, alwaysWait, func(context.Context) error {
 			calls++
 			if calls < 5 {
 				return recovery.ErrArchiveHeadMissing
@@ -101,7 +97,7 @@ func TestWaitForInitialArchiveHeadWith(t *testing.T) {
 	t.Run("stops immediately on non-missing error", func(t *testing.T) {
 		sentinel := errors.New("generation sealed")
 		calls := 0
-		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, 200*time.Millisecond, 5*time.Millisecond, func(context.Context) error {
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, alwaysWait, func(context.Context) error {
 			calls++
 			return sentinel
 		})
@@ -113,23 +109,30 @@ func TestWaitForInitialArchiveHeadWith(t *testing.T) {
 		}
 	})
 
-	t.Run("returns context error when cancelled", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		err := waitForInitialArchiveHeadWith(ctx, recovery.ErrArchiveHeadMissing, 200*time.Millisecond, 50*time.Millisecond, func(context.Context) error {
-			return recovery.ErrArchiveHeadMissing
-		})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-	})
-
-	t.Run("fails closed with missing HEAD when deadline expires", func(t *testing.T) {
-		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, 25*time.Millisecond, 5*time.Millisecond, func(context.Context) error {
+	t.Run("fails closed immediately when waiting is no longer allowed", func(t *testing.T) {
+		allowed := true
+		calls := 0
+		err := waitForInitialArchiveHeadWith(t.Context(), recovery.ErrArchiveHeadMissing, time.Millisecond, func() bool { return allowed }, func(context.Context) error {
+			calls++
+			allowed = false
 			return recovery.ErrArchiveHeadMissing
 		})
 		if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
 			t.Fatalf("expected ErrArchiveHeadMissing, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 poll before failing closed, got %d", calls)
+		}
+	})
+
+	t.Run("returns context error when cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := waitForInitialArchiveHeadWith(ctx, recovery.ErrArchiveHeadMissing, time.Hour, alwaysWait, func(context.Context) error {
+			return recovery.ErrArchiveHeadMissing
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
 }
