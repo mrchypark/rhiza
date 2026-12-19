@@ -19,8 +19,10 @@ jq -Ss '
   map(select(.kind != "Namespace")
     | if .metadata.namespace == "rhiza" then .metadata.namespace = "chart-test" else . end
     | if .subjects then .subjects |= map(if .namespace == "rhiza" then .namespace = "chart-test" else . end) else . end
-    | if .kind == "ClusterRole" or .kind == "ClusterRoleBinding" then .metadata.name += "-chart-test" else . end
-    | if .kind == "ClusterRoleBinding" then .roleRef.name += "-chart-test" else . end)
+    | if .kind == "ClusterRole" or .kind == "ClusterRoleBinding" or .kind == "ValidatingAdmissionPolicy" or .kind == "ValidatingAdmissionPolicyBinding" then .metadata.name += "-chart-test" else . end
+    | if .kind == "ClusterRoleBinding" then .roleRef.name += "-chart-test" else . end
+    | if .kind == "ValidatingAdmissionPolicyBinding" then .spec.policyName += "-chart-test" | .spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"] = "chart-test" else . end
+    | if .kind == "ValidatingAdmissionPolicy" then .spec.validations |= map(.expression |= gsub("system:serviceaccount:rhiza:rhiza-operator"; "system:serviceaccount:chart-test:rhiza-operator")) else . end)
   | sort_by(.kind, .metadata.name)
 ' "$work/docs" > "$work/expected"
 yq -o=json -I=0 '.' "$work/chart" > "$work/docs"

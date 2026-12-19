@@ -4,4 +4,5 @@ resources:
   - cluster-crd.yaml
   - crd.yaml
   - rbac.yaml
+  - replica-protection.yaml
   - deployment.yaml
