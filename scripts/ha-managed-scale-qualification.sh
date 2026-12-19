@@ -1118,6 +1118,18 @@ managed_functional_ops_combined() {
     managed_functional_stop_replica_watch
     return 1
   fi
+  k -n "$namespace" patch rhizacluster sql --type=merge -p '{"spec":{"automaticRecovery":"A"}}' > "$logs/ops-enable-auto-recovery.txt" || { managed_functional_stop_replica_watch; return 1; }
+  ops_arm_deadline=$(( $(date +%s) + 60 ))
+  while :; do
+    ops_armed=$(k -n "$namespace" get service rhiza-sql -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/embedded-guard-armed}' 2>/dev/null || true)
+    [ -n "$ops_armed" ] && break
+    [ "$(date +%s)" -lt "$ops_arm_deadline" ] || {
+      echo 'FAIL: automaticRecovery=A did not arm rhiza-sql service' >&2
+      managed_functional_stop_replica_watch
+      return 1
+    }
+    sleep 1
+  done
   ops_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   k -n "$namespace" annotate service rhiza-sql \
     "rhiza.mrchypark.dev/quorum-lost-since=$ops_now" \
