@@ -51,18 +51,6 @@ func TestClusterCRDHistoricalPendingRejectsUpdates(t *testing.T) {
 	t.Fatal("v1alpha2 schema missing")
 }
 
-func TestNoPVCBootstrapRetainsPeerCredentials(t *testing.T) {
-	data, err := os.ReadFile("no-pvc/statefulset-base.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, required := range []string{"name: rhiza-peer-credentials", "name: rhiza-object-store", "podManagementPolicy: Parallel", "type: OnDelete", "fieldPath: metadata.name"} {
-		if !strings.Contains(string(data), required) {
-			t.Fatalf("no-PVC bootstrap omits %q; voters must retain the fixed authenticated membership", required)
-		}
-	}
-}
-
 func TestManagedClusterExamples(t *testing.T) {
 	for _, file := range []string{"automatic-example.yaml", "../operator-managed/embedded-application.example.yaml"} {
 		data, err := os.ReadFile(file)
@@ -276,33 +264,6 @@ func assertPattern(t *testing.T, schema map[string]any, valid, invalid string) {
 	}
 	if !re.MatchString(valid) || re.MatchString(invalid) {
 		t.Fatalf("pattern %q: valid %q or invalid %q mismatch", re.String(), valid, invalid)
-	}
-}
-
-// The PDB must leave quorum intact for every supported voter count.
-func TestNoPVCPDBToleratesOneVoterAtATTime(t *testing.T) {
-	data, err := os.ReadFile("no-pvc/statefulset-base.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	found := false
-	for {
-		var doc map[string]any
-		if err := decoder.Decode(&doc); err != nil {
-			break
-		}
-		if doc["kind"] != "PodDisruptionBudget" {
-			continue
-		}
-		found = true
-		spec, _ := doc["spec"].(map[string]any)
-		if spec["maxUnavailable"] != 1 || spec["minAvailable"] != nil {
-			t.Fatalf("PodDisruptionBudget must tolerate one voter at a time: %v", spec)
-		}
-	}
-	if !found {
-		t.Fatal("no PodDisruptionBudget in the no-PVC base")
 	}
 }
 

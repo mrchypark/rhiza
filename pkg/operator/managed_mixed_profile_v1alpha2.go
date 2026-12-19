@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 
-	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
@@ -140,21 +139,6 @@ func managedControlProfile(obj map[string]json.RawMessage) (string, string, erro
 		return "", "", err
 	}
 	return protocol, assignment.Plan.EvidenceFormat, nil
-}
-
-func managedSQLReservationContextRequired(obj map[string]json.RawMessage) (bool, error) {
-	protocol, _, err := managedControlProfile(obj)
-	if err != nil {
-		return false, err
-	}
-	switch protocol {
-	case types.ManagedApplicationProtocolSQLKV, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol:
-		return true, nil
-	case "":
-		return false, nil
-	default:
-		return false, fmt.Errorf("unsupported application protocol")
-	}
 }
 
 func mixedComponentSize(value any, limit int) error {

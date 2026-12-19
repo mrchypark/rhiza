@@ -135,7 +135,7 @@ spec:
       spec:
         containers:
           - name: app
-            image: ghcr.io/mrchypark/rhiza-operator:v0.48.0
+            image: ghcr.io/mrchypark/rhiza-operator:v0.48.1
 ```
 
 For autoscaling, HPA or KEDA uses the `RhizaCluster` scale
@@ -307,12 +307,9 @@ immutable. TTL is mutable before or after completion, applies to Complete and
 Failed request records only, and remains subject to finalizer and evidence
 gates. Omitted TTL retains the record; it does not delete workloads or data.
 
-The existing `no-pvc/` StatefulSet inputs and fence manifests are retained as
-legacy references, not normal managed installation dependencies. Do not apply
-them as a current alpha2 recovery procedure. Legacy alpha1 operational examples
-have no conversion path, and `RHIZA_AUTOMATIC_RECOVERY=true` is rejected.
-Outside guarded recovery, manual DR still requires complete independent
-evidence and live activation authority.
+Legacy alpha1 operational examples have no conversion path, and
+`RHIZA_AUTOMATIC_RECOVERY=true` is rejected. Outside guarded recovery, manual
+DR still requires complete independent evidence and live activation authority.
 
 ## Phase-two status and queue components
 

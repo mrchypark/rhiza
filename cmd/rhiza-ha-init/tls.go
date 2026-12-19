@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 
 	"github.com/mrchypark/rhiza/internal/hainit"
@@ -67,8 +66,4 @@ func loadManagedServerTLS(paths managedTLSPaths) (tls.Certificate, *x509.CertPoo
 		return tls.Certificate{}, nil, errors.New("managed TLS client CA contains no certificate")
 	}
 	return certificate, roots, nil
-}
-
-func managedReadyClient(paths managedTLSPaths, caFile, serverName string) (*http.Client, error) {
-	return hainit.ManagedReadyClient(paths, caFile, serverName)
 }

@@ -146,11 +146,11 @@ spec:
 kubectl apply -f deploy/operator-managed/watch-rbac.yaml
 yq 'select(.kind == "Namespace" or (.kind == "RoleBinding" and .metadata.name == "rhiza-operator"))' \
   deploy/operator-managed/target-namespace.example.yaml | kubectl apply -f -
-kubectl apply -f deploy/operator-managed/pvc-rbac.example.yaml
+kubectl apply -f deploy/operator-managed/managed-pvc-rbac.example.yaml
 ```
 
 첫 번째 RoleBinding은 대상 안에서만 `rhiza/rhiza-operator`에 관리형 권한을 부여한다.
-[추가 Role과 RoleBinding](../deploy/operator-managed/pvc-rbac.example.yaml)은
+[추가 Role과 RoleBinding](../deploy/operator-managed/managed-pvc-rbac.example.yaml)은
 PVC 조회, StatefulSet 조회·생성, ConfigMap 생성을 허용한다. PVC 삭제 권한은 없다.
 PVC 앱은 Kubernetes API 토큰을 자동 마운트하지 않으며 관리형 Host의 status 수정 권한도 필요 없다.
 네임스페이스를 변경하면 두 바인딩의 대상과 주체를 함께 확인한다.

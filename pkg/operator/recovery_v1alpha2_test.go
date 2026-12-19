@@ -33,17 +33,6 @@ type stubV1Alpha2Fencer struct {
 	matchHash bool
 }
 
-func (f *stubV1Alpha2Fencer) FenceGeneration(_ context.Context, scope V1Alpha2FenceScope) (*FenceProof, error) {
-	f.seen = &scope
-	if f.proof != nil && f.matchHash {
-		p := *f.proof
-		p.BindingUID = scope.BindingUID
-		p.RequestHash = hashJSON(scope)
-		return &p, f.err
-	}
-	return f.proof, f.err
-}
-
 func testV1Alpha2ClusterWithArchive(t *testing.T, durability types.ObjectStoreDurability, capture ...func(*recovery.Manager, *quepaxa.Core)) (*V1Alpha2StatusStore, V1Alpha2ClusterRef, thanosobjstore.Bucket, string, quepaxa.Cluster, func() int) {
 	t.Helper()
 	return testV1Alpha2ClusterWithCodec(t, durability, "", capture...)
@@ -811,4 +800,3 @@ func TestBeforeAckRecoveryRestoresWinningSeal(t *testing.T) {
 func (v testBeforeAckGuards) VerifyBeforeAckGuards(ctx context.Context, s V1Alpha2GuardScope) error {
 	return v(ctx, s)
 }
-

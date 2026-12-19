@@ -27,14 +27,6 @@ func managedConfig(ctx context.Context, kube *operator.Kubernetes, ref operator.
 	return managedbootstrap.ManagedConfig(ctx, kube, ref, podName, podUID, identityPath, handoffPath, profile)
 }
 
-func managedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref operator.V1Alpha2ClusterRef, podUID, identityPath string, profile operator.V1Alpha2RuntimeProfile, plan operator.V1Alpha2BootstrapPlan) (managedsql.Config, error) {
-	return managedbootstrap.ManagedRuntimeConfig(ctx, kube, ref, podUID, identityPath, profile, plan)
-}
-
-func serveManaged(ctx context.Context, cfg managedsql.Config, listen string) (resultErr error) {
-	return serveManagedWithTLS(ctx, cfg, listen, managedTLSPaths{})
-}
-
 func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen string, paths managedTLSPaths) (resultErr error) {
 	host, err := managedsql.Open(ctx, cfg)
 	if host != nil {

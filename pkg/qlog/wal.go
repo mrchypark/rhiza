@@ -947,13 +947,6 @@ func visitCompactedEntries(base Entry, retainedValues map[[32]byte][]byte, prefi
 	return nil
 }
 
-// readAll reads all entries from a segment.
-func (s *Segment) readAll() ([]Entry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.scan(false)
-}
-
 // scan validates every entry. Only the active segment may repair a torn final
 // write; immutable older segments fail closed on any truncation or corruption.
 func (s *Segment) scan(repairTail bool) ([]Entry, error) {

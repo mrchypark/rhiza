@@ -20,11 +20,3 @@ type SlotRange struct {
 	Start Slot
 	End   Slot // exclusive
 }
-
-func (r SlotRange) Len() uint64 {
-	return uint64(r.End) - uint64(r.Start)
-}
-
-func (r SlotRange) Contains(s Slot) bool {
-	return s >= r.Start && s < r.End
-}

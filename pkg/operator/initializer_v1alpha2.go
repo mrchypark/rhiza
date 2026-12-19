@@ -25,7 +25,7 @@ import (
 // may contain credentials: keep its JSON in a private file/Secret, never status
 // or logs. Only the reference main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
-	ApplicationProtocol string     `json:",omitempty"`
+	ApplicationProtocol string `json:",omitempty"`
 	InitImage           string
 	WriterImage         string     `json:",omitempty"`
 	Service             string     `json:",omitempty"`
@@ -333,16 +333,6 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	return committed()
-}
-
-func ownerReferences(meta map[string]any) []v1alpha2BootstrapOwner {
-	var result []v1alpha2BootstrapOwner
-	for _, raw := range list(meta["ownerReferences"]) {
-		o := asObject(raw)
-		controller, _ := o["controller"].(bool)
-		result = append(result, v1alpha2BootstrapOwner{APIVersion: str(o["apiVersion"]), Kind: str(o["kind"]), Name: str(o["name"]), UID: str(o["uid"]), Controller: &controller})
-	}
-	return result
 }
 
 // Admit only deterministic API defaults; unexpected injected fields fail closed.
