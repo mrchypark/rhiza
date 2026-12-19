@@ -136,3 +136,40 @@ func TestWaitForInitialArchiveHeadWith(t *testing.T) {
 		}
 	})
 }
+
+func TestCanWaitForInitialArchiveHeadBeforeAck(t *testing.T) {
+	newFresh := func() *Node {
+		n := New(&types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck})
+		n.archive = &recovery.Manager{}
+		n.managedStartup = &ManagedStartupConfig{
+			ExperimentalGenerationGuard: true,
+			Identity:                    ManagedStartupIdentity{Fresh: true},
+		}
+		return n
+	}
+
+	t.Run("allows fresh voter after application start when HEAD never observed", func(t *testing.T) {
+		n := newFresh()
+		n.managedApplicationStartDone.Store(true)
+		if !n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected fresh voter with unobserved HEAD to wait during before_ack")
+		}
+	})
+
+	t.Run("fails closed once HEAD has been observed", func(t *testing.T) {
+		n := newFresh()
+		n.managedApplicationStartDone.Store(true)
+		n.managedArchiveHeadObserved.Store(true)
+		if n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected node that previously observed HEAD to fail closed")
+		}
+	})
+
+	t.Run("fails closed for existing registered WAL", func(t *testing.T) {
+		n := newFresh()
+		n.managedStartup.existingRegisteredWAL = true
+		if n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected existing registered WAL to fail closed")
+		}
+	})
+}

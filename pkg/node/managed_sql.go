@@ -857,6 +857,7 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 	if err != nil {
 		return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, err)
 	}
+	n.managedArchiveHeadObserved.Store(true)
 	// BeforeAck coverage is per response, even when the live read was shared.
 	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync && through > tip {
 		return fmt.Errorf("%w: managed archive does not cover response", network.ErrDurabilityUnavailable)
@@ -892,6 +893,21 @@ func (n *Node) canWaitForInitialArchiveHead() bool {
 		n.managedStartup.Identity.Fresh &&
 		!n.managedStartup.existingRegisteredWAL &&
 		!n.managedApplicationStartDone.Load() &&
+		n.archive != nil &&
+		n.archive.Tip() == 0
+}
+
+// canWaitForInitialArchiveHeadBeforeAck allows a fresh original voter whose
+// recordManagedApplicationStart already ran at tip 0 to wait for a peer's
+// first archive HEAD publication during before_ack sync, as long as this node
+// has never observed a HEAD yet. Once any HEAD has been observed, a missing
+// HEAD fails closed immediately.
+func (n *Node) canWaitForInitialArchiveHeadBeforeAck() bool {
+	return n.managedStartup != nil &&
+		n.managedStartup.ExperimentalGenerationGuard &&
+		n.managedStartup.Identity.Fresh &&
+		!n.managedStartup.existingRegisteredWAL &&
+		!n.managedArchiveHeadObserved.Load() &&
 		n.archive != nil &&
 		n.archive.Tip() == 0
 }
@@ -932,10 +948,12 @@ func waitForInitialArchiveHeadWith(ctx context.Context, missing error, interval 
 
 func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slot quepaxa.Slot) error {
 	err := n.archive.SyncThrough(ctx, core, slot)
-	if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHead() {
+	if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHeadBeforeAck() {
 		return err
 	}
-	if err := n.waitForInitialArchiveHead(ctx, err); err != nil {
+	if err := waitForInitialArchiveHeadWith(ctx, err, initialArchiveHeadPollInterval, n.canWaitForInitialArchiveHeadBeforeAck, func(ctx context.Context) error {
+		return n.checkManagedGeneration(ctx, 0)
+	}); err != nil {
 		return err
 	}
 	return n.archive.SyncThrough(ctx, core, slot)
