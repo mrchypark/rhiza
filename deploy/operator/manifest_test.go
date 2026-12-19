@@ -267,6 +267,25 @@ func assertPattern(t *testing.T, schema map[string]any, valid, invalid string) {
 	}
 }
 
+func TestReplicaProtectionGuardsSubResourceKey(t *testing.T) {
+	paths := []string{
+		"replica-protection.yaml",
+		"../helm/rhiza-operator/templates/replica-protection.yaml",
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		text := string(data)
+		total := strings.Count(text, "request.subResource == 'scale'")
+		guarded := strings.Count(text, "has(request.subResource) && request.subResource == 'scale'")
+		if total == 0 || total != guarded {
+			t.Fatalf("%s has %d unguarded request.subResource comparisons (total=%d, guarded=%d)", p, total-guarded, total, guarded)
+		}
+	}
+}
+
 // The normal v1alpha2 Role excludes legacy fencing and StatefulSet control.
 func TestOperatorRoleCoversControllerWrites(t *testing.T) {
 	required := map[string][]string{

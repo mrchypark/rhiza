@@ -58,13 +58,27 @@ func (s V1Alpha2AdmissionSnapshot) ReplicaCheck() (V1Alpha2ReplicaCheck, bool, e
 // replica step recorded it, or the immutable initial roster before the first
 // completed step. Genesis bootstrap history remains separately available.
 func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
+	if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) > 0 {
+		// A terminal 1-Pod repair replaces OldNodeID without always rewriting
+		// status.appliedVoterIDs. When an active replicaStep shares the repair's
+		// configID (or appliedVoterIDs is absent) and appliedVoterIDs still lists
+		// the replaced voter at the same count, prefer the repair's certified roster.
+		if s.appliedVoterIDs == nil && s.appliedVoterCount != nil && len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount) {
+			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
+			slices.Sort(ids)
+			return ids, nil
+		}
+		if s.appliedVoterIDs != nil && s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID &&
+			len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) && slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
+			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
+			slices.Sort(ids)
+			return ids, nil
+		}
+	}
 	if s.appliedVoterIDs != nil {
 		return slices.Clone(s.appliedVoterIDs), nil
 	}
 	if s.appliedVoterCount != nil {
-		if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount) {
-			return slices.Clone(s.repair.Plan.FinalVoterIDs), nil
-		}
 		plan, err := s.BootstrapPlan()
 		if err == nil && len(plan.Members) == int(*s.appliedVoterCount) {
 			ids := make([]types.NodeID, 0, len(plan.Members))
