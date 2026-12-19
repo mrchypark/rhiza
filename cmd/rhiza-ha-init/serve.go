@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrchypark/rhiza/internal/hainit"
 	"github.com/mrchypark/rhiza/pkg/managedbootstrap"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -53,7 +54,7 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 	if err != nil {
 		return err
 	}
-	if paths.enabled() {
+	if paths.Enabled() {
 		config, err := newManagedServerTLSConfig(paths)
 		if err != nil {
 			_ = listener.Close()
@@ -90,23 +91,7 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 // The private reference host does not expose the node's HTTP server. Prove
 // quorum through a real linearizable managed read, never local readiness.
 func checkReady(ctx context.Context, client *http.Client, endpoint, token string) error {
-	if token == "" {
-		return errors.New("private API authentication token required")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return errors.New("invalid readiness endpoint")
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New("managed host not ready")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return errors.New("managed host not ready")
-	}
-	return nil
+	return hainit.CheckReady(ctx, client, endpoint, token)
 }
 
 func managedOperationUnavailable(w http.ResponseWriter, operation string, err error) {

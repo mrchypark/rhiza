@@ -4,6 +4,7 @@ on:
     paths:
       - "cmd/rhiza-operator/**"
       - "cmd/rhiza-ha-init/**"
+      - "internal/hainit/**"
       - "pkg/operator/**"
       - "pkg/managedbootstrap/**"
       - "deploy/**"
@@ -128,7 +129,7 @@ jobs:
           retention-days: 1
 
   actual-operator-autoscale:
-    needs: build-operator-image
+    needs: build-ffi-contract-image
     strategy:
       fail-fast: true
       matrix:
@@ -226,16 +227,17 @@ jobs:
             if [ "$status" -ne 0 ]; then failed=1; fi
           done
           test "$failed" = 0
-      - name: Download prebuilt operator image
+      - name: Download prebuilt ffi-contract image
         uses: actions/download-artifact@v4
         with:
-          name: bootstrap-image-operator-${{ github.run_id }}
+          name: bootstrap-image-ffi-contract-${{ github.run_id }}
           path: ${{ runner.temp }}/prebuilt-image
       - name: Actual HPA and KEDA 3 to 5 to 3 and exact final rows
         timeout-minutes: 25
         shell: sh
         env:
-          RHIZA_MANAGED_PREBUILT_IMAGE_TAR: ${{ runner.temp }}/prebuilt-image/operator.tar
+          RHIZA_MANAGED_PREBUILT_IMAGE_TAR: ${{ runner.temp }}/prebuilt-image/ffi-contract.tar
+          RHIZA_REF_SERVER_BIN: /usr/local/libexec/rhiza-ha-init
           RHIZA_AUTOSCALE_APPROVED: "yes"
           RHIZA_AUTOSCALE_CONTROLLERS: ${{ matrix.controller }}
           RHIZA_METRICS_MANIFEST: ${{ runner.temp }}/operator-autoscale-tools/metrics.yaml
@@ -507,7 +509,7 @@ jobs:
           fi
 
   functional-qualification:
-    needs: build-operator-image
+    needs: build-ffi-contract-image
     strategy:
       fail-fast: true
       matrix:
@@ -556,16 +558,17 @@ jobs:
           sh -n scripts/ha-managed-scale-qualification.sh
           sh -n scripts/test-ha-managed-bootstrap.sh
           sh scripts/ha-managed-scale-qualification.sh --self-test
-      - name: Download prebuilt operator image
+      - name: Download prebuilt ffi-contract image
         uses: actions/download-artifact@v4
         with:
-          name: bootstrap-image-operator-${{ github.run_id }}
+          name: bootstrap-image-ffi-contract-${{ github.run_id }}
           path: ${{ runner.temp }}/prebuilt-image
       - name: Real managed functional qualification
         env:
-          RHIZA_MANAGED_PREBUILT_IMAGE_TAR: ${{ runner.temp }}/prebuilt-image/operator.tar
+          RHIZA_MANAGED_PREBUILT_IMAGE_TAR: ${{ runner.temp }}/prebuilt-image/ffi-contract.tar
+          RHIZA_REF_SERVER_BIN: /usr/local/libexec/rhiza-ha-init
           RHIZA_MANAGED_BUCKET_SETUP: ./scripts/ha-managed-bucket-setup
-          RHIZA_MANAGED_TEST_DOCKERFILE: Dockerfile.operator
+          RHIZA_MANAGED_TEST_DOCKERFILE: Dockerfile.managed-ffi-contract
           RHIZA_MANAGED_FIXTURE_CASE: internal
           RHIZA_MANAGED_FIXTURE_PROVIDER: s3
           RHIZA_MANAGED_FUNCTIONAL_SCENARIO: ${{ matrix.scenario }}

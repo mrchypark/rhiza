@@ -7,20 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"time"
+
+	"github.com/mrchypark/rhiza/internal/hainit"
 )
 
-type managedTLSPaths struct {
-	CertFile     string
-	KeyFile      string
-	ClientCAFile string
-}
+type managedTLSPaths = hainit.ManagedTLSPaths
 
-func (p managedTLSPaths) enabled() bool {
-	return p.CertFile != "" || p.KeyFile != "" || p.ClientCAFile != ""
-}
-
-func (p managedTLSPaths) validate() error {
+func validateManagedTLSPaths(p managedTLSPaths) error {
 	if p.CertFile == "" && p.KeyFile == "" && p.ClientCAFile == "" {
 		return nil
 	}
@@ -31,7 +24,7 @@ func (p managedTLSPaths) validate() error {
 }
 
 func newManagedServerTLSConfig(paths managedTLSPaths) (*tls.Config, error) {
-	if err := paths.validate(); err != nil {
+	if err := validateManagedTLSPaths(paths); err != nil {
 		return nil, err
 	}
 	if _, _, err := loadManagedServerTLS(paths); err != nil {
@@ -77,33 +70,5 @@ func loadManagedServerTLS(paths managedTLSPaths) (tls.Certificate, *x509.CertPoo
 }
 
 func managedReadyClient(paths managedTLSPaths, caFile, serverName string) (*http.Client, error) {
-	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if caFile == "" && !paths.enabled() {
-		return client, nil
-	}
-	if caFile == "" {
-		return nil, errors.New("managed TLS readiness requires a CA file")
-	}
-	if (paths.CertFile == "") != (paths.KeyFile == "") {
-		return nil, errors.New("managed TLS client requires both certificate and key files")
-	}
-	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
-	if paths.CertFile != "" {
-		certificate, err := tls.LoadX509KeyPair(paths.CertFile, paths.KeyFile)
-		if err != nil {
-			return nil, errors.New("invalid managed TLS client certificate")
-		}
-		config.Certificates = []tls.Certificate{certificate}
-	}
-	data, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, errors.New("managed TLS readiness CA unavailable")
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(data) {
-		return nil, errors.New("managed TLS readiness CA contains no certificate")
-	}
-	config.RootCAs = roots
-	client.Transport = &http.Transport{TLSClientConfig: config}
-	return client, nil
+	return hainit.ManagedReadyClient(paths, caFile, serverName)
 }
