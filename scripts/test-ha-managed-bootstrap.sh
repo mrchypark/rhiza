@@ -387,10 +387,22 @@ owned=1
 kind create cluster --name "$cluster" --kubeconfig "$kubeconfig" --wait 120s > "$logs/create.txt" 2>&1
 if [ "$published_install_only" = false ]; then
   built=1
-  docker build -f "${RHIZA_MANAGED_TEST_DOCKERFILE:-Dockerfile.operator}" -t "$image" . > "$logs/build.txt" 2>&1
+  if [ -n "${RHIZA_MANAGED_PREBUILT_IMAGE_TAR-}" ]; then
+    loaded_ref=$(docker load -i "$RHIZA_MANAGED_PREBUILT_IMAGE_TAR" | awk '/Loaded image:/ {print $3; exit}')
+    [ -n "$loaded_ref" ]
+    docker tag "$loaded_ref" "$image" > "$logs/build.txt" 2>&1
+  else
+    docker build -f "${RHIZA_MANAGED_TEST_DOCKERFILE:-Dockerfile.operator}" -t "$image" . > "$logs/build.txt" 2>&1
+  fi
   kind load docker-image --name "$cluster" "$image" > "$logs/load.txt" 2>&1
   if [ "$embedded_app" = true ]; then
-    docker build -f examples/managed-embedded-app/Dockerfile -t "$app_image" . > "$logs/app-build.txt" 2>&1
+    if [ -n "${RHIZA_MANAGED_PREBUILT_APP_IMAGE_TAR-}" ]; then
+      loaded_app=$(docker load -i "$RHIZA_MANAGED_PREBUILT_APP_IMAGE_TAR" | awk '/Loaded image:/ {print $3; exit}')
+      [ -n "$loaded_app" ]
+      docker tag "$loaded_app" "$app_image" > "$logs/app-build.txt" 2>&1
+    else
+      docker build -f examples/managed-embedded-app/Dockerfile -t "$app_image" . > "$logs/app-build.txt" 2>&1
+    fi
     app_built=1
     docker image inspect "$app_image" > "$logs/app-image.json"
     jq -e 'length==1 and .[0].Config.Entrypoint==["/managed-embedded-app"]' "$logs/app-image.json" >/dev/null
