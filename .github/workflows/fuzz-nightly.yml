@@ -1,0 +1,69 @@
+name: Nightly Fuzzing
+
+on:
+  schedule:
+    # 18:00 UTC (03:00 KST) daily
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "Per-target fuzz duration (Go duration syntax)"
+        required: false
+        default: "30s"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go fuzz targets
+        env:
+          FUZZTIME: ${{ inputs.fuzztime || '30s' }}
+        run: |
+          set -eu
+          failed=0
+          targets="
+            ./internal/types:FuzzDecodeSQLBatch
+            ./internal/types:FuzzDecodeKVBatch
+            ./internal/types:FuzzDecodeNotifyCommand
+            ./internal/types:FuzzDecodeManagedKVBatch
+            ./internal/types:FuzzDecodeManagedGraphOriginal
+            ./internal/types:FuzzDecodeReadBarrier
+            ./pkg/partition:FuzzDecodeBlock
+            ./pkg/qlog:FuzzDecodeEntry
+            ./pkg/quepaxa:FuzzDecodeCertificate
+            ./pkg/quepaxa:FuzzDecodeCheckpointSeal
+            ./pkg/quepaxa:FuzzDecodeLeaderSchedule
+            ./pkg/quepaxa:FuzzDecodeReconfiguration
+            ./pkg/quepaxa:FuzzDecodeReadBarrier
+            ./pkg/recovery:FuzzDecodeArchiveExtent
+            ./pkg/recovery:FuzzDecodeArchiveHead
+            ./pkg/recovery:FuzzDecodeBaseDecision
+            ./pkg/operator:FuzzValidRuntimeProfileKey
+          "
+          for entry in $targets; do
+            pkg="${entry%%:*}"
+            fn="${entry##*:}"
+            echo "=== Fuzzing ${pkg} ${fn} (${FUZZTIME}) ==="
+            if ! go test -run='^$' -fuzz="^${fn}\$" -fuzztime="$FUZZTIME" "$pkg"; then
+              echo "FAIL: ${pkg} ${fn}" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Upload failing fuzz corpora
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-corpora-${{ github.run_id }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: warn
+          retention-days: 14
