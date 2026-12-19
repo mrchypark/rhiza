@@ -1064,6 +1064,74 @@ managed_functional_quorum() {
   printf '%s\n' 'PASS: forced physical Deployment 3->2->3 replacement followed by 3->2->1; concurrent HTTP code inventory and ACK/local checks retained; one survivor served only explicit local reads while writes and linearizable reads failed closed; this is a forced disaster test, not an ordinary 1->3 auto-repair claim' > "$logs/functional-result.txt"
 }
 
+managed_functional_ops_combined() {
+  # 1. Verify ValidatingAdmissionPolicy blocks external /scale mutation while
+  # allowing non-scale Deployment UPDATEs (e.g. rollout restart) where
+  # request.subResource is omitted.
+  ops_dep=$(k -n "$namespace" get deployments -l "$selector" -o jsonpath='{.items[0].metadata.name}') || return 1
+  [ -n "$ops_dep" ] || { echo 'FAIL: missing writer Deployment for ops-combined' >&2; return 1; }
+  if k -n "$namespace" scale "deployment/$ops_dep" --replicas=2 --dry-run=server > "$logs/ops-vap-scale.stdout" 2> "$logs/ops-vap-scale.stderr"; then
+    echo 'FAIL: ValidatingAdmissionPolicy allowed external deployment /scale mutation' >&2
+    return 1
+  fi
+  if ! k -n "$namespace" rollout restart "deployment/$ops_dep" --dry-run=server > "$logs/ops-vap-restart.stdout" 2> "$logs/ops-vap-restart.stderr"; then
+    echo 'FAIL: ValidatingAdmissionPolicy rejected non-scale rollout restart UPDATE' >&2
+    cat "$logs/ops-vap-restart.stderr" >&2 || true
+    return 1
+  fi
+  # 2. Scale 3 -> 5, inject stale quorum-lost-since clock during 1-Pod
+  # replacement while 4/5 quorum stays healthy, verify auto-clear, then
+  # scale back 5 -> 3 and verify committed rows remain readable.
+  managed_functional_external_observe 3 ops-baseline bootstrap || return 1
+  k -n "$namespace" get deployment rhiza-operator -o json > "$logs/functional-operator-ops-baseline-deployment.json" || return 1
+  k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json > "$logs/functional-operator-ops-baseline-pods.json" || return 1
+  ops_op_pod=$(jq -er '.items[0].metadata.uid' "$logs/functional-operator-ops-baseline-pods.json") || return 1
+  ops_op_dep=$(jq -er '.metadata.uid' "$logs/functional-operator-ops-baseline-deployment.json") || return 1
+  ops_op_ctrs=$(managed_functional_operator_container_identity "$logs/functional-operator-ops-baseline-pods.json") || return 1
+  managed_functional_start_replica_watch || { managed_functional_stop_replica_watch; return 1; }
+  if ! k -n "$namespace" scale rhizacluster/sql --replicas=5 > "$logs/ops-scale-5.txt"; then
+    managed_functional_stop_replica_watch
+    return 1
+  fi
+  if ! managed_functional_wait_external_scale 5 ops-5 add "$ops_op_pod" "$ops_op_dep" "$ops_op_ctrs"; then
+    managed_functional_stop_replica_watch
+    return 1
+  fi
+  ops_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  k -n "$namespace" annotate service rhiza-sql \
+    "rhiza.mrchypark.dev/quorum-lost-since=$ops_now" \
+    "rhiza.mrchypark.dev/quorum-lost-source=$uid" --overwrite > "$logs/ops-stale-annotate.txt" || { managed_functional_stop_replica_watch; return 1; }
+  ops_victim=$(k -n "$namespace" get pods -l "$selector" -o jsonpath='{.items[0].metadata.name}') || { managed_functional_stop_replica_watch; return 1; }
+  k -n "$namespace" delete pod "$ops_victim" --wait=false > "$logs/ops-delete-victim.txt" || { managed_functional_stop_replica_watch; return 1; }
+  ops_deadline=$(( $(date +%s) + 180 ))
+  while :; do
+    ops_suspect=$(k -n "$namespace" get service rhiza-sql -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/quorum-lost-since}' 2>/dev/null || true)
+    ops_ready=$(k -n "$namespace" get pods -l "$selector" -o json | jq '[.items[] | select(.metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))] | length')
+    if [ -z "$ops_suspect" ] && [ "$ops_ready" = 5 ]; then
+      break
+    fi
+    [ "$(date +%s)" -lt "$ops_deadline" ] || {
+      echo "FAIL: stale quorum-lost-since=$ops_suspect or ready=$ops_ready did not converge to cleared+5/5" >&2
+      managed_functional_stop_replica_watch
+      return 1
+    }
+    sleep 2
+  done
+  if ! k -n "$namespace" scale rhizacluster/sql --replicas=3 > "$logs/ops-scale-3.txt"; then
+    managed_functional_stop_replica_watch
+    return 1
+  fi
+  if ! managed_functional_wait_external_scale 3 ops-3 leave "$ops_op_pod" "$ops_op_dep" "$ops_op_ctrs"; then
+    managed_functional_stop_replica_watch
+    return 1
+  fi
+  managed_functional_stop_replica_watch
+  run_client ops-combined-readback query \
+    '{"sql":"SELECT id,value FROM bootstrap_ci WHERE id=1","consistency":"linearizable"}' || return 1
+  jq -e '.rows==[[1,"real-kubelet"]]' "$logs/ops-combined-readback.json" >/dev/null || return 1
+  printf '%s\n' 'PASS: ops-combined verified VAP (/scale denied, rollout restart allowed), 3->5 scale-up, stale quorum-lost-since auto-clear during 1-Pod replacement, and 5->3 scale-down with linearizable readback' > "$logs/functional-ops-combined-result.txt"
+}
+
 managed_functional_qualification() {
   [ "${fixture_case-}" = internal ] && [ "${fixture_provider-}" = s3 ] || {
     echo 'functional qualification requires the internal S3 fixture' >&2
@@ -1074,6 +1142,7 @@ managed_functional_qualification() {
     quorum) managed_functional_quorum ;;
     external-scale) managed_functional_external_scale ;;
     external-high) managed_functional_external_high ;;
+    ops-combined) managed_functional_ops_combined ;;
     *) return 2 ;;
   esac
 }
