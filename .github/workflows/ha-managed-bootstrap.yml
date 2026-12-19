@@ -24,22 +24,9 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  build-images:
+  build-operator-image:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - name: operator
-            dockerfile: Dockerfile.operator
-            tag: rhiza-ci:operator
-          - name: ffi-contract
-            dockerfile: Dockerfile.managed-ffi-contract
-            tag: rhiza-ci:ffi-contract
-          - name: embedded-app
-            dockerfile: examples/managed-embedded-app/Dockerfile
-            tag: rhiza-ci:embedded-app
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -48,24 +35,78 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: Dockerfile.operator
           load: true
-          tags: ${{ matrix.tag }}
-          cache-from: type=gha,scope=bootstrap-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=bootstrap-${{ matrix.name }}
+          tags: rhiza-ci:operator
+          cache-from: type=gha,scope=bootstrap-operator
+          cache-to: type=gha,mode=max,scope=bootstrap-operator
       - name: Export image tarball
         run: |
           mkdir -p "$RUNNER_TEMP/prebuilt-image"
-          docker save "${{ matrix.tag }}" -o "$RUNNER_TEMP/prebuilt-image/${{ matrix.name }}.tar"
+          docker save rhiza-ci:operator -o "$RUNNER_TEMP/prebuilt-image/operator.tar"
       - uses: actions/upload-artifact@v4
         with:
-          name: bootstrap-image-${{ matrix.name }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/prebuilt-image/${{ matrix.name }}.tar
+          name: bootstrap-image-operator-${{ github.run_id }}
+          path: ${{ runner.temp }}/prebuilt-image/operator.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  build-ffi-contract-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.managed-ffi-contract
+          load: true
+          tags: rhiza-ci:ffi-contract
+          cache-from: type=gha,scope=bootstrap-ffi-contract
+          cache-to: type=gha,mode=max,scope=bootstrap-ffi-contract
+      - name: Export image tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/prebuilt-image"
+          docker save rhiza-ci:ffi-contract -o "$RUNNER_TEMP/prebuilt-image/ffi-contract.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-image-ffi-contract-${{ github.run_id }}
+          path: ${{ runner.temp }}/prebuilt-image/ffi-contract.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  build-embedded-app-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: examples/managed-embedded-app/Dockerfile
+          load: true
+          tags: rhiza-ci:embedded-app
+          cache-from: type=gha,scope=bootstrap-embedded-app
+          cache-to: type=gha,mode=max,scope=bootstrap-embedded-app
+      - name: Export image tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/prebuilt-image"
+          docker save rhiza-ci:embedded-app -o "$RUNNER_TEMP/prebuilt-image/embedded-app.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-image-embedded-app-${{ github.run_id }}
+          path: ${{ runner.temp }}/prebuilt-image/embedded-app.tar
           if-no-files-found: error
           retention-days: 1
 
   actual-operator-autoscale:
-    needs: build-images
+    needs: build-operator-image
     strategy:
       fail-fast: true
       matrix:
@@ -279,7 +320,7 @@ jobs:
           fi
 
   embedded-app-bootstrap:
-    needs: build-images
+    needs: [build-operator-image, build-embedded-app-image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -357,7 +398,7 @@ jobs:
           fi
 
   bootstrap:
-    needs: build-images
+    needs: build-ffi-contract-image
     strategy:
       fail-fast: true
       matrix:
@@ -444,7 +485,7 @@ jobs:
           fi
 
   functional-qualification:
-    needs: build-images
+    needs: build-operator-image
     strategy:
       fail-fast: true
       matrix:

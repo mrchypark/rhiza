@@ -78,7 +78,7 @@ func TestWorkflowExcludesRawKindArtifacts(t *testing.T) {
 					continue
 				}
 				p := strings.TrimSpace(step.With.Path)
-				if file == "ha-managed-bootstrap.yml" && jobName == "build-images" && p == "${{ runner.temp }}/prebuilt-image/${{ matrix.name }}.tar" {
+				if file == "ha-managed-bootstrap.yml" && (jobName == "build-operator-image" && p == "${{ runner.temp }}/prebuilt-image/operator.tar" || jobName == "build-ffi-contract-image" && p == "${{ runner.temp }}/prebuilt-image/ffi-contract.tar" || jobName == "build-embedded-app-image" && p == "${{ runner.temp }}/prebuilt-image/embedded-app.tar") {
 					continue
 				}
 				if p != allowed {
