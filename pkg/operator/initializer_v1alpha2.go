@@ -758,7 +758,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if profile.HasGuardProfile() && strings.HasPrefix(ref.Name, guardTargetPrefix) {
 		// A generated CR is never a genesis request. Only its predecessor
 		// can release the staged candidate, including after a restart.
-		snapshot, err = selectedGuardSuccessor(ctx, kube, ref, profile)
+		snapshot, profile, err = selectedGuardSuccessorWithProfile(ctx, kube, ref, profile)
 		if err != nil || snapshot.object == nil {
 			return err
 		}

@@ -50,13 +50,16 @@ func TestPlannedNoPVCImageUpgradeTarget(t *testing.T) {
 		t.Fatalf("target profile/spec mismatch: %+v %+v", targetProfile, targetSpec.RuntimeProfileRef)
 	}
 
-	// Mutable tag must be rejected.
+	// Mutable tag must be rejected both by detection and planner.
 	bad := spec
 	bad.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
 		Name:  "app",
 		Image: "example/sql:v2",
 		Ports: spec.Workload.PodTemplate.Spec.Containers[0].Ports,
 	}}
+	if isNoPVCImageUpgrade(bad, p) {
+		t.Fatal("expected mutable tag to be rejected by isNoPVCImageUpgrade")
+	}
 	if _, _, _, err := plannedNoPVCImageUpgradeTarget(bad, p, reqID); err == nil {
 		t.Fatal("expected mutable tag rejection for NoPVC blue-green upgrade")
 	}

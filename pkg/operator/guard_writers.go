@@ -68,7 +68,7 @@ func activeGuardReplicaSet(items []object, deploymentUID, depRevision string, de
 			activeUID = uid
 			continue
 		}
-		if number(nested(item, "spec", "replicas")) != 0 || number(nested(item, "status", "replicas")) != 0 {
+		if rawSpec, rawStatus := nested(item, "spec", "replicas"), nested(item, "status", "replicas"); (rawSpec != nil && number(rawSpec) != 0) || (rawStatus != nil && number(rawStatus) != 0) {
 			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
 		}
 	}
@@ -218,10 +218,12 @@ func (g *guardWriters) verifySourceWriters(ctx context.Context, stage guardStage
 	return g.verifyWritersMode(ctx, stage, true)
 }
 
-// Guarded assignments keep the immutable image/template/profile and one
-// revision-one ReplicaSet. Target verification requires the exact certified
-// roster; source verification also tolerates deleted voters and unstarted
-// Init-gated Deployment replacement Pods so scaling and GuardOnly DR remain live.
+// Guarded assignments keep the immutable image/template/profile and an active
+// ReplicaSet matching the Deployment revision (zero-replica retired
+// ReplicaSets from kubectl rollout restart are permitted). Target verification
+// requires the exact certified roster; source verification also tolerates
+// deleted voters and unstarted Init-gated Deployment replacement Pods so
+// scaling and GuardOnly DR remain live.
 func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, allowSourceReplacements bool) ([]object, error) {
 	k, p := g.kube, g.profile
 	if allowSourceReplacements && g.sourceProfile != nil {

@@ -384,12 +384,17 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return nil
 	}
 	if upgrade {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec)
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
 		return err
+	}
+	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
+			return err
+		}
 	}
 	if !hasV1Alpha2Transition(admission.Transition()) {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
@@ -422,6 +427,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	// checks the exact operation, source and target before resuming.
 	if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+			if len(sourcePods) == 0 {
+				return fmt.Errorf("writer deployment scaled to zero while automaticRecovery is OFF")
+			}
 			return clearGuardClockWhenDisabled(ctx, k, path, svc)
 		}
 		// A Service replacement, assignment change or new application template
