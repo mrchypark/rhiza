@@ -173,3 +173,61 @@ func TestCanWaitForInitialArchiveHeadBeforeAck(t *testing.T) {
 		}
 	})
 }
+
+func TestCanWaitForPeerInitialArchiveHead(t *testing.T) {
+	newSibling := func() *Node {
+		n := New(&types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck})
+		n.archive = &recovery.Manager{}
+		n.managedStartup = &ManagedStartupConfig{
+			ExperimentalGenerationGuard: true,
+			BootstrapMember:             true,
+			Identity:                    ManagedStartupIdentity{Fresh: false},
+		}
+		return n
+	}
+
+	t.Run("allows unregistered sibling bootstrap voter after E0 consumed", func(t *testing.T) {
+		n := newSibling()
+		if !n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected sibling bootstrap voter to allow read-only initial HEAD wait")
+		}
+		if !n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected before_ack barrier to allow read-only initial HEAD wait for sibling bootstrap voter")
+		}
+		if n.canWaitForInitialArchiveHead() {
+			t.Fatal("sibling voter with Fresh=false must not gain HEAD origination privilege")
+		}
+	})
+
+	t.Run("fails closed for recovery anchor target", func(t *testing.T) {
+		n := newSibling()
+		n.managedStartup.RecoveryAnchorHash = [32]byte{1}
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected DR target with recovery anchor to fail closed")
+		}
+	})
+
+	t.Run("fails closed for non-bootstrap member", func(t *testing.T) {
+		n := newSibling()
+		n.managedStartup.BootstrapMember = false
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected non-bootstrap member to fail closed")
+		}
+	})
+
+	t.Run("fails closed for existing registered WAL", func(t *testing.T) {
+		n := newSibling()
+		n.managedStartup.existingRegisteredWAL = true
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected existing registered WAL to fail closed")
+		}
+	})
+
+	t.Run("fails closed once HEAD has been observed", func(t *testing.T) {
+		n := newSibling()
+		n.managedArchiveHeadObserved.Store(true)
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected node that previously observed HEAD to fail closed")
+		}
+	})
+}

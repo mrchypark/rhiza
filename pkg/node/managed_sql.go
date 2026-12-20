@@ -897,19 +897,39 @@ func (n *Node) canWaitForInitialArchiveHead() bool {
 		n.archive.Tip() == 0
 }
 
-// canWaitForInitialArchiveHeadBeforeAck allows a fresh original voter whose
-// recordManagedApplicationStart already ran at tip 0 to wait for a peer's
-// first archive HEAD publication during before_ack sync, as long as this node
-// has never observed a HEAD yet. Once any HEAD has been observed, a missing
-// HEAD fails closed immediately.
-func (n *Node) canWaitForInitialArchiveHeadBeforeAck() bool {
+// canWaitForPeerInitialArchiveHead reports whether an unregistered original
+// bootstrap member may read-only poll for a sibling fresh voter's initial
+// archive HEAD publication. Unlike Identity.Fresh, a sibling pod can have
+// Fresh cleared by pkg/managedsql/host.go once another pod consumes E0, yet
+// still legitimately start before the winning pod finishes uploading the first
+// HEAD. This predicate never permits originating a HEAD (RequireExistingHeadForSync
+// remains enforced when !Identity.Fresh) and fails closed for DR targets,
+// existing registered WALs, non-bootstrap members, and observed HEADs.
+func (n *Node) canWaitForPeerInitialArchiveHead() bool {
 	return n.managedStartup != nil &&
+		n.managedStartup.ExperimentalGenerationGuard &&
+		n.managedStartup.BootstrapMember &&
+		n.managedStartup.RecoveryAnchorHash == ([32]byte{}) &&
+		!n.managedStartup.existingRegisteredWAL &&
+		!n.managedArchiveHeadObserved.Load() &&
+		n.archive != nil &&
+		n.archive.Tip() == 0
+}
+
+// canWaitForInitialArchiveHeadBeforeAck allows a fresh original voter whose
+// recordManagedApplicationStart already ran at tip 0 (or an unregistered
+// sibling original bootstrap voter whose Fresh flag was cleared once a peer
+// consumed E0) to wait for the first archive HEAD publication during before_ack
+// sync, as long as this node has never observed a HEAD yet. Once any HEAD has
+// been observed, a missing HEAD fails closed immediately.
+func (n *Node) canWaitForInitialArchiveHeadBeforeAck() bool {
+	return n.canWaitForPeerInitialArchiveHead() || (n.managedStartup != nil &&
 		n.managedStartup.ExperimentalGenerationGuard &&
 		n.managedStartup.Identity.Fresh &&
 		!n.managedStartup.existingRegisteredWAL &&
 		!n.managedArchiveHeadObserved.Load() &&
 		n.archive != nil &&
-		n.archive.Tip() == 0
+		n.archive.Tip() == 0)
 }
 
 const initialArchiveHeadPollInterval = 100 * time.Millisecond
@@ -964,21 +984,32 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 		// Only a verified, freshly initialized original voter can originate
 		// the very first publication. Never apply this exception to an ACK,
 		// receipt, linearizable read, retained WAL or previously seen HEAD.
-		if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHead() {
-			return err
-		}
-		if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
-			if err := n.syncInitialGuardedBarriers(ctx, tip, err); err != nil {
-				// Another fresh original voter may have already proposed the
-				// first migration slot and still be uploading the initial HEAD.
-				// Wait briefly for that live HEAD to appear before failing closed.
-				if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
-					return err
-				}
-				if err := n.waitForInitialArchiveHead(ctx, err); err != nil {
-					return err
+		if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.canWaitForInitialArchiveHead() {
+			if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
+				if err := n.syncInitialGuardedBarriers(ctx, tip, err); err != nil {
+					// Another fresh original voter may have already proposed the
+					// first migration slot and still be uploading the initial HEAD.
+					// Wait briefly for that live HEAD to appear before failing closed.
+					if !errors.Is(err, recovery.ErrArchiveHeadMissing) {
+						return err
+					}
+					if err := n.waitForInitialArchiveHead(ctx, err); err != nil {
+						return err
+					}
 				}
 			}
+		} else if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.canWaitForPeerInitialArchiveHead() {
+			// A sibling original voter can observe E0 Consumed (clearing
+			// Identity.Fresh) before the winning voter finishes publishing the
+			// initial HEAD. Read-only poll for that live HEAD without ever
+			// originating one.
+			if err := waitForInitialArchiveHeadWith(ctx, err, initialArchiveHeadPollInterval, n.canWaitForPeerInitialArchiveHead, func(ctx context.Context) error {
+				return n.checkManagedGeneration(ctx, 0)
+			}); err != nil {
+				return err
+			}
+		} else {
+			return err
 		}
 	}
 	if n.managedApplicationStartDone.Load() {
