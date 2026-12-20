@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -130,43 +131,45 @@ func TestFeedSingleflightAndDiskCache(t *testing.T) {
 }
 
 func TestFlightGroupCallerCancellationIsolation(t *testing.T) {
-	var fg flightGroup[int]
-	started := make(chan struct{})
-	release := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		var fg flightGroup[int]
+		started := make(chan struct{})
+		release := make(chan struct{})
 
-	ctx1, cancel1 := context.WithCancel(t.Context())
-	err1Ch := make(chan error, 1)
-	go func() {
-		_, err, _ := fg.Do(ctx1, "k", func() (int, error) {
-			close(started)
-			<-release
-			return 42, nil
-		})
-		err1Ch <- err
-	}()
-	<-started
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err, _ := fg.Do(ctx1, "k", func() (int, error) {
+				close(started)
+				<-release
+				return 42, nil
+			})
+			err1Ch <- err
+		}()
+		<-started
 
-	val2Ch := make(chan int, 1)
-	err2Ch := make(chan error, 1)
-	go func() {
-		v, err, _ := fg.Do(t.Context(), "k", func() (int, error) {
-			return 99, nil
-		})
-		val2Ch <- v
-		err2Ch <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	cancel1()
-	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected caller 1 context.Canceled, got %v", err)
-	}
-	close(release)
-	if err := <-err2Ch; err != nil {
-		t.Fatalf("caller 2 should not be poisoned by caller 1 cancel: %v", err)
-	}
-	if v := <-val2Ch; v != 42 {
-		t.Fatalf("expected shared result 42, got %d", v)
-	}
+		val2Ch := make(chan int, 1)
+		err2Ch := make(chan error, 1)
+		go func() {
+			v, err, _ := fg.Do(t.Context(), "k", func() (int, error) {
+				return 99, nil
+			})
+			val2Ch <- v
+			err2Ch <- err
+		}()
+		synctest.Wait()
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+		}
+		close(release)
+		if err := <-err2Ch; err != nil {
+			t.Fatalf("caller 2 should not be poisoned by caller 1 cancel: %v", err)
+		}
+		if v := <-val2Ch; v != 42 {
+			t.Fatalf("expected shared result 42, got %d", v)
+		}
+	})
 }
 
 func TestDiskCacheEvictionAndRestartAccounting(t *testing.T) {
@@ -571,25 +574,28 @@ func TestFeedReviewRegressions(t *testing.T) {
 	})
 
 	t.Run("WaiterRetainedDuringMaxPartitionsEviction", func(t *testing.T) {
-		store := NewFeedStore(FeedConfig{MaxPartitions: 1, MaxWait: 2 * time.Second})
-		scopeA := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
-		scopeB := Scope{SourceID: "src-1", Table: "grants", Partition: "B"}
-		store.NotifyHint(scopeA, 10)
+		synctest.Test(t, func(t *testing.T) {
+			store := NewFeedStore(FeedConfig{MaxPartitions: 1, MaxWait: 2 * time.Second})
+			scopeA := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+			scopeB := Scope{SourceID: "src-1", Table: "grants", Partition: "B"}
+			store.NotifyHint(scopeA, 10)
 
-		psA := store.state(scopeA)
-		done := make(chan time.Duration, 1)
-		start := time.Now()
-		go func() {
-			store.waitForSlot(t.Context(), psA, 10, time.Second)
-			done <- time.Since(start)
-		}()
-		time.Sleep(20 * time.Millisecond)
-		// Accessing B while A has an active waiter should not strand A's waiter.
-		_ = store.state(scopeB)
-		store.NotifyHint(scopeA, 11)
-		elapsed := <-done
-		if elapsed > 300*time.Millisecond {
-			t.Fatalf("waiter was stranded during eviction (elapsed=%v)", elapsed)
-		}
+			psA := store.state(scopeA)
+			done := make(chan time.Duration, 1)
+			start := time.Now()
+			go func() {
+				store.waitForSlot(t.Context(), psA, 10, time.Second)
+				done <- time.Since(start)
+			}()
+			synctest.Wait()
+			// Accessing B while A has an active waiter should not strand A's waiter.
+			_ = store.state(scopeB)
+			store.NotifyHint(scopeA, 11)
+			synctest.Wait()
+			elapsed := <-done
+			if elapsed >= time.Second {
+				t.Fatalf("waiter was stranded during eviction (elapsed=%v)", elapsed)
+			}
+		})
 	})
 }

@@ -819,10 +819,16 @@ func TestSQLAndKVAPIEndToEnd(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("TTL put status=%d body=%s", res.Code, res.Body.String())
 	}
-	time.Sleep(2 * time.Millisecond)
-	res = request("/kv/get", `{"key":"short"}`)
-	if res.Code != http.StatusOK || !bytes.Contains(res.Body.Bytes(), []byte(`"found":false`)) {
-		t.Fatalf("TTL get status=%d body=%s", res.Code, res.Body.String())
+	deadline := time.Now().Add(time.Second)
+	for {
+		res = request("/kv/get", `{"key":"short"}`)
+		if res.Code == http.StatusOK && bytes.Contains(res.Body.Bytes(), []byte(`"found":false`)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TTL get status=%d body=%s", res.Code, res.Body.String())
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	res = request("/sql/query", `{}`)
