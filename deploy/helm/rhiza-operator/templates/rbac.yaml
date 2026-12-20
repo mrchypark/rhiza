@@ -47,12 +47,6 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]
-  - apiGroups: [rhiza.mrchypark.dev]
-    resources: [rhizarecoveries]
-    verbs: [get, list, create, update]
-  - apiGroups: [rhiza.mrchypark.dev]
-    resources: [rhizarecoveries/status]
-    verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
