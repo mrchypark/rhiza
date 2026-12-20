@@ -413,7 +413,9 @@ func TestFinishV1Alpha2RepairUpdatesAppliedVoterIDs(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("AppliedVoterIDs()=%v, want %v", got, want)
 	}
-	if !slices.Equal(finished.status.appliedVoterIDs, want) {
-		t.Fatalf("status.appliedVoterIDs=%v, want %v", finished.status.appliedVoterIDs, want)
+	// status.appliedVoterIDs itself must stay unchanged outside completeReplicaStep
+	// to satisfy the CRD CEL rule on already-installed clusters.
+	if !slices.Equal(finished.status.appliedVoterIDs, initial) {
+		t.Fatalf("status.appliedVoterIDs=%v, want unchanged %v", finished.status.appliedVoterIDs, initial)
 	}
 }

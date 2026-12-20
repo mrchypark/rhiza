@@ -264,6 +264,12 @@ func TestGuardedRecoveryBindingUsesCertifiedRosterAfterScale(t *testing.T) {
 	returned := []types.NodeID{current[0], current[1], current[3]}
 	slices.Sort(returned)
 	patchOperatorReplicaStatus(t, f, 3, 3, returned, nil)
+	var st map[string]json.RawMessage
+	if err := json.Unmarshal(f.cluster["status"], &st); err != nil {
+		t.Fatal(err)
+	}
+	delete(st, "repair")
+	f.cluster["status"] = mustManagedJSON(st)
 	a, err = LoadV1Alpha2Admission(ctx, f.store, phase2Ref)
 	if err != nil {
 		t.Fatal(err)

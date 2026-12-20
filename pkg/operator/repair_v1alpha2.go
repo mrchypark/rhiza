@@ -495,21 +495,7 @@ func FinishV1Alpha2Repair(ctx context.Context, store *V1Alpha2StatusStore, old V
 	if encoded, _ := json.Marshal(r); len(encoded) > V1Alpha2RepairRecordLimit {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("repair record exceeds bounded budget")
 	}
-	return updateV1Alpha2AdmissionStatus(ctx, store, old, func(status, auth map[string]json.RawMessage) {
-		status["repair"], _ = json.Marshal(r)
-		// Keep status.appliedVoterIDs synchronized with a completed 1-Pod
-		// replacement on an already-scaled cluster. Scale steps (Add/Leave)
-		// update appliedVoterCount and appliedVoterIDs atomically in
-		// completeReplicaStep instead.
-		seq := repairSequence(r.Plan)
-		if completion.Kind == "Terminal" && old.status.appliedVoterIDs != nil &&
-			seq != V1Alpha2RepairAdd && seq != V1Alpha2RepairLeave &&
-			len(completion.FinalVoterIDs) == len(old.status.appliedVoterIDs) {
-			ids := slices.Clone(completion.FinalVoterIDs)
-			slices.Sort(ids)
-			status["appliedVoterIDs"], _ = json.Marshal(ids)
-		}
-	})
+	return updateV1Alpha2AdmissionStatus(ctx, store, old, func(status, auth map[string]json.RawMessage) { status["repair"], _ = json.Marshal(r) })
 }
 
 func validateV1Alpha2RepairPod(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, p V1Alpha2RepairPlan) error {
