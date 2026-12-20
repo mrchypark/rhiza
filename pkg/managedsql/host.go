@@ -273,8 +273,9 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 	}
 	restoring := cfg.RecoveryAnchorHash != ([32]byte{})
 	unused := birthAuthority.Assignment().State == "Unused" && !birthAuthority.EverApplicationReserved() && cfg.Prepared == nil
-	if restoring {
-		if !cfg.ExperimentalGenerationGuard || !initialMember || cfg.Prepared != nil || len(cfg.RepairOrigin) != 0 || cfg.Runtime.Learner != nil {
+	isReplacementLearner := !initialMember || cfg.Prepared != nil || len(cfg.RepairOrigin) != 0 || cfg.Runtime.Learner != nil
+	if restoring && (unused || !isReplacementLearner) {
+		if !cfg.ExperimentalGenerationGuard || isReplacementLearner {
 			return nil, fmt.Errorf("managed generation restore requires an original guarded voter")
 		}
 		if err := h.node.PrepareManagedRecoverySource(ctx, h.identity, cfg.RecoveryAnchorHash, unused); err != nil {
