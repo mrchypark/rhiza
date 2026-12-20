@@ -43,6 +43,7 @@ type ReadOnlyView struct {
 	idempotencyWindow    uint64
 	applicationProtocol  string
 	graphLocator         *checkpoint.ManagedGraphLocator
+	fencedBase           *quepaxa.FencedGenerationBase
 }
 
 // OpenReadOnlyView captures one stable head and verifies its complete suffix.
@@ -302,9 +303,11 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 		localtesthooks.Hit("recovery:readonly:before-base-install")
 	}
 	if anchored {
-		if err := core.InstallFencedGenerationBase(ctx, quepaxa.FencedGenerationBase{ConfigID: bootstrap.ConfigID, Index: quepaxa.Slot(anchor.SourceTip), PrefixHash: mustGenerationHash(anchor.SourcePrefixHash), RootHash: mustGenerationHash(anchor.Checkpoint.RootHash), AnchorHash: anchorHash}); err != nil {
+		fenced := quepaxa.FencedGenerationBase{ConfigID: bootstrap.ConfigID, Index: quepaxa.Slot(anchor.SourceTip), PrefixHash: mustGenerationHash(anchor.SourcePrefixHash), RootHash: mustGenerationHash(anchor.Checkpoint.RootHash), AnchorHash: anchorHash}
+		if err := core.InstallFencedGenerationBase(ctx, fenced); err != nil {
 			return nil, err
 		}
+		v.fencedBase = &fenced
 	}
 	if v.graphLocator != nil {
 		seal, decision, err = verifyManagedAppendOnlyLocator(ctx, snapshot, cp, core, checkpoint.ManagedAppendOnlyLocator(*v.graphLocator), expectedPolicy)
@@ -444,6 +447,15 @@ func (v *ReadOnlyView) PrefixHash() [32]byte { return v.prefixHash }
 // evidence to reverify, not authority or a substitute for a live source check.
 func (v *ReadOnlyView) CapturedHead() []byte {
 	return append([]byte(nil), v.headBytes...)
+}
+
+// FencedGenerationBase returns an independent copy of the verified generation
+// anchor base installed for this view, if the source is an anchored generation.
+func (v *ReadOnlyView) FencedGenerationBase() (quepaxa.FencedGenerationBase, bool) {
+	if v == nil || v.fencedBase == nil {
+		return quepaxa.FencedGenerationBase{}, false
+	}
+	return *v.fencedBase, true
 }
 
 // RecoveryBase returns independent copies of the certified checkpoint base.

@@ -852,9 +852,14 @@ func VerifyRepairControl(ctx context.Context, bucket thanosobjstore.Bucket, boot
 	core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
 		return manager.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
 	})
+	if fenced, ok := view.FencedGenerationBase(); ok {
+		if err := core.InstallFencedGenerationBase(ctx, fenced); err != nil {
+			return fmt.Errorf("repair generation anchor installation failed: %w", err)
+		}
+	}
 	if seal, decision, ok := view.RecoveryBase(); ok {
 		if err := core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
-			return errors.New("repair checkpoint membership verification failed")
+			return fmt.Errorf("repair checkpoint membership verification failed: %w", err)
 		}
 	}
 	if err := core.AcceptCertifiedValues(view.Decisions()); err != nil {
