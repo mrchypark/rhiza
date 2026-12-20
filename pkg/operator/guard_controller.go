@@ -153,7 +153,8 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 		return guardStage{}, err
 	}
 	scale, err := guardScaleState(s)
-	return guardStage{scale: scale, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
+	closedAddThenRemove := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" && s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove
+	return guardStage{scale: scale, closedAddThenRemove: closedAddThenRemove, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
 }
 
 // GuardServiceRecoveryActive reads the guarded Service intent without
@@ -395,8 +396,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
 		}
+		if s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
+			(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+			return nil
+		}
 	}
-	if !hasV1Alpha2Transition(admission.Transition()) {
+	if !hasV1Alpha2Transition(admission.Transition()) && !source.closedAddThenRemove {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
 		} else if corrected {

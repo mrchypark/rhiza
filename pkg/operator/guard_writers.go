@@ -18,6 +18,7 @@ import (
 
 type guardStage struct {
 	scale                    *guardScale
+	closedAddThenRemove      bool
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
@@ -315,7 +316,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	}
 	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
 	maxPods := len(expectedIDs)
-	if hasLearner {
+	if hasLearner || (allowSourceReplacements && stage.closedAddThenRemove) {
 		maxPods++
 	}
 	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) || (allowSourceReplacements && len(pods.Items) > maxPods) {
