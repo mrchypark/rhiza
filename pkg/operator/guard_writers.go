@@ -68,7 +68,7 @@ func activeGuardReplicaSet(items []object, deploymentUID, depRevision string, de
 			activeUID = uid
 			continue
 		}
-		if rawSpec, rawStatus := nested(item, "spec", "replicas"), nested(item, "status", "replicas"); (rawSpec != nil && number(rawSpec) != 0) || (rawStatus != nil && number(rawStatus) != 0) {
+		if rawSpec, rawStatus := nested(item, "spec", "replicas"), nested(item, "status", "replicas"); rawSpec == nil || number(rawSpec) != 0 || (rawStatus != nil && number(rawStatus) != 0) {
 			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
 		}
 	}

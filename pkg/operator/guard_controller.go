@@ -430,7 +430,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			if len(sourcePods) == 0 {
 				return fmt.Errorf("writer deployment scaled to zero while automaticRecovery is OFF")
 			}
-			return clearGuardClockWhenDisabled(ctx, k, path, svc)
+			return nil
 		}
 		// A Service replacement, assignment change or new application template
 		// must demonstrate a healthy source before any failure clock can start.
@@ -548,7 +548,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 }
 
 func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Alpha2ClusterRef, result V1Alpha2BeforeAckResult, history guardLineage) {
-	annotations := asObject(nested(svc, "metadata", "annotations"))
+	meta := asObject(svc["metadata"])
+	annotations := asObject(meta["annotations"])
+	if annotations == nil {
+		annotations = object{}
+		meta["annotations"] = annotations
+	}
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: target.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardArmed)
 	delete(annotations, guardSuspect)

@@ -110,6 +110,9 @@ func resolveGuardSuccessorProfile(ctx context.Context, k *Kubernetes, ref V1Alph
 	if spec.RuntimeProfileRef == nil || spec.RuntimeProfileRef.Name == p.ProfileSecretName || !strings.HasPrefix(spec.RuntimeProfileRef.Name, "rhiza-profile-") {
 		return p, nil
 	}
+	if !v1alpha2Name.MatchString(spec.RuntimeProfileRef.Name) {
+		return p, fmt.Errorf("invalid guarded successor profile Secret name")
+	}
 	var secret struct {
 		Immutable bool
 		Metadata  v1alpha2BootstrapMetadata
@@ -157,10 +160,6 @@ func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V
 	if err != nil {
 		return zero, p, err
 	}
-	upgradeDigest := ""
-	if p.ProfileSecretName != baseProfile.ProfileSecretName && p.WriterImage != baseProfile.WriterImage {
-		upgradeDigest = p.WriterImage
-	}
 	if !isNoPVCImageUpgrade(spec, p) {
 		if err := validateGuardWorkload(spec, p); err != nil {
 			return zero, p, err
@@ -207,7 +206,7 @@ func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V
 		return zero, p, err
 	}
 	if _, present := status["recoveryHistory"]; !present {
-		s, err := recordGuardCutoverWithDigest(ctx, store, a, svc, parent, id, anchor, plan, p, upgradeDigest)
+		s, err := recordGuardCutover(ctx, store, a, svc, parent, id, anchor, plan, p)
 		return s, p, err
 	}
 	history, err := guardHistory(a.status)
@@ -224,10 +223,6 @@ func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V
 // A lost Service PUT response or controller crash is resolved by the next
 // selected scan. Never count a rehearsal, a seal, or a failed selector CAS.
 func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alpha2AdmissionSnapshot, svc object, parent V1Alpha2ClusterRef, id, anchor string, plan V1Alpha2ApplicationInitPlan, p V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, error) {
-	return recordGuardCutoverWithDigest(ctx, store, a, svc, parent, id, anchor, plan, p, "")
-}
-
-func recordGuardCutoverWithDigest(ctx context.Context, store *V1Alpha2StatusStore, a V1Alpha2AdmissionSnapshot, svc object, parent V1Alpha2ClusterRef, id, anchor string, plan V1Alpha2ApplicationInitPlan, p V1Alpha2RuntimeProfile, upgradeDigest string) (V1Alpha2StatusSnapshot, error) {
 	var zero V1Alpha2StatusSnapshot
 	ref := a.status.ref
 	if hasV1Alpha2Transition(a.Transition()) {
@@ -248,6 +243,21 @@ func recordGuardCutoverWithDigest(ctx context.Context, store *V1Alpha2StatusStor
 		transition.TargetAssignment != plan.AssignmentID || transition.TargetClusterUID != ref.UID ||
 		!validInitString(transition.OperationID) || !validInitString(transition.ServiceUID) || source.Authority().Owner.LogicalID != a.Authority().Owner.LogicalID {
 		return zero, fmt.Errorf("guarded predecessor reservation differs from selected successor")
+	}
+	var sourceSpec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(source.status.object["spec"], &sourceSpec); err != nil {
+		return zero, err
+	}
+	upgradeDigest := ""
+	sourceSecret := ""
+	if sourceSpec.RuntimeProfileRef != nil {
+		sourceSecret = sourceSpec.RuntimeProfileRef.Name
+	}
+	// Derive whether this hop was a blue-green upgrade from the parent->child
+	// Secret transition so post-upgrade DR (v2 -> v2_dr) and rollbacks
+	// (v2 -> v1) both match their recorded requestID.
+	if p.ProfileSecretName == noPVCTargetSecretName(id) && p.ProfileSecretName != sourceSecret {
+		upgradeDigest = p.WriterImage
 	}
 	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
