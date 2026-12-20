@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 chart=deploy/helm/rhiza-operator
-for file in cluster-crd.yaml crd.yaml; do
+for file in cluster-crd.yaml; do
   cmp "deploy/operator/$file" "$chart/crds/$file"
 done
 helm lint --strict "$chart"

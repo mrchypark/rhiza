@@ -185,8 +185,8 @@ mark_phase kind-create
 kind create cluster --name "$cluster" --kubeconfig "$private/kubeconfig" --wait 120s > "$logs/create.log" 2>&1
 kind load docker-image --name "$cluster" "$image" > "$logs/load.log" 2>&1
 mark_phase install
-k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
-k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
+k apply --validate=strict -f deploy/operator/cluster-crd.yaml > "$logs/crds.log"
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev >> "$logs/crds.log"
 for ns in rhiza app-a app-b outside; do k create namespace "$ns"; done
 k apply -f deploy/operator-managed/watch-rbac.yaml
 

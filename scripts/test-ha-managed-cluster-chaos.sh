@@ -345,8 +345,8 @@ config_cluster=$(kubectl --kubeconfig "$kubeconfig" config view -o jsonpath='{.c
 kubectl --kubeconfig "$kubeconfig" config set-cluster "$config_cluster" --server="https://127.0.0.1:$port" >/dev/null
 k get --raw=/readyz > "$logs/virtual-ready.txt"
 k create namespace "$namespace"
-k apply -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml
-k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev
+k apply -f deploy/operator/cluster-crd.yaml
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev
 managed_bucket_setup() {
   k -n "$namespace" port-forward --address=127.0.0.1 service/floci :4566 > "$private/bucket-forward.log" 2>&1 &
   bucket_pid=$!
