@@ -1,6 +1,6 @@
 # Guarded BeforeAck and Async recovery
 
-Use this only for a **new** managed v1alpha2 reference-host or guarded embedded deployment in a
+Use this only for a **new** managed v1alpha2 NoPVC embedded deployment in a
 dedicated namespace. A permanent archive HEAD compare-and-swap seal and
 writer admission checks replace physical shutdown **only on this path**.
 A live, healthy source quorum can lose authority. Do not retrofit a legacy
@@ -9,9 +9,12 @@ cluster or use this to skip physical fencing elsewhere.
 ## Configuration
 
 Install the [managed operator](../deploy/operator-managed) and its normal RBAC.
-Pin the operator, init and writer images by digest. Use a trusted build with
-the guard-aware `rhiza-ha-init` binary. Store the following as `runtime.json`
-in an **immutable** Secret named `runtime`. Replace all placeholders privately.
+Use the matching operator image digest for `InitImage`. Its multi-call binary
+provides `/usr/local/bin/rhiza-ha-init` for `prepare-identity`,
+`await-bootstrap-plan` and `check-ready`; the application serves requests.
+Start from the [NoPVC profile](../deploy/operator-managed/profile.nopvc.example.json).
+Store `runtime.json` in an **immutable** Secret named `runtime` in the CR's
+namespace. Replace all placeholders privately.
 The HTTP VersityGW example is for isolated tests only; create the bucket first.
 The storage backend must support conditional HEAD updates.
 
@@ -22,12 +25,9 @@ The storage backend must support conditional HEAD updates.
   "PeerPort": 9090,
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
-  "GuardOnly": {
-    "Version": "before-ack-guard-v1",
-    "WriterImage": "<repository>@sha256:<digest>",
-    "Service": "rhiza-sql",
-    "Policy": {"failureGraceSeconds": 60, "cooldownSeconds": 600, "maxRecoveriesPerDay": 1}
-  },
+  "WriterImage": "<application>@sha256:<digest>",
+  "Service": "rhiza-sql",
+  "Policy": {"failureGraceSeconds": 60, "cooldownSeconds": 600, "maxRecoveriesPerDay": 1},
   "Storage": {
     "enable_reconfiguration": true, "admin_token": "<random-token>",
     "objstore_provider": "s3", "objstore_endpoint": "versity:9000",
@@ -55,52 +55,36 @@ the source format. Neither changing the profile nor forking a generation
 migrates an existing archive. The choice does not change the BeforeAck or
 Async durability contract or the fencing requirements.
 
-### Select exactly one writer
+### Embedded writer
 
-- **Reference BeforeAck**: add `GuardOnly.SQLSecret` with fields `Name`, `Key`,
-  `UID` and `SHA256` (lowercase hex digest of the decoded token bytes).
-  Use a separate immutable SQL Secret, not the profile or admin token.
-  Grant the operator and host get on that exact Secret. Omit this field for Async.
-  The reference host does not support custom commands, arguments or environment.
-- **Embedded**: use matching guard-aware operator, init and application builds.
-  Set top-level `"EmbeddedRuntime": true`, omit `GuardOnly.SQLSecret` in both
-  modes and use the exact **application** digest for `GuardOnly.WriterImage`
-  and the single container below. The app owns client authentication; never
-  use the admin bearer as a client credential. Use managed mode, leave
-  `RHIZA_GENERATION_GUARD` and identity variables to the operator, and open
-  only the managed runtime. An arbitrary binary is not made safe by pinning it.
-  Include the following under the app container:
+`WriterImage`, `Service` and `Policy` are top-level fields. Do not add
+`EmbeddedRuntime`, `GuardOnly`, `SQLSecret` or a guard version. Use the same
+application digest in `WriterImage` and the single container below. The app
+owns client authentication; never use the admin bearer as a client credential.
+Only `RHIZA_APP_MODE=managed` may be explicitly supplied among `RHIZA_`
+variables. Leave guard and identity injection to the operator. An arbitrary
+binary is not made safe by pinning it.
 
-  ```yaml
-  ports:
-    - {name: http, containerPort: 8080, protocol: TCP}
-    - {name: peer-quic, containerPort: 9090, protocol: UDP}
-  readinessProbe:
-    httpGet: {path: /readyz, port: 8080}
-  ```
-
-  The app must also serve the authenticated nonce/HMAC `GET /recovery/probe`
-  on that HTTP port. Protect Pod traffic and restrict that route to the
-  operator: the probe sends the admin bearer over HTTP. The independent
-  Service must expose one TCP port targeting that port by number or name
-  `http`. A replacement uses the same app and its own cluster name, UID
-  and anchor. Traffic switches only after all replacement Pods are Ready
-  and authenticated probes confirm quorum and the applied, certified cut.
-  For automatic recovery, all original voters must first be Ready and pass
-  authenticated quorum checks. The operator records this on the Service
-  (`rhiza.mrchypark.dev/embedded-guard-armed`) and starts with no failure
-  clock. Never copy or edit this annotation. Missing probes at first startup
-  do not arm recovery. After arming, sustained probe failure can trigger
-  sealing; manual requests do not require prior arming.
+The app must also serve the authenticated nonce/HMAC `GET /recovery/probe`
+on the readiness HTTP port (8080 below). Protect Pod traffic and restrict that route to the
+operator: the probe sends the admin bearer over HTTP. The independent
+Service must expose one TCP port targeting that port by number or name
+`http`. A replacement uses the same app and its own cluster name, UID
+and anchor. Traffic switches only after all replacement Pods are Ready
+and authenticated probes confirm quorum and the applied, certified cut.
+For automatic recovery, all original voters must first be Ready and pass
+authenticated quorum checks. The operator records this on the Service
+(`rhiza.mrchypark.dev/embedded-guard-armed`) and starts with no failure
+clock. Never copy or edit this annotation. Missing probes at first startup
+do not arm recovery. After arming, sustained probe failure can trigger
+sealing; manual requests do not require prior arming.
 
 ### Async: explicit acceptance of lost acknowledgments
 
-For a **new** Async deployment only, make all three changes together in
-the immutable profile above:
-
-- `Storage.objstore_durability`: `"async"`
-- `GuardOnly.Version`: `"async-guard-v1"`
-- `GuardOnly.Policy.allowDataLoss`: `true`
+For a **new** Async deployment only, set `Storage.objstore_durability` to
+`"async"` and `Policy.allowDataLoss` to `true` together. For BeforeAck,
+omit `allowDataLoss` or set it to `false`. The operator derives the guard
+version (`before-ack-guard-v1` or `async-guard-v1`) from durability.
 
 Both manual and automatic Async recovery can discard acknowledged writes,
 even when the original voters are healthy and still have quorum. An Async
@@ -163,7 +147,13 @@ spec:
     podTemplate:
       spec:
         containers:
-          - {name: sql, image: "<repository>@sha256:<digest>"}
+          - name: app
+            image: "<application>@sha256:<digest>"
+            ports:
+              - {name: http, containerPort: 8080, protocol: TCP}
+              - {name: peer-quic, containerPort: 9090, protocol: UDP}
+            readinessProbe:
+              httpGet: {path: /readyz, port: 8080}
 ```
 
 Once the source is ready, create an independent ClusterIP Service named
@@ -217,8 +207,12 @@ resolves an unknown commit or authorizes replay of an external effect.
 
 The [v0.39.1 Linux provider job](https://github.com/mrchypark/rhiza/actions/runs/49551849169/job/152584099724)
 passed `TestEmbeddedGuardedGenerationTransition` for BeforeAck and Async on
-Floci S3 and verified container cleanup. This tests embedded hosts, not a
-Kubernetes rollout. From the repository root, exercise the live BeforeAck
+Floci S3 and verified container cleanup. The current [provider runner](../scripts/test-embedded-object-providers.sh)
+checks both modes on the S3 FFI shard. The test checks the restored ACK cut
+for BeforeAck, direct rejection on each old voter and refusal to reopen the
+sealed source. Without `RHIZA_EMBEDDED_GUARD_S3_ENDPOINT` the test skips;
+a package pass alone is not evidence. This fixture simulates Kubernetes status.
+From the repository root, exercise the live BeforeAck
 fork and refusal to reopen the sealed source separately:
 
 ```sh
