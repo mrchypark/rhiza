@@ -710,6 +710,7 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	started := time.Now()
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
 	var closedReuse bool
+	var transportFailure bool
 	defer func() {
 		if err == nil {
 			return
@@ -723,15 +724,17 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 			diagnostic.Elapsed = inner.RPCDiagnostic().Elapsed
 		}
 		diagnostic.TotalElapsed, diagnostic.TotalKnown = time.Since(started), true
-		// Log only genuine transport/connection failures (matching pool
-		// invalidation below), never caller cancellations or valid peer error
-		// response codes, and rate-limit per pool without resetting on success.
-		if response == nil && ctx.Err() == nil && t.shouldLogConnectionFailure(time.Now()) {
+		// Log only genuine transport/connection failures (captured before any
+		// return nil overwrites the named response result), never caller
+		// cancellations or valid peer error response codes, and rate-limit
+		// per pool without resetting on success.
+		if transportFailure && ctx.Err() == nil && t.shouldLogConnectionFailure(time.Now()) {
 			t.logConnectionCountsWithDetail("rpc_failure", fmt.Sprintf("op=%s phase=%s", operation.String(), diagnostic.Phase))
 		}
 		err = &peerRPCError{diagnostic: diagnostic, cause: err, closedReuse: closedReuse}
 	}()
 	if err != nil {
+		transportFailure = true
 		return nil, err
 	}
 	requestStarted := time.Now()
@@ -741,6 +744,7 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	response, err = t.callConnection(ctx, conn, frame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
+		transportFailure = true
 		// Check before invalidation/release: our own close must not qualify.
 		closedReuse = operation == peerfb.OperationReadIndex && !observation.DialMeasured && conn.Context().Err() != nil
 		t.invalidate(to, conn)
