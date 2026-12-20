@@ -847,7 +847,15 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 	if err := n.validateCheckpointFiles(ctx, actual, cut); err != nil {
 		return err
 	}
-	root, err := n.checkpoints.CreateManagedAppendOnlyCandidate(ctx, sources, cut)
+	var root *checkpoint.Checkpoint
+	if base := n.managedStartup.recoveryBase; base.Index != 0 && cut == uint64(base.Index) {
+		// Reuse the verified generation-anchor root at the exact anchor slot
+		// instead of publishing a second root with generation-tagged block refs
+		// that would conflict with InstallFencedGenerationBase on chained DR.
+		root, err = n.checkpoints.OpenRoot(ctx, uint64(base.Index), base.RootHash)
+	} else {
+		root, err = n.checkpoints.CreateManagedAppendOnlyCandidate(ctx, sources, cut)
+	}
 	if err != nil {
 		return err
 	}
