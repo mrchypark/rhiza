@@ -501,7 +501,7 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 			return "resume-leave", repairResumeFailure(repairResumeLeaveDeployment, err)
 		}
 		if observation.DesiredReplicas != step.To || observation.ObservedReplicas != step.To || observation.UpdatedReplicas != step.To {
-			return "waiting-deployment", nil
+			return closedLeaveDeploymentWait(step, observation, time.Now())
 		}
 		pods, err := h.observePods(ctx)
 		if err != nil {
@@ -544,6 +544,17 @@ func (h *Host) resumeExternalReplicaRepair(ctx context.Context, record operator.
 	default:
 		return "ordinary-repair", nil
 	}
+}
+
+func closedLeaveDeploymentWait(step operator.V1Alpha2ReplicaStep, observation operator.V1Alpha2ReplicaObservation, now time.Time) (string, error) {
+	if !step.ExpiresAt.IsZero() && !step.ExpiresAt.After(now) {
+		return "waiting-deployment-expired", fmt.Errorf(
+			"closed leave repair waiting for deployment replicas=%d (observed desired=%d observed=%d updated=%d) past replicaStep expiresAt=%s",
+			step.To, observation.DesiredReplicas, observation.ObservedReplicas, observation.UpdatedReplicas,
+			step.ExpiresAt.UTC().Format(time.RFC3339),
+		)
+	}
+	return "waiting-deployment", nil
 }
 
 func frozenReplicaLeaveMatches(snapshot node.ManagedRepairSnapshot, record operator.V1Alpha2RepairRecord) bool {

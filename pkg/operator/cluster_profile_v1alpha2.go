@@ -127,14 +127,14 @@ func initializeV1Alpha2Namespaces(ctx context.Context, kube *Kubernetes, namespa
 		if namespace == "*" {
 			listing.Namespace = ""
 		}
-		err := initializeV1Alpha2ListWith(ctx, &listing, func(ref V1Alpha2ClusterRef) error {
+		err := initializeV1Alpha2ListWithContext(ctx, &listing, func(clusterCtx context.Context, ref V1Alpha2ClusterRef) error {
 			scoped := *kube
 			scoped.Namespace = ref.Namespace
-			profile, err := loadClusterProfile(ctx, &scoped, ref)
+			profile, err := loadClusterProfile(clusterCtx, &scoped, ref)
 			if err != nil {
 				return err
 			}
-			return reconcileV1Alpha2ManagedCluster(ctx, &scoped, ref, profile)
+			return reconcileV1Alpha2ManagedCluster(clusterCtx, &scoped, ref, profile)
 		})
 		if err != nil {
 			failures = append(failures, err)
