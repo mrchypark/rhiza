@@ -267,7 +267,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: operator
-          image: ghcr.io/mrchypark/rhiza-operator:v0.48.4
+          image: ghcr.io/mrchypark/rhiza-operator:v0.48.5
           command: ["rhiza-operator", "transition"]
           envFrom:
             - secretRef: {name: transition-finalizer}
