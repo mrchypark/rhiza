@@ -385,6 +385,7 @@ done
 for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     cut -f 2 "$filter_dir/$target.tsv" > "$filter_dir/$target.dirs.raw"
     awk -F '\t' -v prefix="$vendor_dir/" 'substr($1, 1, length(prefix)) == prefix { print $1 }' "$filter_dir/$target.dirs.raw" >> "$filter_dir/reachable-dirs.raw"
+    awk -F '\t' -v pkg="$native_dir/pkg/" -v intl="$native_dir/internal/" 'substr($1, 1, length(pkg)) == pkg || substr($1, 1, length(intl)) == intl { print $1 }' "$filter_dir/$target.dirs.raw" >> "$filter_dir/reachable-repo-dirs.raw"
 done
 [ -s "$filter_dir/reachable-dirs.raw" ] || { echo 'FAIL no vendored Go package roots found in FFI closure' >&2; exit 1; }
 awk -F '\t' -v prefix="$vendor_dir/" '
@@ -392,7 +393,234 @@ awk -F '\t' -v prefix="$vendor_dir/" '
 ' "$filter_dir"/*.inputs >> "$filter_dir/reachable-dirs.raw"
 sort -u "$filter_dir/reachable-dirs.raw" > "$filter_dir/reachable-dirs"
 
+# Also prune unreachable repository pkg/ and internal/ Go sources (e.g.
+# pkg/operator, pkg/managedsql) that cmd/rhiza-ffi never imports on any target.
+awk -F '\t' -v pkg="$native_dir/pkg/" -v intl="$native_dir/internal/" '
+    $1 == "keep" && (index($2, pkg) == 1 || index($2, intl) == 1) { sub("/[^/]+$", "", $2); print $2 }
+' "$filter_dir"/*.inputs >> "$filter_dir/reachable-repo-dirs.raw"
+if [ -s "$filter_dir/reachable-repo-dirs.raw" ]; then
+    sort -u "$filter_dir/reachable-repo-dirs.raw" > "$filter_dir/reachable-repo-dirs"
+    for repo_sub in "$native_dir/pkg" "$native_dir/internal"; do
+        [ -d "$repo_sub" ] || continue
+        find "$repo_sub" -type f -name '*.go' | while IFS= read -r src; do
+            src_dir=$(dirname "$src")
+            if ! grep -Fqx "$src_dir" "$filter_dir/reachable-repo-dirs"; then
+                rm -f "$src"
+            fi
+        done
+        find "$repo_sub" -depth -type d -empty -delete
+    done
+fi
+
 filter_unreachable_vendor_go "$vendor_dir" "$filter_dir/reachable-dirs"
+
+# Remove additional compiler-unread vendor metadata/assets (outside go:embed
+# packages, preserving legal/license filenames).
+find "$vendor_dir" -type f \( -name '*.sum' -o -name '*.yml' -o -name '*.yaml' -o -name '*.tmpl' -o -name '*.sh' -o -name '*.png' \) | while IFS= read -r src; do
+    base=${src##*/}
+    lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        *license*|*legal*|*notice*|*copying*|*copyright*) continue ;;
+    esac
+    dir=$(dirname "$src")
+    keep=0
+    while [ "$dir" != "$vendor_dir" ] && [ "$dir" != "." ]; do
+        for go_source in "$dir"/*.go; do
+            [ -f "$go_source" ] || continue
+            if grep -q 'go:embed' "$go_source"; then
+                keep=1
+                break 2
+            fi
+        done
+        parent=$(dirname "$dir")
+        [ "$parent" = "$dir" ] && break
+        dir=$parent
+    done
+    if [ "$keep" -eq 0 ]; then
+        rm -f "$src"
+    fi
+done
+
+# Strip non-directive, non-legal comments after the package clause in vendored
+# Go sources using go/scanner so size stays well under the 10MB crates.io limit
+# across future Go dependency updates without fragile per-file SHA-256 lists.
+# Pre-package comments (legal headers, build tags), //go:* / //+build /
+# //export / //line directives, legal/copyright comments, and any file
+# importing "C" (cgo preamble) are always preserved verbatim.
+cat > "$filter_dir/strip_vendor_comments.go" <<'GOSTRIP'
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"go/parser"
+	"go/scanner"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func keepComment(text string) bool {
+	if strings.HasPrefix(text, "//go:") ||
+		strings.HasPrefix(text, "//+build") ||
+		strings.HasPrefix(text, "// +build") ||
+		strings.HasPrefix(text, "//export ") ||
+		strings.HasPrefix(text, "//line ") ||
+		strings.HasPrefix(text, "/*line ") {
+		return true
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "copyright") ||
+		strings.Contains(lower, "license") ||
+		strings.Contains(lower, "spdx-")
+}
+
+func stripFile(path string) (int64, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, parser.ImportsOnly)
+	if err != nil {
+		return 0, nil
+	}
+	for _, imp := range f.Imports {
+		if imp.Path != nil && imp.Path.Value == `"C"` {
+			return 0, nil
+		}
+	}
+	pkgOffset := fset.Position(f.Package).Offset
+
+	var s scanner.Scanner
+	file := fset.AddFile(path, fset.Base(), len(src))
+	s.Init(file, src, nil, scanner.ScanComments)
+
+	type span struct {
+		start, end int
+		block      bool
+	}
+	var drop []span
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		off := fset.Position(pos).Offset
+		if off < pkgOffset || keepComment(lit) {
+			continue
+		}
+		drop = append(drop, span{
+			start: off,
+			end:   off + len(lit),
+			block: strings.HasPrefix(lit, "/*"),
+		})
+	}
+	if len(drop) == 0 {
+		return 0, nil
+	}
+	var out bytes.Buffer
+	out.Grow(len(src))
+	cur := 0
+	for _, sp := range drop {
+		if sp.start < cur {
+			continue
+		}
+		out.Write(src[cur:sp.start])
+		if sp.block {
+			out.WriteByte(' ')
+		}
+		cur = sp.end
+	}
+	out.Write(src[cur:])
+	saved := int64(len(src) - out.Len())
+	if saved <= 0 {
+		return 0, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return saved, os.WriteFile(path, out.Bytes(), info.Mode())
+}
+
+func loadSkipSet(path string) (map[string]bool, error) {
+	skip := make(map[string]bool)
+	if path == "" {
+		return skip, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			skip[filepath.Clean(line)] = true
+		}
+	}
+	return skip, nil
+}
+
+func main() {
+	root := os.Args[1]
+	skipPath := ""
+	if len(os.Args) > 2 {
+		skipPath = os.Args[2]
+	}
+	skip, err := loadSkipSet(skipPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL load embed skip list: %v\n", err)
+		os.Exit(1)
+	}
+	var totalSaved int64
+	var files int
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
+			return err
+		}
+		if skip[filepath.Clean(path)] {
+			return nil
+		}
+		n, err := stripFile(path)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			files++
+			totalSaved += n
+		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL vendor comment strip: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "stripped %d bytes of non-directive comments across %d vendor Go files\n", totalSaved, files)
+}
+GOSTRIP
+: > "$filter_dir/embed-files.raw"
+for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+    case "$target" in
+        linux-amd64) target_os=linux; target_arch=amd64 ;;
+        linux-arm64) target_os=linux; target_arch=arm64 ;;
+        darwin-amd64) target_os=darwin; target_arch=amd64 ;;
+        darwin-arm64) target_os=darwin; target_arch=arm64 ;;
+    esac
+    for tags in '' purego noasm purego,noasm race; do
+        (
+            cd "$native_dir"
+            CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
+                go list -tags="$tags" -mod=vendor -deps -f '{{range .EmbedFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' ./cmd/rhiza-ffi
+        ) >> "$filter_dir/embed-files.raw"
+    done
+done
+sort -u "$filter_dir/embed-files.raw" > "$filter_dir/embed-files"
+(cd "$filter_dir" && GOWORK=off go run strip_vendor_comments.go "$vendor_dir" "$filter_dir/embed-files")
 
 awk -F '\t' -v prefix="$vendor_dir/" '
     NF == 0 { next }
