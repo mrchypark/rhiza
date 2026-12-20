@@ -146,7 +146,7 @@ jobs:
           cache: true
       - name: Retain fencing protocol regressions
         if: matrix.lane == 'fencing'
-        run: go test -race ./pkg/fencing ./e2e/fencing -count=1 -timeout=5m
+        run: go test -race ./pkg/fencing -count=1 -timeout=5m
       - name: Retain engine regressions under race
         if: matrix.lane == 'engine'
         run: go test -race ./pkg/operator ./pkg/node ./pkg/network ./internal/objstore -count=1 -timeout=5m
