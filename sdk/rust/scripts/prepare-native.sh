@@ -436,7 +436,9 @@ find "$vendor_dir" -type f \( -name '*.sum' -o -name '*.yml' -o -name '*.yaml' -
         [ "$parent" = "$dir" ] && break
         dir=$parent
     done
-    [ "$keep" -eq 0 ] && rm -f "$src"
+    if [ "$keep" -eq 0 ]; then
+        rm -f "$src"
+    fi
 done
 
 # Strip non-directive, non-legal comments after the package clause in vendored
@@ -547,13 +549,42 @@ func stripFile(path string) (int64, error) {
 	return saved, os.WriteFile(path, out.Bytes(), info.Mode())
 }
 
+func loadSkipSet(path string) (map[string]bool, error) {
+	skip := make(map[string]bool)
+	if path == "" {
+		return skip, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			skip[filepath.Clean(line)] = true
+		}
+	}
+	return skip, nil
+}
+
 func main() {
 	root := os.Args[1]
+	skipPath := ""
+	if len(os.Args) > 2 {
+		skipPath = os.Args[2]
+	}
+	skip, err := loadSkipSet(skipPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "FAIL load embed skip list: %v\n", err)
+		os.Exit(1)
+	}
 	var totalSaved int64
 	var files int
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
 			return err
+		}
+		if skip[filepath.Clean(path)] {
+			return nil
 		}
 		n, err := stripFile(path)
 		if err != nil {
@@ -572,7 +603,24 @@ func main() {
 	fmt.Fprintf(os.Stderr, "stripped %d bytes of non-directive comments across %d vendor Go files\n", totalSaved, files)
 }
 GOSTRIP
-(cd "$filter_dir" && GOWORK=off go run strip_vendor_comments.go "$vendor_dir")
+: > "$filter_dir/embed-files.raw"
+for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+    case "$target" in
+        linux-amd64) target_os=linux; target_arch=amd64 ;;
+        linux-arm64) target_os=linux; target_arch=arm64 ;;
+        darwin-amd64) target_os=darwin; target_arch=amd64 ;;
+        darwin-arm64) target_os=darwin; target_arch=arm64 ;;
+    esac
+    for tags in '' purego noasm purego,noasm race; do
+        (
+            cd "$native_dir"
+            CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
+                go list -tags="$tags" -mod=vendor -deps -f '{{range .EmbedFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' ./cmd/rhiza-ffi
+        ) >> "$filter_dir/embed-files.raw"
+    done
+done
+sort -u "$filter_dir/embed-files.raw" > "$filter_dir/embed-files"
+(cd "$filter_dir" && GOWORK=off go run strip_vendor_comments.go "$vendor_dir" "$filter_dir/embed-files")
 
 awk -F '\t' -v prefix="$vendor_dir/" '
     NF == 0 { next }
