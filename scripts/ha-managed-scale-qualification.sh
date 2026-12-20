@@ -1213,6 +1213,8 @@ managed_functional_ops_extended() {
     [ -n "$opx_armed" ] && break
     [ "$(date +%s)" -lt "$opx_arm_deadline" ] || {
       echo 'FAIL: automaticRecovery=A did not arm rhiza-sql service in ops-extended' >&2
+      k -n "$namespace" get rhizacluster sql -o json > "$logs/opx-arm-timeout-cr.json" 2>/dev/null || true
+      k -n "$namespace" get service rhiza-sql -o json > "$logs/opx-arm-timeout-svc.json" 2>/dev/null || true
       return 1
     }
     sleep 1
