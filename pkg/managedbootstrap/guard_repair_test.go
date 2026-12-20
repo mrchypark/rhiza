@@ -223,7 +223,7 @@ func TestGuardScaleRepairAuthorizationUsesLiveRosterAndStep(t *testing.T) {
 }
 
 func TestManagedRepairConfigGuardOnlyRequiresReconfiguration(t *testing.T) {
-	t.Setenv(operator.GenerationGuardEnv, operator.GuardOnlyVersion)
+	t.Setenv(operator.GenerationGuardEnv, operator.BeforeAckVersion)
 	_, profile := newGuardBootstrapStatusFixture(t)
 	profile.Storage.EnableReconfiguration = false
 	dir := t.TempDir()

@@ -463,7 +463,7 @@ k -n "$namespace" create secret generic runtime --from-file="runtime.json=$priva
 # CRDs and the isolated namespace were already installed by the driver.
 kubectl kustomize deploy/operator-managed > "$logs/managed-install.yaml"
 if [ "${published_install_only-false}" = false ]; then
-  yq -N -o=json -I=0 '.' "$logs/managed-install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/managed-install.jsonl"
+  yq -N -o=json -I=0 '.' "$logs/managed-install.yaml" deploy/operator/guarded-recovery-rbac.yaml > "$private/managed-install.jsonl"
 else
   yq -o=json -I=0 '.' "$logs/managed-install.yaml" > "$private/managed-install.jsonl"
 fi

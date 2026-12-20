@@ -411,7 +411,7 @@ func TestBeforeAckSealRejectsRecreatedService(t *testing.T) {
 	target := stagedBeforeAckTarget(t, source.status)
 	request := func(uid string) beforeAckSealRequest {
 		t.Helper()
-		g := guardIntent{version: GuardOnlyVersion}
+		g := guardIntent{version: BeforeAckVersion}
 		if err := g.bind(object{"metadata": object{"name": "client", "uid": uid}}, ref, nil); err != nil {
 			t.Fatal(err)
 		}

@@ -41,7 +41,7 @@ func TestGuardTargetRevokedAfterInitBlocksSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	checks.allowed = false
-	g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: checks}
+	g := &guardIntent{version: BeforeAckVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: checks}
 	if err := g.bind(service, ref, nil); err != nil {
 		t.Fatal(err)
 	}

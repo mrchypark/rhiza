@@ -128,7 +128,7 @@ uid=$(k create namespace "$cluster" -o jsonpath='{.metadata.uid}')
 test -n "$uid"
 # The namespace-only driver deliberately drops ClusterRoles. Bind only the
 # repository's review/node-reader permissions in this disposable cluster.
-yq -N -o=json -I=0 '.' deploy/operator/rbac.yaml deploy/operator/guard-only-rbac.yaml |
+yq -N -o=json -I=0 '.' deploy/operator/rbac.yaml deploy/operator/guarded-recovery-rbac.yaml |
   jq -se --arg ns "$cluster" '
     map(select(.kind=="ClusterRole" or .kind=="ClusterRoleBinding") |
       if .kind=="ClusterRoleBinding" then .subjects[].namespace=$ns else . end)

@@ -25,7 +25,7 @@ func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guarded, pin, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, GuardOnlyVersion)
+	guarded, pin, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, BeforeAckVersion)
 	if err != nil || !guarded || pin != ([32]byte{}) {
 		t.Fatalf("guarded genesis: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
 	if old.AssignmentID == plan.AssignmentID || old.PhysicalBinding == plan.PhysicalBinding {
 		t.Fatal("legacy namespace reused")
 	}
-	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, old, GuardOnlyVersion); err == nil {
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, old, BeforeAckVersion); err == nil {
 		t.Fatal("legacy upgraded")
 	}
 	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, legacy, plan, ""); err == nil {
@@ -54,7 +54,7 @@ func TestGuardOnlyCannotUpgradeLegacyAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, GuardOnlyVersion); err == nil {
+	if _, _, err := ManagedGenerationGuard(t.Context(), nil, ref, p, plan, BeforeAckVersion); err == nil {
 		t.Fatal("replacement without pin accepted")
 	}
 }

@@ -242,7 +242,7 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 		if json.Unmarshal(transition, &saved) != nil || saved.ServiceUID == "" || saved.TargetClusterUID == "" {
 			return fmt.Errorf("missing guarded Service reservation")
 		}
-		if g.version == AsyncGuardVersion {
+		if g.version == AsyncVersion {
 			if saved.GuardVersion != g.version || saved.Durability != "async" || !saved.AcceptedUnpublishedTailLoss {
 				return fmt.Errorf("missing Async loss acceptance or guard binding")
 			}

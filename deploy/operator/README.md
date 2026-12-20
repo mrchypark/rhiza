@@ -107,7 +107,7 @@ deployment configuration.
 Set `spec.replicas` to seed the voter roster. After genesis it is the desired
 size, not proof of certified membership. Choose a single writer: a manual
 change to the CR's `/scale` or one autoscaler. Do not use this procedure
-for a fixed PVC roster. A `GuardOnly` deployment participates through the
+for a fixed PVC roster. A guarded recovery deployment participates through the
 same Host-approved steps when reconfiguration is enabled; its pinned image,
 template and profile remain immutable, ordinary Pod replacement and upgrades
 stay prohibited, and automatic recovery/arming pauses while a step is active.
@@ -230,16 +230,16 @@ recreation prevention or completion of outstanding storage work.
 
 Managed storage defaults to `before-ack` and also accepts `async`. Neither
 durability setting alone enables recovery. Only a new NoPVC reference host
-with an immutable `GuardOnly` profile, pinned images, additional RBAC and a
+with an immutable runtime profile, pinned images, additional RBAC and a
 dedicated Service supports [guarded recovery](../../docs/guarded-before-ack-recovery.md).
 The controller permanently seals the source archive and verifies the replacement
 before switching the Service. Automatic modes A/B can trigger on operator
 isolation even if the source still has quorum. OFF permits manual requests only.
-Guarded Async requires `async-guard-v1` and `allowDataLoss: true`; manual and
+Guarded Async requires `async-v1` and `allowDataLoss: true`; manual and
 automatic recovery can both lose acknowledged writes beyond the sealed prefix.
 This path excludes embedded runtimes and PVCs.
 
-For the before-ack guard, the `guard-only-rbac.yaml` supplement grants the
+For the before-ack guard, the `guarded-recovery-rbac.yaml` supplement grants the
 operator `create` on `serviceaccounts/token` for the named managed-host
 ServiceAccount. This is a trust boundary: it lets the operator mint tokens for
 that ServiceAccount, not merely inspect permissions. Restrict the operator

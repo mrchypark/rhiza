@@ -166,7 +166,7 @@ func TestBoundGuardHostReviewsLiveTargetIdentity(t *testing.T) {
 		gateCalls++
 		return reviewBoundGuardHost(ctx, k, ref, testGuardProfile(), "sa-uid", "target-pod", "target-uid", "target-rs", "target-deployment")
 	}}
-	g := &guardIntent{version: GuardOnlyVersion, kube: control, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: checks}
+	g := &guardIntent{version: BeforeAckVersion, kube: control, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: checks}
 	if err := g.bind(service, source, nil); err != nil {
 		t.Fatal(err)
 	}

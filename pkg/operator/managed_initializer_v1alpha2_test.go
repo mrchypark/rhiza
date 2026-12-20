@@ -230,7 +230,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 			delete(cm, "args")
 			cm["image"] = "image@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 			env, _ := cm["env"].([]any)
-			cm["env"] = append(env, map[string]any{"name": GenerationGuardEnv, "value": GuardOnlyVersion})
+			cm["env"] = append(env, map[string]any{"name": GenerationGuardEnv, "value": BeforeAckVersion})
 			cm["readinessProbe"] = map[string]any{"httpGet": map[string]any{"path": "/readyz", "port": 8080}}
 			cm["resources"] = V1Alpha2ManagedResources(false)
 			cm["securityContext"] = V1Alpha2ManagedContainerSecurity()

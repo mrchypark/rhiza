@@ -51,7 +51,7 @@ func openManaged(parent context.Context, input []byte, app bool) []byte {
 	guard, guarded := os.LookupEnv(operator.GenerationGuardEnv)
 	if guarded {
 		cfg, err := managedruntime.AppConfigFromEnvironment()
-		if err != nil || cfg != nil || request != (managedOpenRequest{}) || (guard != operator.GuardOnlyVersion && guard != operator.AsyncGuardVersion) {
+		if err != nil || cfg != nil || request != (managedOpenRequest{}) || (guard != operator.BeforeAckVersion && guard != operator.AsyncVersion) {
 			return marshalError("invalid_request", "guarded runtime requires installed managed configuration")
 		}
 	}

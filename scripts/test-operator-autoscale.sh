@@ -474,7 +474,7 @@ k apply --validate=strict -f deploy/operator/cluster-crd.yaml > "$logs/crds.log"
 k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev >> "$logs/crds.log"
 k create namespace "$namespace" > "$logs/namespace.txt"
 kubectl kustomize deploy/operator-managed > "$logs/operator-install.yaml"
-yq -N -o=json -I=0 '.' "$logs/operator-install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"
+yq -N -o=json -I=0 '.' "$logs/operator-install.yaml" deploy/operator/guarded-recovery-rbac.yaml > "$private/install.jsonl"
 managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false |
   jq '(.items[]|select(.kind=="Deployment")|.spec.template.spec.containers[]|select(.name=="operator")|.args)=["--namespace=rhiza","--poll-interval=1s"]' > "$logs/operator-install.json"
 k apply --validate=strict -f "$logs/operator-install.json"

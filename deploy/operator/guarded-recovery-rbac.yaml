@@ -62,7 +62,7 @@ rules:
     verbs: [get]
   # Read only the stable guard Service annotations to keep recovery intent
   # ahead of new replica scale proposals. Replace rhiza-sql with the profile's
-  # exact GuardOnly.Service name.
+  # exact profile Service name.
   - apiGroups: [""]
     resources: [services]
     resourceNames: [rhiza-sql]

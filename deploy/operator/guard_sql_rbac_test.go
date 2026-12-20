@@ -10,7 +10,7 @@ import (
 )
 
 func TestGuardHostHasNoSQLSecretRBACRule(t *testing.T) {
-	f, err := os.Open("guard-only-rbac.yaml")
+	f, err := os.Open("guarded-recovery-rbac.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestGuardHostHasNoSQLSecretRBACRule(t *testing.T) {
 }
 
 func TestGuardControllerPodBoundTokenRBACIsNameScoped(t *testing.T) {
-	f, err := os.Open("guard-only-rbac.yaml")
+	f, err := os.Open("guarded-recovery-rbac.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

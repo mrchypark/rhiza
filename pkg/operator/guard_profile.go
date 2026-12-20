@@ -88,8 +88,8 @@ func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2Replic
 }
 
 const (
-	GuardOnlyVersion      = "before-ack-guard-v1"
-	AsyncGuardVersion     = "async-guard-v1"
+	BeforeAckVersion      = "before-ack-v1"
+	AsyncVersion     = "async-v1"
 	GenerationGuardEnv    = "RHIZA_GENERATION_GUARD"
 	guardTargetPrefix     = "rhiza-dr-"
 	guardAssignmentPrefix = "guard-v1-"
@@ -117,9 +117,9 @@ func pinnedGuardImage(image string) bool {
 func guardVersionFor(d types.ObjectStoreDurability) string {
 	switch d {
 	case types.ObjectStoreDurabilityBeforeAck:
-		return GuardOnlyVersion
+		return BeforeAckVersion
 	case types.ObjectStoreDurabilityAsync:
-		return AsyncGuardVersion
+		return AsyncVersion
 	}
 	return ""
 }
@@ -127,7 +127,7 @@ func guardVersionFor(d types.ObjectStoreDurability) string {
 func validateGuardProfile(p V1Alpha2RuntimeProfile) error {
 	version := p.GuardVersion()
 	if !p.HasGuardProfile() || version == "" ||
-		p.Policy.AllowDataLoss != (version == AsyncGuardVersion) {
+		p.Policy.AllowDataLoss != (version == AsyncVersion) {
 		return fmt.Errorf("guard version, explicit durability and loss policy must match")
 	}
 	if !pinnedGuardImage(p.InitImage) || !pinnedGuardImage(p.WriterImage) ||

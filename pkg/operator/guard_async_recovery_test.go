@@ -71,10 +71,10 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 	if err != nil || boot.Durability != types.ObjectStoreDurabilityAsync {
 		t.Fatalf("bootstrap: %v", err)
 	}
-	if _, _, err := ManagedGenerationGuard(ctx, nil, ref, p, plan, GuardOnlyVersion); err == nil {
+	if _, _, err := ManagedGenerationGuard(ctx, nil, ref, p, plan, BeforeAckVersion); err == nil {
 		t.Fatal("wrong guard env")
 	}
-	if ok, _, err := ManagedGenerationGuard(ctx, nil, ref, p, plan, AsyncGuardVersion); err != nil || !ok {
+	if ok, _, err := ManagedGenerationGuard(ctx, nil, ref, p, plan, AsyncVersion); err != nil || !ok {
 		t.Fatalf("original: %v", err)
 	}
 	legacy := p
@@ -85,7 +85,7 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ManagedGenerationGuard(ctx, nil, ref, p, old, AsyncGuardVersion); err == nil {
+	if _, _, err := ManagedGenerationGuard(ctx, nil, ref, p, old, AsyncVersion); err == nil {
 		t.Fatal("upgraded unguarded deployment")
 	}
 	ref.Name = guardTargetPrefix + "test"
@@ -104,7 +104,7 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 	}
 	n := 0
 	for _, entry := range list(asObject(list(pod["containers"])[0])["env"]) {
-		if asObject(entry)["name"] == GenerationGuardEnv && asObject(entry)["value"] == AsyncGuardVersion {
+		if asObject(entry)["name"] == GenerationGuardEnv && asObject(entry)["value"] == AsyncVersion {
 			n++
 		}
 	}
@@ -115,7 +115,7 @@ func TestGuardAsyncProfileAndStagedEnv(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(object{"metadata": object{"name": guardPinName(ref), "namespace": ref.Namespace}, "immutable": true,
 			"data": object{"assignment": hashJSON(plan), "anchor": strings.Repeat("1", 64)}})
 	})
-	if ok, pin, err := ManagedGenerationGuard(ctx, k, ref, p, plan, AsyncGuardVersion); err != nil || !ok || pin[0] != 0x11 {
+	if ok, pin, err := ManagedGenerationGuard(ctx, k, ref, p, plan, AsyncVersion); err != nil || !ok || pin[0] != 0x11 {
 		t.Fatalf("target pin: %v", err)
 	}
 }
@@ -223,7 +223,7 @@ func TestGuardAsyncPublishedCut(t *testing.T) {
 			svc := incidentService(ref.UID, annotations)
 			k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
 			checks := incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}
-			g := &guardIntent{version: AsyncGuardVersion, guardChecks: checks, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
+			g := &guardIntent{version: AsyncVersion, guardChecks: checks, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority()}
 			if err := g.bind(svc, ref, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -252,7 +252,7 @@ func TestGuardAsyncPublishedCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			var fields object
-			if err := json.Unmarshal(reserved.Transition(), &fields); err != nil || fields["guardVersion"] != AsyncGuardVersion || fields["acceptedUnpublishedTailLoss"] != true || fields["durability"] != "async" {
+			if err := json.Unmarshal(reserved.Transition(), &fields); err != nil || fields["guardVersion"] != AsyncVersion || fields["acceptedUnpublishedTailLoss"] != true || fields["durability"] != "async" {
 				t.Fatalf("missing loss receipt: %v", err)
 			}
 			resume := *g

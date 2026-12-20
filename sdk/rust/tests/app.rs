@@ -236,7 +236,7 @@ fn direct_local_restores_from_filesystem_backup() {
 #[test]
 fn guarded_open_never_falls_back_or_accepts_direct() {
     let sandbox = Sandbox::new();
-    for guard in ["", "before-ack-guard-v1", "async-guard-v1"] {
+    for guard in ["", "before-ack-v1", "async-v1"] {
         sandbox.run(
             "guard",
             "unexpected",
