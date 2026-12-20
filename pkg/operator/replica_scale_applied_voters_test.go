@@ -68,6 +68,30 @@ func TestAppliedVoterIDsAfterTerminalRepair(t *testing.T) {
 		}
 	})
 
+	t.Run("prefers certified FinalVoterIDs after unscaled terminal repair", func(t *testing.T) {
+		s := V1Alpha2StatusSnapshot{
+			repair: &V1Alpha2RepairRecord{
+				State: "Completed",
+				Plan: V1Alpha2RepairPlan{
+					OldNodeID:     "old",
+					FinalVoterIDs: []types.NodeID{"n1", "n2", "new"},
+				},
+				Completion: &V1Alpha2RepairCompletion{
+					Kind:     "Terminal",
+					ConfigID: 3,
+				},
+			},
+		}
+		got, err := s.AppliedVoterIDs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []types.NodeID{"n1", "n2", "new"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("AppliedVoterIDs()=%v, want %v", got, want)
+		}
+	})
+
 	t.Run("keeps appliedVoterIDs when repair is not terminal", func(t *testing.T) {
 		count := int32(5)
 		s := V1Alpha2StatusSnapshot{

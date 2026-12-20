@@ -25,7 +25,17 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		return false, err
 	}
 	if slices.Contains(applied, nodeID) {
-		return guardScaleRestartPlanMatches(saved, nodeID), nil
+		if guardScaleRestartPlanMatches(saved, nodeID) {
+			return true, nil
+		}
+		// Allow an in-place restart of a voter enrolled by the exact certified
+		// terminal 1-Pod repair recorded on the cluster status.
+		if repair, ok := a.Repair(); ok && repair.State == "Completed" && repair.Completion != nil &&
+			repair.Completion.Kind == "Terminal" && saved.Replacement.NodeID == nodeID &&
+			slices.Contains(saved.FinalVoterIDs, nodeID) && reflect.DeepEqual(repair.Plan, saved) {
+			return true, nil
+		}
+		return false, nil
 	}
 	step, active, err := a.ReplicaStep()
 	if err != nil {

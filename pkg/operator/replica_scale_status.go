@@ -60,10 +60,12 @@ func (s V1Alpha2AdmissionSnapshot) ReplicaCheck() (V1Alpha2ReplicaCheck, bool, e
 func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
 	if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) > 0 {
 		// A terminal 1-Pod repair replaces OldNodeID without always rewriting
-		// status.appliedVoterIDs. When an active replicaStep shares the repair's
-		// configID (or appliedVoterIDs is absent) and appliedVoterIDs still lists
-		// the replaced voter at the same count, prefer the repair's certified roster.
-		if s.appliedVoterIDs == nil && s.appliedVoterCount != nil && len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount) {
+		// status.appliedVoterIDs. When appliedVoterIDs is absent (before any
+		// scale step or matching appliedVoterCount) or an active replicaStep
+		// shares the repair's configID and appliedVoterIDs still lists the
+		// replaced voter at the same count, prefer the repair's certified roster.
+		if s.appliedVoterIDs == nil && len(s.repair.Plan.FinalVoterIDs) >= 3 &&
+			(s.appliedVoterCount == nil || len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount)) {
 			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
 			slices.Sort(ids)
 			return ids, nil

@@ -192,7 +192,7 @@ case "$embedded_app" in
   *) echo 'invalid RHIZA_MANAGED_EMBEDDED_APP' >&2; exit 1 ;;
 esac
 case "$functional_scenario" in
-  ''|scale-up|quorum|external-scale|external-high|ops-combined) ;;
+  ''|scale-up|quorum|external-scale|external-high|ops-combined|ops-extended) ;;
   *) echo 'invalid RHIZA_MANAGED_FUNCTIONAL_SCENARIO' >&2; exit 1 ;;
 esac
 managed_install_mode_valid "$published_install_only" "${RHIZA_MANAGED_FIXTURE_CASE-internal}"

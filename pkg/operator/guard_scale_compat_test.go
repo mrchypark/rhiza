@@ -117,6 +117,15 @@ func TestGuardedRecoveryOperationIDCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Clear the completed 1-Pod repair so this compatibility test covers an
+	// unrepaired genesis roster (a terminal repair legitimately updates the
+	// certified roster and therefore binds SourceVoterIDs).
+	base, _, err = updateV1Alpha2AdmissionStatus(ctx, f.store, base, func(status, _ map[string]json.RawMessage) {
+		delete(status, "repair")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if base.ScaledVoterRoster() {
 		t.Fatal("fixture unexpectedly scaled")
 	}
