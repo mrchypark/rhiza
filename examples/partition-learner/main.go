@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +30,17 @@ const (
 
 var table = "read_items"
 
+type countedResponse struct {
+	http.ResponseWriter
+	bytes *atomic.Int64
+}
+
+func (w countedResponse) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes.Add(int64(n))
+	return n, err
+}
+
 func voter(ctx context.Context, h *managedsql.Host, token, fixtureToken string) (http.Handler, error) {
 	err := h.Migrate(ctx, []managedsql.Migration{{
 		Version: 1, Name: "partition-items",
@@ -41,13 +54,25 @@ func voter(ctx context.Context, h *managedsql.Host, token, fixtureToken string) 
 		return nil, errors.New("partition source initialization failed")
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /partition", partition.SnapshotHandler(token, func(ctx context.Context) (partition.Snapshot, error) {
+	var calls, transferred atomic.Int64
+	snapshots := partition.SnapshotHandler(token, func(ctx context.Context) (partition.Snapshot, error) {
+		calls.Add(1)
 		snapshot, err := source(ctx)
 		if err != nil {
 			log.Printf("partition stage=source_query error_type=%T", err)
 		}
 		return snapshot, err
-	}))
+	})
+	mux.HandleFunc("GET /partition", func(w http.ResponseWriter, r *http.Request) {
+		snapshots.ServeHTTP(countedResponse{w, &transferred}, r)
+	})
+	mux.HandleFunc("GET /fixture/counters", func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+fixtureToken)) != 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		fmt.Fprintf(w, "{\"queries\":%d,\"bodyBytes\":%d}", calls.Load(), transferred.Load())
+	})
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		if err := h.Ready(r.Context()); err != nil {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
@@ -186,7 +211,16 @@ func run() (result error) {
 		return errors.New("missing or invalid partition token")
 	}
 	var handler http.Handler
-	if url := appEnv("PARTITION_URL"); url != "" {
+	url := appEnv("PARTITION_URL")
+	if svc := os.Getenv("RHIZA_PARTITION_SOURCE_SERVICE"); svc != "" {
+		// This fixed fixture serves one partition, never arbitrary targets.
+		if svc != "voters" || url != "" || os.Getenv("RHIZA_PARTITION") != selected ||
+			os.Getenv("RHIZA_PARTITION_TABLE") != table || os.Getenv("RHIZA_PARTITION_KIND") != "sql" {
+			return errors.New("unsupported fixture reader spec")
+		}
+		url = "http://voters:8080/partition"
+	}
+	if url != "" {
 		l, err := openLearner(url, token)
 		if err != nil {
 			return errors.New("partition learner initialization failed")

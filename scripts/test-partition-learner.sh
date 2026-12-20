@@ -17,7 +17,7 @@ cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 : "${RHIZA_DOCKER_CONTEXT:?explicit local Docker context required}"
 : "${RHIZA_NODE_CONTAINER:?Docker container running the Kubernetes node required}"
 mode=${1:---preflight}
-case "$mode" in --preflight|--run|--guard-run|--async-run) ;; *) exit 2 ;; esac
+case "$mode" in --preflight|--run|--guard-run|--async-run|--scale-ci) ;; *) exit 2 ;; esac
 guard=false
 service=voters
 durability=before-ack
@@ -34,13 +34,22 @@ fi
 operator=ghcr.io/mrchypark/rhiza-operator@sha256:c7e6734e26f7d94c9ae7294e41944fbb548de95f4be8f2d7645c718ae12c972a
 gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
 client=curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
+if [ "$mode" = --scale-ci ]; then
+  [ "${GITHUB_ACTIONS:-}" = true ] && [ "$RHIZA_TEST_CONTEXT" = "kind-partition-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ] || exit 2
+  operator=${PARTITION_OPERATOR:?}
+  gateway=floci/floci:2.3.0@sha256:e0b292df4dc9559b7b1bf4f51bdda4bb8e269276236438cd03cae661260ea8a9
+fi
 d() { docker --context "$RHIZA_DOCKER_CONTEXT" "$@"; }
 ctl() { kubectl --context "$RHIZA_TEST_CONTEXT" --request-timeout=20s "$@"; }
 ctr() { d exec -i "$node" ctr -n k8s.io "$@"; }
 for tool in kubectl docker jq yq go; do command -v "$tool" >/dev/null; done
 node=$(d inspect --type container -f '{{.Id}}' "$RHIZA_NODE_CONTAINER")
 cluster=$(ctl get namespace kube-system -o jsonpath='{.metadata.uid}')
-[ -n "$cluster" ] && [ "$cluster" = "$(d exec "$node" kubectl --request-timeout=20s get namespace kube-system -o jsonpath='{.metadata.uid}')" ] ||
+node_kube() {
+  if [ "$mode" = --scale-ci ]; then set -- --kubeconfig=/etc/kubernetes/admin.conf "$@"; fi
+  d exec "$node" kubectl --request-timeout=20s "$@"
+}
+[ -n "$cluster" ] && [ "$cluster" = "$(node_kube get namespace kube-system -o jsonpath='{.metadata.uid}')" ] ||
   { echo 'Kubernetes context does not match the local Docker node' >&2; exit 2; }
 arch=$(ctl get nodes -o json | jq -er '.items | select(length==1) | .[0] |
   select(any(.status.conditions[]; .type=="Ready" and .status=="True")) |
@@ -170,7 +179,7 @@ secret test-client --from-file="$private/s3" --from-file="$private/fixture-auth"
 secret partition --from-file="$private/partition"
 secret fixture --from-file="$private/fixture"
 phase=storage
-jq -n --arg gw "$gateway" --arg client "$client" '
+jq -n --arg gw "$gateway" --arg client "$client" --arg mode "$mode" '
   def cred($key): {valueFrom:{secretKeyRef:{name:"gateway-auth",key:$key}}};
   def pod($name;$container;$volume): {apiVersion:"v1",kind:"Pod",metadata:{name:$name,labels:{app:$name}},spec:{
     automountServiceAccountToken:false,restartPolicy:"Never",activeDeadlineSeconds:900,
@@ -183,10 +192,16 @@ jq -n --arg gw "$gateway" --arg client "$client" '
     {apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000}]}},
     pod("test-client";{image:$client,command:["sleep","900"],volumeMounts:[{name:"auth",mountPath:"/auth",readOnly:true}]};
       {name:"auth",secret:{secretName:"test-client",defaultMode:288}})
-  ]}' | create
+  ]} | if $mode=="--scale-ci" then
+    .items[0].spec = {automountServiceAccountToken:false,enableServiceLinks:false,
+      containers:[{name:"floci",image:$gw,readinessProbe:{tcpSocket:{port:4566},periodSeconds:2}}]} |
+    .items[1].spec.ports[0].targetPort=4566
+  else . end' | create
 k --request-timeout=160s wait --for=condition=Ready pod/versity pod/test-client --timeout=150s
 curl_test() { k exec test-client -- curl -q -sS --noproxy '*' --connect-timeout 3 --max-time 15 "$@"; }
-curl_test --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
+if [ "$mode" != --scale-ci ]; then
+  curl_test --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
+fi
 [ "$(curl_test -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$ns")" = 200 ]
 phase=operator
 profile_template=deploy/operator-managed/profile.example.json
@@ -207,7 +222,7 @@ jq --arg init "$operator" --arg bucket "$ns" --argjson guard "$guard" --arg writ
 jq -e 'all(.. | strings; startswith("REPLACE_WITH_") | not)' "$private/runtime.json" >/dev/null
 secret runtime --from-file="$private/runtime.json"
 ctl kustomize deploy/operator-managed > "$private/install.yaml"
-yq -N -o=json -I=0 '.' "$private/install.yaml" > "$private/install.jsonl"
+yq -N -o=json -I=0 'select(.kind != "ValidatingAdmissionPolicy" and .kind != "ValidatingAdmissionPolicyBinding")' "$private/install.yaml" > "$private/install.jsonl"
 if [ "$guard" = true ]; then
   yq -N -o=json -I=0 '.' deploy/operator/guard-only-rbac.yaml >> "$private/install.jsonl"
 fi
@@ -253,6 +268,12 @@ deny "$source_url/partition"
 deny --config /auth/partition-auth "$source_url/partition?partition=B"
 deny --config /auth/partition-auth -X POST "$source_url/fixture?step=seed"
 fixture seed
+if [ "$mode" = --scale-ci ]; then
+  # shellcheck source=scripts/partition-scale-ci.sh
+  . scripts/partition-scale-ci.sh
+  phase=verified
+  exit 0
+fi
 phase=learner
 if [ "$guard" = true ]; then
   jq -n --arg ns "$ns" --arg svc "$service" '
