@@ -887,14 +887,19 @@ func (n *Node) syncInitialGuardedBarriers(ctx context.Context, through quepaxa.S
 	return n.checkManagedGeneration(ctx, through)
 }
 
-func (n *Node) canWaitForInitialArchiveHead() bool {
+func (n *Node) canWaitForInitialArchiveHeadBase() bool {
 	return n.managedStartup != nil &&
 		n.managedStartup.ExperimentalGenerationGuard &&
-		n.managedStartup.Identity.Fresh &&
 		!n.managedStartup.existingRegisteredWAL &&
-		!n.managedApplicationStartDone.Load() &&
+		!n.managedArchiveHeadObserved.Load() &&
 		n.archive != nil &&
 		n.archive.Tip() == 0
+}
+
+func (n *Node) canWaitForInitialArchiveHead() bool {
+	return n.canWaitForInitialArchiveHeadBase() &&
+		n.managedStartup.Identity.Fresh &&
+		!n.managedApplicationStartDone.Load()
 }
 
 // canWaitForPeerInitialArchiveHead reports whether an unregistered original
@@ -902,55 +907,57 @@ func (n *Node) canWaitForInitialArchiveHead() bool {
 // archive HEAD publication. Unlike Identity.Fresh, a sibling pod can have
 // Fresh cleared by pkg/managedsql/host.go once another pod consumes E0, yet
 // still legitimately start before the winning pod finishes uploading the first
-// HEAD. This predicate never permits originating a HEAD (RequireExistingHeadForSync
-// remains enforced when !Identity.Fresh) and fails closed for DR targets,
-// existing registered WALs, non-bootstrap members, and observed HEADs.
+// HEAD. Note: we intentionally do NOT reject on managed-sql-application-start.json
+// because the winning pod may record application start at tip 0 before its
+// first HEAD upload completes (the exact r547 race). This predicate never
+// permits originating a HEAD (RequireExistingHeadForSync remains enforced when
+// !Identity.Fresh) and fails closed for DR targets, existing registered WALs,
+// non-bootstrap members, and observed HEADs.
 func (n *Node) canWaitForPeerInitialArchiveHead() bool {
-	return n.managedStartup != nil &&
-		n.managedStartup.ExperimentalGenerationGuard &&
+	return n.canWaitForInitialArchiveHeadBase() &&
 		n.managedStartup.BootstrapMember &&
-		n.managedStartup.RecoveryAnchorHash == ([32]byte{}) &&
-		!n.managedStartup.existingRegisteredWAL &&
-		!n.managedArchiveHeadObserved.Load() &&
-		n.archive != nil &&
-		n.archive.Tip() == 0
+		n.managedStartup.RecoveryAnchorHash == ([32]byte{})
 }
 
 // canWaitForInitialArchiveHeadBeforeAck allows a fresh original voter whose
-// recordManagedApplicationStart already ran at tip 0 (or an unregistered
+// recordManagedApplicationStart already ran at tip 0, or an unregistered
 // sibling original bootstrap voter whose Fresh flag was cleared once a peer
-// consumed E0) to wait for the first archive HEAD publication during before_ack
+// consumed E0, to wait for the first archive HEAD publication during before_ack
 // sync, as long as this node has never observed a HEAD yet. Once any HEAD has
 // been observed, a missing HEAD fails closed immediately.
 func (n *Node) canWaitForInitialArchiveHeadBeforeAck() bool {
-	return n.canWaitForPeerInitialArchiveHead() || (n.managedStartup != nil &&
-		n.managedStartup.ExperimentalGenerationGuard &&
-		n.managedStartup.Identity.Fresh &&
-		!n.managedStartup.existingRegisteredWAL &&
-		!n.managedArchiveHeadObserved.Load() &&
-		n.archive != nil &&
-		n.archive.Tip() == 0)
+	return (n.canWaitForInitialArchiveHeadBase() && n.managedStartup.Identity.Fresh) ||
+		n.canWaitForPeerInitialArchiveHead()
 }
 
-const initialArchiveHeadPollInterval = 100 * time.Millisecond
+const (
+	initialArchiveHeadPollInterval    = 100 * time.Millisecond
+	initialArchiveHeadPollMaxInterval = time.Second
+)
 
 // Wait for a peer fresh voter's initial archive HEAD publication until it
 // appears, waiting is no longer permitted, a non-missing error occurs, or ctx
 // ends. Matches waitMigrationAdmission: no arbitrary wall-clock cap that could
 // abort restart #0 into an existingRegisteredWAL crash loop.
 func (n *Node) waitForInitialArchiveHead(ctx context.Context, missing error) error {
-	return waitForInitialArchiveHeadWith(ctx, missing, initialArchiveHeadPollInterval, n.canWaitForInitialArchiveHead, func(ctx context.Context) error {
+	return n.waitForInitialArchiveHeadUsing(ctx, missing, n.canWaitForInitialArchiveHead)
+}
+
+func (n *Node) waitForInitialArchiveHeadUsing(ctx context.Context, missing error, canWait func() bool) error {
+	return waitForInitialArchiveHeadWith(ctx, missing, initialArchiveHeadPollInterval, canWait, func(ctx context.Context) error {
 		return n.checkManagedGeneration(ctx, 0)
 	})
 }
 
 func waitForInitialArchiveHeadWith(ctx context.Context, missing error, interval time.Duration, canWait func() bool, check func(context.Context) error) error {
 	lastErr := missing
+	delay := interval
+	maxDelay := max(interval, initialArchiveHeadPollMaxInterval)
 	for {
 		if !canWait() {
 			return lastErr
 		}
-		timer := time.NewTimer(interval)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -963,6 +970,9 @@ func waitForInitialArchiveHeadWith(ctx context.Context, missing error, interval 
 		if !errors.Is(lastErr, recovery.ErrArchiveHeadMissing) {
 			return lastErr
 		}
+		if delay < maxDelay {
+			delay = min(delay*2, maxDelay)
+		}
 	}
 }
 
@@ -971,9 +981,7 @@ func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slo
 	if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHeadBeforeAck() {
 		return err
 	}
-	if err := waitForInitialArchiveHeadWith(ctx, err, initialArchiveHeadPollInterval, n.canWaitForInitialArchiveHeadBeforeAck, func(ctx context.Context) error {
-		return n.checkManagedGeneration(ctx, 0)
-	}); err != nil {
+	if err := n.waitForInitialArchiveHeadUsing(ctx, err, n.canWaitForInitialArchiveHeadBeforeAck); err != nil {
 		return err
 	}
 	return n.archive.SyncThrough(ctx, core, slot)
@@ -985,7 +993,7 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 		// the very first publication. Never apply this exception to an ACK,
 		// receipt, linearizable read, retained WAL or previously seen HEAD.
 		if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.canWaitForInitialArchiveHead() {
-			if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || n.material.Tip() != 0 {
+			if tip := n.core.Tip(); tip != 0 || n.core.RecorderTip() != 0 || (n.material != nil && n.material.Tip() != 0) {
 				if err := n.syncInitialGuardedBarriers(ctx, tip, err); err != nil {
 					// Another fresh original voter may have already proposed the
 					// first migration slot and still be uploading the initial HEAD.
@@ -1003,9 +1011,7 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 			// Identity.Fresh) before the winning voter finishes publishing the
 			// initial HEAD. Read-only poll for that live HEAD without ever
 			// originating one.
-			if err := waitForInitialArchiveHeadWith(ctx, err, initialArchiveHeadPollInterval, n.canWaitForPeerInitialArchiveHead, func(ctx context.Context) error {
-				return n.checkManagedGeneration(ctx, 0)
-			}); err != nil {
+			if err := n.waitForInitialArchiveHeadUsing(ctx, err, n.canWaitForPeerInitialArchiveHead); err != nil {
 				return err
 			}
 		} else {

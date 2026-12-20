@@ -72,6 +72,33 @@ func TestCanWaitForInitialArchiveHead(t *testing.T) {
 			t.Fatal("expected unguarded node to skip initial HEAD wait")
 		}
 	})
+
+	t.Run("rejects after HEAD previously observed", func(t *testing.T) {
+		n := New(&types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck})
+		n.archive = &recovery.Manager{}
+		n.managedStartup = &ManagedStartupConfig{
+			ExperimentalGenerationGuard: true,
+			Identity:                    ManagedStartupIdentity{Fresh: true},
+		}
+		n.managedArchiveHeadObserved.Store(true)
+		if n.canWaitForInitialArchiveHead() {
+			t.Fatal("expected node that previously observed HEAD to fail closed")
+		}
+	})
+
+	t.Run("rejects when archive or startup config is nil", func(t *testing.T) {
+		n := New(&types.ExecutionConfig{ObjStoreDurability: types.ObjectStoreDurabilityBeforeAck})
+		if n.canWaitForInitialArchiveHead() {
+			t.Fatal("expected nil startup/archive to fail closed")
+		}
+		n.managedStartup = &ManagedStartupConfig{
+			ExperimentalGenerationGuard: true,
+			Identity:                    ManagedStartupIdentity{Fresh: true},
+		}
+		if n.canWaitForInitialArchiveHead() {
+			t.Fatal("expected nil archive to fail closed")
+		}
+	})
 }
 
 func TestWaitForInitialArchiveHeadWith(t *testing.T) {
@@ -172,6 +199,19 @@ func TestCanWaitForInitialArchiveHeadBeforeAck(t *testing.T) {
 			t.Fatal("expected existing registered WAL to fail closed")
 		}
 	})
+	t.Run("fails closed for non-fresh non-bootstrap or recovery target", func(t *testing.T) {
+		n := newFresh()
+		n.managedStartup.Identity.Fresh = false
+		n.managedStartup.BootstrapMember = false
+		if n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected non-fresh non-bootstrap voter to fail closed")
+		}
+		n.managedStartup.BootstrapMember = true
+		n.managedStartup.RecoveryAnchorHash = [32]byte{1}
+		if n.canWaitForInitialArchiveHeadBeforeAck() {
+			t.Fatal("expected non-fresh recovery target to fail closed")
+		}
+	})
 }
 
 func TestCanWaitForPeerInitialArchiveHead(t *testing.T) {
@@ -228,6 +268,19 @@ func TestCanWaitForPeerInitialArchiveHead(t *testing.T) {
 		n.managedArchiveHeadObserved.Store(true)
 		if n.canWaitForPeerInitialArchiveHead() {
 			t.Fatal("expected node that previously observed HEAD to fail closed")
+		}
+	})
+
+	t.Run("fails closed without generation guard or archive", func(t *testing.T) {
+		n := newSibling()
+		n.managedStartup.ExperimentalGenerationGuard = false
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected unguarded sibling to fail closed")
+		}
+		n.managedStartup.ExperimentalGenerationGuard = true
+		n.archive = nil
+		if n.canWaitForPeerInitialArchiveHead() {
+			t.Fatal("expected nil archive to fail closed")
 		}
 	})
 }
