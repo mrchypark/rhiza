@@ -317,8 +317,8 @@ spec:
                   message: replica step proof requires the current one-use check
                 - rule: '!has(oldSelf.replicaStep) || has(self.replicaStep) || (has(self.appliedVoterCount) && self.appliedVoterCount == oldSelf.replicaStep.to && !has(self.replicaCheck) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && has(self.repair.completion) && self.repair.completion.kind == "Terminal" && self.repair.plan.expectedConfigID == oldSelf.replicaStep.configID && self.repair.completion.configID == oldSelf.replicaStep.configID + 1 && self.repair.plan.finalVoterIDs.size() == oldSelf.replicaStep.to && ((oldSelf.replicaStep.to < oldSelf.replicaStep.from && self.repair.plan.sequence == "leave") || (oldSelf.replicaStep.to > oldSelf.replicaStep.from && self.repair.plan.sequence == "add"))) || (has(self.appliedVoterCount) && self.appliedVoterCount == oldSelf.replicaStep.from && !has(self.replicaCheck) && (!has(self.repair) || self.repair.state == "Aborted"))'
                   message: clearing a replica step requires its exact certified terminal or an unchanged safe cancel
-                - rule: '!has(self.appliedVoterCount) || has(oldSelf.appliedVoterCount) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from))'
-                  message: appliedVoterCount can only be initialized by clearing a replica step
+                - rule: '!has(self.appliedVoterCount) || has(oldSelf.appliedVoterCount) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from)) || (has(oldSelf.repair) && oldSelf.repair.state == "Closed" && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && (self.repair.plan.sequence == "addThenRemove" || self.repair.plan.sequence == "removeThenAdd") && self.appliedVoterCount == self.repair.plan.finalVoterIDs.size())'
+                  message: appliedVoterCount can only be initialized by clearing a replica step or completing a replacement repair
                 - rule: '!has(oldSelf.appliedVoterCount) || has(self.appliedVoterCount)'
                   message: appliedVoterCount cannot be removed
                 - rule: '!has(oldSelf.appliedVoterCount) || !has(self.appliedVoterCount) || self.appliedVoterCount == oldSelf.appliedVoterCount || (has(oldSelf.replicaStep) && !has(self.replicaStep) && (self.appliedVoterCount == oldSelf.replicaStep.to || self.appliedVoterCount == oldSelf.replicaStep.from))'
@@ -327,10 +327,10 @@ spec:
                   message: appliedVoterIDs count must match appliedVoterCount
                 - rule: '!has(oldSelf.appliedVoterIDs) || has(self.appliedVoterIDs)'
                   message: appliedVoterIDs cannot be removed
-                - rule: '!has(self.appliedVoterIDs) || has(oldSelf.appliedVoterIDs) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
-                  message: appliedVoterIDs can only be initialized by a completed replica step
-                - rule: '!has(oldSelf.appliedVoterIDs) || !has(self.appliedVoterIDs) || self.appliedVoterIDs == oldSelf.appliedVoterIDs || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
-                  message: appliedVoterIDs changes only to the completed replica step final roster
+                - rule: '!has(self.appliedVoterIDs) || has(oldSelf.appliedVoterIDs) || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs) || (has(oldSelf.repair) && oldSelf.repair.state == "Closed" && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && (self.repair.plan.sequence == "addThenRemove" || self.repair.plan.sequence == "removeThenAdd") && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
+                  message: appliedVoterIDs can only be initialized by a completed replica step or replacement repair
+                - rule: '!has(oldSelf.appliedVoterIDs) || !has(self.appliedVoterIDs) || self.appliedVoterIDs == oldSelf.appliedVoterIDs || (has(oldSelf.replicaStep) && !has(self.replicaStep) && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && self.repair.plan.finalVoterIDs == self.appliedVoterIDs) || (has(oldSelf.repair) && oldSelf.repair.state == "Closed" && has(self.repair) && self.repair.state == "Completed" && has(self.repair.plan) && (self.repair.plan.sequence == "addThenRemove" || self.repair.plan.sequence == "removeThenAdd") && self.repair.plan.finalVoterIDs == self.appliedVoterIDs)'
+                  message: appliedVoterIDs changes only to the completed replica step or replacement repair final roster
                 - rule: '!has(oldSelf.repair) || has(self.repair)'
                   message: repair record cannot be removed
                 - rule: '!has(self.repair) || (has(self.authority) && has(self.applicationInit) && self.applicationInit.state == "Consumed" && self.repair.plan.bootstrapPlanDigest == self.applicationInit.plan.bootstrapPlanDigest)'
@@ -385,13 +385,12 @@ spec:
                   maxItems: 64
                   items:
                     type: object
-                    required: [sourceUID, targetUID, operationID, anchor, manual, completedAt]
+                    required: [sourceUID, targetUID, operationID, anchor, completedAt]
                     properties:
                       sourceUID: {type: string, minLength: 1, maxLength: 256}
                       targetUID: {type: string, minLength: 1, maxLength: 256}
                       operationID: {type: string, minLength: 1, maxLength: 256}
                       anchor: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
-                      manual: {type: boolean}
                       completedAt: {type: string, format: date-time}
                 selector:
                   type: string

@@ -56,3 +56,17 @@ Local functional tests are appropriate. Do not use Google Cloud Build.
 - Before pushing an annotated `v<version>` tag, stage and publish `rhizadb`
   with `sdk/rust/scripts/stage-crate.sh` and verify
   `scripts/check-release-sync.sh v<version>`.
+
+## Operator status & CRD contract
+
+- When changing any `status.*` field or serialized Go struct, update both
+  `deploy/operator/cluster-crd.yaml` and
+  `deploy/helm/rhiza-operator/crds/cluster-crd.yaml` together and run
+  `go test ./pkg/operator -run 'TestOperatorCRDsMatchExactly|TestCRDStatusRequiredFieldsMatchGoStructs'`.
+- When changing roster/membership write paths (`FinishV1Alpha2Repair`,
+  `completeReplicaStep`), verify both unscaled (`appliedVoterIDs == nil`) and
+  scaled (`appliedVoterIDs != nil`) states. Do not close a review finding by
+  reverting a read-path workaround without tracing the write path first.
+- When wrapping Kubernetes API errors into domain sentinels (e.g.,
+  `ErrV1Alpha2StatusOutcomeUnknown`), preserve the underlying error / HTTP
+  status code so 4xx rejections (such as 422 schema errors) are never masked.

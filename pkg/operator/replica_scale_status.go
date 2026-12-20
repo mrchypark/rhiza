@@ -70,8 +70,9 @@ func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
 			slices.Sort(ids)
 			return ids, nil
 		}
-		if s.appliedVoterIDs != nil && s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID &&
-			len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) && slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
+		if s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID &&
+			s.appliedVoterIDs != nil && len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) &&
+			slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
 			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
 			slices.Sort(ids)
 			return ids, nil

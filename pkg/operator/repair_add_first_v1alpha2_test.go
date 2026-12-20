@@ -367,3 +367,55 @@ func TestRepairV1Alpha2RejectsUnknownSequenceWithoutWrite(t *testing.T) {
 		t.Fatalf("unknown sequence was accepted or persisted: %v puts=%d", err, f.puts)
 	}
 }
+
+func TestFinishV1Alpha2RepairUpdatesAppliedVoterIDs(t *testing.T) {
+	ctx := context.Background()
+	f, old := repairTestSetup(t)
+	bootstrap, err := old.status.BootstrapPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := make([]types.NodeID, 0, len(bootstrap.Members))
+	for _, m := range bootstrap.Members {
+		initial = append(initial, types.NodeID(m.Member.ID))
+	}
+	slices.Sort(initial)
+	patchOperatorReplicaStatus(t, f, 3, 3, initial, nil)
+	scaled, err := LoadV1Alpha2Admission(ctx, f.store, phase2Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, _, err := BeginV1Alpha2Repair(ctx, f.store, scaled, scaled.Authority(), f.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff := addFirstHandoff(t, f, closed)
+	captured, _, err := CaptureV1Alpha2RepairHandoff(ctx, f.store, closed, closed.Authority(), handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := addFirstCompletion(f.plan, handoff)
+	added, _, err := RecordV1Alpha2RepairAddition(ctx, f.store, captured, captured.Authority(), add)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := repairCompletion(f.plan, "Terminal")
+	finished, obs, err := FinishV1Alpha2Repair(ctx, f.store, added, added.Authority(), final)
+	if err != nil || obs != V1Alpha2CASApplied {
+		t.Fatalf("FinishV1Alpha2Repair: obs=%s err=%v", obs, err)
+	}
+	want := slices.Clone(f.plan.FinalVoterIDs)
+	slices.Sort(want)
+	got, err := finished.AppliedVoterIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("AppliedVoterIDs()=%v, want %v", got, want)
+	}
+	// FinishV1Alpha2Repair writes status.appliedVoterIDs directly under the
+	// relaxed CRD CEL rule for completed replacement repairs.
+	if !slices.Equal(finished.status.appliedVoterIDs, f.plan.FinalVoterIDs) {
+		t.Fatalf("status.appliedVoterIDs=%v, want %v", finished.status.appliedVoterIDs, f.plan.FinalVoterIDs)
+	}
+}

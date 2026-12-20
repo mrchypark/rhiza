@@ -495,7 +495,19 @@ func FinishV1Alpha2Repair(ctx context.Context, store *V1Alpha2StatusStore, old V
 	if encoded, _ := json.Marshal(r); len(encoded) > V1Alpha2RepairRecordLimit {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("repair record exceeds bounded budget")
 	}
-	return updateV1Alpha2AdmissionStatus(ctx, store, old, func(status, auth map[string]json.RawMessage) { status["repair"], _ = json.Marshal(r) })
+	seq := repairSequence(r.Plan)
+	isReplacement := seq == V1Alpha2RepairAddThenRemove || seq == V1Alpha2RepairRemoveThenAdd
+	updateAppliedRoster := completion.Kind == "Terminal" && isReplacement && len(r.Plan.FinalVoterIDs) >= 3 &&
+		(old.status.appliedVoterCount == nil || int(*old.status.appliedVoterCount) == len(r.Plan.FinalVoterIDs))
+	return updateV1Alpha2AdmissionStatus(ctx, store, old, func(status, auth map[string]json.RawMessage) {
+		status["repair"], _ = json.Marshal(r)
+		if updateAppliedRoster {
+			status["appliedVoterIDs"], _ = json.Marshal(r.Plan.FinalVoterIDs)
+			if old.status.appliedVoterCount == nil {
+				status["appliedVoterCount"], _ = json.Marshal(len(r.Plan.FinalVoterIDs))
+			}
+		}
+	})
 }
 
 func validateV1Alpha2RepairPod(ctx context.Context, store *V1Alpha2StatusStore, ref V1Alpha2ClusterRef, p V1Alpha2RepairPlan) error {
