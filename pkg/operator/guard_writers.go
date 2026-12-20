@@ -268,7 +268,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	rawReplicas := nested(dep, "spec", "replicas")
 	depReplicas := number(rawReplicas)
 	replicasOK := stage.matchesDeployment(len(expectedIDs), depReplicas) ||
-		(allowSourceReplacements && rawReplicas != nil && depReplicas == 0)
+		(allowSourceReplacements && rawReplicas != nil && (depReplicas == 0 || (stage.closedAddThenRemove && depReplicas == int64(len(expectedIDs)+1))))
 	depRevision := str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))
 	depRev, depRevOK := parseGuardRevision(depRevision)
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
