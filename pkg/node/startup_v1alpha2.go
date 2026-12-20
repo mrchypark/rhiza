@@ -2247,11 +2247,12 @@ func (n *Node) recoverPreparedV1Alpha2WithLock(ctx context.Context, prepared *re
 		return persistLegacyAdoption()
 	}
 	seal, decision, hasBase := view.RecoveryBase()
+	fenced, hasFenced := view.FencedGenerationBase()
 	if core.Tip() < view.Base() {
 		if core.Tip() != 0 {
 			return fmt.Errorf("existing WAL ends before prepared checkpoint base; preserve it for reconciliation")
 		}
-		if !hasBase {
+		if !hasBase && !hasFenced {
 			return fmt.Errorf("prepared history requires an unsupported generation base")
 		}
 		if managedSQLKVPolicy(n.materializationPolicy()) {
@@ -2267,25 +2268,36 @@ func (n *Node) recoverPreparedV1Alpha2WithLock(ctx context.Context, prepared *re
 				return err
 			}
 		}
-		core.SetCheckpointValidator(func(ctx context.Context, candidate quepaxa.CheckpointSeal) error {
-			if err := ctx.Err(); err != nil {
-				return err
+		if hasFenced {
+			if err := core.InstallFencedGenerationBase(ctx, fenced); err != nil {
+				return fmt.Errorf("install fenced generation base: %w", err)
 			}
-			if !reflect.DeepEqual(candidate, seal) {
-				return fmt.Errorf("checkpoint differs from verified source")
+		}
+		if hasBase && (!hasFenced || seal.Index != fenced.Index || seal.RootHash != fenced.RootHash) {
+			core.SetCheckpointValidator(func(ctx context.Context, candidate quepaxa.CheckpointSeal) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(candidate, seal) {
+					return fmt.Errorf("checkpoint differs from verified source")
+				}
+				return nil
+			})
+			if err := core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
+				return fmt.Errorf("install certified base: %w", err)
 			}
-			return nil
-		})
-		if err := core.RestoreCheckpointBase(ctx, seal, decision); err != nil {
-			return fmt.Errorf("install certified base: %w", err)
 		}
 	}
 	if view.Base() > 0 {
-		if !hasBase {
+		if !hasBase && !hasFenced {
 			return fmt.Errorf("prepared history requires an unsupported generation base")
 		}
+		expectedPrefix := seal.PrefixHash
+		if !hasBase {
+			expectedPrefix = fenced.PrefixHash
+		}
 		prefix, ok := core.PrefixHash(view.Base())
-		if !ok || prefix != seal.PrefixHash {
+		if !ok || prefix != expectedPrefix {
 			return fmt.Errorf("existing WAL checkpoint prefix differs from prepared history")
 		}
 	}
