@@ -83,6 +83,18 @@ func (n *Node) ensureManagedGraphInitialRoot(ctx context.Context) error {
 	}
 }
 
+func (n *Node) managedGraphCheckpointRoot(ctx context.Context, sources []checkpoint.Source, cut uint64) (*checkpoint.Checkpoint, error) {
+	if n.managedStartup != nil {
+		if base := n.managedStartup.recoveryBase; base.Index != 0 && cut == uint64(base.Index) {
+			// Reuse the verified generation-anchor root at the exact anchor slot
+			// instead of publishing a second root with generation-tagged block refs
+			// that would conflict with InstallFencedGenerationBase on chained transitions.
+			return n.checkpoints.OpenRoot(ctx, uint64(base.Index), base.RootHash)
+		}
+	}
+	return n.checkpoints.CreateManagedGraphCandidate(ctx, sources, cut)
+}
+
 func (n *Node) publishManagedGraphCheckpoint(ctx context.Context) error {
 	if n.managedStartup == nil || n.materializationPolicy() != sqlpolicy.ManagedGraphRequestMaterializationPolicy || n.core == nil || n.checkpoints == nil || n.archive == nil || n.material == nil {
 		return fmt.Errorf("managed Graph checkpoint runtime unavailable")
@@ -138,7 +150,7 @@ func (n *Node) publishManagedGraphCheckpoint(ctx context.Context) error {
 	if err := n.validateCheckpointFiles(ctx, actual, cut); err != nil {
 		return err
 	}
-	root, err := n.checkpoints.CreateManagedGraphCandidate(ctx, sources, cut)
+	root, err := n.managedGraphCheckpointRoot(ctx, sources, cut)
 	if err != nil {
 		return err
 	}
