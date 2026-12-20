@@ -179,7 +179,7 @@ func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
 	var app []V1Alpha2EnvVar
 	for _, e := range live {
 		switch e.Name {
-		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID":
+		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", GenerationGuardEnv:
 			continue
 		}
 		app = append(app, e)
