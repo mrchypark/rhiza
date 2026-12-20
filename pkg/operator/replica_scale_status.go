@@ -70,17 +70,9 @@ func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
 			slices.Sort(ids)
 			return ids, nil
 		}
-		// A terminal 1-Pod replacement (AddThenRemove / RemoveThenAdd) cannot
-		// mutate status.appliedVoterIDs under the CRD CEL rule unless a
-		// replicaStep is completing. Because OldNodeID is permanently retired
-		// once removed, a completed replacement whose FinalVoterIDs matches
-		// the current count and replaces a voter still in appliedVoterIDs is
-		// guaranteed to be the strictly newer certified roster.
-		seq := repairSequence(s.repair.Plan)
-		isReplacement := seq == V1Alpha2RepairAddThenRemove || seq == V1Alpha2RepairRemoveThenAdd
-		if s.appliedVoterIDs != nil && len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) &&
-			slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) &&
-			(isReplacement || (s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID)) {
+		if s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID &&
+			s.appliedVoterIDs != nil && len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) &&
+			slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
 			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
 			slices.Sort(ids)
 			return ids, nil

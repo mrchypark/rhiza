@@ -122,6 +122,8 @@ func TestGuardedRecoveryOperationIDCompatibility(t *testing.T) {
 	// certified roster and therefore binds SourceVoterIDs).
 	base, _, err = updateV1Alpha2AdmissionStatus(ctx, f.store, base, func(status, _ map[string]json.RawMessage) {
 		delete(status, "repair")
+		delete(status, "appliedVoterIDs")
+		delete(status, "appliedVoterCount")
 	})
 	if err != nil {
 		t.Fatal(err)

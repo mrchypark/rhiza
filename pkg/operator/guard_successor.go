@@ -23,7 +23,6 @@ type guardCompletion struct {
 	TargetUID   string    `json:"targetUID"`
 	OperationID string    `json:"operationID"`
 	Anchor      string    `json:"anchor"`
-	Manual      bool      `json:"manual"`
 	CompletedAt time.Time `json:"completedAt"`
 }
 

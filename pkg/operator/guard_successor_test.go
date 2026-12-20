@@ -259,7 +259,7 @@ func TestGuardHistoryPolicy(t *testing.T) {
 	}
 }
 
-func TestGuardCompletionIncludesManualForLegacyCRD(t *testing.T) {
+func TestGuardCompletionOmitsLegacyManual(t *testing.T) {
 	c := guardCompletion{
 		SourceUID:   "src",
 		TargetUID:   "dst",
@@ -271,9 +271,12 @@ func TestGuardCompletionIncludesManualForLegacyCRD(t *testing.T) {
 	if err := json.Unmarshal(mustMarshal(c), &m); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"sourceUID", "targetUID", "operationID", "anchor", "manual", "completedAt"} {
+	for _, key := range []string{"sourceUID", "targetUID", "operationID", "anchor", "completedAt"} {
 		if _, ok := m[key]; !ok {
 			t.Fatalf("guardCompletion JSON missing required key %q: %v", key, m)
 		}
+	}
+	if _, ok := m["manual"]; ok {
+		t.Fatalf("guardCompletion JSON unexpectedly includes legacy manual field: %v", m)
 	}
 }
