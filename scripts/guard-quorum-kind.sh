@@ -122,8 +122,8 @@ for node in "$cluster-worker" "$cluster-worker2" "$cluster-worker3" "$cluster-co
   printf '%s %s %s %s\n' "$node" "$GITHUB_SHA" "$pin" "$built" >> "$logs/images.txt"
 done
 stage crds-rbac
-k create -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml
-k wait --for=condition=Established crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev --timeout=90s
+k create -f deploy/operator/cluster-crd.yaml
+k wait --for=condition=Established crd/rhizaclusters.rhiza.mrchypark.dev --timeout=90s
 uid=$(k create namespace "$cluster" -o jsonpath='{.metadata.uid}')
 test -n "$uid"
 # The namespace-only driver deliberately drops ClusterRoles. Bind only the

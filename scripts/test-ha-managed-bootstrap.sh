@@ -418,8 +418,8 @@ fi
 k create namespace "$namespace"
 chaos_namespace_uid=$(k get namespace "$namespace" -o jsonpath='{.metadata.uid}')
 if [ "$published_install_only" = false ]; then install_kind_chaos; fi
-k apply -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml
-k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev
+k apply -f deploy/operator/cluster-crd.yaml
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev
 managed_bucket_setup() {
   "$RHIZA_MANAGED_BUCKET_SETUP" "$kubeconfig" "kind-$cluster" "$namespace" "$bucket" "$fixture_provider"
   if [ "$fixture_provider" = gcs ]; then

@@ -470,8 +470,8 @@ k -n keda rollout status deployment/keda-admission-webhooks --timeout=180s
 k wait --for=condition=Available apiservice/v1beta1.metrics.k8s.io --timeout=120s
 k wait --for=condition=Available apiservice/v1beta1.external.metrics.k8s.io --timeout=120s
 k wait --for=condition=Established --timeout=90s crd/scaledobjects.keda.sh > "$logs/keda-crd-established.txt"
-k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/crds.log"
-k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev >> "$logs/crds.log"
+k apply --validate=strict -f deploy/operator/cluster-crd.yaml > "$logs/crds.log"
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev >> "$logs/crds.log"
 k create namespace "$namespace" > "$logs/namespace.txt"
 kubectl kustomize deploy/operator-managed > "$logs/operator-install.yaml"
 yq -N -o=json -I=0 '.' "$logs/operator-install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"

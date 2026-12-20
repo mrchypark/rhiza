@@ -8,7 +8,7 @@ import (
 // Status writes must stay separate from user intent. In particular, a missing
 // status subresource makes even a correctly spelled /scale mapping unsafe.
 func TestManagedStatusSubresources(t *testing.T) {
-	for _, file := range []string{"cluster-crd.yaml", "crd.yaml"} {
+	for _, file := range []string{"cluster-crd.yaml"} {
 		t.Run(file, func(t *testing.T) {
 			spec := multiNamespaceDocuments(t, file)[0]["spec"].(map[string]any)
 			version := spec["versions"].([]any)[0].(map[string]any)
@@ -20,12 +20,6 @@ func TestManagedStatusSubresources(t *testing.T) {
 			status := schema["properties"].(map[string]any)["status"].(map[string]any)
 			if status["type"] != "object" || status["x-kubernetes-preserve-unknown-fields"] != true {
 				t.Fatal("status must preserve opaque evidence across updates")
-			}
-			if file == "crd.yaml" {
-				if _, ok := subresources["scale"]; ok {
-					t.Fatal("a recovery request must not be scalable")
-				}
-				return
 			}
 
 			// A workload can temporarily have zero Pods. That observation

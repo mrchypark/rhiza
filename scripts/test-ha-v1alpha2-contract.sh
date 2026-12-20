@@ -6,7 +6,7 @@ admission_error() {
   file=$1 expected=$2
   if grep -Ei 'connection refused|timed out|timeout|unable to connect|no such host|i/o timeout|EOF|Error from server \((Forbidden|NotFound)\)' "$file" >/dev/null; then return 1; fi
   grep -F "$expected" "$file" >/dev/null || return 1
-  grep -E 'Error from server \((Invalid|BadRequest)\)|strict decoding error|^The (RhizaCluster|RhizaRecovery) "[^"]+" is invalid:' "$file" >/dev/null
+  grep -E 'Error from server \((Invalid|BadRequest)\)|strict decoding error|^The RhizaCluster "[^"]+" is invalid:' "$file" >/dev/null
 }
 
 cel_namespace_cost_error() {
@@ -89,7 +89,7 @@ cleanup() {
   trap - EXIT HUP INT TERM
   if [ "$owned" -eq 1 ]; then
     kubectl --kubeconfig "$kubeconfig" --context "$context" get crd -o wide > "$logs/crds.txt" 2>&1 || :
-    kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" get rhizaclusters,rhizarecoveries -o yaml > "$logs/resources.yaml" 2>&1 || :
+    kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" get rhizaclusters -o yaml > "$logs/resources.yaml" 2>&1 || :
     if ! kind delete cluster --name "$cluster" > "$logs/delete.txt" 2>&1; then
       echo "failed to delete owned cluster $cluster; see delete.txt" >&2
       result=1
@@ -140,8 +140,8 @@ if ! cel_namespace_cost_error "$logs/cel-original-namespace.txt"; then
   exit 1
 fi
 k apply --validate=strict --dry-run=server -f deploy/operator/cluster-crd.yaml > "$logs/cel-fixed-namespace.txt" 2>&1
-k apply --validate=strict -f deploy/operator/cluster-crd.yaml -f deploy/operator/crd.yaml > "$logs/apply-crds.txt" 2>&1
-k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev crd/rhizarecoveries.rhiza.mrchypark.dev > "$logs/established.txt" 2>&1
+k apply --validate=strict -f deploy/operator/cluster-crd.yaml > "$logs/apply-crds.txt" 2>&1
+k wait --for=condition=Established --timeout=90s crd/rhizaclusters.rhiza.mrchypark.dev > "$logs/established.txt" 2>&1
 
 ok() {
   label=$1; shift
@@ -156,9 +156,6 @@ reject() {
 }
 cluster_json() {
   printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"%s","namespace":"%s"},"spec":{"logicalID":"test","replicas":%s,"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}%s}}' "$1" "$namespace" "$2" "$3"
-}
-recovery_json() {
-  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s","namespace":"%s"},"spec":{"target":{"name":"cluster","uid":"uid"}%s}}' "$1" "$namespace" "$2"
 }
 cluster_json cluster 3 '' > "$logs/cluster.json"
 ok cluster-create create --validate=strict -f "$logs/cluster.json"
@@ -195,42 +192,6 @@ for voters in 2 64 65; do
   cluster_json "voters-$voters" "$voters" '' > "$logs/voters-$voters.json"
   if [ "$voters" = 64 ]; then ok voters-64 create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; else reject "voters-$voters" 'spec.replicas' create --validate=strict --dry-run=server -f "$logs/voters-$voters.json"; fi
 done
-recovery_json request ',"expectedGeneration":0' > "$logs/recovery.json"
-ok recovery-create create --validate=strict -f "$logs/recovery.json"
-ok recovery-metadata patch rhizarecovery request -n "$namespace" --type=merge -p '{"metadata":{"labels":{"test":"updated"}}}'
-ok backoff-default get rhizarecovery request -n "$namespace" -o jsonpath='{.spec.backoffLimit}'
-[ "$(cat "$logs/backoff-default.txt")" = 6 ] || { echo 'backoff default mismatch' >&2; exit 1; }
-recovery_json missing-generation '' > "$logs/missing-generation.json"
-reject missing-generation 'expectedGeneration' create --validate=strict --dry-run=server -f "$logs/missing-generation.json"
-for value in 0 -1; do
-  recovery_json "backoff-${value#-}" ",\"expectedGeneration\":0,\"backoffLimit\":$value" > "$logs/backoff-$value.json"
-  if [ "$value" = 0 ]; then ok backoff-zero create --validate=strict --dry-run=server -f "$logs/backoff-$value.json"; else reject backoff-negative 'spec.backoffLimit' create --validate=strict --dry-run=server -f "$logs/backoff-$value.json"; fi
-done
-reject immutable-target 'target is immutable' patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"target":{"name":"other"}}}'
-reject immutable-generation 'expectedGeneration is immutable' patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"expectedGeneration":1}}'
-reject immutable-backoff 'effective backoffLimit is immutable' patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"backoffLimit":0}}'
-reject immutable-deadline 'activeDeadlineSeconds is immutable' patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"activeDeadlineSeconds":10}}'
-reject immutable-uid 'metadata.uid' patch rhizarecovery request -n "$namespace" --type=merge -p '{"metadata":{"uid":"other"}}'
-recovery_json finite ',"expectedGeneration":0,"activeDeadlineSeconds":10' > "$logs/finite.json"
-ok finite-create create --validate=strict -f "$logs/finite.json"
-reject finite-remove 'activeDeadlineSeconds is immutable' patch rhizarecovery finite -n "$namespace" --type=merge -p '{"spec":{"activeDeadlineSeconds":null}}'
-ok ttl-before patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"ttlSecondsAfterFinished":0}}'
-for phase in Complete Failed; do
-  if [ "$phase" = Complete ]; then ttl=10; else ttl=20; fi
-  ok "status-$phase" patch rhizarecovery request -n "$namespace" --subresource=status --type=merge -p "{\"status\":{\"phase\":\"$phase\",\"authority\":{\"opaque\":\"keep\"}}}"
-  ok "ttl-$phase" patch rhizarecovery request -n "$namespace" --type=merge -p "{\"spec\":{\"ttlSecondsAfterFinished\":$ttl}}"
-  ok "ttl-read-$phase" get rhizarecovery request -n "$namespace" -o jsonpath='{.spec.ttlSecondsAfterFinished}'
-  [ "$(cat "$logs/ttl-read-$phase.txt")" = "$ttl" ] || { echo "TTL mismatch for $phase" >&2; exit 1; }
-  ok "authority-$phase" get rhizarecovery request -n "$namespace" -o jsonpath='{.status.authority.opaque}'
-  [ "$(cat "$logs/authority-$phase.txt")" = keep ] || { echo 'status authority lost' >&2; exit 1; }
-done
-ok ttl-remove patch rhizarecovery request -n "$namespace" --type=merge -p '{"spec":{"ttlSecondsAfterFinished":null}}'
-recovery_json legacy ',"expectedGeneration":0,"statefulSet":"old"' > "$logs/legacy.json"
-reject legacy 'legacy recovery fields are unsupported' create --validate=strict --dry-run=server -f "$logs/legacy.json"
-recovery_json target-extra ',"expectedGeneration":0' | sed 's/"uid":"uid"/"uid":"uid","namespace":"other"/' > "$logs/target-namespace.json"
-reject target-namespace 'target must be in the request namespace' create --validate=strict --dry-run=server -f "$logs/target-namespace.json"
-recovery_json target-typo ',"expectedGeneration":0' | sed 's/"uid":"uid"/"uid":"uid","typo":"x"/' > "$logs/target-typo.json"
-reject target-typo 'spec.target.typo' create --validate=strict --dry-run=server -f "$logs/target-typo.json"
 cluster_json unknown 3 '' | sed 's/"containers":/"securityContext":{},"containers":/' > "$logs/security-context.json"
 reject security-context 'spec.workload.podTemplate.spec.securityContext' create --validate=strict --dry-run=server -f "$logs/security-context.json"
 cluster_json command 3 '' | sed 's/"image":"example.invalid\/app"/"image":"example.invalid\/app","command":["x"]/' > "$logs/command.json"
@@ -243,7 +204,7 @@ if ! grep -F 'Error from server (NotFound)' "$logs/v1alpha1.txt" >/dev/null; the
 fi
 
 # Administrative test fixtures only; this is not an authority genesis protocol.
-for name in status-contract authority-contract queue-contract finalizer-contract lifecycle-cancel lifecycle-prepare cancel-complete cancel-retained cancel-waiting missing-authority; do
+for name in status-contract authority-contract missing-authority; do
   cluster_json "$name" 3 '' > "$logs/$name.json"
   ok "$name-create" create --validate=strict -f "$logs/$name.json"
 done
@@ -252,47 +213,9 @@ authority_uid=$(k get rhizacluster authority-contract -n "$namespace" -o jsonpat
 ok authority-contract-seed patch rhizacluster authority-contract -n "$namespace" --subresource=status --type=merge -p "{\"status\":{\"authority\":{\"owner\":{\"namespace\":\"$namespace\",\"name\":\"authority-contract\",\"uid\":\"$authority_uid\",\"logicalID\":\"test\"},\"generation\":2,\"binding\":{\"deploymentUID\":\"deployment\",\"storageID\":\"storage\"},\"pendingWrite\":false,\"everApplicationReserved\":false,\"evidence\":{\"host\":\"before\"},\"receipt\":{\"opaque\":\"keep\"}},\"other\":{\"opaque\":\"keep\"}}}"
 cluster_json genesis-contract 3 ',"genesisIntent":"Create","applicationProtocol":"rhiza-managed-request-append-only/v1"' > "$logs/genesis-contract.json"
 ok genesis-contract-create create --validate=strict -f "$logs/genesis-contract.json"
-for name in status-contract queue-contract finalizer-contract lifecycle-cancel lifecycle-prepare cancel-complete cancel-retained cancel-waiting; do
-  uid=$(k get rhizacluster "$name" -n "$namespace" -o jsonpath='{.metadata.uid}')
-  [ -n "$uid" ] || exit 1
-  ok "$name-seed" patch rhizacluster "$name" -n "$namespace" --subresource=status --type=merge -p "{\"status\":{\"authority\":{\"owner\":{\"namespace\":\"$namespace\",\"name\":\"$name\",\"uid\":\"$uid\",\"logicalID\":\"test\"},\"generation\":2,\"binding\":{\"deploymentUID\":\"deployment\",\"storageID\":\"storage\"},\"pendingWrite\":false,\"everApplicationReserved\":false,\"transition\":null,\"receipt\":{\"opaque\":\"keep\"}},\"other\":{\"opaque\":\"keep\"}}}"
-done
-for target in cancel-complete cancel-retained cancel-waiting; do
-  target_uid=$(k get rhizacluster "$target" -n "$namespace" -o jsonpath='{.metadata.uid}')
-  [ -n "$target_uid" ] || exit 1
-  for suffix in first next; do
-    finalizers='"rhiza.mrchypark.dev/recovery-record"'
-    if [ "$target-$suffix" = cancel-retained-first ]; then finalizers="$finalizers,\"example.invalid/keep\""; fi
-    printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s-%s","namespace":"%s","finalizers":[%s]},"spec":{"target":{"name":"%s","uid":"%s"},"expectedGeneration":2}}' "$target" "$suffix" "$namespace" "$finalizers" "$target" "$target_uid" > "$logs/$target-$suffix.json"
-    ok "$target-$suffix-create" create --validate=strict -f "$logs/$target-$suffix.json"
-    if [ "$suffix" = first ]; then sleep 2; fi
-  done
-done
-for name in lifecycle-cancel lifecycle-prepare; do
-  target_uid=$(k get rhizacluster "$name" -n "$namespace" -o jsonpath='{.metadata.uid}')
-  [ -n "$target_uid" ] || exit 1
-  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s","namespace":"%s","finalizers":["rhiza.mrchypark.dev/recovery-record","example.invalid/keep"]},"spec":{"target":{"name":"%s","uid":"%s"},"expectedGeneration":2}}' "$name" "$namespace" "$name" "$target_uid" > "$logs/$name-recovery.json"
-  ok "$name-recovery-create" create --validate=strict -f "$logs/$name-recovery.json"
-done
-finalizer_uid=$(k get rhizacluster finalizer-contract -n "$namespace" -o jsonpath='{.metadata.uid}')
-[ -n "$finalizer_uid" ] || exit 1
-for name in finalizer-deleting finalizer-install; do
-  target=finalizer-contract
-  target_uid=$finalizer_uid
-  if [ "$name" = finalizer-install ]; then
-    target=missing-authority
-    target_uid=$(k get rhizacluster "$target" -n "$namespace" -o jsonpath='{.metadata.uid}')
-  fi
-  [ -n "$target_uid" ] || exit 1
-  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s","namespace":"%s","finalizers":["example.invalid/keep"]},"spec":{"target":{"name":"%s","uid":"%s"},"expectedGeneration":2}}' "$name" "$namespace" "$target" "$target_uid" > "$logs/$name.json"
-  ok "$name-create" create --validate=strict -f "$logs/$name.json"
-done
-ok finalizer-deleting-delete delete rhizarecovery finalizer-deleting -n "$namespace" --wait=false
-queue_uid=$(k get rhizacluster queue-contract -n "$namespace" -o jsonpath='{.metadata.uid}')
-for name in queue-first queue-second; do
-  printf '{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"%s","namespace":"%s","finalizers":["rhiza.mrchypark.dev/recovery-record"]},"spec":{"target":{"name":"queue-contract","uid":"%s"},"expectedGeneration":2}}' "$name" "$namespace" "$queue_uid" > "$logs/$name.json"
-  ok "$name-create" create --validate=strict -f "$logs/$name.json"
-done
+uid=$(k get rhizacluster status-contract -n "$namespace" -o jsonpath='{.metadata.uid}')
+[ -n "$uid" ] || exit 1
+ok status-contract-seed patch rhizacluster status-contract -n "$namespace" --subresource=status --type=merge -p "{\"status\":{\"authority\":{\"owner\":{\"namespace\":\"$namespace\",\"name\":\"status-contract\",\"uid\":\"$uid\",\"logicalID\":\"test\"},\"generation\":2,\"binding\":{\"deploymentUID\":\"deployment\",\"storageID\":\"storage\"},\"pendingWrite\":false,\"everApplicationReserved\":false,\"transition\":null,\"receipt\":{\"opaque\":\"keep\"}},\"other\":{\"opaque\":\"keep\"}}}"
 k -n "$namespace" create serviceaccount phase2-contract > "$logs/serviceaccount.txt" 2>&1
 k -n "$namespace" apply -f - > "$logs/role.txt" 2>&1 <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
@@ -325,12 +248,6 @@ rules:
 - apiGroups: ["rhiza.mrchypark.dev"]
   resources: ["rhizaclusters/status"]
   verbs: ["update"]
-- apiGroups: ["rhiza.mrchypark.dev"]
-  resources: ["rhizarecoveries"]
-  verbs: ["get", "list", "update", "delete"]
-- apiGroups: ["rhiza.mrchypark.dev"]
-  resources: ["rhizarecoveries/status"]
-  verbs: ["update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -351,20 +268,14 @@ k config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-auth
 server=$(k config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')
 status_uid=$(k get rhizacluster status-contract -n "$namespace" -o jsonpath='{.metadata.uid}')
 missing_uid=$(k get rhizacluster missing-authority -n "$namespace" -o jsonpath='{.metadata.uid}')
-cancel_uid=$(k get rhizacluster lifecycle-cancel -n "$namespace" -o jsonpath='{.metadata.uid}')
-prepare_uid=$(k get rhizacluster lifecycle-prepare -n "$namespace" -o jsonpath='{.metadata.uid}')
-complete_uid=$(k get rhizacluster cancel-complete -n "$namespace" -o jsonpath='{.metadata.uid}')
-retained_uid=$(k get rhizacluster cancel-retained -n "$namespace" -o jsonpath='{.metadata.uid}')
-waiting_uid=$(k get rhizacluster cancel-waiting -n "$namespace" -o jsonpath='{.metadata.uid}')
 genesis_uid=$(k get rhizacluster genesis-contract -n "$namespace" -o jsonpath='{.metadata.uid}')
-: "${server:?}" "${status_uid:?}" "${missing_uid:?}" "${queue_uid:?}" "${cancel_uid:?}" "${prepare_uid:?}" "${complete_uid:?}" "${retained_uid:?}" "${waiting_uid:?}"
+: "${server:?}" "${status_uid:?}" "${missing_uid:?}" "${genesis_uid:?}" "${authority_uid:?}"
 [ -s "$tokenfile" ] && [ -s "$cafile" ] || exit 1
-export RHIZA_CONTRACT_REQUIRED=1 RHIZA_CONTRACT_SERVER="$server" RHIZA_CONTRACT_CA="$cafile" RHIZA_CONTRACT_TOKEN="$tokenfile" RHIZA_CONTRACT_NAMESPACE="$namespace" RHIZA_CONTRACT_STATUS_UID="$status_uid" RHIZA_CONTRACT_QUEUE_UID="$queue_uid" RHIZA_CONTRACT_MISSING_UID="$missing_uid" RHIZA_CONTRACT_FINALIZER_UID="$finalizer_uid" RHIZA_CONTRACT_CANCEL_UID="$cancel_uid" RHIZA_CONTRACT_PREPARE_UID="$prepare_uid"
+export RHIZA_CONTRACT_REQUIRED=1 RHIZA_CONTRACT_SERVER="$server" RHIZA_CONTRACT_CA="$cafile" RHIZA_CONTRACT_TOKEN="$tokenfile" RHIZA_CONTRACT_NAMESPACE="$namespace" RHIZA_CONTRACT_STATUS_UID="$status_uid" RHIZA_CONTRACT_MISSING_UID="$missing_uid"
 export RHIZA_CONTRACT_LOG_DIR="$logs"
-export RHIZA_CONTRACT_COMPLETE_UID="$complete_uid" RHIZA_CONTRACT_RETAINED_UID="$retained_uid" RHIZA_CONTRACT_WAITING_UID="$waiting_uid"
 export RHIZA_CONTRACT_GENESIS_UID="$genesis_uid" RHIZA_CONTRACT_KUBECONFIG="$kubeconfig" RHIZA_CONTRACT_CONTEXT="$context"
 export RHIZA_CONTRACT_AUTHORITY_UID="$authority_uid"
-go test ./pkg/operator -run '^TestV1Alpha2(Status|Authority|Lifecycle|Cancellation|Genesis|Initializer|Repair|ReplicaScale)APIServerContract$|^TestRepairIntegerBoundAPIServerContract$|^TestAuthorityV1Alpha2HistoricalUnknownRemainsReadOnly$|^TestApplicationInitHistoricalUnusedCannotActivateRetiredProfile$|^TestGenesisRetiredProfilesRejectBeforeKubernetes$' -count=1 -timeout=60s
+go test ./pkg/operator -run '^TestV1Alpha2(Status|Authority|Genesis|Initializer|Repair|ReplicaScale)APIServerContract$|^TestRepairIntegerBoundAPIServerContract$|^TestAuthorityV1Alpha2HistoricalUnknownRemainsReadOnly$|^TestApplicationInitHistoricalUnusedCannotActivateRetiredProfile$|^TestGenesisRetiredProfilesRejectBeforeKubernetes$' -count=1 -timeout=60s
 reject genesis-receipt-remove 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":{"genesis":null}}'
 reject genesis-receipt-change 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":{"genesis":{"logicalID":"different"}}}'
 reject genesis-status-wipe 'genesis receipt cannot be removed or changed and requires authority' patch rhizacluster genesis-contract -n "$namespace" --subresource=status --type=merge -p '{"status":null}'

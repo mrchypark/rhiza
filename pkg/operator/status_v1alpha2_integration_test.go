@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -84,38 +83,6 @@ func TestV1Alpha2StatusAPIServerContract(t *testing.T) {
 	}
 	if len(missingObject["status"]) != 0 && string(missingObject["status"]) != "{}" && string(missingObject["status"]) != "null" {
 		t.Fatal("missing authority was bootstrapped")
-	}
-	queueRef := V1Alpha2ClusterRef{Name: "queue-contract", Namespace: ns, UID: getenv("RHIZA_CONTRACT_QUEUE_UID")}
-	var list struct {
-		Items []struct {
-			Metadata struct{ Name, UID, CreationTimestamp string }
-		}
-	}
-	if err := store.Kube.Get(ctx, "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/"+ns+"/rhizarecoveries", &list); err != nil {
-		t.Fatal(err)
-	}
-	var candidates []struct{ Name, UID, CreationTimestamp string }
-	for _, item := range list.Items {
-		if item.Metadata.Name == "queue-first" || item.Metadata.Name == "queue-second" {
-			candidates = append(candidates, item.Metadata)
-		}
-	}
-	if len(candidates) != 2 {
-		t.Fatalf("expected two protected requests, got %d", len(candidates))
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].CreationTimestamp == candidates[j].CreationTimestamp {
-			return candidates[i].UID < candidates[j].UID
-		}
-		return candidates[i].CreationTimestamp < candidates[j].CreationTimestamp
-	})
-	claim, err := ClaimV1Alpha2Recovery(ctx, store, queueRef)
-	if err != nil || claim.RequestUID != candidates[0].UID {
-		t.Fatalf("claim %+v: %v", claim, err)
-	}
-	again, err := ClaimV1Alpha2Recovery(ctx, store, queueRef)
-	if err != nil || again.OperationID != claim.OperationID || again.RequestUID != claim.RequestUID {
-		t.Fatalf("resume %+v: %v", again, err)
 	}
 }
 

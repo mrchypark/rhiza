@@ -168,7 +168,7 @@ func TestClusterCRDReplicaScaleContract(t *testing.T) {
 }
 
 func TestHAContractSchemas(t *testing.T) {
-	for _, name := range []string{"cluster-crd.yaml", "crd.yaml"} {
+	for _, name := range []string{"cluster-crd.yaml"} {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -240,18 +240,6 @@ func TestHAContractSchemas(t *testing.T) {
 			if itemProps["name"] == nil || itemProps["image"] == nil || len(item["x-kubernetes-validations"].([]any)) == 0 {
 				t.Fatal("container subset or rejection guard missing")
 			}
-		} else {
-			target := props["target"].(map[string]any)["properties"].(map[string]any)
-			assertPattern(t, target["name"].(map[string]any), "a.b", "a..b")
-			assertPattern(t, target["uid"].(map[string]any), "uid", "\u00a0")
-			if props["backoffLimit"].(map[string]any)["default"] != 6 || props["expectedGeneration"].(map[string]any)["minimum"] != 0 || props["activeDeadlineSeconds"].(map[string]any)["minimum"] != 1 || props["ttlSecondsAfterFinished"].(map[string]any)["minimum"] != 0 {
-				t.Fatal("recovery defaults or bounds changed")
-			}
-			for _, raw := range rules {
-				if strings.Contains(raw.(map[string]any)["rule"].(string), "ttlSecondsAfterFinished") {
-					t.Fatal("TTL must remain mutable")
-				}
-			}
 		}
 	}
 }
@@ -294,10 +282,8 @@ func TestOperatorRoleCoversControllerWrites(t *testing.T) {
 		"configmaps":             {"get"},
 		"services":               {"get", "create"},
 		"deployments":            {"get", "create", "update"},
-		"rhizaclusters":          {"get", "list"},
-		"rhizaclusters/status":   {"get", "update"},
-		"rhizarecoveries":        {"get", "list", "create", "update"},
-		"rhizarecoveries/status": {"get", "update"},
+		"rhizaclusters":        {"get", "list"},
+		"rhizaclusters/status": {"get", "update"},
 	}
 	data, err := os.ReadFile("rbac.yaml")
 	if err != nil {
