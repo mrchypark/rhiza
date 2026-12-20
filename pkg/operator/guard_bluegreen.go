@@ -18,9 +18,11 @@ func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) boo
 		return false
 	}
 	c := spec.Workload.PodTemplate.Spec.Containers
-	return len(c) == 1 && c[0].Image != p.WriterImage
+	return len(c) == 1 && c[0].Image != p.WriterImage && pinnedGuardImage(c[0].Image)
 }
 
+// noPVCTargetSecretName derives the immutable target profile Secret name.
+// Callers must pass a requestID of at least 40 characters.
 func noPVCTargetSecretName(requestID string) string {
 	return "rhiza-profile-" + requestID[:40]
 }
@@ -106,11 +108,16 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 // NoPVC RhizaCluster updates its container image to a new @sha256-pinned digest.
 // It reuses the existing verified generation-transition and Service-cutover path
 // with Automatic == nil so there is no failure-grace delay.
-func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
+func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, svc object) (resultErr error) {
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
-	svc, err := guardedService(ctx, k, path)
-	if err != nil {
-		return err
+	if len(spec.Workload.PodTemplate.Spec.Containers) != 1 {
+		return fmt.Errorf("NoPVC blue-green upgrade requires a single container")
+	}
+	if s.replicaStep != nil {
+		return fmt.Errorf("NoPVC blue-green upgrade blocked while replica scale step is active")
+	}
+	if s.repair != nil && s.repair.State == "Closed" {
+		return fmt.Errorf("NoPVC blue-green upgrade blocked while 1-Pod repair is in progress")
 	}
 	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
 		return err
@@ -131,6 +138,9 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
 	sourceContainers[0].Image = p.WriterImage
 	sourceSpecRaw.Workload.PodTemplate.Spec.Containers = sourceContainers
+	if err := validateGuardWorkload(sourceSpecRaw, p); err != nil {
+		return err
+	}
 	source, err := guardSourceStage(s, sourceSpecRaw, p)
 	if err != nil {
 		return err
@@ -156,16 +166,30 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return err
 	}
 	requestID := intent.requestID(ref)
+	name := guardTargetPrefix + requestID[:40]
 	_, targetProfile, targetSpec, err := plannedNoPVCImageUpgradeTarget(spec, p, requestID)
 	if err != nil {
 		return err
+	}
+	// If a recovery Transition is already reserved, verify the destination
+	// before creating any new immutable credential Secret so a mismatched
+	// upgrade digest cannot leak orphaned Secrets.
+	if intent.reservedTarget != "" {
+		var existing struct {
+			Metadata v1alpha2BootstrapMetadata
+		}
+		if err := k.Get(ctx, "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/"+ref.Namespace+"/rhizaclusters/"+name, &existing); err != nil {
+			return fmt.Errorf("reserved recovery target unavailable for NoPVC blue-green upgrade: %w", err)
+		}
+		if existing.Metadata.UID != intent.reservedTarget {
+			return fmt.Errorf("reserved recovery target UID mismatch for NoPVC blue-green upgrade")
+		}
 	}
 	if err := ensureNoPVCTargetProfileSecret(ctx, k, ref, runtimeProfileKey(spec.RuntimeProfileRef), targetProfile); err != nil {
 		return err
 	}
 	targetStageInput := source
 	targetStageInput.Spec = targetSpec
-	name := guardTargetPrefix + requestID[:40]
 	stage, err := stageGuardTarget(ctx, k, targetStageInput, targetProfile, name, requestID, intent.reservedTarget)
 	if err != nil {
 		return err

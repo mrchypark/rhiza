@@ -152,9 +152,6 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		if !profile.HasGuardProfile() {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("NoPVC managed clusters require pinned writer, service, and policy in runtime profile")
 		}
-		if err := validateGuardWorkload(c.Spec, profile); err != nil {
-			return V1Alpha2StatusSnapshot{}, err
-		}
 	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("installed application protocol differs from cluster")
@@ -172,6 +169,14 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		status, err = jsonObject(c.Status)
 		if err != nil {
 			return V1Alpha2StatusSnapshot{}, err
+		}
+	}
+	if !c.Spec.ManagedPVC() {
+		_, hasGenesis := status["genesis"]
+		if !hasGenesis || !isNoPVCImageUpgrade(c.Spec, profile) {
+			if err := validateGuardWorkload(c.Spec, profile); err != nil {
+				return V1Alpha2StatusSnapshot{}, err
+			}
 		}
 	}
 	committed := func() (V1Alpha2StatusSnapshot, error) {
@@ -753,7 +758,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if profile.HasGuardProfile() && strings.HasPrefix(ref.Name, guardTargetPrefix) {
 		// A generated CR is never a genesis request. Only its predecessor
 		// can release the staged candidate, including after a restart.
-		snapshot, err = selectedGuardSuccessor(ctx, kube, ref, profile)
+		snapshot, profile, err = selectedGuardSuccessorWithProfile(ctx, kube, ref, profile)
 		if err != nil || snapshot.object == nil {
 			return err
 		}

@@ -32,7 +32,9 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		// terminal 1-Pod repair recorded on the cluster status.
 		if repair, ok := a.Repair(); ok && repair.State == "Completed" && repair.Completion != nil &&
 			repair.Completion.Kind == "Terminal" && saved.Replacement.NodeID == nodeID &&
-			slices.Contains(saved.FinalVoterIDs, nodeID) && reflect.DeepEqual(repair.Plan, saved) {
+			slices.Contains(saved.FinalVoterIDs, nodeID) &&
+			(saved.Replacement.PodUID == "" || func() bool { podID, err := types.ManagedNodeID(saved.Replacement.PodUID); return err == nil && types.NodeID(podID) == nodeID }()) &&
+			reflect.DeepEqual(repair.Plan, saved) {
 			return true, nil
 		}
 		return false, nil

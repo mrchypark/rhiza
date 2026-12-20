@@ -50,13 +50,16 @@ func TestPlannedNoPVCImageUpgradeTarget(t *testing.T) {
 		t.Fatalf("target profile/spec mismatch: %+v %+v", targetProfile, targetSpec.RuntimeProfileRef)
 	}
 
-	// Mutable tag must be rejected.
+	// Mutable tag must be rejected both by detection and planner.
 	bad := spec
 	bad.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{{
 		Name:  "app",
 		Image: "example/sql:v2",
 		Ports: spec.Workload.PodTemplate.Spec.Containers[0].Ports,
 	}}
+	if isNoPVCImageUpgrade(bad, p) {
+		t.Fatal("expected mutable tag to be rejected by isNoPVCImageUpgrade")
+	}
 	if _, _, _, err := plannedNoPVCImageUpgradeTarget(bad, p, reqID); err == nil {
 		t.Fatal("expected mutable tag rejection for NoPVC blue-green upgrade")
 	}
@@ -112,5 +115,46 @@ func TestGuardIntentRequestIDSeparatesDRAndBlueGreen(t *testing.T) {
 	bg2 := guardIntent{version: "before-ack-guard-v1", originalUID: "svc-uid", upgradeDigest: "example/sql@sha256:" + strings.Repeat("3", 64)}
 	if dr.requestID(ref) == bg1.requestID(ref) || bg1.requestID(ref) == bg2.requestID(ref) {
 		t.Fatal("DR and blue-green requestIDs must be distinct")
+	}
+}
+
+func TestEmbeddedEnvIgnoresAndVerifiesGenerationGuard(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example/sql@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile"
+
+	appVal := "managed"
+	guardVal := p.GuardVersion()
+	staleVal := "stale-version"
+	want := []V1Alpha2EnvVar{{Name: "RHIZA_APP_MODE", Value: &appVal}}
+	liveGood := []V1Alpha2EnvVar{
+		{Name: "RHIZA_APP_MODE", Value: &appVal},
+		{Name: GenerationGuardEnv, Value: &guardVal},
+	}
+	liveStale := []V1Alpha2EnvVar{
+		{Name: "RHIZA_APP_MODE", Value: &appVal},
+		{Name: GenerationGuardEnv, Value: &staleVal},
+	}
+	if !embeddedEnvEqual(liveGood, want) {
+		t.Fatal("embeddedEnvEqual must ignore injected GenerationGuardEnv")
+	}
+	if !embeddedGenerationGuardEqual(liveGood, p) {
+		t.Fatal("expected matching GenerationGuardEnv to pass")
+	}
+	if embeddedGenerationGuardEqual(want, p) {
+		t.Fatal("expected missing GenerationGuardEnv to fail for guarded profile")
+	}
+	if embeddedGenerationGuardEqual(liveStale, p) {
+		t.Fatal("expected stale GenerationGuardEnv to fail for guarded profile")
+	}
+	unGuarded := V1Alpha2RuntimeProfile{}
+	if !embeddedGenerationGuardEqual(want, unGuarded) {
+		t.Fatal("expected absent GenerationGuardEnv to pass for unguarded profile")
+	}
+	if embeddedGenerationGuardEqual(liveGood, unGuarded) {
+		t.Fatal("expected unexpected GenerationGuardEnv to fail for unguarded profile")
 	}
 }

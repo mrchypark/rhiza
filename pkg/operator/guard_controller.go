@@ -153,7 +153,22 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 		return guardStage{}, err
 	}
 	scale, err := guardScaleState(s)
-	return guardStage{scale: scale, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
+	closedAddThenRemove := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" && s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove
+	var closedReplacementUID string
+	var closedReplacementNode types.NodeID
+	if closedAddThenRemove {
+		closedReplacementUID = s.repair.Plan.Replacement.PodUID
+		closedReplacementNode = s.repair.Plan.Replacement.NodeID
+	}
+	return guardStage{
+		scale:                 scale,
+		closedAddThenRemove:   closedAddThenRemove,
+		closedReplacementUID:  closedReplacementUID,
+		closedReplacementNode: closedReplacementNode,
+		Target:                V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs},
+		Spec:                  spec,
+		Deployment:            name,
+	}, err
 }
 
 // GuardServiceRecoveryActive reads the guarded Service intent without
@@ -311,8 +326,10 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 	if !guardOwner(dep, "RhizaCluster", ref.UID) ||
 		str(nested(dep, "metadata", "uid")) != stage.Target.Assignment.DeploymentUID ||
 		nested(dep, "metadata", "deletionTimestamp") != nil ||
-		number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" {
+		number(nested(dep, "metadata", "generation")) < 1 {
+		return false, nil
+	}
+	if _, ok := parseGuardRevision(str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))); !ok {
 		return false, nil
 	}
 	rawReplicas := nested(dep, "spec", "replicas")
@@ -381,15 +398,24 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		annotations[guardSuspect] == nil {
 		return nil
 	}
+	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
+			return err
+		}
+		if s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
+			(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+			return nil
+		}
+	}
 	if upgrade {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec)
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	source, err := guardSourceStage(s, spec, p)
 	if err != nil {
 		return err
 	}
-	if !hasV1Alpha2Transition(admission.Transition()) {
+	if !hasV1Alpha2Transition(admission.Transition()) && !source.closedAddThenRemove {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
 		} else if corrected {
@@ -420,7 +446,10 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	// checks the exact operation, source and target before resuming.
 	if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
-			return clearGuardClockWhenDisabled(ctx, k, path, svc)
+			if len(sourcePods) == 0 {
+				return fmt.Errorf("no source writer pods present while automaticRecovery is OFF")
+			}
+			return nil
 		}
 		// A Service replacement, assignment change or new application template
 		// must demonstrate a healthy source before any failure clock can start.
@@ -538,7 +567,12 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 }
 
 func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Alpha2ClusterRef, result V1Alpha2BeforeAckResult, history guardLineage) {
-	annotations := asObject(nested(svc, "metadata", "annotations"))
+	meta := asObject(svc["metadata"])
+	annotations := asObject(meta["annotations"])
+	if annotations == nil {
+		annotations = object{}
+		meta["annotations"] = annotations
+	}
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: target.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardArmed)
 	delete(annotations, guardSuspect)

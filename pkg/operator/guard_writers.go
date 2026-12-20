@@ -18,6 +18,9 @@ import (
 
 type guardStage struct {
 	scale                    *guardScale
+	closedAddThenRemove      bool
+	closedReplacementUID     string
+	closedReplacementNode    types.NodeID
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
@@ -28,6 +31,54 @@ type guardWriters struct {
 	profile        V1Alpha2RuntimeProfile
 	sourceProfile  *V1Alpha2RuntimeProfile
 	source, target guardStage
+}
+
+func parseGuardRevision(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || strconv.Itoa(n) != raw {
+		return 0, false
+	}
+	return n, true
+}
+
+// activeGuardReplicaSet selects the single ReplicaSet matching the Deployment's
+// current revision while permitting retired zero-replica ReplicaSets left behind
+// by kubectl rollout restart.
+func activeGuardReplicaSet(items []object, deploymentUID, depRevision string, depRev int) (object, string, error) {
+	var active object
+	var activeUID string
+	for _, item := range items {
+		if !guardOwner(item, "Deployment", deploymentUID) {
+			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+		}
+		revRaw := str(nested(item, "metadata", "annotations", "deployment.kubernetes.io/revision"))
+		rev, ok := parseGuardRevision(revRaw)
+		if !ok || rev > depRev {
+			return nil, "", fmt.Errorf("invalid writer revision")
+		}
+		if revRaw == depRevision {
+			if activeUID != "" {
+				return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+			}
+			uid := str(nested(item, "metadata", "uid"))
+			if uid == "" {
+				return nil, "", fmt.Errorf("invalid writer revision")
+			}
+			active = item
+			activeUID = uid
+			continue
+		}
+		if rawSpec, rawStatus := nested(item, "spec", "replicas"), nested(item, "status", "replicas"); rawSpec == nil || number(rawSpec) != 0 || (rawStatus != nil && number(rawStatus) != 0) {
+			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+		}
+	}
+	if activeUID == "" {
+		return nil, "", fmt.Errorf("invalid writer revision")
+	}
+	return active, activeUID, nil
 }
 
 func guardBootstrapVoterIDs(boot V1Alpha2BootstrapPlan) []types.NodeID {
@@ -170,10 +221,12 @@ func (g *guardWriters) verifySourceWriters(ctx context.Context, stage guardStage
 	return g.verifyWritersMode(ctx, stage, true)
 }
 
-// Guarded assignments keep the immutable image/template/profile and one
-// revision-one ReplicaSet. Target verification requires the exact certified
-// roster; source verification also tolerates deleted voters and unstarted
-// Init-gated Deployment replacement Pods so scaling and GuardOnly DR remain live.
+// Guarded assignments keep the immutable image/template/profile and an active
+// ReplicaSet matching the Deployment revision (zero-replica retired
+// ReplicaSets from kubectl rollout restart are permitted). Target verification
+// requires the exact certified roster; source verification also tolerates
+// deleted voters and unstarted Init-gated Deployment replacement Pods so
+// scaling and GuardOnly DR remain live.
 func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, allowSourceReplacements bool) ([]object, error) {
 	k, p := g.kube, g.profile
 	if allowSourceReplacements && g.sourceProfile != nil {
@@ -217,9 +270,11 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	rawReplicas := nested(dep, "spec", "replicas")
 	depReplicas := number(rawReplicas)
 	replicasOK := stage.matchesDeployment(len(expectedIDs), depReplicas) ||
-		(allowSourceReplacements && rawReplicas != nil && depReplicas == 0)
+		(allowSourceReplacements && rawReplicas != nil && (depReplicas == 0 || (stage.closedAddThenRemove && depReplicas == int64(len(expectedIDs)+1))))
+	depRevision := str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))
+	depRev, depRevOK := parseGuardRevision(depRevision)
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !replicasOK {
+		!depRevOK || !replicasOK {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
 	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))
@@ -244,13 +299,12 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if err := k.Get(ctx, base+"/replicasets"+selector, &sets); err != nil {
 		return nil, err
 	}
-	if sets.Metadata.Continue != "" || len(sets.Items) != 1 || !guardOwner(sets.Items[0], "Deployment", plan.DeploymentUID) {
+	if sets.Metadata.Continue != "" || len(sets.Items) == 0 {
 		return nil, fmt.Errorf("ambiguous writer ReplicaSet")
 	}
-	rs := sets.Items[0]
-	rsUID := str(nested(rs, "metadata", "uid"))
-	if rsUID == "" || str(nested(rs, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" {
-		return nil, fmt.Errorf("invalid writer revision")
+	rs, rsUID, err := activeGuardReplicaSet(sets.Items, plan.DeploymentUID, depRevision, depRev)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkGuardPod(asObject(nested(rs, "spec", "template", "spec")), template); err != nil {
 		return nil, err
@@ -264,7 +318,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	}
 	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
 	maxPods := len(expectedIDs)
-	if hasLearner {
+	if hasLearner || (allowSourceReplacements && stage.closedAddThenRemove) {
 		maxPods++
 	}
 	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) || (allowSourceReplacements && len(pods.Items) > maxPods) {
@@ -284,7 +338,8 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
 		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
-		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && !guardMainContainerStarted(pod) {
+		isClosedReplacement := stage.closedAddThenRemove && idErr == nil && uid == stage.closedReplacementUID && id == stage.closedReplacementNode
+		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && (!guardMainContainerStarted(pod) || isClosedReplacement) {
 			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 				return nil, err
 			}

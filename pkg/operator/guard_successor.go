@@ -102,76 +102,122 @@ func guardSelected(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p
 	return guardSelector(svc, ref.UID), nil
 }
 
+// resolveGuardSuccessorProfile returns the immutable per-generation runtime
+// profile written by reconcileNoPVCBlueGreen when a successor CR references
+// its own rhiza-profile-* Secret, verifying every field other than WriterImage
+// and ProfileSecretName still matches the operator's base profile.
+func resolveGuardSuccessorProfile(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, spec V1Alpha2ClusterSpec) (V1Alpha2RuntimeProfile, error) {
+	if spec.RuntimeProfileRef == nil || spec.RuntimeProfileRef.Name == p.ProfileSecretName || !strings.HasPrefix(spec.RuntimeProfileRef.Name, "rhiza-profile-") {
+		return p, nil
+	}
+	if !v1alpha2Name.MatchString(spec.RuntimeProfileRef.Name) {
+		return p, fmt.Errorf("invalid guarded successor profile Secret name")
+	}
+	var secret struct {
+		Immutable bool
+		Metadata  v1alpha2BootstrapMetadata
+		Data      map[string][]byte
+	}
+	key := runtimeProfileKey(spec.RuntimeProfileRef)
+	if err := k.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/secrets/"+spec.RuntimeProfileRef.Name, &secret); err != nil {
+		return p, fmt.Errorf("guarded successor profile Secret unavailable: %w", err)
+	}
+	effective, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[key]))
+	if err != nil || !secret.Immutable || secret.Metadata.Name != spec.RuntimeProfileRef.Name || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil {
+		return p, fmt.Errorf("invalid guarded successor profile Secret")
+	}
+	expected := p
+	expected.WriterImage = effective.WriterImage
+	expected.ProfileSecretName = effective.ProfileSecretName
+	if !pinnedGuardImage(effective.WriterImage) || !reflect.DeepEqual(effective, expected) {
+		return p, fmt.Errorf("guarded successor profile differs from operator base profile")
+	}
+	return effective, nil
+}
+
 func selectedGuardSuccessor(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, error) {
+	s, _, err := selectedGuardSuccessorWithProfile(ctx, k, ref, p)
+	return s, err
+}
+
+func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, V1Alpha2RuntimeProfile, error) {
 	var zero V1Alpha2StatusSnapshot
+	baseProfile := p
 	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.Service)
 	if err != nil || !guardSelector(svc, ref.UID) {
-		return zero, err
+		return zero, p, err
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	a, err := LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	var spec V1Alpha2ClusterSpec
 	if err := json.Unmarshal(a.status.object["spec"], &spec); err != nil {
-		return zero, err
+		return zero, p, err
 	}
-	if err := validateGuardWorkload(spec, p); err != nil {
-		return zero, err
+	p, err = resolveGuardSuccessorProfile(ctx, k, ref, baseProfile, spec)
+	if err != nil {
+		return zero, p, err
+	}
+	if !isNoPVCImageUpgrade(spec, p) {
+		if err := validateGuardWorkload(spec, p); err != nil {
+			return zero, p, err
+		}
 	}
 	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	init, err := parseV1Alpha2ApplicationInit(a.status)
 	if err != nil || init.State != "Consumed" || a.Authority().Generation != 0 ||
 		a.Authority().Binding.DeploymentUID != init.Plan.DeploymentUID || a.Authority().Binding.StorageID != init.Plan.StorageID {
-		return zero, fmt.Errorf("guarded successor lacks a consumed live assignment")
+		return zero, p, fmt.Errorf("guarded successor lacks a consumed live assignment")
 	}
 	boot, err := a.status.BootstrapPlan()
 	if err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	plan, want, err := BuildV1Alpha2RuntimePlan(ref, spec.LogicalID, init.Plan.DeploymentUID, p, boot.Members)
 	if err != nil || plan != init.Plan || !reflect.DeepEqual(boot, want) {
-		return zero, fmt.Errorf("guarded successor runtime differs from committed plan")
+		return zero, p, fmt.Errorf("guarded successor runtime differs from committed plan")
 	}
 	guarded, pin, err := ManagedGenerationGuard(ctx, k, ref, p, plan, p.GuardVersion())
 	if err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	anchor := hex.EncodeToString(pin[:])
 	var evidence map[string]any
 	d := json.NewDecoder(bytes.NewReader(a.Evidence()))
 	d.UseNumber()
 	if !guarded || pin == ([32]byte{}) || d.Decode(&evidence) != nil || evidence["Anchor"] != anchor || hashJSON(evidence) != init.InitialEvidenceDigest {
-		return zero, fmt.Errorf("guarded successor anchor differs from consumed evidence")
+		return zero, p, fmt.Errorf("guarded successor anchor differs from consumed evidence")
 	}
 	var meta struct{ Annotations map[string]string }
 	if err := json.Unmarshal(a.status.object["metadata"], &meta); err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	parent := V1Alpha2ClusterRef{Namespace: ref.Namespace, Name: meta.Annotations[guardParent], UID: meta.Annotations[guardParentUID]}
 	id := meta.Annotations[guardSource]
 	if !validInitDigest(id) || ref.Name != guardTargetPrefix+id[:40] || !v1alpha2Name.MatchString(parent.Name) || !validInitString(parent.UID) || ref.UID == parent.UID {
-		return zero, fmt.Errorf("guarded successor identity mismatch")
+		return zero, p, fmt.Errorf("guarded successor identity mismatch")
 	}
 	status, err := jsonObject(a.status.object["status"])
 	if err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	if _, present := status["recoveryHistory"]; !present {
-		return recordGuardCutover(ctx, store, a, svc, parent, id, anchor, plan, p)
+		s, err := recordGuardCutover(ctx, store, a, svc, parent, id, anchor, plan, p)
+		return s, p, err
 	}
 	history, err := guardHistory(a.status)
 	if err != nil {
-		return zero, err
+		return zero, p, err
 	}
 	last := history[len(history)-1]
 	if last.SourceUID != parent.UID || last.Anchor != anchor {
-		return zero, fmt.Errorf("guarded history differs from successor binding")
+		return zero, p, fmt.Errorf("guarded history differs from successor binding")
 	}
-	return a.status, nil
+	return a.status, p, nil
 }
 
 // A lost Service PUT response or controller crash is resolved by the next
@@ -198,7 +244,22 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 		!validInitString(transition.OperationID) || !validInitString(transition.ServiceUID) || source.Authority().Owner.LogicalID != a.Authority().Owner.LogicalID {
 		return zero, fmt.Errorf("guarded predecessor reservation differs from selected successor")
 	}
-	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID}
+	var sourceSpec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(source.status.object["spec"], &sourceSpec); err != nil {
+		return zero, err
+	}
+	upgradeDigest := ""
+	sourceSecret := ""
+	if sourceSpec.RuntimeProfileRef != nil {
+		sourceSecret = sourceSpec.RuntimeProfileRef.Name
+	}
+	// Derive whether this hop was a blue-green upgrade from the parent->child
+	// Secret transition so post-upgrade DR (v2 -> v2_dr) and rollbacks
+	// (v2 -> v1) both match their recorded requestID.
+	if p.ProfileSecretName == noPVCTargetSecretName(id) && p.ProfileSecretName != sourceSecret {
+		upgradeDigest = p.WriterImage
+	}
+	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
 	if digest == "" || intent.requestID(parent) != id || nested(svc, "metadata", "annotations", guardCutover) != digest {
 		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence")
