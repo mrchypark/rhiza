@@ -258,3 +258,22 @@ func TestGuardHistoryPolicy(t *testing.T) {
 		t.Fatal("broken chain admitted")
 	}
 }
+
+func TestGuardCompletionIncludesManualForLegacyCRD(t *testing.T) {
+	c := guardCompletion{
+		SourceUID:   "src",
+		TargetUID:   "dst",
+		OperationID: "op-1",
+		Anchor:      hashJSON("anchor"),
+		CompletedAt: time.Now().UTC(),
+	}
+	var m map[string]any
+	if err := json.Unmarshal(mustMarshal(c), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"sourceUID", "targetUID", "operationID", "anchor", "manual", "completedAt"} {
+		if _, ok := m[key]; !ok {
+			t.Fatalf("guardCompletion JSON missing required key %q: %v", key, m)
+		}
+	}
+}

@@ -385,7 +385,7 @@ spec:
                   maxItems: 64
                   items:
                     type: object
-                    required: [sourceUID, targetUID, operationID, anchor, manual, completedAt]
+                    required: [sourceUID, targetUID, operationID, anchor, completedAt]
                     properties:
                       sourceUID: {type: string, minLength: 1, maxLength: 256}
                       targetUID: {type: string, minLength: 1, maxLength: 256}

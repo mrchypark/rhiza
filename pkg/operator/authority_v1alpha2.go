@@ -311,5 +311,8 @@ func updateV1Alpha2AdmissionStatus(ctx context.Context, store *V1Alpha2StatusSto
 			return result, V1Alpha2CASMatchingReadback, fmt.Errorf("%w: matching readback does not establish ownership", ErrV1Alpha2StatusOutcomeUnknown)
 		}
 	}
+	if err != nil {
+		return V1Alpha2AdmissionSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: admission update outcome unknown: %v", ErrV1Alpha2StatusOutcomeUnknown, err)
+	}
 	return V1Alpha2AdmissionSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: admission update outcome unknown", ErrV1Alpha2StatusOutcomeUnknown)
 }
