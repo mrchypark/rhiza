@@ -135,7 +135,7 @@ spec:
       spec:
         containers:
           - name: app
-            image: ghcr.io/mrchypark/rhiza-operator:v0.48.6
+            image: ghcr.io/mrchypark/rhiza-operator:v0.48.7
 ```
 
 For autoscaling, HPA or KEDA uses the `RhizaCluster` scale
