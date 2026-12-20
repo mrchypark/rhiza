@@ -49,8 +49,8 @@ use the printed namespace and image identifiers to investigate.
 | Option | Source on the voter | Readable view on the learner | Recovery |
 | --- | --- | --- | --- |
 | `--run` | [SQL](../../pkg/partition/source.go): one strong query on `read_items`, filtered by `partition_id COLLATE BINARY` | SQL rows and a key lookup over unique TEXT keys and BLOB values | Fixed source, no generation switch |
-| `--guard-run` | [Native KV](native.go): partitioned put, failed and successful CAS, delete | `native_kv(partition_id, key, value, expires_at_unix_ms)` and a key lookup over the same data | One manual GuardOnly BeforeAck Service switch |
-| `--async-run` | Native KV, as above | Same native projection | One automatic GuardOnly Async Service switch |
+| `--guard-run` | [Native KV](native.go): partitioned put, failed and successful CAS, delete | `native_kv(partition_id, key, value, expires_at_unix_ms)` and a key lookup over the same data | One manual guarded recovery BeforeAck Service switch |
+| `--async-run` | Native KV, as above | Same native projection | One automatic guarded recovery Async Service switch |
 
 All modes expose the same learner routes. `api=sql` queries a local in-memory
 projection, not the voter database. It does not reproduce source indexes,
