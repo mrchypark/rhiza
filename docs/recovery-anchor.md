@@ -2,8 +2,7 @@
 
 The anchor provides CAS and verification through `recoveryanchor.Coordinator`.
 It does not terminate old runtimes, restore data or orchestrate a new generation.
-The current operator does not implement automatic generation DR; a
-`RhizaRecovery` queue/status record is not permission or a completed executor.
+The current operator does not implement automatic generation DR through a separate recovery CR.
 
 Normal managed HA does not require this as an always-on external lease/fencer.
 For genesis, Host healthy-quorum repair and engine membership roles, use the

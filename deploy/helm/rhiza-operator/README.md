@@ -30,7 +30,7 @@ pass credentials as chart values. Operator readiness is not a quorum test.
 
 ## Upgrades
 
-RhizaCluster and RhizaRecovery CRDs are shared cluster-wide. Helm installs
+The RhizaCluster CRD is shared cluster-wide. Helm installs
 missing definitions from `crds/` but does not upgrade or remove them.
 Coordinate changes with every operator owner. Back up existing resources,
 review schema and stored-version compatibility and complete any required

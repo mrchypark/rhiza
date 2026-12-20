@@ -1,8 +1,7 @@
 # 자동 세대 DR: 미구현 상태와 역사적 설계
 
 현재 자동 세대 DR는 구현되거나 qualification을 통과한 기능이 아니다.
-`RhizaRecovery`의 queue/status schema가 존재한다는 사실은 fencing, restore,
-새 quorum 활성화를 실행하는 controller가 완성됐다는 뜻이 아니다.
+이전 `RhizaRecovery` queue/status schema와 v1alpha2 CRD는 제거되었다.
 
 alpha1·StatefulSet·legacy fencer의 실행 예제와 당시 CI 기록은
 [v0.23.1 원본](https://github.com/mrchypark/rhiza/blob/2262531f266f2638eb21baea6f65de45465ffe90/docs/automatic-recovery-design.md)에
