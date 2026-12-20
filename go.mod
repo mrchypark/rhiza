@@ -6,17 +6,17 @@ go 1.27.5
 retract v0.9.0
 
 require (
-	cloud.google.com/go/storage v1.72.0
+	cloud.google.com/go/storage v1.71.1
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/go-kit/log v0.2.1
 	github.com/google/flatbuffers v26.12.11+incompatible
 	github.com/klauspost/compress v1.21.0
 	github.com/minio/minio-go/v7 v7.4.1
-	github.com/mrchypark/latticedb-go v0.17.2
+	github.com/mrchypark/latticedb-go v0.17.0
 	github.com/ncruces/go-sqlite3 v0.39.0
-	github.com/quic-go/quic-go v0.67.0
-	github.com/thanos-io/objstore v0.0.0-20261217161244-1bfee7d095b3
+	github.com/quic-go/quic-go v0.66.0
+	github.com/thanos-io/objstore v0.0.0-20261120121752-6b4540136f59
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/api v0.319.0
