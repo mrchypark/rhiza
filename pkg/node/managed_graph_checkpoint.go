@@ -380,7 +380,7 @@ func (n *Node) selectManagedControlAt(ctx context.Context, binding *internalAppl
 					return 0, logManagedControlWaitFailure("binding", network.ErrNotReady)
 				}
 				n.managedGraphControlMu.Unlock()
-				return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
+				return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done, managedWaitJoin)
 			}
 		}
 		if candidate != nil {
@@ -419,7 +419,7 @@ func (n *Node) selectManagedControlAt(ctx context.Context, binding *internalAppl
 	n.wg.Add(1) // Shutdown drains the caller binding borrower before Wait.
 	n.managedGraphControlMu.Unlock()
 	go n.runManagedAppendOnlyBarrier(binding, op)
-	return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done)
+	return n.waitManagedAppendOnlyBarrierProof(ctx, target, op, op.done, managedWaitStart)
 }
 
 func managedGraphControlOwnBarrierMatches(op *managedGraphControlOperation, hash quepaxa.ValueHash) bool {
@@ -504,15 +504,16 @@ func (n *Node) runManagedAppendOnlyBarrier(binding *internalApplicationBinding, 
 }
 
 func (n *Node) waitManagedAppendOnlyBarrier(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) error {
-	_, err := n.waitManagedAppendOnlyBarrierProof(ctx, target, op, done)
+	_, err := n.waitManagedAppendOnlyBarrierProof(ctx, target, op, done, managedWaitObserve)
 	return err
 }
 
 var errManagedControlShortProof = errors.New("certified control barrier below observed recorder target")
 
-func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}) (slot quepaxa.Slot, err error) {
+func (n *Node) waitManagedAppendOnlyBarrierProof(ctx context.Context, target quepaxa.Slot, op *managedGraphControlOperation, done <-chan struct{}, kind managedWaitKind) (slot quepaxa.Slot, err error) {
 	started := time.Now()
-	defer func() { op.timing.waited(started, err) }()
+	wait := managedWaitAt(ctx, started, kind)
+	defer func() { op.timing.waited(started, wait, err) }()
 	localtesthooks.Hit("node:managed-control:waiter-entered")
 	select {
 	case <-ctx.Done():

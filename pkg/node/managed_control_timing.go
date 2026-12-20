@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync/atomic"
 	"time"
@@ -24,11 +25,41 @@ var managedControlPhaseNames = [...]string{"queued", "propose", "wait_tip", "cer
 // One writer (the worker) publishes each boundary once. Deadline waiters
 // must not touch the worker's slot or error before done closes.
 type managedControlTiming struct {
+	seq      uint64
 	started  time.Time
 	boundary [managedControlDone + 1]atomic.Int64
 }
 
-func (t *managedControlTiming) start() { t.started = time.Now() }
+// Process-local correlation only. Publish both fields before sharing the operation.
+var managedControlSequence atomic.Uint64
+
+func (t *managedControlTiming) start() {
+	t.seq = managedControlSequence.Add(1)
+	t.started = time.Now()
+}
+
+type managedWaitKind uint8
+
+const (
+	managedWaitObserve managedWaitKind = iota
+	managedWaitStart
+	managedWaitJoin
+)
+
+type managedWaitTiming struct {
+	kind     managedWaitKind
+	sqlQuery bool
+	budgetUS int64
+}
+
+func managedWaitAt(ctx context.Context, started time.Time, kind managedWaitKind) managedWaitTiming {
+	sql, _ := ctx.Value(managedSQLQueryDiagnosticKey{}).(bool)
+	budget := int64(-1)
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = max(0, deadline.Sub(started).Microseconds())
+	}
+	return managedWaitTiming{kind: kind, sqlQuery: sql, budgetUS: budget}
+}
 
 func (t *managedControlTiming) enter(p managedControlPhase) {
 	// Offset by one so even a zero-duration transition is visible.
@@ -80,21 +111,21 @@ func (b *managedControlBudget) allow(now time.Time, elapsed time.Duration) bool 
 func (t *managedControlTiming) finish(err error) {
 	t.enter(managedControlDone)
 	if err != nil {
-		t.report(&managedControlLogs.failure, "worker", "error", t.started)
+		t.report(&managedControlLogs.failure, "worker", "error", t.started, nil)
 		return
 	}
-	t.report(&managedControlLogs.worker, "worker", "success", t.started)
+	t.report(&managedControlLogs.worker, "worker", "success", t.started, nil)
 }
 
-func (t *managedControlTiming) waited(started time.Time, err error) {
+func (t *managedControlTiming) waited(started time.Time, wait managedWaitTiming, err error) {
 	if err == nil {
-		t.report(&managedControlLogs.waiter, "waiter", "success", started)
+		t.report(&managedControlLogs.waiter, "waiter", "success", started, &wait)
 	} else if errors.Is(err, context.DeadlineExceeded) {
-		t.report(&managedControlLogs.deadline, "waiter", "deadline", started)
+		t.report(&managedControlLogs.deadline, "waiter", "deadline", started, &wait)
 	}
 }
 
-func (t *managedControlTiming) report(b *managedControlBudget, role, outcome string, started time.Time) {
+func (t *managedControlTiming) report(b *managedControlBudget, role, outcome string, started time.Time, wait *managedWaitTiming) {
 	if t.started.IsZero() {
 		return
 	}
@@ -105,10 +136,15 @@ func (t *managedControlTiming) report(b *managedControlBudget, role, outcome str
 	}
 	age := now.Sub(t.started)
 	phase, d := t.phases(age)
-	log.Printf("MANAGED_CONTROL_TIMING role=%s outcome=%s phase=%s elapsed_us=%d barrier_age_us=%d queued_us=%d propose_us=%d wait_tip_us=%d certificate_us=%d replay_us=%d",
+	var details string
+	if wait != nil {
+		kind := [...]string{"observe", "start", "join"}[wait.kind]
+		details = fmt.Sprintf(" wait_kind=%s sql_query=%t deadline_budget_us=%d", kind, wait.sqlQuery, wait.budgetUS)
+	}
+	log.Printf("MANAGED_CONTROL_TIMING role=%s outcome=%s phase=%s elapsed_us=%d barrier_age_us=%d queued_us=%d propose_us=%d wait_tip_us=%d certificate_us=%d replay_us=%d worker_seq=%d%s",
 		role, outcome, managedControlPhaseNames[phase], elapsed.Microseconds(), age.Microseconds(),
 		d[managedControlQueued].Microseconds(), d[managedControlPropose].Microseconds(), d[managedControlWaitTip].Microseconds(),
-		d[managedControlCertificate].Microseconds(), d[managedControlReplay].Microseconds())
+		d[managedControlCertificate].Microseconds(), d[managedControlReplay].Microseconds(), t.seq, details)
 }
 
 // BeforeAck may overlap other work, so it has independent clocks rather

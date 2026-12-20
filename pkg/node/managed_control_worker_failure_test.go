@@ -65,7 +65,7 @@ func TestManagedControlFailedWorkerDoesNotCancelLiveWaiter(t *testing.T) {
 			done := make(chan struct{})
 			close(done)
 			op := &managedGraphControlOperation{binding: n.internalApplication.Load(), done: done, err: workerError.err}
-			proof, err := n.waitManagedAppendOnlyBarrierProof(ctx, tip+1, op, done)
+			proof, err := n.waitManagedAppendOnlyBarrierProof(ctx, tip+1, op, done, managedWaitObserve)
 			if ctx.Err() != nil || proof != 0 || !errors.Is(err, network.ErrNotReady) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("failed worker was attributed to the live waiter: proof=%d err=%v", proof, err)
 			}
@@ -74,7 +74,7 @@ func TestManagedControlFailedWorkerDoesNotCancelLiveWaiter(t *testing.T) {
 			}
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
-			proof, err = n.waitManagedAppendOnlyBarrierProof(canceled, tip+1, op, done)
+			proof, err = n.waitManagedAppendOnlyBarrierProof(canceled, tip+1, op, done, managedWaitObserve)
 			if proof != 0 || !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, network.ErrNotReady) {
 				t.Fatalf("waiter's own cancellation lost priority: proof=%d err=%v", proof, err)
 			}
