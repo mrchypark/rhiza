@@ -1165,6 +1165,79 @@ managed_functional_ops_combined() {
   printf '%s\n' 'PASS: ops-combined verified VAP (/scale denied, rollout restart allowed), 3->5 scale-up, stale quorum-lost-since auto-clear during 1-Pod replacement, and 5->3 scale-down with linearizable readback' > "$logs/functional-ops-combined-result.txt"
 }
 
+managed_functional_ops_extended() {
+  # 1. With VAP absent in this isolated namespace, verify the operator detects
+  # external writer Deployment spec.replicas tamper (3->2 and 3->5) and restores
+  # it back to the RhizaCluster spec.replicas (3).
+  opx_dep=$(k -n "$namespace" get deployments -l "$selector" -o jsonpath='{.items[0].metadata.name}') || return 1
+  [ -n "$opx_dep" ] || { echo 'FAIL: missing writer Deployment for ops-extended' >&2; return 1; }
+  for opx_bad in 2 5; do
+    k -n "$namespace" scale "deployment/$opx_dep" --replicas="$opx_bad" > "$logs/opx-tamper-$opx_bad.txt" || return 1
+    opx_deadline=$(( $(date +%s) + 90 ))
+    while :; do
+      opx_spec=$(k -n "$namespace" get "deployment/$opx_dep" -o jsonpath='{.spec.replicas}')
+      opx_ready=$(k -n "$namespace" get pods -l "$selector" -o json | jq '[.items[] | select(.metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))] | length')
+      if [ "$opx_spec" = 3 ] && [ "$opx_ready" = 3 ]; then
+        break
+      fi
+      [ "$(date +%s)" -lt "$opx_deadline" ] || {
+        echo "FAIL: external tamper replicas=$opx_bad did not restore to 3/3 (spec=$opx_spec ready=$opx_ready)" >&2
+        return 1
+      }
+      sleep 2
+    done
+  done
+  # 2. Kill the rhiza-operator Pod, wait for a replacement Pod UID to become
+  # Ready, and verify steady-state cluster reads still succeed.
+  opx_old_op=$(k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o jsonpath='{.items[0].metadata.name}') || return 1
+  opx_old_uid=$(k -n "$namespace" get pod "$opx_old_op" -o jsonpath='{.metadata.uid}') || return 1
+  k -n "$namespace" delete pod "$opx_old_op" > "$logs/opx-delete-operator.txt" || return 1
+  opx_op_deadline=$(( $(date +%s) + 90 ))
+  while :; do
+    opx_new_uid=$(k -n "$namespace" get pods -l app.kubernetes.io/name=rhiza-operator -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp==null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))][0].metadata.uid // empty')
+    if [ -n "$opx_new_uid" ] && [ "$opx_new_uid" != "$opx_old_uid" ]; then
+      break
+    fi
+    [ "$(date +%s)" -lt "$opx_op_deadline" ] || {
+      echo 'FAIL: replacement rhiza-operator Pod did not become Ready' >&2
+      return 1
+    }
+    sleep 2
+  done
+  # 3. Verify transitioning automaticRecovery A -> OFF clears any stale
+  # quorum-lost-since annotation instead of stranding future replacements.
+  k -n "$namespace" patch rhizacluster sql --type=merge -p '{"spec":{"automaticRecovery":"A"}}' > "$logs/opx-enable-auto-recovery.txt" || return 1
+  opx_arm_deadline=$(( $(date +%s) + 60 ))
+  while :; do
+    opx_armed=$(k -n "$namespace" get service rhiza-sql -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/embedded-guard-armed}' 2>/dev/null || true)
+    [ -n "$opx_armed" ] && break
+    [ "$(date +%s)" -lt "$opx_arm_deadline" ] || {
+      echo 'FAIL: automaticRecovery=A did not arm rhiza-sql service in ops-extended' >&2
+      return 1
+    }
+    sleep 1
+  done
+  opx_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  k -n "$namespace" annotate service rhiza-sql \
+    "rhiza.mrchypark.dev/quorum-lost-since=$opx_now" \
+    "rhiza.mrchypark.dev/recovery-source=$uid" --overwrite > "$logs/opx-stale-annotate.txt" || return 1
+  k -n "$namespace" patch rhizacluster sql --type=merge -p '{"spec":{"automaticRecovery":"OFF"}}' > "$logs/opx-disable-auto-recovery.txt" || return 1
+  opx_clear_deadline=$(( $(date +%s) + 90 ))
+  while :; do
+    opx_suspect=$(k -n "$namespace" get service rhiza-sql -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/quorum-lost-since}' 2>/dev/null || true)
+    [ -z "$opx_suspect" ] && break
+    [ "$(date +%s)" -lt "$opx_clear_deadline" ] || {
+      echo "FAIL: stale quorum-lost-since=$opx_suspect was not cleared after switching automaticRecovery to OFF" >&2
+      return 1
+    }
+    sleep 2
+  done
+  run_client ops-extended-readback query \
+    '{"sql":"SELECT id,value FROM bootstrap_ci WHERE id=1","consistency":"linearizable"}' || return 1
+  jq -e '.rows==[[1,"real-kubelet"]]' "$logs/ops-extended-readback.json" >/dev/null || return 1
+  printf '%s\n' 'PASS: ops-extended verified external replicas tamper auto-restore (3->2->3, 3->5->3), operator Pod restart, and A->OFF stale quorum-lost-since cleanup with linearizable readback' > "$logs/functional-ops-extended-result.txt"
+}
+
 managed_functional_qualification() {
   [ "${fixture_case-}" = internal ] && [ "${fixture_provider-}" = s3 ] || {
     echo 'functional qualification requires the internal S3 fixture' >&2
@@ -1176,6 +1249,7 @@ managed_functional_qualification() {
     external-scale) managed_functional_external_scale ;;
     external-high) managed_functional_external_high ;;
     ops-combined) managed_functional_ops_combined ;;
+    ops-extended) managed_functional_ops_extended ;;
     *) return 2 ;;
   esac
 }
