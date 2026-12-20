@@ -311,8 +311,10 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 	if !guardOwner(dep, "RhizaCluster", ref.UID) ||
 		str(nested(dep, "metadata", "uid")) != stage.Target.Assignment.DeploymentUID ||
 		nested(dep, "metadata", "deletionTimestamp") != nil ||
-		number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" {
+		number(nested(dep, "metadata", "generation")) < 1 {
+		return false, nil
+	}
+	if _, ok := parseGuardRevision(str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))); !ok {
 		return false, nil
 	}
 	rawReplicas := nested(dep, "spec", "replicas")

@@ -30,6 +30,54 @@ type guardWriters struct {
 	source, target guardStage
 }
 
+func parseGuardRevision(raw string) (int, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || strconv.Itoa(n) != raw {
+		return 0, false
+	}
+	return n, true
+}
+
+// activeGuardReplicaSet selects the single ReplicaSet matching the Deployment's
+// current revision while permitting retired zero-replica ReplicaSets left behind
+// by kubectl rollout restart.
+func activeGuardReplicaSet(items []object, deploymentUID, depRevision string, depRev int) (object, string, error) {
+	var active object
+	var activeUID string
+	for _, item := range items {
+		if !guardOwner(item, "Deployment", deploymentUID) {
+			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+		}
+		revRaw := str(nested(item, "metadata", "annotations", "deployment.kubernetes.io/revision"))
+		rev, ok := parseGuardRevision(revRaw)
+		if !ok || rev > depRev {
+			return nil, "", fmt.Errorf("invalid writer revision")
+		}
+		if revRaw == depRevision {
+			if activeUID != "" {
+				return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+			}
+			uid := str(nested(item, "metadata", "uid"))
+			if uid == "" {
+				return nil, "", fmt.Errorf("invalid writer revision")
+			}
+			active = item
+			activeUID = uid
+			continue
+		}
+		if number(nested(item, "spec", "replicas")) != 0 || number(nested(item, "status", "replicas")) != 0 {
+			return nil, "", fmt.Errorf("ambiguous writer ReplicaSet")
+		}
+	}
+	if activeUID == "" {
+		return nil, "", fmt.Errorf("invalid writer revision")
+	}
+	return active, activeUID, nil
+}
+
 func guardBootstrapVoterIDs(boot V1Alpha2BootstrapPlan) []types.NodeID {
 	ids := make([]types.NodeID, 0, len(boot.Members))
 	for _, member := range boot.Members {
@@ -218,8 +266,10 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	depReplicas := number(rawReplicas)
 	replicasOK := stage.matchesDeployment(len(expectedIDs), depReplicas) ||
 		(allowSourceReplacements && rawReplicas != nil && depReplicas == 0)
+	depRevision := str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))
+	depRev, depRevOK := parseGuardRevision(depRevision)
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
-		str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" || !replicasOK {
+		!depRevOK || !replicasOK {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
 	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))
@@ -244,13 +294,12 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if err := k.Get(ctx, base+"/replicasets"+selector, &sets); err != nil {
 		return nil, err
 	}
-	if sets.Metadata.Continue != "" || len(sets.Items) != 1 || !guardOwner(sets.Items[0], "Deployment", plan.DeploymentUID) {
+	if sets.Metadata.Continue != "" || len(sets.Items) == 0 {
 		return nil, fmt.Errorf("ambiguous writer ReplicaSet")
 	}
-	rs := sets.Items[0]
-	rsUID := str(nested(rs, "metadata", "uid"))
-	if rsUID == "" || str(nested(rs, "metadata", "annotations", "deployment.kubernetes.io/revision")) != "1" {
-		return nil, fmt.Errorf("invalid writer revision")
+	rs, rsUID, err := activeGuardReplicaSet(sets.Items, plan.DeploymentUID, depRevision, depRev)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkGuardPod(asObject(nested(rs, "spec", "template", "spec")), template); err != nil {
 		return nil, err

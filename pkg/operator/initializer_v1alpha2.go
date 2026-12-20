@@ -152,8 +152,10 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		if !profile.HasGuardProfile() {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("NoPVC managed clusters require pinned writer, service, and policy in runtime profile")
 		}
-		if err := validateGuardWorkload(c.Spec, profile); err != nil {
-			return V1Alpha2StatusSnapshot{}, err
+		if !isNoPVCImageUpgrade(c.Spec, profile) {
+			if err := validateGuardWorkload(c.Spec, profile); err != nil {
+				return V1Alpha2StatusSnapshot{}, err
+			}
 		}
 	}
 	if c.Spec.ApplicationProtocol != profile.ApplicationProtocol {
