@@ -154,7 +154,21 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 	}
 	scale, err := guardScaleState(s)
 	closedAddThenRemove := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" && s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove
-	return guardStage{scale: scale, closedAddThenRemove: closedAddThenRemove, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs}, Spec: spec, Deployment: name}, err
+	var closedReplacementUID string
+	var closedReplacementNode types.NodeID
+	if closedAddThenRemove {
+		closedReplacementUID = s.repair.Plan.Replacement.PodUID
+		closedReplacementNode = s.repair.Plan.Replacement.NodeID
+	}
+	return guardStage{
+		scale:                 scale,
+		closedAddThenRemove:   closedAddThenRemove,
+		closedReplacementUID:  closedReplacementUID,
+		closedReplacementNode: closedReplacementNode,
+		Target:                V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs},
+		Spec:                  spec,
+		Deployment:            name,
+	}, err
 }
 
 // GuardServiceRecoveryActive reads the guarded Service intent without
@@ -384,14 +398,6 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		annotations[guardSuspect] == nil {
 		return nil
 	}
-	if upgrade {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
-	}
-	store := &V1Alpha2StatusStore{Kube: k}
-	source, err := guardSourceStage(s, spec, p)
-	if err != nil {
-		return err
-	}
 	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
@@ -400,6 +406,14 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
 			return nil
 		}
+	}
+	if upgrade {
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
+	}
+	store := &V1Alpha2StatusStore{Kube: k}
+	source, err := guardSourceStage(s, spec, p)
+	if err != nil {
+		return err
 	}
 	if !hasV1Alpha2Transition(admission.Transition()) && !source.closedAddThenRemove {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
@@ -433,7 +447,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			if len(sourcePods) == 0 {
-				return fmt.Errorf("writer deployment scaled to zero while automaticRecovery is OFF")
+				return fmt.Errorf("no source writer pods present while automaticRecovery is OFF")
 			}
 			return nil
 		}

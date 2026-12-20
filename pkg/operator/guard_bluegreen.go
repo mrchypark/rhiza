@@ -21,6 +21,8 @@ func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) boo
 	return len(c) == 1 && c[0].Image != p.WriterImage && pinnedGuardImage(c[0].Image)
 }
 
+// noPVCTargetSecretName derives the immutable target profile Secret name.
+// Callers must pass a requestID of at least 40 characters.
 func noPVCTargetSecretName(requestID string) string {
 	return "rhiza-profile-" + requestID[:40]
 }
@@ -136,6 +138,9 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
 	sourceContainers[0].Image = p.WriterImage
 	sourceSpecRaw.Workload.PodTemplate.Spec.Containers = sourceContainers
+	if err := validateGuardWorkload(sourceSpecRaw, p); err != nil {
+		return err
+	}
 	source, err := guardSourceStage(s, sourceSpecRaw, p)
 	if err != nil {
 		return err

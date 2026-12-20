@@ -108,6 +108,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 			!slices.Equal(c.Command, want.Command) ||
 			!slices.Equal(c.Args, want.Args) ||
 			!embeddedEnvEqual(c.Env, want.Env) ||
+			!embeddedGenerationGuardEqual(c.Env, profile) ||
 			!embeddedProbeEqual(c.ReadinessProbe, wantProbe)
 	}
 	if !changed {
@@ -175,6 +176,10 @@ func managedRolloutStrategyMatches(raw json.RawMessage) bool {
 	return sameJSON(raw, expected)
 }
 
+// embeddedEnvEqual compares user-supplied container env vars only.
+// Operator-injected identity vars and GenerationGuardEnv are skipped here;
+// GenerationGuardEnv is validated separately by embeddedGenerationGuardEqual
+// and enforced on guarded NoPVC clusters by checkGuardPod.
 func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
 	var app []V1Alpha2EnvVar
 	for _, e := range live {
@@ -193,6 +198,27 @@ func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
 		}
 	}
 	return true
+}
+
+func embeddedGenerationGuardEqual(live []V1Alpha2EnvVar, profile V1Alpha2RuntimeProfile) bool {
+	found := false
+	value := ""
+	for _, e := range live {
+		if e.Name != GenerationGuardEnv {
+			continue
+		}
+		if found || len(e.ValueFrom) != 0 {
+			return false
+		}
+		found = true
+		if e.Value != nil {
+			value = *e.Value
+		}
+	}
+	if !profile.HasGuardProfile() {
+		return !found
+	}
+	return found && value == profile.GuardVersion()
 }
 
 func embeddedEnvValueEqual(a, b V1Alpha2EnvVar) bool {

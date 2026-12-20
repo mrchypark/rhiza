@@ -19,6 +19,8 @@ import (
 type guardStage struct {
 	scale                    *guardScale
 	closedAddThenRemove      bool
+	closedReplacementUID     string
+	closedReplacementNode    types.NodeID
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
@@ -336,7 +338,8 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
 		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
-		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && !guardMainContainerStarted(pod) {
+		isClosedReplacement := stage.closedAddThenRemove && idErr == nil && uid == stage.closedReplacementUID && id == stage.closedReplacementNode
+		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && (!guardMainContainerStarted(pod) || isClosedReplacement) {
 			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 				return nil, err
 			}

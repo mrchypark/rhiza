@@ -85,4 +85,37 @@ func TestActiveGuardReplicaSetAfterRolloutRestart(t *testing.T) {
 			t.Fatal("expected error for ReplicaSet revision newer than Deployment")
 		}
 	})
+
+	t.Run("accepts retired revision with omitted status replicas", func(t *testing.T) {
+		oldRS := testGuardReplicaSet("rs-1", depUID, "1", 0, 0)
+		delete(asObject(oldRS["status"]), "replicas")
+		newRS := testGuardReplicaSet("rs-2", depUID, "2", 3, 3)
+		if _, uid, err := activeGuardReplicaSet([]object{oldRS, newRS}, depUID, "2", 2); err != nil || uid != "rs-2" {
+			t.Fatalf("unexpected result uid=%q err=%v", uid, err)
+		}
+	})
+
+	t.Run("rejects retired revision with omitted spec replicas", func(t *testing.T) {
+		oldRS := testGuardReplicaSet("rs-1", depUID, "1", 0, 0)
+		delete(asObject(oldRS["spec"]), "replicas")
+		newRS := testGuardReplicaSet("rs-2", depUID, "2", 3, 3)
+		if _, _, err := activeGuardReplicaSet([]object{oldRS, newRS}, depUID, "2", 2); err == nil {
+			t.Fatal("expected error for retired ReplicaSet with omitted spec.replicas")
+		}
+	})
+
+	t.Run("rejects duplicate active revision", func(t *testing.T) {
+		rsA := testGuardReplicaSet("rs-2a", depUID, "2", 3, 3)
+		rsB := testGuardReplicaSet("rs-2b", depUID, "2", 0, 0)
+		if _, _, err := activeGuardReplicaSet([]object{rsA, rsB}, depUID, "2", 2); err == nil {
+			t.Fatal("expected error for duplicate active revision ReplicaSets")
+		}
+	})
+
+	t.Run("rejects empty active revision uid", func(t *testing.T) {
+		newRS := testGuardReplicaSet("", depUID, "2", 3, 3)
+		if _, _, err := activeGuardReplicaSet([]object{newRS}, depUID, "2", 2); err == nil {
+			t.Fatal("expected error for empty active ReplicaSet UID")
+		}
+	})
 }
