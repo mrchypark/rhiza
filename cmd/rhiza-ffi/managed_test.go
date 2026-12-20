@@ -26,7 +26,7 @@ func TestGuardedFFIOpenRejectedBeforeStartup(t *testing.T) {
 			t.Fatal("missing explicit guard rejection")
 		}
 	}
-	for _, guard := range []string{"", operator.GuardOnlyVersion, operator.AsyncGuardVersion} {
+	for _, guard := range []string{"", operator.BeforeAckVersion, operator.AsyncVersion} {
 		t.Setenv(operator.GenerationGuardEnv, guard)
 		t.Setenv("RHIZA_APP_MODE", "direct")
 		rejected(goOpen([]byte("{}")))

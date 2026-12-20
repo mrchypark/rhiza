@@ -123,7 +123,7 @@ func TestGuardIncidentRecheck(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(s)
 			})
-			g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
+			g := &guardIntent{version: BeforeAckVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
 			if err := g.bind(service(), ref, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +170,7 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 	}
 	svc := incidentService(ref.UID, object{})
 	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
-	g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
+	g := &guardIntent{version: BeforeAckVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
 	if err := g.bind(svc, ref, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestGuardIncidentSealedManualAdoption(t *testing.T) {
 		}
 	}
 	checkPending(reserved)
-	restored := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: reserved.status.object["spec"], sourceAuthority: reserved.Authority(), guardChecks: g.guardChecks}
+	restored := &guardIntent{version: BeforeAckVersion, kube: k, path: incidentPath, sourceSpec: reserved.status.object["spec"], sourceAuthority: reserved.Authority(), guardChecks: g.guardChecks}
 	replacement := incidentService(ref.UID, object{})
 	asObject(replacement["metadata"])["uid"] = "replacement"
 	if err := restored.bind(replacement, ref, reserved.Transition()); err == nil {

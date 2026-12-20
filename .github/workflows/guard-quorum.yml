@@ -1,4 +1,4 @@
-name: GuardOnly Graph quorum loss
+name: Guarded Graph quorum loss
 on:
   push:
     branches: [feature/graph-managed-040]

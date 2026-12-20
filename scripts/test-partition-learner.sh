@@ -209,7 +209,7 @@ secret runtime --from-file="$private/runtime.json"
 ctl kustomize deploy/operator-managed > "$private/install.yaml"
 yq -N -o=json -I=0 '.' "$private/install.yaml" > "$private/install.jsonl"
 if [ "$guard" = true ]; then
-  yq -N -o=json -I=0 '.' deploy/operator/guard-only-rbac.yaml >> "$private/install.jsonl"
+  yq -N -o=json -I=0 '.' deploy/operator/guarded-recovery-rbac.yaml >> "$private/install.jsonl"
 fi
 managed_fixture_render_install "$private/install.jsonl" "$ns" "$operator" false > "$private/rendered"
 jq -e --arg ns "$ns" '

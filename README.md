@@ -348,7 +348,7 @@ field into the existing `Storage` object:
 ```
 
 Use the same declaration list, including order, on all voters, restarts and
-GuardOnly replacements. The shared bootstrap and member digests bind the
+guarded recovery replacements. The shared bootstrap and member digests bind the
 list, not the native index files. Omission and `[]` keep the unindexed
 profile unchanged. Changing an existing cluster's list in place is not
 supported. Policy 9 rejects nonempty lists.
@@ -442,7 +442,7 @@ existing paths separately.
 
 For managed HA, see the [partition learner example](examples/partition-learner/README.md)
 for SQL projections, native KV partitions, incremental transfers and a
-BeforeAck GuardOnly Service cutover. This is a separate, non-voting read
+BeforeAck guarded recovery Service cutover. This is a separate, non-voting read
 model, not a full database replica.
 
 Read replicas serve the SQL, Graph, KV, graph-stream, request-status, and HTTP
@@ -544,7 +544,7 @@ standalone prepared startup are unsupported.
 For a **new managed multi-voter HA cluster**, set
 `Storage.objstore_archive_compression` to `true` in the immutable runtime
 profile before bootstrap. This selects `s2-v1` for managed append-only
-startup. [GuardOnly recovery](docs/guarded-before-ack-recovery.md) preserves
+startup. [Guarded recovery](docs/guarded-before-ack-recovery.md) preserves
 the registered format across generation seal and fork. This is not a
 migration path for existing archives.
 

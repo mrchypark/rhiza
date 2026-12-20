@@ -68,8 +68,8 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 - `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
 - 관리형 Graph(정책 10)는 최초 생성 전에 변경 불가능한 `runtime.json` Secret의 기존 `Storage` 객체에 `"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]`를 추가할 수 있습니다. 환경 변수로 덮어쓰지 않습니다. label과 property는 비어 있지 않은 UTF-8 문자열이며 중복 제거 전 최대 64개입니다. 정책 9에서는 비어 있지 않은 목록을 거부합니다.
 - 이 인덱스는 조회를 최적화할 뿐, 속성값의 중복을 막는 `UNIQUE` 제약이 아닙니다.
-- 모든 voter와 재시작·GuardOnly 복원 대상은 순서와 중복까지 같은 선언을 사용해야 합니다. 공통 부트스트랩과 멤버 설정 해시에 선언이 포함됩니다. 생략과 빈 배열은 기존 기본값을 유지합니다. 기존 세대의 인덱스 목록을 바꾸거나 교체 세대에서 추가·삭제하는 방식은 지원하지 않습니다.
-- 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 GuardOnly로 복구하세요.
+- 모든 voter와 재시작·가드 복원 대상은 순서와 중복까지 같은 선언을 사용해야 합니다. 공통 부트스트랩과 멤버 설정 해시에 선언이 포함됩니다. 생략과 빈 배열은 기존 기본값을 유지합니다. 기존 세대의 인덱스 목록을 바꾸거나 교체 세대에서 추가·삭제하는 방식은 지원하지 않습니다.
+- 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 가드 복구 경로를 사용하세요.
 - `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
 - S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
 - `objstore_durability`를 생략하면 `before-ack`입니다. 이 설정은 응답 전에 해당 결정을 아카이브에 반영해야 합니다. `async`도 허용되지만 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
@@ -107,7 +107,7 @@ curl -fsS -H @/private/header -H 'Content-Type: application/json' \
 
 ## 3. 복제본 수 변경과 자동 확장
 
-관리형 클러스터에서 초기화가 끝나면 `kubectl -n rhiza scale rhizacluster/rhiza --replicas=4`처럼 CR의 `/scale`만 변경합니다. 운영자가 생성한 워크로드를 직접 조정하지 마세요. 운영자와 호스트는 한 번에 한 노드씩 멤버십을 변경합니다. 축소하려면 현재 단계에 대응하는 새로운 증명이 필요합니다. 고정 PVC에는 이 절차를 적용하지 않습니다. 아래의 `GuardOnly` 경로는 재구성이 켜져 있고 고정 이미지·템플릿·프로필을 유지하면 같은 승인 단계를 사용합니다. 스케일 단계가 진행되는 동안에는 자동 복구와 무장 확인을 멈추고 완료 후 현재 인증 roster로 다시 확인합니다. 일반 Pod 교체와 이미지 업그레이드는 계속 금지합니다.
+관리형 클러스터에서 초기화가 끝나면 `kubectl -n rhiza scale rhizacluster/rhiza --replicas=4`처럼 CR의 `/scale`만 변경합니다. 운영자가 생성한 워크로드를 직접 조정하지 마세요. 운영자와 호스트는 한 번에 한 노드씩 멤버십을 변경합니다. 축소하려면 현재 단계에 대응하는 새로운 증명이 필요합니다. 고정 PVC에는 이 절차를 적용하지 않습니다. 아래의 가드 복구 경로는 재구성이 켜져 있고 고정 이미지·템플릿·프로필을 유지하면 같은 승인 단계를 사용합니다. 스케일 단계가 진행되는 동안에는 자동 복구와 무장 확인을 멈추고 완료 후 현재 인증 roster로 다시 확인합니다. 일반 Pod 교체와 이미지 업그레이드는 계속 금지합니다.
 
 ```sh
 kubectl -n rhiza get rhizacluster rhiza -w \
@@ -162,7 +162,7 @@ spec:
 | `replicas` | 3~64입니다. 초기화가 끝나기 전에 변경할 수 없습니다. `voterCount`는 사용하지 않습니다. |
 | `persistentVolume.size`, `.storageClassName` | PVC를 사용할 때 크기는 1~999999 뒤에 `Mi`, `Gi` 또는 `Ti`를 붙입니다. 스토리지 클래스 이름은 선택 사항입니다. 생성 후 저장 방식 전환은 불가합니다. 관리형 PVC에서는 `replicas`만, 고정 PVC에서는 어떤 사양도 변경할 수 없습니다. |
 | `workload.podTemplate` | 아래의 제한된 Pod 템플릿을 사용합니다. 완전한 Kubernetes PodSpec이 아닙니다. |
-| `automaticRecovery` | 기본값은 문자열 `"OFF"`입니다. `A`와 `B`는 별도 GuardOnly 경로에서 자동 판단을 요청합니다. PVC에서는 `"OFF"`만 허용합니다. |
+| `automaticRecovery` | 기본값은 문자열 `"OFF"`입니다. `A`와 `B`는 별도 가드 복구 경로에서 자동 판단을 요청합니다. PVC에서는 `"OFF"`만 허용합니다. |
 | `provisionalRetentionSeconds` | 0~9223372036초, 기본 172800초입니다. 설정만으로 정리 작업의 실행을 보장하지 않습니다. |
 | `deletionPolicy` | 기본 `Orphan` 또는 `Delete`입니다. 관리형 PDB의 소유자 참조가 달라집니다. 기본값이어도 생성된 워크로드는 CR을 소유자로 참조하므로 CR 삭제가 워크로드 보존을 보장하지 않습니다. 어느 값도 외부 저장소 삭제 권한이 아닙니다. |
 
@@ -188,10 +188,10 @@ spec:
 
 NoPVC 환경의 자동/수동 재해 복구는 별도의 `RhizaRecovery` CR이 아니라 `RhizaCluster`와 독립 `Service`의 어노테이션 경로를 사용합니다.
 
-내장 앱의 GuardOnly 설정은 일반 내장 배포와 다릅니다. 가드를 지원하는 운영자·초기화 이미지·앱을 함께 사용하세요. `EmbeddedRuntime: true`와 `GuardOnly.WriterImage`에 맞는 앱 다이제스트를 지정하고, 참조 호스트 BeforeAck 전용인 `GuardOnly.SQLSecret`은 넣지 않습니다. 앱이 사용자 인증을 담당하며 운영자의 관리자 토큰을 사용자 인증에 쓰면 안 됩니다. 운영자가 주입하는 `RHIZA_GENERATION_GUARD`와 클러스터 식별자를 덮어쓰지 마세요.
+내장 앱의 가드 복구 설정은 일반 내장 배포와 다릅니다. 가드를 지원하는 운영자·초기화 이미지·앱을 함께 사용하세요. 최상위 `WriterImage`에 앱 다이제스트를 지정하고, `Service`와 `Policy`를 함께 설정합니다. 앱이 사용자 인증을 담당하며 운영자의 관리자 토큰을 사용자 인증에 쓰면 안 됩니다. 운영자가 주입하는 `RHIZA_GENERATION_GUARD`와 클러스터 식별자를 덮어쓰지 마세요.
 
 앱의 HTTP 준비 검사와 인증된 `GET /recovery/probe`는 같은 포트를 사용합니다. 독립 Service의 유일한 TCP 포트를 이 포트로 연결하고 복구 경로는 운영자만 접근하도록 제한하세요. 모든 원본 Pod가 Ready이고 인증된 쿼럼 응답이 확인되어야 자동 복구가 활성화됩니다. 최초 경로 오류로는 활성화되지 않지만 활성화 이후의 지속적인 통신 장애는 복구를 유발할 수 있습니다. 수동 요청은 이 최초 확인을 요구하지 않습니다. 대상의 모든 Pod가 Ready이고 인증된 복구 지점 확인이 끝나야 Service가 전환됩니다.
 
-별도의 [GuardOnly 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guard-only-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 일반 이미지 변경과 임의 Pod 교체는 허용하지 않으며, 승인된 확장·축소는 공통 `ReplicaStep` 경로를 사용합니다. 수동 요청은 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
+별도의 [가드 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guarded-recovery-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 일반 이미지 변경과 임의 Pod 교체는 허용하지 않으며, 승인된 확장·축소는 공통 `ReplicaStep` 경로를 사용합니다. 수동 요청은 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
 
 일반 구성에서 쿼럼을 잃으면 새 쓰기와 자동 변경을 중지하고 원래의 디스크, 아카이브, 미확정 요청과 권한 증거를 보존하세요. Pod 삭제 응답은 격리된 프로세스의 종료 증거가 아닙니다. 기존 쓰기 주체 전체의 종료, 재생성 방지, 진행 중인 저장소 작업 완료와 복원 범위 및 새 쿼럼의 권한을 확인할 수 없다면 복구를 진행하지 마세요. 상태나 잠금을 직접 편집하거나 같은 이름으로 CR을 다시 만들어 복구하지 않습니다.

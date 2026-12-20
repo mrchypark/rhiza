@@ -1,6 +1,6 @@
 #!/bin/sh
 # Throwaway local registry:2 for Kind CI scripts so locally built images get
-# genuine @sha256: registry manifest digests required by GuardOnly profiles.
+# genuine @sha256: registry manifest digests required by guarded recovery profiles.
 
 managed_local_registry_start() {
   mlr_name=$1

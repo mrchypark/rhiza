@@ -191,7 +191,7 @@ func TestGuardScaleManualAndAutomaticRecovery(t *testing.T) {
 		ann := object{guardSource: ref.UID, guardSuspect: since.Format(time.RFC3339Nano)}
 		svc := incidentService(ref.UID, ann)
 		k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(svc) })
-		g := &guardIntent{version: GuardOnlyVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
+		g := &guardIntent{version: BeforeAckVersion, kube: k, path: incidentPath, sourceSpec: a.status.object["spec"], sourceAuthority: a.Authority(), guardChecks: incidentChecks{func(context.Context, V1Alpha2GuardScope) error { return nil }}}
 		if err := g.bind(svc, ref, nil); err != nil {
 			t.Fatal(err)
 		}

@@ -52,14 +52,14 @@ type V1Alpha2BeforeAckTarget struct {
 }
 
 func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget) (beforeAckSealRequest, error) {
-	return bindGuardedTarget(a, requestID, prefix, sourceRoot, t, GuardOnlyVersion)
+	return bindGuardedTarget(a, requestID, prefix, sourceRoot, t, BeforeAckVersion)
 }
 
 // The exported BeforeAck verifier contract cannot authorize losing ACKs.
 // Only the controller's versioned intent can request an Async cut.
 func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (beforeAckSealRequest, error) {
 	if intent, ok := req.Guards.(*guardIntent); ok {
-		if intent.version == AsyncGuardVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {
+		if intent.version == AsyncVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {
 			return beforeAckSealRequest{}, fmt.Errorf("invalid Async recovery intent")
 		}
 		bound, err := bindGuardedTargetForIntent(a, req.RequestID, req.SourcePrefix, req.SourceRoot, req.Target, intent.version, intent)
@@ -531,7 +531,7 @@ func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerif
 	}
 	if intent, ok := guards.(*guardIntent); ok {
 		fields["serviceUID"] = intent.originalUID
-		if intent.version == AsyncGuardVersion {
+		if intent.version == AsyncVersion {
 			fields["guardVersion"], fields["durability"] = intent.version, r.SourceBootstrap.Durability
 			fields["acceptedUnpublishedTailLoss"] = true
 		}

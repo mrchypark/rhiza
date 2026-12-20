@@ -296,13 +296,13 @@ spec:
               x-kubernetes-preserve-unknown-fields: true
               x-kubernetes-validations:
                 - rule: '!has(oldSelf.recoveryHistory) || (has(self.recoveryHistory) && self.recoveryHistory == oldSelf.recoveryHistory)'
-                  message: completed GuardOnly lineage cannot be changed or removed
+                  message: completed guarded recovery lineage cannot be changed or removed
                 - rule: '!has(self.recoveryHistory) || (has(self.applicationInit) && self.applicationInit.state == "Consumed" && has(self.authority.owner) && has(self.authority.owner.uid) && self.recoveryHistory[self.recoveryHistory.size()-1].targetUID == self.authority.owner.uid)'
-                  message: GuardOnly lineage must end at the consumed target
+                  message: guarded recovery lineage must end at the consumed target
                 - rule: '!has(self.replicaStep) || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.generation) && self.replicaStep.generation == self.authority.generation && self.replicaStep.deploymentUID == self.authority.binding.deploymentUID)'
                   message: replica step must bind the current authority
                 - rule: '!has(self.replicaStep) || ((!has(self.authority.transition) || self.authority.transition == null || has(self.authority.transition.scalePreemption)) && (!has(self.authority.pendingWrite) || !self.authority.pendingWrite))'
-                  message: replica step cannot overlap a transition or pending write except a reserved GuardOnly preemption
+                  message: replica step cannot overlap a transition or pending write except a reserved guarded recovery preemption
                 - rule: '!has(self.authority.transition) || !has(self.authority.transition.scalePreemption) || (has(self.replicaStep) && has(oldSelf.replicaStep) && self.replicaStep == oldSelf.replicaStep && has(self.replicaCheck) == has(oldSelf.replicaCheck) && (!has(self.replicaCheck) || self.replicaCheck == oldSelf.replicaCheck) && has(self.repair) == has(oldSelf.repair) && (!has(self.repair) || self.repair == oldSelf.repair))'
                   message: a scale preemption must preserve the exact step, proof and repair evidence
                 - rule: '!has(oldSelf.authority.transition) || !has(oldSelf.authority.transition.scalePreemption) || (has(self.authority.transition) && self.authority.transition == oldSelf.authority.transition)'
@@ -340,7 +340,7 @@ spec:
                 - rule: '!has(self.repair) || !has(self.repair.preparedHandoff) || (has(self.applicationInit) && self.repair.preparedHandoff.physicalBinding == self.applicationInit.plan.physicalBinding)'
                   message: handoff physical binding must match immutable initialization
                 - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && (!has(self.authority.transition) || (has(self.replicaStep) && has(self.authority.transition.scalePreemption))) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
-                  message: closed repair must match authority and cannot overlap a transition except a reserved GuardOnly preemption
+                  message: closed repair must match authority and cannot overlap a transition except a reserved guarded recovery preemption
                 - rule: '!has(oldSelf.repair) || !has(self.repair) || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair.plan == oldSelf.repair.plan'
                   message: repair intent is immutable per operation
                 - rule: '!has(oldSelf.repair) || !has(self.repair) || oldSelf.repair.state == "Closed" || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair == oldSelf.repair'

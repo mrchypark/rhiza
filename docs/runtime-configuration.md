@@ -10,14 +10,14 @@ All runtime tuning and policy fields added in `rhiza` are **backward-compatible*
 
 ## 1. Automatic Recovery Policy (`AutoPolicy`)
 
-Used by `GuardOnly` (`V1Alpha2GuardOnlyProfile.Policy`) and legacy automatic recovery.
+Used by guarded recovery (`V1Alpha2RuntimeProfile.Policy`) and legacy automatic recovery.
 
 | JSON Field | Default (when omitted) | Allowed Range | Behavior |
 | :--- | :--- | :--- | :--- |
 | `failureGraceSeconds` | `30` (`DefaultFailureGraceSeconds`) | `1 .. maxPolicySeconds` | Explicit `0` or negative blocks automatic recovery (`AutoBlocked`). |
 | `cooldownSeconds` | `60` (`DefaultCooldownSeconds`) | `1 .. maxPolicySeconds` | Explicit `0` or negative blocks automatic recovery (`AutoBlocked`). |
-| `maxRecoveriesPerDay` | `64` (`DefaultMaxRecoveriesPerDay`) | `0` or positive | `0` disables the 24h recovery cap (unlimited; `cooldownSeconds` still applies). Negative values block recovery. For `GuardOnly` positive values, effective cap is `min(maxRecoveriesPerDay, 64)` to match `status.recoveryHistory` (`maxItems: 64`). |
-| `allowDataLoss` | `false` | `true` / `false` | Must match `GuardOnly` durability mode (`async` requires `true`; `before-ack` requires `false`). |
+| `maxRecoveriesPerDay` | `64` (`DefaultMaxRecoveriesPerDay`) | `0` or positive | `0` disables the 24h recovery cap (unlimited; `cooldownSeconds` still applies). Negative values block recovery. For guarded recovery positive values, effective cap is `min(maxRecoveriesPerDay, 64)` to match `status.recoveryHistory` (`maxItems: 64`). |
+| `allowDataLoss` | `false` | `true` / `false` | Must match guarded recovery durability mode (`async` requires `true`; `before-ack` requires `false`). |
 
 ---
 

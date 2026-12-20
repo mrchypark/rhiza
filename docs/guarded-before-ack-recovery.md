@@ -50,7 +50,7 @@ in the `Storage` object above before creating the immutable Secret:
   `"objstore_archive_inline": true` for `inline-s2-v1`. Inline alone is invalid.
 
 Use matching operator, initializer and writer builds. Keep the same format
-on restart and across GuardOnly recovery: the target generation inherits
+on restart and across guarded recovery: the target generation inherits
 the source format. Neither changing the profile nor forking a generation
 migrates an existing archive. The choice does not change the BeforeAck or
 Async durability contract or the fencing requirements.
@@ -84,7 +84,7 @@ sealing; manual requests do not require prior arming.
 For a **new** Async deployment only, set `Storage.objstore_durability` to
 `"async"` and `Policy.allowDataLoss` to `true` together. For BeforeAck,
 omit `allowDataLoss` or set it to `false`. The operator derives the guard
-version (`before-ack-guard-v1` or `async-guard-v1`) from durability.
+version (`before-ack-v1` or `async-v1`) from durability.
 
 Both manual and automatic Async recovery can discard acknowledged writes,
 even when the original voters are healthy and still have quorum. An Async
@@ -98,7 +98,7 @@ from genesis; do not change modes in place.
 Source and replacement must use the same guard version and durability.
 The operator sets `RHIZA_GENERATION_GUARD` from the profile on both. For
 Async, the source's `status.authority.transition` records
-`guardVersion: async-guard-v1`, `durability: async`, and
+`guardVersion: async-v1`, `durability: async`, and
 `acceptedUnpublishedTailLoss: true`. These fields record authorization,
 not a measured loss count. An absent, empty or unverifiable source archive
 cannot be promoted. Immutable voter membership and durability must match
@@ -168,7 +168,7 @@ selector:
 
 ## Permissions and trust
 
-Apply [guard-only-rbac.yaml](../deploy/operator/guard-only-rbac.yaml) in
+Apply [guarded-recovery-rbac.yaml](../deploy/operator/guarded-recovery-rbac.yaml) in
 addition to the base roles. Adjust namespaces, ServiceAccount subjects and
 the exact Service name. The operator gains namespace-wide RhizaCluster and
 ConfigMap creation, ReplicaSet listing and named Service update. The host

@@ -85,7 +85,7 @@ lose_pair() {
       jq -e --arg svc "$svc_uid" --arg mode "$durability" '
         select(.replicas==4 and .transition.manual==false and .transition.serviceUID==$svc and
           (.transition.operationID|length)>0 and (.transition.targetClusterUID|length)>0 and
-          ($mode!="async" or (.transition.guardVersion=="async-guard-v1" and
+          ($mode!="async" or (.transition.guardVersion=="async-v1" and
             .transition.durability=="async" and .transition.acceptedUnpublishedTailLoss==true)))' \
         "$private/source" > "$logs/$hop-reserved.json"
       return 0

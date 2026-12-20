@@ -240,11 +240,11 @@ jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg pr
    else . end' > "$private/runtime.json"
 stage profile
 jq '{ApplicationProtocol,EvidenceFormat,InitImage,durability:.Storage.objstore_durability,
-  indexes:.Storage.local_graph_node_property_indexes,guard:(if .Storage.objstore_durability=="async" then "async-guard-v1" else "before-ack-guard-v1" end),policy:.Policy}' "$private/runtime.json" > "$logs/profile.json"
+  indexes:.Storage.local_graph_node_property_indexes,guard:(if .Storage.objstore_durability=="async" then "async-v1" else "before-ack-v1" end),policy:.Policy}' "$private/runtime.json" > "$logs/profile.json"
 secret runtime --from-file="$private/runtime.json"
 stage operator
 kctl kustomize deploy/operator-managed > "$private/install.yaml"
-yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guard-only-rbac.yaml > "$private/install.jsonl"
+yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guarded-recovery-rbac.yaml > "$private/install.jsonl"
 managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false > "$private/rendered"
 jq -e --arg ns "$namespace" '
  .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding")) |
