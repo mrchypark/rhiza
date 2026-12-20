@@ -746,8 +746,8 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 		return fmt.Errorf("invalid managed runtime profile")
 	}
 	return runV1Alpha2Initialization(ctx, kube, interval, func() error {
-		return initializeV1Alpha2ListWith(ctx, kube, func(ref V1Alpha2ClusterRef) error {
-			return reconcileV1Alpha2ManagedCluster(ctx, kube, ref, profile)
+		return initializeV1Alpha2ListWithContext(ctx, kube, func(clusterCtx context.Context, ref V1Alpha2ClusterRef) error {
+			return reconcileV1Alpha2ManagedCluster(clusterCtx, kube, ref, profile)
 		})
 	})
 }
@@ -828,14 +828,29 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 	}
 }
 
+var v1alpha2ClusterReconcileTimeout time.Duration
+
+func clusterReconcileTimeout() time.Duration {
+	if v1alpha2ClusterReconcileTimeout > 0 {
+		return v1alpha2ClusterReconcileTimeout
+	}
+	return max(4*operatorTimeouts().HTTPTimeout, 2*time.Minute)
+}
+
 func initializeV1Alpha2List(ctx context.Context, kube *Kubernetes, providers ...V1Alpha2InitializationPlanProvider) error {
-	return initializeV1Alpha2ListWith(ctx, kube, func(ref V1Alpha2ClusterRef) error {
-		_, err := ReconcileV1Alpha2Initialization(ctx, kube, ref, providers...)
+	return initializeV1Alpha2ListWithContext(ctx, kube, func(clusterCtx context.Context, ref V1Alpha2ClusterRef) error {
+		_, err := ReconcileV1Alpha2Initialization(clusterCtx, kube, ref, providers...)
 		return err
 	})
 }
 
 func initializeV1Alpha2ListWith(ctx context.Context, kube *Kubernetes, reconcile func(V1Alpha2ClusterRef) error) error {
+	return initializeV1Alpha2ListWithContext(ctx, kube, func(_ context.Context, ref V1Alpha2ClusterRef) error {
+		return reconcile(ref)
+	})
+}
+
+func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, reconcile func(context.Context, V1Alpha2ClusterRef) error) error {
 	base := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + kube.Namespace + "/rhizaclusters"
 	if kube.Namespace == "" {
 		base = "/apis/rhiza.mrchypark.dev/v1alpha2/rhizaclusters"
@@ -904,8 +919,16 @@ func initializeV1Alpha2ListWith(ctx context.Context, kube *Kubernetes, reconcile
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := reconcile(ref); err != nil {
-			log.Printf("initializer cluster %s/%s failed: %v", ref.Namespace, ref.Name, err)
+		timeout := clusterReconcileTimeout()
+		clusterCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := reconcile(clusterCtx, ref)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil && errors.Is(clusterCtx.Err(), context.DeadlineExceeded) {
+				log.Printf("initializer cluster %s/%s timed out after %s: %v", ref.Namespace, ref.Name, timeout, err)
+			} else {
+				log.Printf("initializer cluster %s/%s failed: %v", ref.Namespace, ref.Name, err)
+			}
 		}
 	}
 	return nil

@@ -515,10 +515,10 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return errors.Join(err, clearGuardClock(ctx, k, path, svc))
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("guard recovery execute: %w", err)
 	}
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
-		return err
+		return fmt.Errorf("guard recovery verify target: %w", err)
 	}
 	if err := installGuardPin(ctx, k, p, t, result.AnchorHash); err != nil {
 		return err
@@ -559,7 +559,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
-		return err
+		return fmt.Errorf("guard recovery re-verify target before cutover: %w", err)
 	}
 	// Retain the original Service resourceVersion: a concurrent edit must win.
 	applyGuardCutover(svc, reserved, t.Ref, result, history)

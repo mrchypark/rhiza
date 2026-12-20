@@ -37,6 +37,22 @@ func TestReplicaLeaveDiagnosticsPreserveOriginalError(t *testing.T) {
 	}
 }
 
+func TestClosedLeaveDeploymentWaitSurfacesExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 20, 15, 30, 0, 0, time.UTC)
+	obs := operator.V1Alpha2ReplicaObservation{DesiredReplicas: 5, ObservedReplicas: 5, UpdatedReplicas: 5}
+
+	activeStep := operator.V1Alpha2ReplicaStep{From: 5, To: 4, ConfigID: 5, ExpiresAt: now.Add(time.Minute)}
+	if stage, err := closedLeaveDeploymentWait(activeStep, obs, now); stage != "waiting-deployment" || err != nil {
+		t.Fatalf("unexpired wait = (%q, %v), want (waiting-deployment, nil)", stage, err)
+	}
+
+	expiredStep := operator.V1Alpha2ReplicaStep{From: 5, To: 4, ConfigID: 5, ExpiresAt: now.Add(-time.Minute)}
+	stage, err := closedLeaveDeploymentWait(expiredStep, obs, now)
+	if stage != "waiting-deployment-expired" || err == nil || !strings.Contains(err.Error(), "past replicaStep expiresAt=") {
+		t.Fatalf("expired wait = (%q, %v), want (waiting-deployment-expired, expiry error)", stage, err)
+	}
+}
+
 func TestFrozenReplicaLeaveRequiresExactRetainedTarget(t *testing.T) {
 	fresh := func() (node.ManagedRepairSnapshot, operator.V1Alpha2RepairRecord) {
 		members := []quepaxa.Member{replicaTestMember("a"), replicaTestMember("b"), replicaTestMember("c"), replicaTestMember("d")}
