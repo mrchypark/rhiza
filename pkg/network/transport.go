@@ -116,14 +116,33 @@ type Transport struct {
 	connectionsReused       atomic.Uint64
 	connectionsClosed       atomic.Uint64
 	connectionsLive         atomic.Int64
-	connectionRequests      atomic.Int64
-	connectionFailureLogged atomic.Bool
-	connectionPoolID        atomic.Uint64
+	connectionRequests        atomic.Int64
+	connectionFailureLoggedAt atomic.Int64
+	connectionPoolID          atomic.Uint64
+}
+
+const peerPoolFailureLogInterval = 30 * time.Second
+
+func (t *Transport) shouldLogConnectionFailure(now time.Time) bool {
+	nowNS := now.UnixNano()
+	for {
+		last := t.connectionFailureLoggedAt.Load()
+		if last != 0 && nowNS-last < int64(peerPoolFailureLogInterval) {
+			return false
+		}
+		if t.connectionFailureLoggedAt.CompareAndSwap(last, nowNS) {
+			return true
+		}
+	}
 }
 
 // Counts describe one configuration pool. Lifecycle/failure logs are fixed-field
 // and never include peer IDs, endpoints, credentials, or remote error text.
 func (t *Transport) logConnectionCounts(event string) {
+	t.logConnectionCountsWithDetail(event, "")
+}
+
+func (t *Transport) logConnectionCountsWithDetail(event, detail string) {
 	id := t.connectionPoolID.Load()
 	if id == 0 {
 		t.connectionPoolID.CompareAndSwap(0, peerDiagnosticPoolSequence.Add(1))
@@ -145,6 +164,10 @@ func (t *Transport) logConnectionCounts(event string) {
 		role = "current"
 	case current > 0 && t.configID == current-1:
 		role = "previous"
+	}
+	if detail != "" {
+		log.Printf("PEER_POOL_CONNECTIONS event=%s pool=%d bound=%t config=%d current_config=%d role=%s live=%d active_requests=%d created=%d reused=%d closed=%d %s", event, id, owner.bound.Load(), t.configID, current, role, t.connectionsLive.Load(), t.connectionRequests.Load(), t.connectionsCreated.Load(), t.connectionsReused.Load(), t.connectionsClosed.Load(), detail)
+		return
 	}
 	log.Printf("PEER_POOL_CONNECTIONS event=%s pool=%d bound=%t config=%d current_config=%d role=%s live=%d active_requests=%d created=%d reused=%d closed=%d", event, id, owner.bound.Load(), t.configID, current, role, t.connectionsLive.Load(), t.connectionRequests.Load(), t.connectionsCreated.Load(), t.connectionsReused.Load(), t.connectionsClosed.Load())
 }
@@ -687,13 +710,10 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	started := time.Now()
 	conn, observation, err := t.connectionDiagnostic(ctx, to)
 	var closedReuse bool
+	var transportFailure bool
 	defer func() {
 		if err == nil {
-			t.connectionFailureLogged.Store(false)
 			return
-		}
-		if t.connectionFailureLogged.CompareAndSwap(false, true) {
-			t.logConnectionCounts("rpc_failure")
 		}
 		diagnostic := observation
 		diagnostic.Phase = "response-code"
@@ -704,9 +724,17 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 			diagnostic.Elapsed = inner.RPCDiagnostic().Elapsed
 		}
 		diagnostic.TotalElapsed, diagnostic.TotalKnown = time.Since(started), true
+		// Log only genuine transport/connection failures (captured before any
+		// return nil overwrites the named response result), never caller
+		// cancellations or valid peer error response codes, and rate-limit
+		// per pool without resetting on success.
+		if transportFailure && ctx.Err() == nil && t.shouldLogConnectionFailure(time.Now()) {
+			t.logConnectionCountsWithDetail("rpc_failure", fmt.Sprintf("op=%s phase=%s", operation.String(), diagnostic.Phase))
+		}
 		err = &peerRPCError{diagnostic: diagnostic, cause: err, closedReuse: closedReuse}
 	}()
 	if err != nil {
+		transportFailure = true
 		return nil, err
 	}
 	requestStarted := time.Now()
@@ -716,6 +744,7 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	response, err = t.callConnection(ctx, conn, frame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
+		transportFailure = true
 		// Check before invalidation/release: our own close must not qualify.
 		closedReuse = operation == peerfb.OperationReadIndex && !observation.DialMeasured && conn.Context().Err() != nil
 		t.invalidate(to, conn)
