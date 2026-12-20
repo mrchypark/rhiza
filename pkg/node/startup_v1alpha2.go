@@ -750,9 +750,11 @@ func (n *Node) OpenManaged(ctx context.Context, cfg ManagedStartupConfig) (resul
 	if err := validateManagedGenerationGuard(n.config, cfg); err != nil {
 		return err
 	}
-	if cfg.RecoveryAnchorHash != ([32]byte{}) && (!cfg.ExperimentalGenerationGuard || !isManagedAppendOnlyProtocol(i.ApplicationProtocol) ||
-		i.Fresh || !cfg.BootstrapMember || cfg.Prepared != nil || n.config.Learner != nil || len(cfg.RepairOrigin) != 0) {
-		return fmt.Errorf("managed generation restore requires an original guarded append-only voter")
+	isReplacementLearner := !cfg.BootstrapMember || cfg.Prepared != nil || n.config.Learner != nil || len(cfg.RepairOrigin) != 0
+	if cfg.RecoveryAnchorHash != ([32]byte{}) && (i.Fresh || !isReplacementLearner) {
+		if !cfg.ExperimentalGenerationGuard || !isManagedAppendOnlyProtocol(i.ApplicationProtocol) || i.Fresh || isReplacementLearner {
+			return fmt.Errorf("managed generation restore requires an original guarded append-only voter")
+		}
 	}
 	source, config, err := n.preparedBindingDigestsForProtocol(i.ApplicationProtocol)
 	if err != nil {
