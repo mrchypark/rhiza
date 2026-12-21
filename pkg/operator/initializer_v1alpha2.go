@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
@@ -828,7 +830,32 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 	}
 }
 
-var v1alpha2ClusterReconcileTimeout time.Duration
+var (
+	v1alpha2ClusterReconcileTimeout time.Duration
+	v1alpha2ReconcileConcurrency    atomic.Int64
+)
+
+const (
+	v1alpha2ListPageLimit       = 500
+	v1alpha2MaxReconcileWorkers = 256
+)
+
+// ConfigureReconcileConcurrency sets the bounded worker pool size used when
+// reconciling multiple RhizaCluster resources during a single scan.
+func ConfigureReconcileConcurrency(n int) error {
+	if n < 1 || n > v1alpha2MaxReconcileWorkers {
+		return fmt.Errorf("reconcile concurrency %d out of range [1, %d]", n, v1alpha2MaxReconcileWorkers)
+	}
+	v1alpha2ReconcileConcurrency.Store(int64(n))
+	return nil
+}
+
+func reconcileConcurrency() int {
+	if n := int(v1alpha2ReconcileConcurrency.Load()); n > 0 {
+		return n
+	}
+	return 1
+}
 
 func clusterReconcileTimeout() time.Duration {
 	if v1alpha2ClusterReconcileTimeout > 0 {
@@ -861,10 +888,12 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 	tokens := map[string]bool{}
 	token, version := "", ""
 	for {
-		path := base
+		params := url.Values{}
+		params.Set("limit", strconv.Itoa(v1alpha2ListPageLimit))
 		if token != "" {
-			path += "?continue=" + url.QueryEscape(token)
+			params.Set("continue", token)
 		}
+		path := base + "?" + params.Encode()
 		var page struct {
 			APIVersion, Kind string
 			Metadata         struct {
@@ -915,10 +944,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		}
 		tokens[token] = true
 	}
-	for _, ref := range refs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	reconcileOne := func(ref V1Alpha2ClusterRef) {
 		timeout := clusterReconcileTimeout()
 		clusterCtx, cancel := context.WithTimeout(ctx, timeout)
 		err := reconcile(clusterCtx, ref)
@@ -931,5 +957,34 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 			}
 		}
 	}
-	return nil
+	workers := min(reconcileConcurrency(), len(refs))
+	if workers <= 1 {
+		for _, ref := range refs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reconcileOne(ref)
+		}
+		return nil
+	}
+	jobs := make(chan V1Alpha2ClusterRef, len(refs))
+	for _, ref := range refs {
+		jobs <- ref
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for ref := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				reconcileOne(ref)
+			}
+		}()
+	}
+	wg.Wait()
+	return ctx.Err()
 }

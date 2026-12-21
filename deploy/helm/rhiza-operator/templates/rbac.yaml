@@ -130,3 +130,120 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: rhiza-operator-node-identity-{{ .Release.Namespace }}
+{{- $watch := trim (.Values.watchNamespaces | default "") }}
+{{- if eq $watch "*" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhiza-operator-watch-{{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [rhiza-managed-host]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get, list, watch]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [update]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-operator-watch-{{ .Release.Namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-operator-watch-{{ .Release.Namespace }}
+{{- else if $watch }}
+{{- range $rawNS := splitList "," $watch }}
+{{- $ns := trim $rawNS }}
+{{- if and $ns (ne $ns $.Release.Namespace) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-operator
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [rhiza-managed-host]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get, list, watch]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [update]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-operator
+  namespace: {{ $ns | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: {{ $.Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-operator
+{{- end }}
+{{- end }}
+{{- end }}

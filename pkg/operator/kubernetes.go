@@ -17,6 +17,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -108,7 +109,13 @@ func NewInCluster(namespace string) (*Kubernetes, error) {
 	if !pool.AppendCertsFromPEM(caData) {
 		return nil, fmt.Errorf("service account CA contains no certificate")
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}}
+	transport := &http.Transport{
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 128,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
 	return &Kubernetes{
 		BaseURL:   "https://" + net.JoinHostPort(host, port),
 		Namespace: namespace,
