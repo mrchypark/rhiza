@@ -1,4 +1,4 @@
 FROM scratch
-COPY probe /probe
+COPY --chmod=0755 probe /probe
 USER 65532:65532
 ENTRYPOINT ["/probe"]

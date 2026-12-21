@@ -25,6 +25,9 @@ cleanup() {
   trap - EXIT HUP INT TERM
   if [ "$owned" -eq 1 ]; then
     kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" get pods,svc,deploy,rhizaclusters -o wide > "$logs/resources.txt" 2>&1 || :
+    kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" describe pods > "$logs/pod-describe.txt" 2>&1 || :
+    kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" logs -l app=voter --all-containers --tail=50 > "$logs/voter-logs.txt" 2>&1 || :
+    kubectl --kubeconfig "$kubeconfig" --context "$context" -n "$namespace" logs -l rhiza.mrchypark.dev/role=partition-reader --all-containers --tail=50 > "$logs/reader-logs.txt" 2>&1 || :
     if ! kind delete cluster --name "$cluster" > "$logs/delete.txt" 2>&1; then
       echo "failed to delete owned cluster $cluster; see delete.txt" >&2
       result=1
@@ -40,6 +43,7 @@ trap 'exit 1' HUP INT TERM
 arch=$(go env GOARCH)
 mkdir -p "$builddir"
 CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "$builddir/probe" ./scripts/ci/partition-reader-scaling/probe
+chmod 0755 "$builddir/probe"
 cp scripts/ci/partition-reader-scaling/probe/Dockerfile "$builddir/Dockerfile"
 docker build -t "$probe_image" "$builddir" > "$logs/docker-build.txt" 2>&1
 
