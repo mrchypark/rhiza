@@ -13,9 +13,8 @@ import (
 )
 
 func TestInitializeV1Alpha2ListWithContextBoundsStalledCluster(t *testing.T) {
-	prevTimeout := v1alpha2ClusterReconcileTimeout
-	v1alpha2ClusterReconcileTimeout = 50 * time.Millisecond
-	defer func() { v1alpha2ClusterReconcileTimeout = prevTimeout }()
+	prevTimeout := setClusterReconcileTimeout(50 * time.Millisecond)
+	defer func() { setClusterReconcileTimeout(prevTimeout) }()
 
 	prevLog := log.Writer()
 	var buf bytes.Buffer

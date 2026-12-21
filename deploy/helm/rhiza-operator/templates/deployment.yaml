@@ -26,14 +26,24 @@ spec:
         - name: operator
           image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}
           imagePullPolicy: IfNotPresent
+          {{- $watch := trim (.Values.watchNamespaces | default "") }}
+          {{- if ne (int .Values.concurrency) 0 }}
+          {{- if or (lt (int .Values.concurrency) 1) (gt (int .Values.concurrency) 256) }}
+          {{- fail "concurrency must be between 1 and 256 (or 0 for operator default)" }}
+          {{- end }}
+          {{- end }}
           args:
             - "--namespace=$(POD_NAMESPACE)"
-            - {{ if .Values.watchNamespaces }}"--watch-namespaces={{ .Values.watchNamespaces }}"{{ else }}"--watch-namespaces=$(POD_NAMESPACE)"{{ end }}
-            {{- if .Values.pollInterval }}
-            - "--poll-interval={{ .Values.pollInterval }}"
+            {{- if $watch }}
+            - {{ printf "--watch-namespaces=%s" $watch | quote }}
+            {{- else }}
+            - "--watch-namespaces=$(POD_NAMESPACE)"
             {{- end }}
-            {{- if gt (int .Values.concurrency) 0 }}
-            - "--concurrency={{ int .Values.concurrency }}"
+            {{- if .Values.pollInterval }}
+            - {{ printf "--poll-interval=%s" (trim .Values.pollInterval) | quote }}
+            {{- end }}
+            {{- if ne (int .Values.concurrency) 0 }}
+            - {{ printf "--concurrency=%d" (int .Values.concurrency) | quote }}
             {{- end }}
           ports:
             - name: health
