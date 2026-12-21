@@ -956,12 +956,11 @@ fn run(initial_run: bool) -> Result<(), String> {
         }
     }
 
-    let bootstrap = db
-        .query(
-            &ManagedQueryRequest::new("SELECT id, value FROM bootstrap_ci WHERE id = 1")
-                .consistency("linearizable"),
-        )
-        .map_err(|error| error.code)?;
+    let bootstrap = query_with_not_ready_retry(
+        &db,
+        &ManagedQueryRequest::new("SELECT id, value FROM bootstrap_ci WHERE id = 1")
+            .consistency("linearizable"),
+    )?;
     if bootstrap.rows.len() != 1
         || bootstrap.rows[0].len() != 2
         || bootstrap.rows[0][0].as_i64() != Some(1)
@@ -1015,13 +1014,29 @@ struct AckMarker {
     row_id: i64,
 }
 
+fn query_with_not_ready_retry(
+    db: &ManagedDb,
+    req: &ManagedQueryRequest,
+) -> Result<rhizadb::QueryResult, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match db.query(req) {
+            Ok(res) => return Ok(res),
+            Err(error) if error.code == "not_ready" && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(error) => return Err(error.code),
+        }
+    }
+}
+
 fn query_row(db: &ManagedDb, row_id: i64) -> Result<rhizadb::QueryResult, String> {
-    db.query(
+    query_with_not_ready_retry(
+        db,
         &ManagedQueryRequest::new("SELECT id, value FROM rust_managed_contract WHERE id = ?")
             .args([json!(row_id)])
             .consistency("linearizable"),
     )
-    .map_err(|error| error.code)
 }
 
 fn row_matches(rows: &rhizadb::QueryResult, row_id: i64, value: &str) -> bool {

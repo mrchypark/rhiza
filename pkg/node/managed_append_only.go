@@ -315,8 +315,11 @@ func (n *Node) verifyManagedAppendOnlyArchiveHistory(ctx context.Context, seal q
 	for from := base + 1; from <= seal.Index; {
 		limit := int(min(quepaxa.Slot(256), seal.Index-from+1))
 		page, tip, pageErr := n.archive.DecisionsFrom(ctx, from, limit)
-		if pageErr != nil || tip < seal.Index || len(page) != limit {
-			return fmt.Errorf("managed append-only archive proof page unavailable: %w", pageErr)
+		if pageErr != nil {
+			return fmt.Errorf("managed append-only archive proof page unavailable (from=%d limit=%d): %w", from, limit, pageErr)
+		}
+		if tip < seal.Index || len(page) != limit {
+			return fmt.Errorf("managed append-only archive proof page incomplete (from=%d limit=%d got=%d tip=%d seal=%d)", from, limit, len(page), tip, seal.Index)
 		}
 		for i, decision := range page {
 			if decision.Slot != from+quepaxa.Slot(i) || sha256.Sum256(decision.Value) != decision.Hash || len(decision.Certificate) == 0 {
