@@ -3,16 +3,10 @@ package objstore
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
-	"strings"
 
-	kitlog "github.com/go-kit/log"
 	"github.com/thanos-io/objstore"
-	"github.com/thanos-io/objstore/providers/azure"
 	"github.com/thanos-io/objstore/providers/filesystem"
-	"github.com/thanos-io/objstore/providers/gcs"
-	"github.com/thanos-io/objstore/providers/s3"
 )
 
 // Provider is the object storage provider type.
@@ -105,36 +99,11 @@ func newBucket(cfg Config, observeReplay, supervised bool) (*MeteredBucket, erro
 	case ProviderFilesystem:
 		bucket, err = newFilesystemBucket(cfg)
 	case ProviderS3:
-		bucket, err = s3.NewBucketWithConfig(kitlog.NewNopLogger(), s3.Config{
-			Bucket: cfg.Bucket, Endpoint: cfg.Endpoint, Region: cfg.Region, Insecure: cfg.Insecure,
-			AWSSDKAuth: cfg.AccessKey == "", AccessKey: cfg.AccessKey, SecretKey: cfg.SecretKey,
-			SessionToken: cfg.SessionToken, MaxRetries: cfg.MaxRetries,
-		}, "rhiza", func(next http.RoundTripper) http.RoundTripper {
-			return metrics.transport(wrapTestObserver(cfg.Endpoint, next))
-		})
+		bucket, err = newS3Bucket(cfg, metrics)
 	case ProviderGCS:
-		providerConfig := gcs.DefaultConfig
-		providerConfig.Bucket, providerConfig.ServiceAccount, providerConfig.MaxRetries = cfg.Bucket, cfg.ServiceAccount, cfg.MaxRetries
-		bucket, err = gcs.NewBucketWithConfig(context.Background(), kitlog.NewNopLogger(), providerConfig,
-			"rhiza", func(next http.RoundTripper) http.RoundTripper { return metrics.transport(next) })
+		bucket, err = newGCSBucket(cfg, metrics)
 	case ProviderAzure:
-		providerConfig := azure.DefaultConfig
-		// SAS and endpoint query parameters are not eligible for the
-		// current-blob GET probe. Decide before issuing any request.
-		metrics.azureVersioned = !strings.Contains(cfg.AzureConnectionString, "SharedAccessSignature=") &&
-			!strings.Contains(cfg.AzureConnectionString, "?") && !strings.Contains(cfg.Endpoint, "?")
-		if supervised {
-			providerConfig.StorageCreateContainer = false
-		}
-		providerConfig.AzTenantID, providerConfig.ClientID, providerConfig.ClientSecret = cfg.AzureTenantID, cfg.AzureClientID, cfg.AzureClientSecret
-		providerConfig.StorageAccountName, providerConfig.StorageAccountKey = cfg.AzureStorageAccount, cfg.AzureStorageAccountKey
-		providerConfig.StorageConnectionString, providerConfig.ContainerName = cfg.AzureConnectionString, cfg.Bucket
-		providerConfig.UserAssignedID, providerConfig.MaxRetries = cfg.AzureUserAssignedID, cfg.MaxRetries
-		if cfg.Endpoint != "" {
-			providerConfig.Endpoint = cfg.Endpoint
-		}
-		bucket, err = azure.NewBucketWithConfig(kitlog.NewNopLogger(), providerConfig,
-			"rhiza", func(next http.RoundTripper) http.RoundTripper { return metrics.transport(next) })
+		bucket, err = newAzureBucket(cfg, metrics, supervised)
 	default:
 		return nil, fmt.Errorf("unsupported provider: %s", cfg.Provider)
 	}
