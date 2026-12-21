@@ -18,7 +18,7 @@ the same Go API.
 
 ## Requirements and installation
 
-> **v0.49.2 is for new clusters and fresh Local stores only.** Start with an
+> **v0.49.3 is for new clusters and fresh Local stores only.** Start with an
 > empty data directory and a new archive prefix. Do not reuse an earlier
 > release's WAL, shared archive, or Local backup archive. Mixed-version peers
 > and rolling upgrades are not supported. Preserve the old installation and
@@ -117,7 +117,7 @@ it uses the embedded Go API without a public HTTP server. From this checkout:
 cargo run --manifest-path sdk/rust/Cargo.toml --example embedded
 ```
 
-Use `rhizadb = "0.49.2"` in your Cargo dependencies.
+Use `rhizadb = "0.49.3"` in your Cargo dependencies.
 Native builds support macOS and Linux GNU and require Rust, Go 1.27.5+, and a C
 compiler. The Rust bridge requires cgo; Go-only applications remain cgo-free.
 Calls are synchronous. By default the embedded engine starts its private peer
@@ -658,6 +658,10 @@ Operator isolation can trigger automatic recovery even with a healthy source
 quorum. Guarded Async requires explicit loss consent and can discard acknowledged
 writes. This mechanism is not available to embedded applications or PVC workloads;
 Pod deletion alone is not proof of fencing.
+
+For smaller Go binaries (partition learners via `pkg/partitionclient` and
+optional `-tags no_s3,no_gcs,no_azure` cloud-provider trimming), see
+[lightweight builds](docs/lightweight-builds.md).
 
 Raw server and replica examples live under [`deploy/k8s`](deploy/k8s), including
 three-peer SQL and Graph qualification manifests. They are not the managed
