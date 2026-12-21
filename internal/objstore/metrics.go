@@ -12,12 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"cloud.google.com/go/storage"
-	minio "github.com/minio/minio-go/v7"
 	thanosobjstore "github.com/thanos-io/objstore"
-	"github.com/thanos-io/objstore/providers/azure"
-	"github.com/thanos-io/objstore/providers/gcs"
-	"github.com/thanos-io/objstore/providers/s3"
 )
 
 // Stats exposes object-store operations at both the logical bucket boundary
@@ -341,14 +336,6 @@ func (b *MeteredBucket) Upload(ctx context.Context, name string, reader io.Reade
 	return err
 }
 
-func conditionalS3Conflict(ctx context.Context, err error) bool {
-	if !expectsCondition(ctx) {
-		return false
-	}
-	var response minio.ErrorResponse
-	return errors.As(err, &response) && response.StatusCode == http.StatusConflict && response.Code == "ConditionalRequestConflict"
-}
-
 func (b *MeteredBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
 	b.metrics.gets.Add(1)
 	ctx, operation := b.metrics.beginReplayOperation(ctx)
@@ -375,10 +362,10 @@ func OpenVersioned(ctx context.Context, bucket thanosobjstore.Bucket, name strin
 	if ns, ok := raw.(*namespaceBucket); ok {
 		raw = ns.Bucket
 	}
-	switch raw.(type) {
-	case *azure.Bucket:
+	switch {
+	case isAzureBucket(raw):
 		return b.openAzureVersioned(ctx, name)
-	case *s3.Bucket, *gcs.Bucket:
+	case isS3Bucket(raw), isGCSBucket(raw):
 	default:
 		return nil, nil, nil
 	}
@@ -394,21 +381,15 @@ func OpenVersioned(ctx context.Context, bucket thanosobjstore.Bucket, name strin
 	if !ok {
 		return nil, nil, r.Close()
 	}
-	switch stream := sized.ReadCloser.(type) {
-	case *minio.Object:
-		// The pinned Thanos S3 Get calls Read(nil) before returning. Stat
-		// therefore returns the cached GET ObjectInfo, not a new HEAD.
-		info, err := stream.Stat()
+	if ver, matched, err := s3ObjectVersion(sized.ReadCloser); matched {
 		if err != nil {
 			return nil, nil, errors.Join(err, r.Close())
 		}
-		if info.ETag != "" {
-			return r, &thanosobjstore.ObjectVersion{Type: thanosobjstore.ETag, Value: info.ETag}, nil
+		if ver != nil {
+			return r, ver, nil
 		}
-	case *storage.Reader:
-		if stream.Attrs.Generation > 0 {
-			return r, &thanosobjstore.ObjectVersion{Type: thanosobjstore.Generation, Value: strconv.FormatInt(stream.Attrs.Generation, 10)}, nil
-		}
+	} else if ver, matched := gcsObjectVersion(sized.ReadCloser); matched && ver != nil {
+		return r, ver, nil
 	}
 	return nil, nil, r.Close()
 }
