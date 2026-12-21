@@ -144,6 +144,7 @@ k -n "$namespace" create token scale-driver --duration=30m > "$tokenfile"
 k config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$cafile"
 apiserver=$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}')
 
+test_rc=0
 RHIZA_E2E_APISERVER="$apiserver" \
 RHIZA_E2E_NAMESPACE="$namespace" \
 RHIZA_E2E_CA_FILE="$cafile" \
@@ -154,4 +155,6 @@ RHIZA_E2E_PROBE_IMAGE="$probe_image" \
 RHIZA_E2E_READER_SECRET="reader-creds" \
 RHIZA_E2E_PROFILE_SECRET="runtime" \
 RHIZA_E2E_METRICS_OUT="$logs/partition-reader-scaling-metrics.json" \
-  go test -v -tags partition_scale_e2e ./pkg/operator -run '^TestPartitionReaderScalingK8sE2E$' -count=1 -timeout=5m 2>&1 | tee "$logs/test.txt"
+  go test -v -tags partition_scale_e2e ./pkg/operator -run '^TestPartitionReaderScalingK8sE2E$' -count=1 -timeout=5m > "$logs/test.txt" 2>&1 || test_rc=$?
+cat "$logs/test.txt"
+exit "$test_rc"

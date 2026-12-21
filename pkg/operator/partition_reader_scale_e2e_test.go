@@ -33,24 +33,29 @@ type probeMetrics struct {
 }
 
 type phaseReport struct {
-	Phase               string         `json:"phase"`
-	DesiredReaders      int32          `json:"desired_readers"`
-	ReadyReaders        int            `json:"ready_readers"`
-	VoterReplicas       int32          `json:"voter_replicas"`
-	VoterReadyReplicas  int32          `json:"voter_ready_replicas"`
-	VoterPodUIDs        []string       `json:"voter_pod_uids"`
-	VoterRestarts       int32          `json:"voter_restarts"`
-	SourceRequests      uint64         `json:"source_requests_total"`
-	SourceBytesSent     uint64         `json:"source_bytes_sent_total"`
-	SourceRSSBytes      uint64         `json:"source_rss_bytes"`
-	SourceCPUSeconds    float64        `json:"source_cpu_seconds"`
-	ReaderSyncsTotal    uint64         `json:"reader_syncs_total"`
-	ReaderErrorsTotal   uint64         `json:"reader_errors_total"`
-	ReaderBytesReceived uint64         `json:"reader_bytes_received_total"`
-	ReaderRSSBytesTotal uint64         `json:"reader_rss_bytes_total"`
-	ReaderCPUSeconds    float64        `json:"reader_cpu_seconds_total"`
-	Readers             []probeMetrics `json:"readers"`
-	Timestamp           time.Time      `json:"timestamp"`
+	Phase                  string         `json:"phase"`
+	DesiredReaders         int32          `json:"desired_readers"`
+	ReadyReaders           int            `json:"ready_readers"`
+	WindowSeconds          float64        `json:"window_seconds"`
+	VoterReplicas          int32          `json:"voter_replicas"`
+	VoterReadyReplicas     int32          `json:"voter_ready_replicas"`
+	VoterPodUIDs           []string       `json:"voter_pod_uids"`
+	VoterRestarts          int32          `json:"voter_restarts"`
+	SourceRequests         uint64         `json:"source_requests_total"`
+	SourceRequestsDelta    uint64         `json:"source_requests_delta"`
+	SourceRequestsPerSec   float64        `json:"source_requests_per_sec"`
+	SourceBytesSent        uint64         `json:"source_bytes_sent_total"`
+	SourceBytesSentDelta   uint64         `json:"source_bytes_sent_delta"`
+	SourceBytesSentPerSec  float64        `json:"source_bytes_sent_per_sec"`
+	SourceRSSBytes         uint64         `json:"source_rss_bytes"`
+	SourceCPUSeconds       float64        `json:"source_cpu_seconds"`
+	ReaderSyncsTotal       uint64         `json:"reader_syncs_total"`
+	ReaderErrorsTotal      uint64         `json:"reader_errors_total"`
+	ReaderBytesReceived    uint64         `json:"reader_bytes_received_total"`
+	ReaderRSSBytesTotal    uint64         `json:"reader_rss_bytes_total"`
+	ReaderCPUSeconds       float64        `json:"reader_cpu_seconds_total"`
+	Readers                []probeMetrics `json:"readers"`
+	Timestamp              time.Time      `json:"timestamp"`
 }
 
 func newEnvKubernetesClient(t *testing.T) *Kubernetes {
@@ -251,7 +256,46 @@ func TestPartitionReaderScalingK8sE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s readers not ready: %v", phaseName, err)
 		}
+
+		sampleSources := func(pods []map[string]any) (uint64, uint64, uint64, float64) {
+			var reqs, bytesSent, rss uint64
+			var cpu float64
+			for _, vp := range pods {
+				name, _ := vp["metadata"].(map[string]any)["name"].(string)
+				m, err := fetchPodMetrics(ctx, kube, name)
+				if err != nil {
+					t.Fatalf("%s fetch source metrics from %s: %v", phaseName, name, err)
+				}
+				reqs += m.RequestsTotal
+				bytesSent += m.BytesSentTotal
+				rss += m.RSSBytes
+				cpu += m.CPUSeconds
+			}
+			return reqs, bytesSent, rss, cpu
+		}
+
+		// Snapshot baseline counters once all target reader pods are Ready.
+		beforeVoters, err := listPodsBySelector(ctx, kube, voterSel)
+		if err != nil {
+			t.Fatalf("%s list voters (before window): %v", phaseName, err)
+		}
+		srcReqsBefore, srcBytesBefore, _, _ := sampleSources(beforeVoters)
+		readerBefore := make(map[string]probeMetrics, len(readerPods))
+		for _, rp := range readerPods {
+			name, _ := rp["metadata"].(map[string]any)["name"].(string)
+			m, err := fetchPodMetrics(ctx, kube, name)
+			if err != nil {
+				t.Fatalf("%s fetch reader baseline metrics from %s: %v", phaseName, name, err)
+			}
+			readerBefore[name] = m
+		}
+
+		windowStart := time.Now()
 		time.Sleep(waitWindow)
+		elapsed := time.Since(windowStart).Seconds()
+		if elapsed <= 0 {
+			elapsed = waitWindow.Seconds()
+		}
 
 		// Verify voter roster/quorum pods did not restart or churn.
 		voterPods, err := listPodsBySelector(ctx, kube, voterSel)
@@ -271,34 +315,29 @@ func TestPartitionReaderScalingK8sE2E(t *testing.T) {
 			t.Fatalf("%s voter restarts detected: %d", phaseName, voterRestarts)
 		}
 
-		// Aggregate source metrics across all 3 voter/source pods.
-		var srcReqs, srcBytes, srcRSS uint64
-		var srcCPU float64
-		for _, vp := range voterPods {
-			name, _ := vp["metadata"].(map[string]any)["name"].(string)
-			m, err := fetchPodMetrics(ctx, kube, name)
-			if err != nil {
-				t.Fatalf("%s fetch source metrics from %s: %v", phaseName, name, err)
-			}
-			srcReqs += m.RequestsTotal
-			srcBytes += m.BytesSentTotal
-			srcRSS += m.RSSBytes
-			srcCPU += m.CPUSeconds
-		}
+		// Aggregate source metrics across all 3 voter/source pods and compute window deltas/rates.
+		srcReqs, srcBytes, srcRSS, srcCPU := sampleSources(voterPods)
+		srcReqsDelta := srcReqs - srcReqsBefore
+		srcBytesDelta := srcBytes - srcBytesBefore
 
 		report := phaseReport{
-			Phase:              phaseName,
-			DesiredReaders:     readerReplicas,
-			ReadyReaders:       len(readerPods),
-			VoterReplicas:      3,
-			VoterReadyReplicas: int32(len(voterPods)),
-			VoterPodUIDs:       voterUIDs,
-			VoterRestarts:      voterRestarts,
-			SourceRequests:     srcReqs,
-			SourceBytesSent:    srcBytes,
-			SourceRSSBytes:     srcRSS,
-			SourceCPUSeconds:   srcCPU,
-			Timestamp:          time.Now().UTC(),
+			Phase:                 phaseName,
+			DesiredReaders:        readerReplicas,
+			ReadyReaders:          len(readerPods),
+			WindowSeconds:         elapsed,
+			VoterReplicas:         3,
+			VoterReadyReplicas:    int32(len(voterPods)),
+			VoterPodUIDs:          voterUIDs,
+			VoterRestarts:         voterRestarts,
+			SourceRequests:        srcReqs,
+			SourceRequestsDelta:   srcReqsDelta,
+			SourceRequestsPerSec:  float64(srcReqsDelta) / elapsed,
+			SourceBytesSent:       srcBytes,
+			SourceBytesSentDelta:  srcBytesDelta,
+			SourceBytesSentPerSec: float64(srcBytesDelta) / elapsed,
+			SourceRSSBytes:        srcRSS,
+			SourceCPUSeconds:      srcCPU,
+			Timestamp:             time.Now().UTC(),
 		}
 
 		for _, rp := range readerPods {
@@ -313,6 +352,9 @@ func TestPartitionReaderScalingK8sE2E(t *testing.T) {
 			if m.RSSBytes == 0 {
 				t.Fatalf("%s reader %s reported zero RSS", phaseName, name)
 			}
+			if prev, ok := readerBefore[name]; ok && m.SyncsTotal <= prev.SyncsTotal {
+				t.Fatalf("%s reader %s did not sync during %.1fs window: before=%d after=%d", phaseName, name, elapsed, prev.SyncsTotal, m.SyncsTotal)
+			}
 			report.Readers = append(report.Readers, m)
 			report.ReaderSyncsTotal += m.SyncsTotal
 			report.ReaderErrorsTotal += m.SyncErrorsTotal
@@ -320,25 +362,26 @@ func TestPartitionReaderScalingK8sE2E(t *testing.T) {
 			report.ReaderRSSBytesTotal += m.RSSBytes
 			report.ReaderCPUSeconds += m.CPUSeconds
 		}
-		t.Logf("phase=%s readers=%d syncs=%d bytes_recv=%d reader_rss=%d reader_cpu=%.3fs src_reqs=%d src_bytes=%d src_rss=%d src_cpu=%.3fs voters=%d(restarts=%d) sample_source=%s",
-			report.Phase, report.ReadyReaders, report.ReaderSyncsTotal, report.ReaderBytesReceived,
-			report.ReaderRSSBytesTotal, report.ReaderCPUSeconds, report.SourceRequests, report.SourceBytesSent,
+		t.Logf("phase=%s readers=%d window=%.2fs syncs=%d bytes_recv=%d reader_rss=%d reader_cpu=%.3fs src_reqs=%d(delta=%d,%.2f/s) src_bytes=%d(delta=%d,%.0fB/s) src_rss=%d src_cpu=%.3fs voters=%d(restarts=%d) sample_source=%s",
+			report.Phase, report.ReadyReaders, report.WindowSeconds, report.ReaderSyncsTotal, report.ReaderBytesReceived,
+			report.ReaderRSSBytesTotal, report.ReaderCPUSeconds, report.SourceRequests, report.SourceRequestsDelta, report.SourceRequestsPerSec,
+			report.SourceBytesSent, report.SourceBytesSentDelta, report.SourceBytesSentPerSec,
 			report.SourceRSSBytes, report.SourceCPUSeconds, report.VoterReadyReplicas, report.VoterRestarts, sourcePodName)
 		return report
 	}
 
 	var reports []phaseReport
-	r1 := reconcileAndMeasure("scale-1", 1, 4*time.Second)
+	r1 := reconcileAndMeasure("scale-1", 1, 6*time.Second)
 	reports = append(reports, r1)
-	r3 := reconcileAndMeasure("scale-3", 3, 5*time.Second)
+	r3 := reconcileAndMeasure("scale-3", 3, 6*time.Second)
 	reports = append(reports, r3)
-	if r3.SourceRequests <= r1.SourceRequests {
-		t.Fatalf("expected source load to grow from scale-1 (%d) to scale-3 (%d)", r1.SourceRequests, r3.SourceRequests)
+	if r3.SourceRequestsPerSec <= r1.SourceRequestsPerSec {
+		t.Fatalf("expected source request rate to grow from scale-1 (%.2f/s) to scale-3 (%.2f/s)", r1.SourceRequestsPerSec, r3.SourceRequestsPerSec)
 	}
-	if r3.SourceBytesSent <= r1.SourceBytesSent {
-		t.Fatalf("expected transferred bytes to grow from scale-1 (%d) to scale-3 (%d)", r1.SourceBytesSent, r3.SourceBytesSent)
+	if r3.SourceBytesSentPerSec <= r1.SourceBytesSentPerSec {
+		t.Fatalf("expected source byte rate to grow from scale-1 (%.0f B/s) to scale-3 (%.0f B/s)", r1.SourceBytesSentPerSec, r3.SourceBytesSentPerSec)
 	}
-	rDown := reconcileAndMeasure("scale-down-1", 1, 3*time.Second)
+	rDown := reconcileAndMeasure("scale-down-1", 1, 6*time.Second)
 	reports = append(reports, rDown)
 
 	// Prune partition readers and confirm voters remain intact.
