@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -457,10 +458,19 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		// a desired count. The roster is revalidated on every probe.
 		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
 		if annotations[guardArmed] != stamp {
+			armStart := time.Now().UTC()
 			if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
 				return err
 			}
-			return k.Put(ctx, path, svc, nil)
+			if err := k.Put(ctx, path, svc, nil); err != nil {
+				if isAPIConflict(err) {
+					logGuardPhase("armed", ref, "", "outcome=cas_conflict elapsed_ms=%d", time.Since(armStart).Milliseconds())
+					scheduleV1Alpha2Requeue(v1alpha2ImmediateRequeueDelay)
+				}
+				return err
+			}
+			logGuardPhase("armed", ref, "", "outcome=ok elapsed_ms=%d", time.Since(armStart).Milliseconds())
+			return nil
 		}
 		now := time.Now().UTC()
 		var since time.Time
@@ -471,8 +481,10 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 		completed := history.completions()
 		policy := guardHistoryPolicy(p.Policy)
+		graceSource := "profile"
 		if spec.FailureGraceSeconds != nil {
 			policy.FailureGraceSeconds = *spec.FailureGraceSeconds
+			graceSource = "cr"
 		}
 		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, policy, true, now, since, completed, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
 		if err != nil {
@@ -480,18 +492,36 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 		if h.Decision != AutoRecover {
 			if h.Decision == AutoSuspect && (since.IsZero() || since.After(now)) {
+				deadline := now.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
 				annotations[guardSuspect] = now.Format(time.RFC3339Nano)
 				annotations[guardSource] = ref.UID
+				if err := k.Put(ctx, path, svc, nil); err != nil {
+					return err
+				}
+				logGuardPhase("quorum_suspect_started", ref, "", "since=%s grace_seconds=%d grace_source=%s deadline=%s reason=%s",
+					now.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, deadline.Format(time.RFC3339Nano), h.Reason)
+				scheduleV1Alpha2Requeue(time.Until(deadline))
+				return nil
 			} else if h.Decision != AutoSuspect && annotations[guardSuspect] != nil {
-				return clearGuardClock(ctx, k, path, svc)
+				prev := str(annotations[guardSuspect])
+				if err := clearGuardClock(ctx, k, path, svc); err != nil {
+					return err
+				}
+				logGuardPhase("quorum_suspect_reset", ref, "", "previous_since=%s reason=%s", prev, h.Reason)
+				return nil
 			} else {
+				if h.Decision == AutoSuspect && !since.IsZero() {
+					deadline := since.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
+					scheduleV1Alpha2Requeue(time.Until(deadline))
+				}
 				return nil
 			}
-			return k.Put(ctx, path, svc, nil)
 		}
 		if since.IsZero() {
 			since = now
 		}
+		logGuardPhase("grace_expired", ref, "", "since=%s grace_seconds=%d grace_source=%s elapsed_ms=%d reason=%s",
+			since.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, now.Sub(since).Milliseconds(), h.Reason)
 		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
 	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
@@ -510,16 +540,23 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
+	execStart := time.Now().UTC()
 	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, nil)
 	if auto != nil && errors.Is(err, errGuardObservationReset) {
+		logGuardPhase("quorum_suspect_reset", ref, name, "previous_since=%s reason=observation_reset", auto.SuspectedSince.Format(time.RFC3339Nano))
 		return errors.Join(err, clearGuardClock(ctx, k, path, svc))
 	}
 	if err != nil {
 		return fmt.Errorf("guard recovery execute: %w", err)
 	}
+	logGuardPhase("fenced", ref, name, "outcome=ok operation_id=%s anchor=%s tip=%d elapsed_ms=%d",
+		result.OperationID, hex.EncodeToString(result.AnchorHash[:]), result.Cut.Tip, time.Since(execStart).Milliseconds())
+	verifyStart := time.Now().UTC()
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+		logGuardPhase("target_verify", ref, name, "outcome=error elapsed_ms=%d", time.Since(verifyStart).Milliseconds())
 		return fmt.Errorf("guard recovery verify target: %w", err)
 	}
+	logGuardPhase("target_verify", ref, name, "outcome=ok elapsed_ms=%d", time.Since(verifyStart).Milliseconds())
 	if err := installGuardPin(ctx, k, p, t, result.AnchorHash); err != nil {
 		return err
 	}
@@ -531,6 +568,10 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			return fmt.Errorf("guarded candidate changed before activation")
 		}
 		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, stage.DeploymentRV, t.Assignment, t.Bootstrap)
+		if err == nil {
+			logGuardPhase("candidate_activated", ref, t.Ref.Name, "outcome=ok tip=%d", result.Cut.Tip)
+			scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
+		}
 		return err
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
@@ -538,32 +579,75 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	pods, err := writers.verifyWriters(ctx, stage)
 	if err != nil {
+		scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
 		return err
 	}
 	if !embeddedGuardPodsReady(pods) {
+		scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
 		return ErrV1Alpha2BootstrapPending
 	}
+	readyStart := time.Now().UTC()
 	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {
+		logGuardPhase("target_ready", ref, t.Ref.Name, "outcome=error tip=%d elapsed_ms=%d", result.Cut.Tip, time.Since(readyStart).Milliseconds())
+		scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
 		return err
 	}
+	logGuardPhase("target_ready", ref, t.Ref.Name, "outcome=ok tip=%d elapsed_ms=%d", result.Cut.Tip, time.Since(readyStart).Milliseconds())
 	target, err := LoadV1Alpha2Admission(ctx, store, t.Ref)
 	if err != nil {
 		return err
 	}
 	var evidence struct{ Anchor string }
 	if json.Unmarshal(target.Evidence(), &evidence) != nil || evidence.Anchor != hex.EncodeToString(result.AnchorHash[:]) || hasV1Alpha2Transition(target.Transition()) || target.Authority().Binding.DeploymentUID != t.Assignment.DeploymentUID || target.Authority().Binding.StorageID != t.Assignment.StorageID || target.Authority().Generation != 0 {
+		logGuardPhase("evidence_check", ref, t.Ref.Name, "outcome=error reason=mismatch")
 		return fmt.Errorf("target has not consumed verified recovery evidence")
 	}
+	logGuardPhase("evidence_check", ref, t.Ref.Name, "outcome=ok anchor=%s", evidence.Anchor)
 	reserved, err := LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
 		return err
 	}
+	reverifyStart := time.Now().UTC()
 	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+		logGuardPhase("target_reverify", ref, t.Ref.Name, "outcome=error elapsed_ms=%d", time.Since(reverifyStart).Milliseconds())
 		return fmt.Errorf("guard recovery re-verify target before cutover: %w", err)
 	}
+	logGuardPhase("target_reverify", ref, t.Ref.Name, "outcome=ok elapsed_ms=%d", time.Since(reverifyStart).Milliseconds())
 	// Retain the original Service resourceVersion: a concurrent edit must win.
+	cutoverStart := time.Now().UTC()
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
-	return k.Put(ctx, path, svc, nil)
+	if err := k.Put(ctx, path, svc, nil); err != nil {
+		if isAPIConflict(err) {
+			logGuardPhase("cutover", ref, t.Ref.Name, "outcome=cas_conflict operation_id=%s anchor=%s elapsed_ms=%d",
+				result.OperationID, hex.EncodeToString(result.AnchorHash[:]), time.Since(cutoverStart).Milliseconds())
+			scheduleV1Alpha2Requeue(v1alpha2ImmediateRequeueDelay)
+		} else {
+			logGuardPhase("cutover", ref, t.Ref.Name, "outcome=error operation_id=%s anchor=%s elapsed_ms=%d",
+				result.OperationID, hex.EncodeToString(result.AnchorHash[:]), time.Since(cutoverStart).Milliseconds())
+		}
+		return err
+	}
+	logGuardPhase("cutover", ref, t.Ref.Name, "outcome=ok operation_id=%s anchor=%s elapsed_ms=%d",
+		result.OperationID, hex.EncodeToString(result.AnchorHash[:]), time.Since(cutoverStart).Milliseconds())
+	return nil
+}
+
+func isAPIConflict(err error) bool {
+	var api *APIError
+	return errors.As(err, &api) && api.StatusCode == http.StatusConflict
+}
+
+func logGuardPhase(phase string, ref V1Alpha2ClusterRef, target, format string, args ...any) {
+	prefix := fmt.Sprintf("GUARD_RECOVERY_PHASE ts=%s phase=%s namespace=%s cluster=%s uid=%s",
+		time.Now().UTC().Format(time.RFC3339Nano), phase, ref.Namespace, ref.Name, ref.UID)
+	if target != "" {
+		prefix += " target=" + target
+	}
+	if format == "" {
+		log.Print(prefix)
+		return
+	}
+	log.Printf(prefix+" "+format, args...)
 }
 
 func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Alpha2ClusterRef, result V1Alpha2BeforeAckResult, history guardLineage) {

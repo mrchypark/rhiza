@@ -817,10 +817,12 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		v1alpha2NextRequeueNS.Store(0)
 		if err := scan(); err != nil && ctx.Err() == nil {
 			log.Printf("initializer scan failed: %v", err)
 		}
-		timer := time.NewTimer(interval)
+		delay := nextV1Alpha2PollDelay(interval, time.Now())
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -830,9 +832,50 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 	}
 }
 
+const (
+	v1alpha2MinRequeueDelay        = 250 * time.Millisecond
+	v1alpha2ActiveTransitionDelay  = 1 * time.Second
+	v1alpha2ImmediateRequeueDelay  = 250 * time.Millisecond
+)
+
+// scheduleV1Alpha2Requeue records an earlier wake time for the next scan loop
+// iteration. It is safe for concurrent workers and never bypasses any safety
+// or admission check; steady-state clusters never call it.
+func scheduleV1Alpha2Requeue(delay time.Duration) {
+	if delay < v1alpha2MinRequeueDelay {
+		delay = v1alpha2MinRequeueDelay
+	}
+	target := time.Now().Add(delay).UnixNano()
+	for {
+		cur := v1alpha2NextRequeueNS.Load()
+		if cur != 0 && cur <= target {
+			return
+		}
+		if v1alpha2NextRequeueNS.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
+func nextV1Alpha2PollDelay(interval time.Duration, now time.Time) time.Duration {
+	raw := v1alpha2NextRequeueNS.Swap(0)
+	if raw == 0 {
+		return interval
+	}
+	delay := time.Unix(0, raw).Sub(now)
+	if delay < v1alpha2MinRequeueDelay {
+		delay = v1alpha2MinRequeueDelay
+	}
+	if delay > interval {
+		return interval
+	}
+	return delay
+}
+
 var (
 	v1alpha2ClusterReconcileTimeoutNS atomic.Int64
 	v1alpha2ReconcileConcurrency      atomic.Int64
+	v1alpha2NextRequeueNS             atomic.Int64
 )
 
 const (
