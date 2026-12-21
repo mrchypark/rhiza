@@ -4,7 +4,9 @@ image:
   # Empty selects Chart.appVersion.
   tag: ""
 # Empty watches only the release namespace. Set comma-separated namespaces
-# (e.g. "app-a,app-b") or "*" for all namespaces.
+# (e.g. "app-a,app-b") to provision operator and rhiza-managed-host RBAC plus
+# replica protection in each listed namespace, or "*" for all namespaces (tenant
+# namespaces must provide their own rhiza-managed-host ServiceAccount/RBAC).
 watchNamespaces: ""
 # Empty uses the operator default (10s).
 pollInterval: ""

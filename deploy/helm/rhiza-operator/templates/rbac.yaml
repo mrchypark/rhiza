@@ -145,6 +145,45 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: rhiza-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ $ns | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters]
+    verbs: [get]
+  - apiGroups: [rhiza.mrchypark.dev]
+    resources: [rhizaclusters/status]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [replicasets, deployments]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-managed-host
+  namespace: {{ $ns | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-managed-host
 {{- end }}
 {{- end }}
 {{- end }}
