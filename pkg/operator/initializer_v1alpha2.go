@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
@@ -828,11 +830,41 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 	}
 }
 
-var v1alpha2ClusterReconcileTimeout time.Duration
+var (
+	v1alpha2ClusterReconcileTimeoutNS atomic.Int64
+	v1alpha2ReconcileConcurrency      atomic.Int64
+)
+
+const (
+	v1alpha2ListPageLimit       = 500
+	v1alpha2MaxReconcileWorkers = 256
+	v1alpha2MaxListGoneRetries  = 3
+)
+
+func setClusterReconcileTimeout(d time.Duration) time.Duration {
+	return time.Duration(v1alpha2ClusterReconcileTimeoutNS.Swap(int64(d)))
+}
+
+// ConfigureReconcileConcurrency sets the bounded worker pool size used when
+// reconciling multiple RhizaCluster resources during a single scan.
+func ConfigureReconcileConcurrency(n int) error {
+	if n < 1 || n > v1alpha2MaxReconcileWorkers {
+		return fmt.Errorf("reconcile concurrency %d out of range [1, %d]", n, v1alpha2MaxReconcileWorkers)
+	}
+	v1alpha2ReconcileConcurrency.Store(int64(n))
+	return nil
+}
+
+func reconcileConcurrency() int {
+	if n := int(v1alpha2ReconcileConcurrency.Load()); n > 0 {
+		return n
+	}
+	return 1
+}
 
 func clusterReconcileTimeout() time.Duration {
-	if v1alpha2ClusterReconcileTimeout > 0 {
-		return v1alpha2ClusterReconcileTimeout
+	if d := time.Duration(v1alpha2ClusterReconcileTimeoutNS.Load()); d > 0 {
+		return d
 	}
 	return max(4*operatorTimeouts().HTTPTimeout, 2*time.Minute)
 }
@@ -856,80 +888,122 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		base = "/apis/rhiza.mrchypark.dev/v1alpha2/rhizaclusters"
 	}
 	var refs []V1Alpha2ClusterRef
-	seen := map[string]bool{}
-	seenUID := map[string]bool{}
-	tokens := map[string]bool{}
-	token, version := "", ""
+	goneRetries := 0
 	for {
-		path := base
-		if token != "" {
-			path += "?continue=" + url.QueryEscape(token)
-		}
-		var page struct {
-			APIVersion, Kind string
-			Metadata         struct {
-				ResourceVersion string
-				Continue        string
+		refs = nil
+		seen := map[string]bool{}
+		seenUID := map[string]bool{}
+		tokens := map[string]bool{}
+		token, version := "", ""
+		restart := false
+		for {
+			params := url.Values{}
+			params.Set("limit", strconv.Itoa(v1alpha2ListPageLimit))
+			if token != "" {
+				params.Set("continue", token)
 			}
-			Items []json.RawMessage
-		}
-		if err := kube.Get(ctx, path, &page); err != nil {
-			return err
-		}
-		if page.APIVersion != V1Alpha2APIVersion || page.Kind != "RhizaClusterList" || !v1alpha2NonBlank.MatchString(page.Metadata.ResourceVersion) || (version != "" && version != page.Metadata.ResourceVersion) || page.Items == nil {
-			return fmt.Errorf("invalid cluster list")
-		}
-		version = page.Metadata.ResourceVersion
-		for itemIndex, raw := range page.Items {
-			c, err := DecodeV1Alpha2Cluster(raw)
-			if err != nil {
-				log.Printf("initializer list item %d failed: %v", itemIndex, err)
-				continue
+			path := base + "?" + params.Encode()
+			var page struct {
+				APIVersion, Kind string
+				Metadata         struct {
+					ResourceVersion string
+					Continue        string
+				}
+				Items []json.RawMessage
 			}
-			var ref V1Alpha2ClusterRef
-			var rv string
-			_ = json.Unmarshal(c.Metadata["name"], &ref.Name)
-			_ = json.Unmarshal(c.Metadata["namespace"], &ref.Namespace)
-			_ = json.Unmarshal(c.Metadata["uid"], &ref.UID)
-			_ = json.Unmarshal(c.Metadata["resourceVersion"], &rv)
-			identityKube := *kube
-			if kube.Namespace == "" {
-				identityKube.Namespace = ref.Namespace
+			if err := kube.Get(ctx, path, &page); err != nil {
+				var apiErr *APIError
+				if token != "" && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusGone && goneRetries < v1alpha2MaxListGoneRetries {
+					goneRetries++
+					restart = true
+					break
+				}
+				return err
 			}
-			key := ref.Namespace + "/" + ref.Name
-			if _, err := (&V1Alpha2StatusStore{Kube: &identityKube}).path(ref); err != nil || !v1alpha2NonBlank.MatchString(rv) || seen[key] || seenUID[ref.UID] {
-				return fmt.Errorf("invalid list identity")
+			if page.APIVersion != V1Alpha2APIVersion || page.Kind != "RhizaClusterList" || !v1alpha2NonBlank.MatchString(page.Metadata.ResourceVersion) || (version != "" && version != page.Metadata.ResourceVersion) || page.Items == nil {
+				return fmt.Errorf("invalid cluster list")
 			}
-			seen[key] = true
-			seenUID[ref.UID] = true
-			if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
-				refs = append(refs, ref)
+			version = page.Metadata.ResourceVersion
+			for itemIndex, raw := range page.Items {
+				c, err := DecodeV1Alpha2Cluster(raw)
+				if err != nil {
+					log.Printf("initializer list item %d failed: %v", itemIndex, err)
+					continue
+				}
+				var ref V1Alpha2ClusterRef
+				var rv string
+				_ = json.Unmarshal(c.Metadata["name"], &ref.Name)
+				_ = json.Unmarshal(c.Metadata["namespace"], &ref.Namespace)
+				_ = json.Unmarshal(c.Metadata["uid"], &ref.UID)
+				_ = json.Unmarshal(c.Metadata["resourceVersion"], &rv)
+				identityKube := *kube
+				if kube.Namespace == "" {
+					identityKube.Namespace = ref.Namespace
+				}
+				key := ref.Namespace + "/" + ref.Name
+				if _, err := (&V1Alpha2StatusStore{Kube: &identityKube}).path(ref); err != nil || !v1alpha2NonBlank.MatchString(rv) || seen[key] || seenUID[ref.UID] {
+					return fmt.Errorf("invalid list identity")
+				}
+				seen[key] = true
+				seenUID[ref.UID] = true
+				if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
+					refs = append(refs, ref)
+				}
 			}
+			token = page.Metadata.Continue
+			if token == "" {
+				break
+			}
+			if tokens[token] {
+				return fmt.Errorf("repeated list continuation")
+			}
+			tokens[token] = true
 		}
-		token = page.Metadata.Continue
-		if token == "" {
+		if !restart {
 			break
 		}
-		if tokens[token] {
-			return fmt.Errorf("repeated list continuation")
-		}
-		tokens[token] = true
 	}
-	for _, ref := range refs {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	reconcileOne := func(ref V1Alpha2ClusterRef) {
 		timeout := clusterReconcileTimeout()
 		clusterCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
 		err := reconcile(clusterCtx, ref)
-		cancel()
-		if err != nil {
-			if ctx.Err() == nil && errors.Is(clusterCtx.Err(), context.DeadlineExceeded) {
+		if err != nil && ctx.Err() == nil {
+			if errors.Is(clusterCtx.Err(), context.DeadlineExceeded) {
 				log.Printf("initializer cluster %s/%s timed out after %s: %v", ref.Namespace, ref.Name, timeout, err)
 			} else {
 				log.Printf("initializer cluster %s/%s failed: %v", ref.Namespace, ref.Name, err)
 			}
 		}
 	}
-	return nil
+	workers := min(reconcileConcurrency(), len(refs))
+	if workers <= 1 {
+		for _, ref := range refs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			reconcileOne(ref)
+		}
+		return ctx.Err()
+	}
+	jobs := make(chan V1Alpha2ClusterRef, len(refs))
+	for _, ref := range refs {
+		jobs <- ref
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for ref := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				reconcileOne(ref)
+			}
+		}()
+	}
+	wg.Wait()
+	return ctx.Err()
 }

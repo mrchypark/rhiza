@@ -31,7 +31,24 @@ metadata:
 spec:
   policyName: rhiza-protect-writer-replicas-{{ .Release.Namespace }}
   validationActions: ["Deny"]
+  {{- $watch := trim (.Values.watchNamespaces | default "") }}
+  {{- if eq $watch "*" }}
+  matchResources: {}
+  {{- else }}
+  {{- $extra := trim (include "rhiza-operator.watchNamespacesExtra" .) }}
   matchResources:
     namespaceSelector:
+      {{- if $extra }}
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - {{ .Release.Namespace | quote }}
+            {{- range $ns := splitList "\n" $extra }}
+            - {{ $ns | quote }}
+            {{- end }}
+      {{- else }}
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+      {{- end }}
+  {{- end }}

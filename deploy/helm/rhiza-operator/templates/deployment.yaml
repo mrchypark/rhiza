@@ -26,7 +26,25 @@ spec:
         - name: operator
           image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}
           imagePullPolicy: IfNotPresent
-          args: ["--namespace=$(POD_NAMESPACE)", "--watch-namespaces=$(POD_NAMESPACE)"]
+          {{- $watch := trim (.Values.watchNamespaces | default "") }}
+          {{- if ne (int .Values.concurrency) 0 }}
+          {{- if or (lt (int .Values.concurrency) 1) (gt (int .Values.concurrency) 256) }}
+          {{- fail "concurrency must be between 1 and 256 (or 0 for operator default)" }}
+          {{- end }}
+          {{- end }}
+          args:
+            - "--namespace=$(POD_NAMESPACE)"
+            {{- if $watch }}
+            - {{ printf "--watch-namespaces=%s" $watch | quote }}
+            {{- else }}
+            - "--watch-namespaces=$(POD_NAMESPACE)"
+            {{- end }}
+            {{- if .Values.pollInterval }}
+            - {{ printf "--poll-interval=%s" (trim .Values.pollInterval) | quote }}
+            {{- end }}
+            {{- if ne (int .Values.concurrency) 0 }}
+            - {{ printf "--concurrency=%d" (int .Values.concurrency) | quote }}
+            {{- end }}
           ports:
             - name: health
               containerPort: 8081
@@ -48,13 +66,7 @@ spec:
             - name: tmp
               mountPath: /tmp
           resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
-              ephemeral-storage: 256Mi
+            {{- toYaml .Values.resources | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /healthz

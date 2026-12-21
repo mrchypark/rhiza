@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -39,6 +40,15 @@ func main() {
 	}
 	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "operator control namespace for leader election and the default watch")
 	watchNamespaces := flag.String("watch-namespaces", os.Getenv("RHIZA_OPERATOR_WATCH_NAMESPACES"), "comma-separated managed cluster namespaces, or *; defaults to the control namespace")
+	defaultConcurrency := 1
+	if raw := os.Getenv("RHIZA_OPERATOR_CONCURRENCY"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			log.Fatalf("invalid RHIZA_OPERATOR_CONCURRENCY %q: %v", raw, err)
+		}
+		defaultConcurrency = parsed
+	}
+	concurrency := flag.Int("concurrency", defaultConcurrency, "concurrent cluster reconciliations per scan (1..256)")
 	deleteNamespaces := flag.String("delete-namespaces", os.Getenv("RHIZA_OPERATOR_DELETE_NAMESPACES"), "legacy option; initialization does not delete Pods")
 	poll := flag.Duration("poll-interval", 10*time.Second, "Kubernetes reconciliation poll interval")
 	profile := flag.String("managed-runtime-profile", os.Getenv("RHIZA_MANAGED_RUNTIME_PROFILE"), "private runtime.json file selecting the managed SQL reference host")
@@ -65,6 +75,9 @@ func main() {
 	}
 	if *poll <= 0 {
 		log.Fatal("poll interval must be positive")
+	}
+	if err := operator.ConfigureReconcileConcurrency(*concurrency); err != nil {
+		log.Fatal(err)
 	}
 	if err := operator.ConfigureOperatorTimeouts(operator.OperatorTimeouts{
 		HTTPTimeout:                      *httpTimeout,
