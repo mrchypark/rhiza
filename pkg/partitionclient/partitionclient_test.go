@@ -127,6 +127,23 @@ func TestLearnerDataDirFileBackedSQLAndCleanup(t *testing.T) {
 	}
 	firstFile := matches[0]
 
+	// SetIndexes must clean up the previous file-backed view DB before rebuilding.
+	if err := l.SetIndexes(IndexSpec{Name: "idx_items_key", Columns: []string{"key"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(firstFile); !os.IsNotExist(err) {
+		t.Fatalf("expected old view file %s to be deleted on SetIndexes, stat err=%v", firstFile, err)
+	}
+	resp, err = l.Query(ctx, network.QueryRequest{SQL: "SELECT value FROM items WHERE key='k1'", Consistency: "local"})
+	if err != nil || len(resp.Rows) != 1 || string(resp.Rows[0][0].([]byte)) != "v1" {
+		t.Fatalf("post-SetIndexes query = (%+v, %v)", resp, err)
+	}
+	matches, err = filepath.Glob(filepath.Join(dir, "partition-view-*.db"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 view db file after SetIndexes rebuild, got %v (err=%v)", matches, err)
+	}
+	firstFile = matches[0]
+
 	// Second sync swaps the view and must delete the old file.
 	slot = 2
 	if err := l.Sync(ctx); err != nil {

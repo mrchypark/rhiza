@@ -211,11 +211,7 @@ func (l *Learner) SetIndexes(indexes ...IndexSpec) error {
 	l.indexes.Store(&cloned)
 	if v := l.current.Load(); v != nil {
 		v.indexes = cloneIndexSpecs(cloned)
-		if v.db != nil {
-			err := v.db.Close()
-			v.db = nil
-			return err
-		}
+		return v.closeDB()
 	}
 	return nil
 }
