@@ -179,8 +179,8 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
 			return fmt.Errorf("invalid persistent volume size or storage class")
 		}
-		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) != 1 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
-			return fmt.Errorf("persistent voters require Create, runtime profile, application protocol, one container and automaticRecovery OFF")
+		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) == 0 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
+			return fmt.Errorf("persistent voters require Create, runtime profile, application protocol, at least one container and automaticRecovery OFF")
 		}
 	}
 	if ref := c.Spec.RuntimeProfileRef; ref != nil {

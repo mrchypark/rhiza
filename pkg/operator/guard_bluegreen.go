@@ -18,7 +18,7 @@ func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) boo
 		return false
 	}
 	c := spec.Workload.PodTemplate.Spec.Containers
-	return len(c) == 1 && c[0].Image != p.WriterImage && pinnedGuardImage(c[0].Image)
+	return len(c) >= 1 && c[0].Image != p.WriterImage && pinnedGuardImage(c[0].Image)
 }
 
 // noPVCTargetSecretName derives the immutable target profile Secret name.
@@ -32,8 +32,8 @@ func plannedNoPVCImageUpgradeTarget(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeP
 		return sourceSpec, targetProfile, targetSpec, err
 	}
 	c := spec.Workload.PodTemplate.Spec.Containers
-	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || len(c) != 1 {
-		return sourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires a single container and runtime profile")
+	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || len(c) == 0 {
+		return sourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires at least one container and runtime profile")
 	}
 	wantImage := c[0].Image
 	if !pinnedGuardImage(wantImage) {
@@ -110,8 +110,8 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 // with Automatic == nil so there is no failure-grace delay.
 func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, svc object) (resultErr error) {
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
-	if len(spec.Workload.PodTemplate.Spec.Containers) != 1 {
-		return fmt.Errorf("NoPVC blue-green upgrade requires a single container")
+	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
+		return fmt.Errorf("NoPVC blue-green upgrade requires at least one container")
 	}
 	if s.replicaStep != nil {
 		return fmt.Errorf("NoPVC blue-green upgrade blocked while replica scale step is active")

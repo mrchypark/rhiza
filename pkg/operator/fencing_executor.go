@@ -353,44 +353,49 @@ func validateSupervisedPod(pod object) error {
 		return fmt.Errorf("fencing: workload is not enrolled")
 	}
 	spec := asObject(pod["spec"])
-	if spec["hostPID"] == true || spec["shareProcessNamespace"] == true || len(list(spec["containers"])) != 1 || len(list(spec["initContainers"])) != 0 || len(list(spec["ephemeralContainers"])) != 0 {
+	containers := list(spec["containers"])
+	if spec["hostPID"] == true || spec["shareProcessNamespace"] == true || len(containers) == 0 || len(list(spec["initContainers"])) != 0 || len(list(spec["ephemeralContainers"])) != 0 {
 		return fmt.Errorf("fencing: dedicated private PID namespace required")
 	}
-	ctr := asObject(list(spec["containers"])[0])
-	if ctr["lifecycle"] != nil {
-		return fmt.Errorf("fencing: untracked lifecycle processes are unsupported")
-	}
-	for _, probe := range []string{"readinessProbe", "livenessProbe", "startupProbe"} {
-		if nested(ctr, probe, "exec") != nil {
-			return fmt.Errorf("fencing: exec probes may create untracked processes")
+	for i, rawCtr := range containers {
+		ctr := asObject(rawCtr)
+		if ctr["lifecycle"] != nil {
+			return fmt.Errorf("fencing: untracked lifecycle processes are unsupported")
 		}
-	}
-	for _, mount := range list(ctr["volumeMounts"]) {
-		p := path.Clean(str(asObject(mount)["mountPath"]))
-		if p == "/" || p == "/proc" || strings.HasPrefix(p, "/proc/") {
-			return fmt.Errorf("fencing: procfs must remain kernel-provided")
+		for _, probe := range []string{"readinessProbe", "livenessProbe", "startupProbe"} {
+			if nested(ctr, probe, "exec") != nil {
+				return fmt.Errorf("fencing: exec probes may create untracked processes")
+			}
 		}
-	}
-	command := list(ctr["command"])
-	args := list(ctr["args"])
-	if len(command) != 1 || filepath.Base(str(command[0])) != "rhiza-fencer" || len(args) < 2 || str(args[0]) != "supervise" {
-		return fmt.Errorf("fencing: supervised launch required")
-	}
-	security := asObject(ctr["securityContext"])
-	if mode := str(security["procMount"]); mode != "" && mode != "Default" {
-		return fmt.Errorf("fencing: default procfs required")
-	}
-	if security["allowPrivilegeEscalation"] != false || security["privileged"] == true {
-		return fmt.Errorf("fencing: unprivileged supervisor required")
-	}
-	dropped := false
-	for _, capability := range list(nested(security, "capabilities", "drop")) {
-		if str(capability) == "ALL" {
-			dropped = true
+		for _, mount := range list(ctr["volumeMounts"]) {
+			p := path.Clean(str(asObject(mount)["mountPath"]))
+			if p == "/" || p == "/proc" || strings.HasPrefix(p, "/proc/") {
+				return fmt.Errorf("fencing: procfs must remain kernel-provided")
+			}
 		}
-	}
-	if !dropped || len(list(nested(security, "capabilities", "add"))) != 0 {
-		return fmt.Errorf("fencing: capabilities must be dropped")
+		if i == 0 {
+			command := list(ctr["command"])
+			args := list(ctr["args"])
+			if len(command) != 1 || filepath.Base(str(command[0])) != "rhiza-fencer" || len(args) < 2 || str(args[0]) != "supervise" {
+				return fmt.Errorf("fencing: supervised launch required")
+			}
+		}
+		security := asObject(ctr["securityContext"])
+		if mode := str(security["procMount"]); mode != "" && mode != "Default" {
+			return fmt.Errorf("fencing: default procfs required")
+		}
+		if security["allowPrivilegeEscalation"] != false || security["privileged"] == true {
+			return fmt.Errorf("fencing: unprivileged supervisor required")
+		}
+		dropped := false
+		for _, capability := range list(nested(security, "capabilities", "drop")) {
+			if str(capability) == "ALL" {
+				dropped = true
+			}
+		}
+		if !dropped || len(list(nested(security, "capabilities", "add"))) != 0 {
+			return fmt.Errorf("fencing: capabilities must be dropped")
+		}
 	}
 	for _, volume := range list(spec["volumes"]) {
 		if asObject(volume)["hostPath"] != nil {

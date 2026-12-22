@@ -34,9 +34,6 @@ func (c *Controller) ensureAutomaticLearner(ctx context.Context, sts object, con
 	}
 
 	// Validate STS template constraints.
-	if len(list(nested(sts, "spec", "template", "spec", "containers"))) > 1 {
-		return quepaxa.Member{}, fmt.Errorf("STS must have exactly one container for automatic learner")
-	}
 	if hn, ok := nested(sts, "spec", "template", "spec", "hostNetwork").(bool); ok && hn {
 		return quepaxa.Member{}, fmt.Errorf("hostNetwork is not allowed")
 	}

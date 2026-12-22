@@ -27,22 +27,37 @@ func VerifyTransitionPod(ctx context.Context, kube *Kubernetes, name, uid string
 	if meta.Namespace != kube.Namespace || meta.Name != name || meta.UID != uid || meta.DeletionTimestamp != nil || len(meta.OwnerReferences) != 0 {
 		return fmt.Errorf("transition Pod identity, deletion or ownership mismatch")
 	}
-	if spec.RestartPolicy != "Never" || len(spec.Containers) != 1 || len(spec.InitContainers) != 0 || len(spec.EphemeralContainers) != 0 ||
-		status.Phase != "Succeeded" || len(status.ContainerStatuses) != 1 || len(status.InitContainerStatuses) != 0 || len(status.EphemeralContainerStatuses) != 0 {
-		return fmt.Errorf("transition requires a succeeded, single-container Pod with restartPolicy Never")
+	if spec.RestartPolicy != "Never" || len(spec.Containers) == 0 || len(spec.InitContainers) != 0 || len(spec.EphemeralContainers) != 0 ||
+		status.Phase != "Succeeded" || len(status.ContainerStatuses) != len(spec.Containers) || len(status.InitContainerStatuses) != 0 || len(status.EphemeralContainerStatuses) != 0 {
+		return fmt.Errorf("transition requires a succeeded Pod with restartPolicy Never and matching container statuses")
 	}
 	return verifyCleanTransitionExit(pod)
 }
 
 func verifyCleanTransitionExit(pod transitionPod) error {
-	container, observed := pod.Spec.Containers[0], pod.Status.ContainerStatuses[0]
-	if container.Name == "" || container.Name != observed.Name || container.RestartPolicy != nil || len(container.RestartPolicyRules) != 0 ||
-		observed.RestartCount == nil || *observed.RestartCount != 0 || len(observed.LastState) != 0 || observed.State.Waiting != nil || observed.State.Running != nil {
-		return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
+	statuses := make(map[string]int, len(pod.Status.ContainerStatuses))
+	for i, s := range pod.Status.ContainerStatuses {
+		if s.Name == "" {
+			return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
+		}
+		if _, dup := statuses[s.Name]; dup {
+			return fmt.Errorf("transition Pod has duplicate container status")
+		}
+		statuses[s.Name] = i
 	}
-	end := observed.State.Terminated
-	if end == nil || end.ExitCode == nil || *end.ExitCode != 0 || end.Reason != "Completed" || end.Signal != 0 {
-		return fmt.Errorf("transition container did not complete cleanly")
+	for _, container := range pod.Spec.Containers {
+		idx, ok := statuses[container.Name]
+		if container.Name == "" || !ok || container.RestartPolicy != nil || len(container.RestartPolicyRules) > 0 {
+			return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
+		}
+		observed := pod.Status.ContainerStatuses[idx]
+		if observed.RestartCount == nil || *observed.RestartCount != 0 || len(observed.LastState) > 0 || observed.State.Waiting != nil || observed.State.Running != nil {
+			return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
+		}
+		end := observed.State.Terminated
+		if end == nil || end.ExitCode == nil || *end.ExitCode != 0 || end.Reason != "Completed" || end.Signal != 0 {
+			return fmt.Errorf("transition container did not complete cleanly")
+		}
 	}
 	return nil
 }

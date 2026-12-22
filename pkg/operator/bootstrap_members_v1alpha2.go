@@ -62,7 +62,7 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 		return nil, fmt.Errorf("missing managed application container")
 	}
 	main := make([]map[string]any, 0, len(containers))
-	for _, c := range containers {
+	for i, c := range containers {
 		res := any(V1Alpha2ManagedResources(false))
 		if len(bytes.TrimSpace(c.Resources)) > 0 {
 			var parsed any
@@ -71,10 +71,11 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			}
 			res = parsed
 		}
-		mounts := []any{
-			map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir},
-			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+		var mounts []any
+		if i == 0 {
+			mounts = append(mounts, map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir})
 		}
+		mounts = append(mounts, map[string]any{"name": "tmp", "mountPath": "/tmp"})
 		for _, m := range c.VolumeMounts {
 			mountObj := map[string]any{"name": m.Name, "mountPath": m.MountPath}
 			if m.SubPath != "" {
@@ -265,8 +266,8 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	if !validRuntimeProfileKey(key) {
 		return nil, fmt.Errorf("invalid runtime profile Secret key")
 	}
-	if len(containers) != 1 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
-		return nil, fmt.Errorf("managed SQL requires one container and a valid profile Secret name")
+	if len(containers) == 0 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
+		return nil, fmt.Errorf("managed SQL requires at least one container and a valid profile Secret name")
 	}
 	pod, err := V1Alpha2ManagedPodSpec(profile.InitImage, ref.UID, containers, ref.Name)
 	if err != nil {
@@ -485,7 +486,11 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		expectedMain = pod["containers"].([]map[string]any)[0]
 		if profiles[0].HasGuardProfile() {
-			expected, _ = json.Marshal(pod["initContainers"])
+			podInit := pod["initContainers"].([]map[string]any)
+			if cluster.Spec.ManagedPVC() {
+				configureStatefulIdentity(podInit)
+			}
+			expected, _ = json.Marshal(podInit)
 		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
