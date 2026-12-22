@@ -61,7 +61,7 @@ For any binary that imports `pkg/managedsql`, `pkg/node`, or `pkg/operator` (inc
 | `-tags no_gcs,no_azure` | `s3`, `filesystem` | AWS S3, VersityGW, MinIO, R2 |
 | `-tags no_s3,no_azure` | `gcs`, `filesystem` | Google Cloud Storage |
 | `-tags no_s3,no_gcs` | `azure`, `filesystem` | Azure Blob Storage |
-| `-tags no_s3,no_gcs,no_azure` | `filesystem` only | Peer/local-only replicas with no cloud bucket access |
+| `-tags no_s3,no_gcs,no_azure` | `filesystem` only | Peer-only learners (`DisableObjectStore: true`) or local filesystem builds |
 
 Example:
 
@@ -69,4 +69,17 @@ Example:
 CGO_ENABLED=0 go build -tags no_gcs,no_azure -ldflags="-s -w" -o ./app ./cmd/app
 ```
 
-> **Note:** Selecting a provider that was disabled at build time fails immediately with an explicit error (for example, `gcs provider is disabled in this build (no_gcs)`). If a full replica/learner reads checkpoints or archives from object storage, keep that single provider enabled.
+For `OpenLearner` without any object storage bucket or cloud SDKs, set `DisableObjectStore: true` in `rhiza.ReplicaConfig` and build with `-tags no_s3,no_gcs,no_azure`:
+
+```go
+learner, err := rhiza.OpenLearner(ctx, rhiza.ReplicaConfig{
+	ClusterID:          clusterID,
+	ReplicaID:          replicaID,
+	DataDir:            dataDir,
+	AdminToken:         adminToken,
+	Members:            members,
+	DisableObjectStore: true,
+})
+```
+
+> **Note:** Selecting a provider that was disabled at build time fails immediately with an explicit error (for example, `gcs provider is disabled in this build (no_gcs)`). If `OpenReadReplica`, managed replica mode, or a checkpoint-backed learner reads from object storage, leave `DisableObjectStore` false and keep that single provider enabled.
