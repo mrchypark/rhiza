@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -36,6 +38,32 @@ type view struct {
 	indexes []IndexSpec
 	kv      map[string][]byte
 	db      *sqlite3.Conn // guarded by Learner.sqlGate
+	dbPath  string        // non-empty for file-backed view DB; guarded by Learner.sqlGate
+}
+
+func removeDBFiles(dbPath string) {
+	if dbPath == "" {
+		return
+	}
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+}
+
+func (v *view) closeDB() error {
+	if v == nil {
+		return nil
+	}
+	var err error
+	if v.db != nil {
+		err = v.db.Close()
+		v.db = nil
+	}
+	if v.dbPath != "" {
+		removeDBFiles(v.dbPath)
+		v.dbPath = ""
+	}
+	return err
 }
 
 // Learner never votes. Local readers need not wait for a remote refresh.
@@ -46,11 +74,31 @@ type Learner struct {
 	refreshing       chan struct{}
 	current          atomic.Pointer[view]
 	indexes          atomic.Pointer[[]IndexSpec]
+	dataDir          atomic.Pointer[string]
 	statusMu         sync.Mutex
 	lastRefresh      time.Time
 	lastError        string
 	sqlGate          chan struct{}
 	closed           atomic.Bool
+}
+
+// SetDataDir configures a directory for file-backed SQLite view databases
+// instead of :memory:. Passing an empty string reverts subsequent view
+// materializations to :memory:. View files are removed when superseded or closed.
+func (l *Learner) SetDataDir(dir string) error {
+	if dir == "" {
+		l.dataDir.Store(nil)
+		return nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return err
+	}
+	l.dataDir.Store(&abs)
+	return nil
 }
 
 func NewLearner(partition, table string, source Source) (*Learner, error) {
@@ -151,8 +199,8 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 		return err
 	}
 	l.current.Store(next)
-	if old != nil && old.db != nil {
-		return old.db.Close()
+	if old != nil {
+		return old.closeDB()
 	}
 	return nil
 }
@@ -162,8 +210,8 @@ func (l *Learner) Close() error {
 	l.sqlGate <- struct{}{}
 	defer func() { <-l.sqlGate }()
 	l.closed.Store(true)
-	if old := l.current.Swap(nil); old != nil && old.db != nil {
-		return old.db.Close()
+	if old := l.current.Swap(nil); old != nil {
+		return old.closeDB()
 	}
 	return nil
 }
@@ -309,9 +357,15 @@ func (v *view) populate(db *sqlite3.Conn) error {
 	for i, name := range v.Columns {
 		cols[i] = quote(name)
 	}
-	if err := db.Exec("PRAGMA temp_store=MEMORY; CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
+	if err := db.Exec("PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE; CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = db.Exec("ROLLBACK")
+		}
+	}()
 	insert, _, err := db.Prepare("INSERT INTO " + quote(v.Table) + " VALUES (?" + strings.Repeat(",?", len(cols)-1) + ")")
 	if err != nil {
 		return err
@@ -330,6 +384,10 @@ func (v *view) populate(db *sqlite3.Conn) error {
 			return err
 		}
 	}
+	if err := db.Exec("COMMIT"); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
@@ -378,8 +436,23 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 		return zero, network.ErrNotReady
 	}
 	if v.db == nil {
-		db, err := sqlite3.Open(":memory:")
+		dsn := ":memory:"
+		var dbPath string
+		if p := l.dataDir.Load(); p != nil && *p != "" {
+			f, err := os.CreateTemp(*p, "partition-view-*.db")
+			if err != nil {
+				return zero, err
+			}
+			dbPath = f.Name()
+			if err := f.Close(); err != nil {
+				removeDBFiles(dbPath)
+				return zero, err
+			}
+			dsn = dbPath
+		}
+		db, err := sqlite3.Open(dsn)
 		if err != nil {
+			removeDBFiles(dbPath)
 			return zero, err
 		}
 		db.SetInterrupt(ctx)
@@ -387,13 +460,16 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 		db.Limit(sqlite3.LIMIT_VARIABLE_NUMBER, 999)
 		if err := v.populate(db); err != nil {
 			db.Close()
+			removeDBFiles(dbPath)
 			return zero, err
 		}
 		if err := db.SetAuthorizer(v.authorize); err != nil {
 			db.Close()
+			removeDBFiles(dbPath)
 			return zero, err
 		}
 		v.db = db
+		v.dbPath = dbPath
 	}
 	v.db.SetInterrupt(ctx)
 	defer v.db.SetInterrupt(context.Background())
