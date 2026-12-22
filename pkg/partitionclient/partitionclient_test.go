@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mrchypark/rhiza/pkg/network"
 )
 
 type stubServiceGetter struct {
@@ -82,5 +86,90 @@ func TestPartitionClientExcludesCloudAndOperatorDeps(t *testing.T) {
 		if strings.Contains(deps, f) {
 			t.Fatalf("pkg/partitionclient unexpectedly depends on %q", f)
 		}
+	}
+}
+
+func TestLearnerDataDirFileBackedSQLAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	slot := uint64(1)
+	src := func(context.Context) (Snapshot, error) {
+		val := "v1"
+		if slot == 2 {
+			val = "v2"
+		}
+		return Snapshot{
+			SourceID:  "src-1",
+			Partition: "A",
+			Table:     "items",
+			Slot:      slot,
+			Columns:   []string{"partition_id", "key", "value"},
+			Rows:      [][]any{{"A", "k1", []byte(val)}},
+		}, nil
+	}
+	l, err := NewLearner("A", "items", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetDataDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if err := l.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := l.Query(ctx, network.QueryRequest{SQL: "SELECT value FROM items WHERE key='k1'", Consistency: "local"})
+	if err != nil || len(resp.Rows) != 1 || string(resp.Rows[0][0].([]byte)) != "v1" {
+		t.Fatalf("v1 query = (%+v, %v)", resp, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "partition-view-*.db"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 view db file in %s, got %v (err=%v)", dir, matches, err)
+	}
+	firstFile := matches[0]
+
+	// Second sync swaps the view and must delete the old file.
+	slot = 2
+	if err := l.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(firstFile); !os.IsNotExist(err) {
+		t.Fatalf("expected old view file %s to be deleted, stat err=%v", firstFile, err)
+	}
+	resp, err = l.Query(ctx, network.QueryRequest{SQL: "SELECT value FROM items WHERE key='k1'", Consistency: "local"})
+	if err != nil || len(resp.Rows) != 1 || string(resp.Rows[0][0].([]byte)) != "v2" {
+		t.Fatalf("v2 query = (%+v, %v)", resp, err)
+	}
+
+	// Close must delete the active view file.
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty data dir after Close, got %v (err=%v)", entries, err)
+	}
+
+	// SetDataDir("") reverts to :memory:.
+	slot = 1
+	l2, err := NewLearner("A", "items", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if err := l2.SetDataDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.SetDataDir(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l2.Query(ctx, network.QueryRequest{SQL: "SELECT value FROM items WHERE key='k1'", Consistency: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected no files when reverted to :memory:, got %v (err=%v)", entries, err)
 	}
 }
