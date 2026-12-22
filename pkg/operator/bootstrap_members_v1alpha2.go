@@ -751,13 +751,10 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				return nil, fmt.Errorf("invalid managed main container")
 			}
 			if expectedCtr != nil {
-				if isPrimary && len(c.LivenessProbe) > 0 && !sameJSON(c.LivenessProbe, json.RawMessage(`null`)) {
+				if len(c.LivenessProbe) > 0 && !sameJSON(c.LivenessProbe, json.RawMessage(`null`)) {
 					return nil, fmt.Errorf("managed bootstrap must not have a liveness probe")
 				}
 				for key, raw := range map[string]json.RawMessage{"command": c.Command, "args": c.Args, "env": c.Env, "securityContext": c.SecurityContext, "readinessProbe": c.ReadinessProbe} {
-					if !isPrimary && key == "readinessProbe" {
-						continue
-					}
 					if len(raw) == 0 && expectedCtr[key] == nil {
 						continue
 					}
