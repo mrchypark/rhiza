@@ -505,7 +505,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]' || '["test","race-core","race-rest","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]') }}
+        lane: ${{ fromJSON(github.event_name == 'pull_request' && '["test","learner","terminal","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]' || '["test","race-core","race-heavy","race-rest","race-ha-init","learner","learner-race","terminal","terminal-race","boundaries","boundaries-fg","managed","managed-ckpt","vulnerability"]') }}
     steps:
       - *go-checkout
       - *go-setup
@@ -517,7 +517,7 @@ jobs:
           CGO_ENABLED: 0
         run: go test ./...
       - name: Race detector
-        if: matrix.lane == 'race-core' || matrix.lane == 'race-rest' || matrix.lane == 'race-ha-init'
+        if: matrix.lane == 'race-core' || matrix.lane == 'race-heavy' || matrix.lane == 'race-rest' || matrix.lane == 'race-ha-init'
         env:
           CGO_ENABLED: 1
           LANE: ${{ matrix.lane }}
@@ -529,6 +529,7 @@ jobs:
           packages=$(go list -race -mod=readonly ./...)
           matches=0
           core=()
+          heavy=()
           rest=()
           while IFS= read -r pkg; do
             case "$pkg" in
@@ -538,17 +539,24 @@ jobs:
               github.com/mrchypark/rhiza/pkg/node|github.com/mrchypark/rhiza/pkg/network|github.com/mrchypark/rhiza/pkg/managedsql|github.com/mrchypark/rhiza/pkg/operator)
                 core+=("$pkg")
                 ;;
+              github.com/mrchypark/rhiza/pkg/materializer|github.com/mrchypark/rhiza/pkg/recovery|github.com/mrchypark/rhiza/e2e/chaos/embedded-go)
+                heavy+=("$pkg")
+                ;;
               *)
                 rest+=("$pkg")
                 ;;
             esac
           done <<< "$packages"
-          printf 'race packages: ha-init=%d core=%d rest=%d\n' "$matches" "${#core[@]}" "${#rest[@]}"
-          (( matches == 1 && ${#core[@]} > 0 && ${#rest[@]} > 0 ))
+          printf 'race packages: ha-init=%d core=%d heavy=%d rest=%d\n' "$matches" "${#core[@]}" "${#heavy[@]}" "${#rest[@]}"
+          (( matches == 1 && ${#core[@]} > 0 && ${#heavy[@]} > 0 && ${#rest[@]} > 0 ))
           case "$LANE" in
             race-ha-init) go test -race "$isolated" ;;
             race-core) go test -race "${core[@]}" ;;
-            race-rest) go test -race "${rest[@]}" ;;
+            race-heavy) go test -race "${heavy[@]}" ;;
+            race-rest)
+              go build -o "$RUNNER_TEMP/rhiza" ./cmd/rhiza
+              RHIZA_TEST_BIN="$RUNNER_TEMP/rhiza" go test -race "${rest[@]}"
+              ;;
             *) exit 1 ;;
           esac
       - name: Learner checkpoint adoption crash and lease boundaries

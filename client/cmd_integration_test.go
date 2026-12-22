@@ -16,13 +16,18 @@ import (
 )
 
 func TestCommandHTTPServiceFailover(t *testing.T) {
+	bin := os.Getenv("RHIZA_TEST_BIN")
+	if bin == "" {
+		buildCtx, buildCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer buildCancel()
+		bin = filepath.Join(t.TempDir(), "rhiza")
+		build := exec.CommandContext(buildCtx, "go", "build", "-o", bin, "../cmd/rhiza")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build rhiza: %v: %s", err, out)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	bin := filepath.Join(t.TempDir(), "rhiza")
-	build := exec.CommandContext(ctx, "go", "build", "-o", bin, "../cmd/rhiza")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build rhiza: %v: %s", err, out)
-	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
