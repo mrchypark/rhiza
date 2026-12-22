@@ -219,7 +219,11 @@ func (w *WorkloadTransition) readRoster(ctx context.Context, kube *Kubernetes, s
 		if err := w.checkPod(p, stopped); err != nil {
 			return nil, err
 		}
-		roster[i] = WorkloadTransitionPod{m.Name, m.UID, w.NodeIDs[i], p.Status.ContainerStatuses[0].ContainerID, owner.Name, owner.UID}
+		containerID, ok := primaryContainerStatusID(p)
+		if !ok {
+			return nil, fmt.Errorf("ambiguous transition container identity")
+		}
+		roster[i] = WorkloadTransitionPod{m.Name, m.UID, w.NodeIDs[i], containerID, owner.Name, owner.UID}
 	}
 	if len(seen) != len(roster) {
 		return nil, fmt.Errorf("incomplete transition Pod roster")
@@ -236,31 +240,62 @@ func transitionPodName(name string) bool {
 	return len(name) <= 253
 }
 
+func primaryContainerStatusID(p transitionPod) (string, bool) {
+	if len(p.Spec.Containers) == 0 || p.Spec.Containers[0].Name == "" {
+		return "", false
+	}
+	name := p.Spec.Containers[0].Name
+	for _, s := range p.Status.ContainerStatuses {
+		if s.Name == name && s.ContainerID != "" {
+			return s.ContainerID, true
+		}
+	}
+	return "", false
+}
+
 func (w WorkloadTransition) checkPod(p transitionPod, stopped bool) error {
 	m, s, t := p.Metadata, p.Spec, p.Status
-	if s.RestartPolicy != "Always" || len(s.Containers) != 1 || len(s.InitContainers)+len(s.EphemeralContainers) != 0 ||
-		len(t.ContainerStatuses) != 1 || len(t.InitContainerStatuses)+len(t.EphemeralContainerStatuses) != 0 {
-		return fmt.Errorf("transition requires a single application container")
+	if s.RestartPolicy != "Always" || len(s.Containers) == 0 || len(s.InitContainers)+len(s.EphemeralContainers) != 0 ||
+		len(t.ContainerStatuses) != len(s.Containers) || len(t.InitContainerStatuses)+len(t.EphemeralContainerStatuses) != 0 {
+		return fmt.Errorf("transition requires at least one application container with matching statuses")
 	}
-	c, r := s.Containers[0], t.ContainerStatuses[0]
-	if c.Name == "" || c.Name != r.Name || c.RestartPolicy != nil || len(c.RestartPolicyRules) > 0 || r.ContainerID == "" ||
-		r.RestartCount == nil || *r.RestartCount != 0 || len(r.LastState) > 0 || r.State.Waiting != nil {
-		return fmt.Errorf("ambiguous transition container identity or restart history")
+	statuses := make(map[string]int, len(t.ContainerStatuses))
+	for i, st := range t.ContainerStatuses {
+		if st.Name == "" {
+			return fmt.Errorf("ambiguous transition container identity or restart history")
+		}
+		if _, dup := statuses[st.Name]; dup {
+			return fmt.Errorf("ambiguous transition container identity or restart history")
+		}
+		statuses[st.Name] = i
+	}
+	for _, c := range s.Containers {
+		idx, ok := statuses[c.Name]
+		if c.Name == "" || !ok || c.RestartPolicy != nil || len(c.RestartPolicyRules) > 0 {
+			return fmt.Errorf("ambiguous transition container identity or restart history")
+		}
+		r := t.ContainerStatuses[idx]
+		if r.ContainerID == "" || r.RestartCount == nil || *r.RestartCount != 0 || len(r.LastState) > 0 || r.State.Waiting != nil {
+			return fmt.Errorf("ambiguous transition container identity or restart history")
+		}
+		if !stopped {
+			if m.DeletionTimestamp != nil || t.Phase != "Running" || !r.Ready || r.State.Running == nil || r.State.Terminated != nil {
+				return fmt.Errorf("transition Pod is not running and ready")
+			}
+			continue
+		}
+		if !slices.Contains(m.Finalizers, w.hold()) {
+			return fmt.Errorf("transition Pod hold missing")
+		}
+		if t.Phase == "Running" && r.State.Running != nil && r.State.Terminated == nil {
+			return ErrWorkloadTransitionPending
+		}
+		if m.DeletionTimestamp == nil || *m.DeletionTimestamp == "" || r.State.Terminated == nil || r.State.Terminated.ContainerID != r.ContainerID {
+			return fmt.Errorf("transition Pod lacks terminal evidence for captured container")
+		}
 	}
 	if !stopped {
-		if m.DeletionTimestamp != nil || t.Phase != "Running" || !r.Ready || r.State.Running == nil || r.State.Terminated != nil {
-			return fmt.Errorf("transition Pod is not running and ready")
-		}
 		return nil
-	}
-	if !slices.Contains(m.Finalizers, w.hold()) {
-		return fmt.Errorf("transition Pod hold missing")
-	}
-	if t.Phase == "Running" && r.State.Running != nil && r.State.Terminated == nil {
-		return ErrWorkloadTransitionPending
-	}
-	if m.DeletionTimestamp == nil || *m.DeletionTimestamp == "" || r.State.Terminated == nil || r.State.Terminated.ContainerID != r.ContainerID {
-		return fmt.Errorf("transition Pod lacks terminal evidence for captured container")
 	}
 	if err := verifyCleanTransitionExit(p); err != nil {
 		return err
@@ -365,7 +400,8 @@ func (w WorkloadTransition) setHold(ctx context.Context, kube *Kubernetes, p Wor
 	if err := w.checkPod(pod, !add); err != nil {
 		return err
 	}
-	if pod.Status.ContainerStatuses[0].ContainerID != p.ContainerID {
+	containerID, ok := primaryContainerStatusID(pod)
+	if !ok || containerID != p.ContainerID {
 		return fmt.Errorf("transition container changed before hold update")
 	}
 	if add {

@@ -97,19 +97,22 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		if !cluster.Spec.ManagedPVC() && c.Image != want.Image {
 			return fmt.Errorf("in-place image upgrade is unsupported for NoPVC clusters; use blue-green replacement")
 		}
-		wantProbe := want.ReadinessProbe
-		if wantProbe == nil {
-			wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
-		}
 		changed = changed || c.Image != want.Image ||
 			!containerResourcesEqual(c.Resources, want.Resources) ||
 			!normalizedPortsEqual(c.Ports, want.Ports) ||
 			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts) ||
 			!slices.Equal(c.Command, want.Command) ||
 			!slices.Equal(c.Args, want.Args) ||
-			!embeddedEnvEqual(c.Env, want.Env) ||
-			!embeddedGenerationGuardEqual(c.Env, profile) ||
-			!embeddedProbeEqual(c.ReadinessProbe, wantProbe)
+			!embeddedEnvEqual(c.Env, want.Env)
+		if i == 0 {
+			wantProbe := want.ReadinessProbe
+			if wantProbe == nil {
+				wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
+			}
+			changed = changed ||
+				!embeddedGenerationGuardEqual(c.Env, profile) ||
+				!embeddedProbeEqual(c.ReadinessProbe, wantProbe)
+		}
 	}
 	if !changed {
 		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||

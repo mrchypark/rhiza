@@ -62,7 +62,7 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 		return nil, fmt.Errorf("missing managed application container")
 	}
 	main := make([]map[string]any, 0, len(containers))
-	for _, c := range containers {
+	for i, c := range containers {
 		res := any(V1Alpha2ManagedResources(false))
 		if len(bytes.TrimSpace(c.Resources)) > 0 {
 			var parsed any
@@ -71,10 +71,11 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			}
 			res = parsed
 		}
-		mounts := []any{
-			map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir},
-			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+		var mounts []any
+		if i == 0 {
+			mounts = append(mounts, map[string]any{"name": V1Alpha2BootstrapVolume, "mountPath": V1Alpha2BootstrapDataDir})
 		}
+		mounts = append(mounts, map[string]any{"name": "tmp", "mountPath": "/tmp"})
 		for _, m := range c.VolumeMounts {
 			mountObj := map[string]any{"name": m.Name, "mountPath": m.MountPath}
 			if m.SubPath != "" {
@@ -265,8 +266,8 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	if !validRuntimeProfileKey(key) {
 		return nil, fmt.Errorf("invalid runtime profile Secret key")
 	}
-	if len(containers) != 1 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
-		return nil, fmt.Errorf("managed SQL requires one container and a valid profile Secret name")
+	if len(containers) == 0 || !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
+		return nil, fmt.Errorf("managed SQL requires at least one container and a valid profile Secret name")
 	}
 	pod, err := V1Alpha2ManagedPodSpec(profile.InitImage, ref.UID, containers, ref.Name)
 	if err != nil {
@@ -477,15 +478,21 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 	security, _ := json.Marshal(podSecurity)
 	expected, _ := json.Marshal(init)
 	var expectedMain map[string]any
+	var expectedContainers []map[string]any
 	var expectedProfileVolume json.RawMessage
 	if len(profiles) == 1 {
 		pod, err := V1Alpha2ManagedSQLPodSpec(ref, profiles[0], cluster.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
 		if err != nil {
 			return nil, err
 		}
-		expectedMain = pod["containers"].([]map[string]any)[0]
+		expectedContainers = pod["containers"].([]map[string]any)
+		expectedMain = expectedContainers[0]
 		if profiles[0].HasGuardProfile() {
-			expected, _ = json.Marshal(pod["initContainers"])
+			podInit := pod["initContainers"].([]map[string]any)
+			if cluster.Spec.ManagedPVC() {
+				configureStatefulIdentity(podInit)
+			}
+			expected, _ = json.Marshal(podInit)
 		}
 		vols := pod["volumes"].([]any)
 		expectedProfileVolume, _ = json.Marshal(vols[len(vols)-1])
@@ -735,31 +742,36 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		}
 		for i, c := range p.Spec.Containers {
 			want := cluster.Spec.Workload.PodTemplate.Spec.Containers[i]
-			if c.Name != want.Name || c.Image != want.Image || expectedMain == nil && len(c.SecurityContext) > 0 && !sameJSON(c.SecurityContext, json.RawMessage(`{}`)) {
+			var expectedCtr map[string]any
+			if len(expectedContainers) > i {
+				expectedCtr = expectedContainers[i]
+			}
+			isPrimary := i == 0
+			if c.Name != want.Name || c.Image != want.Image || expectedCtr == nil && len(c.SecurityContext) > 0 && !sameJSON(c.SecurityContext, json.RawMessage(`{}`)) {
 				return nil, fmt.Errorf("invalid managed main container")
 			}
-			if expectedMain != nil {
+			if expectedCtr != nil {
 				if len(c.LivenessProbe) > 0 && !sameJSON(c.LivenessProbe, json.RawMessage(`null`)) {
 					return nil, fmt.Errorf("managed bootstrap must not have a liveness probe")
 				}
 				for key, raw := range map[string]json.RawMessage{"command": c.Command, "args": c.Args, "env": c.Env, "securityContext": c.SecurityContext, "readinessProbe": c.ReadinessProbe} {
-					if len(raw) == 0 && expectedMain[key] == nil {
+					if len(raw) == 0 && expectedCtr[key] == nil {
 						continue
 					}
-					want, _ := json.Marshal(expectedMain[key])
+					wantJSON, _ := json.Marshal(expectedCtr[key])
 					if key == "env" && len(profiles) > 0 {
-						if !embeddedEnvironmentJSONEqual(raw, want) {
+						if !embeddedEnvironmentJSONEqual(raw, wantJSON) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}
 						continue
 					}
-					if key == "readinessProbe" && len(profiles) > 0 {
-						if !embeddedReadinessJSONEqual(raw, want) {
+					if isPrimary && key == "readinessProbe" && len(profiles) > 0 {
+						if !embeddedReadinessJSONEqual(raw, wantJSON) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}
 						continue
 					}
-					if !sameJSON(raw, want) {
+					if !sameJSON(raw, wantJSON) {
 						return nil, fmt.Errorf("invalid managed main contract")
 					}
 				}
@@ -768,11 +780,11 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 			matchedAux := make([]bool, len(want.VolumeMounts))
 			auxCount := 0
 			for _, m := range c.VolumeMounts {
-				if expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
+				if isPrimary && expectedMain != nil && m.Name == V1Alpha2ManagedRuntimeProfileVolume && m.MountPath == "/etc/rhiza/managed" && m.ReadOnly {
 					profileMounts++
 					continue
 				}
-				if m.Name == V1Alpha2BootstrapVolume && m.MountPath == V1Alpha2BootstrapDataDir && !m.ReadOnly {
+				if isPrimary && m.Name == V1Alpha2BootstrapVolume && m.MountPath == V1Alpha2BootstrapDataDir && !m.ReadOnly {
 					data++
 					continue
 				}
@@ -798,7 +810,11 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				}
 				return nil, fmt.Errorf("invalid managed main mount")
 			}
-			if data != 1 || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || expectedMain != nil && (profileMounts != 1 || projected != 1) {
+			wantData := 0
+			if isPrimary {
+				wantData = 1
+			}
+			if data != wantData || tmpMounts > 1 || projected > 1 || auxCount != len(want.VolumeMounts) || isPrimary && expectedMain != nil && (profileMounts != 1 || projected != 1) {
 				return nil, fmt.Errorf("invalid managed main mounts")
 			}
 		}

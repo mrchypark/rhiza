@@ -147,7 +147,7 @@ func validateGuardWorkload(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) e
 	}
 	c := spec.Workload.PodTemplate.Spec.Containers
 	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || spec.RuntimeProfileRef.Name != p.ProfileSecretName || spec.ApplicationProtocol != p.ApplicationProtocol ||
-		len(c) != 1 {
+		len(c) == 0 {
 		return fmt.Errorf("guard-only recovery requires a pinned writer and immutable profile")
 	}
 	return validateGuardContainer(c[0], p)

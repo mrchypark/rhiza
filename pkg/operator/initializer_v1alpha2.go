@@ -770,7 +770,12 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 			return err
 		}
 	}
-	if profile.HasGuardProfile() {
+	var spec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
+		return err
+	}
+	guardActive := profile.HasGuardProfile() && !spec.ManagedPVC()
+	if guardActive {
 		// Never rely on the incident annotation: rearming the current
 		// generation clears it, and the next incident overwrites it.
 		selected, err := guardSelected(ctx, kube, ref, profile)
@@ -781,14 +786,10 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
 		return err
 	}
-	var spec V1Alpha2ClusterSpec
-	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
-		return err
-	}
 	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
 		return err
 	}
-	if profile.HasGuardProfile() {
+	if guardActive {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
 			return err
 		}

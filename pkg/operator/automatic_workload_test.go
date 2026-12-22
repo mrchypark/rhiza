@@ -372,15 +372,14 @@ func TestRejectsHostNetwork(t *testing.T) {
 	}
 }
 
-func TestRejectsSidecar(t *testing.T) {
+func TestAllowsSidecarOnSourceSTS(t *testing.T) {
 	ctx, _, c := learnerFixture(t)
 	sts := learnerSTS(t)
 	containers := list(nested(sts, "spec", "template", "spec", "containers"))
-	containers = append(containers, object{"name": "sidecar"})
+	containers = append(containers, object{"name": "sidecar", "image": "example.com/sidecar:1"})
 	asObject(nested(sts, "spec", "template", "spec"))["containers"] = containers
-	_, err := c.ensureAutomaticLearner(ctx, sts, "rhiza", "op-1", "source", "l-sc")
-	if err == nil || !strings.Contains(err.Error(), "exactly one container") {
-		t.Fatalf("expected sidecar error, got: %v", err)
+	if _, err := c.ensureAutomaticLearner(ctx, sts, "rhiza", "op-1", "source", "l-sc"); err != nil {
+		t.Fatalf("expected sidecar on source STS to be allowed, got: %v", err)
 	}
 }
 
