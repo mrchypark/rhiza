@@ -15,7 +15,7 @@ toolchains above.
 
 ```toml
 [dependencies]
-rhizadb = "0.50.1"
+rhizadb = "0.50.2"
 serde_json = "1"
 ```
 
@@ -45,7 +45,7 @@ and must not be used for releases.
 
 ## One application, different deployments
 
-Use the matching 0.50.1 native build for `App::open_from_env()`. The
+Use the matching 0.50.2 native build for `App::open_from_env()`. The
 [example](examples/app.rs) is part of the repository. Run it from
 `sdk/rust` in an isolated development shell
 with no inherited Pod identity or other Rhiza settings:
@@ -155,7 +155,7 @@ For Local object-storage backup, the Rust facade passes documented Go config
 fields through `set_option`; it does not provide typed object-store builders.
 The engine streams backup history and can restore an empty `DataDir` during
 open. Use the same storage identity and ensure only one process owns the archive
-at a time. See the [Local backup and recovery contract](https://github.com/mrchypark/rhiza/blob/v0.50.1/docs/embedded-object-storage.md),
+at a time. See the [Local backup and recovery contract](https://github.com/mrchypark/rhiza/blob/v0.50.2/docs/embedded-object-storage.md),
 including durability, archive compatibility, and filesystem ownership limits.
 
 `execute` and other mutations return `MutationReceipt`; always call
@@ -224,7 +224,7 @@ process environment. The default paths are the installed paths:
 
 ```toml
 [dependencies]
-rhizadb = "0.50.1"
+rhizadb = "0.50.2"
 serde_json = "1"
 ```
 
@@ -387,15 +387,15 @@ target, verifies it against the published checksum, and writes it as
 `$RHIZA_NATIVE_LIB_DIR` or `./.rhiza-native`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mrchypark/rhiza/v0.50.1/sdk/rust/scripts/fetch-native.sh
-sh fetch-native.sh 0.50.1
+curl -fsSLO https://raw.githubusercontent.com/mrchypark/rhiza/v0.50.2/sdk/rust/scripts/fetch-native.sh
+sh fetch-native.sh 0.50.2
 export RHIZA_NATIVE_LIB_DIR="$(pwd)/.rhiza-native"
 ```
 
 For containers, pass the host target and destination explicitly:
 
 ```sh
-sh fetch-native.sh 0.50.1 x86_64-unknown-linux-gnu /opt/rhiza-native
+sh fetch-native.sh 0.50.2 x86_64-unknown-linux-gnu /opt/rhiza-native
 ```
 
 The same files can be fetched by hand: download
