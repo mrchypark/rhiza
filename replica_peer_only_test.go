@@ -13,12 +13,12 @@ func TestOpenLearnerWithoutObjectStore(t *testing.T) {
 	objDir, addr := t.TempDir(), freeUDPAddr(t)
 	members := []rhiza.Member{{ID: "n1", PeerURL: "quic://" + addr, PublicKey: rhiza.PeerPublicKey("peeronly", "n1", "peer")}}
 
-	// OpenReadReplica must reject DisableObjectStore.
+	// OpenReadReplica still requires object storage even when EnableObjectStore is false.
 	if _, err := rhiza.OpenReadReplica(ctx, rhiza.ReplicaConfig{
 		ClusterID: "peeronly", ReplicaID: "bad-oss", DataDir: t.TempDir(),
-		Members: replicaMembers(t, "peeronly", members), DisableObjectStore: true,
-	}); err == nil || !strings.Contains(err.Error(), "object store cannot be disabled") {
-		t.Fatalf("expected OpenReadReplica rejection, got: %v", err)
+		Members: replicaMembers(t, "peeronly", members),
+	}); err == nil || !strings.Contains(err.Error(), "invalid replica object store") {
+		t.Fatalf("expected OpenReadReplica object store validation error, got: %v", err)
 	}
 
 	voter, err := rhiza.Open(ctx, rhiza.Config{
@@ -40,13 +40,12 @@ func TestOpenLearnerWithoutObjectStore(t *testing.T) {
 
 	learnerDir := t.TempDir()
 	learnerCfg := rhiza.ReplicaConfig{
-		ClusterID:          "peeronly",
-		ReplicaID:          "observer",
-		DataDir:            learnerDir,
-		AdminToken:         "admin",
-		Members:            replicaMembers(t, "peeronly", members),
-		DisableObjectStore: true,
-		SyncInterval:       time.Hour,
+		ClusterID:    "peeronly",
+		ReplicaID:    "observer",
+		DataDir:      learnerDir,
+		AdminToken:   "admin",
+		Members:      replicaMembers(t, "peeronly", members),
+		SyncInterval: time.Hour,
 	}
 	learner, err := rhiza.OpenLearner(ctx, learnerCfg)
 	if err != nil {
@@ -74,10 +73,10 @@ func TestOpenLearnerWithoutObjectStore(t *testing.T) {
 	}
 
 	// Reopening the same data directory with object store enabled must fail closed.
-	learnerCfg.DisableObjectStore = false
+	learnerCfg.EnableObjectStore = true
 	learnerCfg.ObjStoreProvider = "filesystem"
 	learnerCfg.ObjStoreDir = objDir
 	if _, err := rhiza.OpenLearner(ctx, learnerCfg); err == nil || !strings.Contains(err.Error(), "identity mismatch") {
-		t.Fatalf("expected identity mismatch when flipping DisableObjectStore, got: %v", err)
+		t.Fatalf("expected identity mismatch when enabling object store on peer-only dir, got: %v", err)
 	}
 }
