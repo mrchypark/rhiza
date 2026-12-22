@@ -51,6 +51,15 @@ func main() {
 }
 ```
 
+### Ephemeral file-backed view DB (`SetDataDir`)
+
+`pkg/partitionclient` supports optional file-backed SQLite view databases via `(*Learner).SetDataDir(dir)`:
+
+- Passing a directory materializes each view into an ephemeral `partition-view-*.db` file inside `dir` (with `PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY`) and removes the file (plus `-wal`, `-shm`, and `-journal`) when superseded, reset by `SetIndexes`/`SetDataDir`, or closed.
+- Passing `""` reverts subsequent view materializations to `:memory:` and resets any open SQLite handle.
+- `SetDataDir` fails fast on whitespace-only paths, non-writable directories, or calls after `Close()`.
+- **Scope and memory note:** `SetDataDir` is scoped to `pkg/partitionclient` (not `pkg/partition`). It moves only the SQLite view DB file to disk; snapshot rows (`view.Rows`, `view.kv`) and SQLite `temp_store=MEMORY` remain in process memory. Because multiple learners may share a directory, `SetDataDir` does not sweep pre-existing files—use a dedicated directory per learner and clean it at startup if crash-orphan cleanup is required.
+
 ## 2. Opt-in cloud object-storage build tags
 
 For any binary that imports `pkg/managedsql`, `pkg/node`, or `pkg/operator` (including the main application binary and full read-only replicas/learners), cloud SDKs are excluded unless explicitly opted in:
