@@ -1,4 +1,4 @@
-// Package partition provides read-only, single-partition projections.
+// Package partitionclient provides lightweight read-only, single-partition projections.
 package partitionclient
 
 import (
@@ -41,29 +41,35 @@ type view struct {
 	dbPath  string        // non-empty for file-backed view DB; guarded by Learner.sqlGate
 }
 
-func removeDBFiles(dbPath string) {
+func removeDBFiles(dbPath string) error {
 	if dbPath == "" {
-		return
+		return nil
 	}
-	_ = os.Remove(dbPath)
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
+	var errs []error
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.Remove(dbPath + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (v *view) closeDB() error {
 	if v == nil {
 		return nil
 	}
-	var err error
+	var closeErr, rmErr error
 	if v.db != nil {
-		err = v.db.Close()
+		closeErr = v.db.Close()
 		v.db = nil
 	}
 	if v.dbPath != "" {
-		removeDBFiles(v.dbPath)
-		v.dbPath = ""
+		rmErr = removeDBFiles(v.dbPath)
+		if rmErr == nil {
+			v.dbPath = ""
+		}
 	}
-	return err
+	return errors.Join(closeErr, rmErr)
 }
 
 // Learner never votes. Local readers need not wait for a remote refresh.
@@ -82,22 +88,53 @@ type Learner struct {
 	closed           atomic.Bool
 }
 
-// SetDataDir configures a directory for file-backed SQLite view databases
-// instead of :memory:. Passing an empty string reverts subsequent view
-// materializations to :memory:. View files are removed when superseded or closed.
+// SetDataDir configures a directory for ephemeral file-backed SQLite view
+// databases instead of :memory:, and resets any currently open SQLite handle so
+// subsequent queries rebuild in the new location. Passing an empty string
+// reverts subsequent view materializations to :memory:.
+//
+// View files are removed when superseded or closed. Callers that want cleanup
+// of orphaned partition-view-*.db* files after a hard crash (SIGKILL/OOM)
+// should use a dedicated directory per learner and sweep it at startup before
+// creating learners. Note that SetDataDir only moves the SQLite view database
+// file to disk; snapshot rows (view.Rows, view.kv) and SQLite temp_store=MEMORY
+// still reside in process memory.
 func (l *Learner) SetDataDir(dir string) error {
-	if dir == "" {
-		l.dataDir.Store(nil)
-		return nil
+	if l.closed.Load() {
+		return network.ErrNotReady
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return err
+	if dir != "" && strings.TrimSpace(dir) == "" {
+		return errors.New("invalid partition data directory")
 	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return err
+	var absPtr *string
+	if dir != "" {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return err
+		}
+		probe, err := os.CreateTemp(abs, ".rhiza-write-probe-*")
+		if err != nil {
+			return fmt.Errorf("partition data directory not writable: %w", err)
+		}
+		probeName := probe.Name()
+		probeErr := errors.Join(probe.Close(), os.Remove(probeName))
+		if probeErr != nil {
+			return fmt.Errorf("partition data directory probe cleanup failed: %w", probeErr)
+		}
+		absPtr = &abs
 	}
-	l.dataDir.Store(&abs)
+	l.sqlGate <- struct{}{}
+	defer func() { <-l.sqlGate }()
+	if l.closed.Load() {
+		return network.ErrNotReady
+	}
+	l.dataDir.Store(absPtr)
+	if v := l.current.Load(); v != nil {
+		return v.closeDB()
+	}
 	return nil
 }
 
@@ -114,6 +151,8 @@ func validName(s string) bool {
 
 // Sync atomically replaces the complete view. Only a guarded learner accepts
 // the operator's verified one-way replacement of the original cluster.
+// If the new snapshot commits successfully, Status().LastError is cleared even
+// if Sync returns a subsequent error from closing/removing the superseded view DB.
 func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	select {
 	case l.refreshing <- struct{}{}:
@@ -121,8 +160,13 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	committed := false
 	defer func() {
-		l.recordSync(syncErr)
+		if !committed {
+			l.recordSync(syncErr)
+		} else {
+			l.recordSync(nil)
+		}
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -199,6 +243,7 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 		return err
 	}
 	l.current.Store(next)
+	committed = true
 	if old != nil {
 		return old.closeDB()
 	}
@@ -357,15 +402,23 @@ func (v *view) populate(db *sqlite3.Conn) error {
 	for i, name := range v.Columns {
 		cols[i] = quote(name)
 	}
-	if err := db.Exec("PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE; CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
+	if err := db.Exec("PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY"); err != nil {
+		return err
+	}
+	if err := db.Exec("BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
+			// Clear any active interrupt so ROLLBACK completes cleanly after timeout/cancel.
+			db.SetInterrupt(context.Background())
 			_ = db.Exec("ROLLBACK")
 		}
 	}()
+	if err := db.Exec("CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
+		return err
+	}
 	insert, _, err := db.Prepare("INSERT INTO " + quote(v.Table) + " VALUES (?" + strings.Repeat(",?", len(cols)-1) + ")")
 	if err != nil {
 		return err
@@ -409,8 +462,10 @@ func (v *view) authorize(action sqlite3.AuthorizerActionCode, object, name, data
 	return sqlite3.AUTH_DENY
 }
 
-// Query runs one read-only statement on the isolated projection. No database
-// file, source indexes, triggers, extensions or other tables are attached.
+// Query runs one read-only statement on the isolated projection. No source
+// database file, source indexes, triggers, extensions or other tables are
+// attached; when SetDataDir is configured, the projection is materialized into
+// an ephemeral file-backed SQLite database in that directory.
 // SQLite storage classes are retained, but the source's declared affinities,
 // rowids and column collations are not. Use explicit casts, keys and COLLATE
 // clauses when the result depends on them.
@@ -423,19 +478,23 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 	if err != nil {
 		return zero, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
+	parentCtx := ctx
 	select {
 	case l.sqlGate <- struct{}{}:
 		defer func() { <-l.sqlGate }()
-	case <-ctx.Done():
-		return zero, ctx.Err()
+	case <-parentCtx.Done():
+		return zero, parentCtx.Err()
 	}
 	v := l.readableView()
 	if v == nil {
 		return zero, network.ErrNotReady
 	}
 	if v.db == nil {
+		if v.dbPath != "" {
+			if err := removeDBFiles(v.dbPath); err == nil {
+				v.dbPath = ""
+			}
+		}
 		dsn := ":memory:"
 		var dbPath string
 		if p := l.dataDir.Load(); p != nil && *p != "" {
@@ -445,32 +504,31 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 			}
 			dbPath = f.Name()
 			if err := f.Close(); err != nil {
-				removeDBFiles(dbPath)
-				return zero, err
+				return zero, errors.Join(err, removeDBFiles(dbPath))
 			}
 			dsn = dbPath
 		}
 		db, err := sqlite3.Open(dsn)
 		if err != nil {
-			removeDBFiles(dbPath)
-			return zero, err
+			return zero, errors.Join(err, removeDBFiles(dbPath))
 		}
-		db.SetInterrupt(ctx)
+		buildCtx, buildCancel := context.WithTimeout(parentCtx, 30*time.Second)
+		db.SetInterrupt(buildCtx)
 		db.Limit(sqlite3.LIMIT_LENGTH, 8<<20)
 		db.Limit(sqlite3.LIMIT_VARIABLE_NUMBER, 999)
 		if err := v.populate(db); err != nil {
-			db.Close()
-			removeDBFiles(dbPath)
-			return zero, err
+			buildCancel()
+			return zero, errors.Join(err, db.Close(), removeDBFiles(dbPath))
 		}
+		buildCancel()
 		if err := db.SetAuthorizer(v.authorize); err != nil {
-			db.Close()
-			removeDBFiles(dbPath)
-			return zero, err
+			return zero, errors.Join(err, db.Close(), removeDBFiles(dbPath))
 		}
 		v.db = db
 		v.dbPath = dbPath
 	}
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+	defer cancel()
 	v.db.SetInterrupt(ctx)
 	defer v.db.SetInterrupt(context.Background())
 	stmt, tail, err := v.db.Prepare(req.SQL)
