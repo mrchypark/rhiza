@@ -1,15 +1,15 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.49.3과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+대상은 운영자 이미지 v0.50.0과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.49.3으로 맞추세요.
+v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.50.0으로 맞추세요.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
 ### Rust 앱 연결
 
 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
-[Rust SDK](../sdk/rust/README.md) 0.49.3을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+[Rust SDK](../sdk/rust/README.md) 0.50.0을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
 관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
