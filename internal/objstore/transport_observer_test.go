@@ -1,4 +1,4 @@
-//go:build rhiza_local_testhooks && !no_s3
+//go:build rhiza_local_testhooks && s3
 
 package objstore
 

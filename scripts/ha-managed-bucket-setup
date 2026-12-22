@@ -6,7 +6,7 @@ if [ "${1-}" = oracle-gated ] || [ "${1-}" = oracle-plan ]; then
   mkdir -p "$cache"
   digest=$(cd "$src" && shasum -a 256 go.mod go.sum main.go oracle.go | shasum -a 256 | awk '{print $1}')
   bin="$cache/bucket-setup-$digest"
-  if [ ! -x "$bin" ]; then (cd "$src" && go build -mod=readonly -o "$bin" .); fi
+  if [ ! -x "$bin" ]; then (cd "$src" && go build -tags s3,gcs,azure -mod=readonly -o "$bin" .); fi
   exec "$bin" "$@"
 fi
 if [ "${1-}" = emulator-service-account ]; then
@@ -16,7 +16,7 @@ if [ "${1-}" = emulator-service-account ]; then
   mkdir -p "$cache"
   digest=$(cd "$src" && shasum -a 256 go.mod go.sum main.go oracle.go | shasum -a 256 | awk '{print $1}')
   bin="$cache/bucket-setup-$digest"
-  if [ ! -x "$bin" ]; then (cd "$src" && go build -mod=readonly -o "$bin" .); fi
+  if [ ! -x "$bin" ]; then (cd "$src" && go build -tags s3,gcs,azure -mod=readonly -o "$bin" .); fi
   exec "$bin" emulator-service-account "$2"
 fi
 [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo 'expected kubeconfig context namespace run-scoped bucket and optional provider' >&2; exit 1; }
@@ -38,7 +38,7 @@ cache="$RUNNER_TEMP/ha-managed-helper-cache"
 mkdir -p "$cache"
 digest=$(cd "$src" && shasum -a 256 go.mod go.sum main.go oracle.go | shasum -a 256 | awk '{print $1}')
 bin="$cache/bucket-setup-$digest"
-if [ ! -x "$bin" ]; then (cd "$src" && go build -mod=readonly -o "$bin" .); fi
+if [ ! -x "$bin" ]; then (cd "$src" && go build -tags s3,gcs,azure -mod=readonly -o "$bin" .); fi
 scratch=$(mktemp -d "$RUNNER_TEMP/ha-managed-forward.XXXXXX")
 pid=
 cleanup() {

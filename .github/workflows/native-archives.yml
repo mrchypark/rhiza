@@ -9,6 +9,9 @@ on:
         description: Existing release tag to attach the archives to
         required: true
 
+env:
+  GOFLAGS: -tags=s3,gcs,azure
+
 permissions:
   contents: write
 

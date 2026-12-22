@@ -1,4 +1,4 @@
-//go:build !no_gcs
+//go:build gcs
 
 package objstore
 
@@ -13,6 +13,8 @@ import (
 	"github.com/thanos-io/objstore"
 	"github.com/thanos-io/objstore/providers/gcs"
 )
+
+const gcsEnabled = true
 
 func newGCSBucket(cfg Config, metrics *bucketMetrics) (objstore.Bucket, error) {
 	providerConfig := gcs.DefaultConfig

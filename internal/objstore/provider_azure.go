@@ -1,4 +1,4 @@
-//go:build !no_azure
+//go:build azure
 
 package objstore
 
@@ -10,6 +10,8 @@ import (
 	"github.com/thanos-io/objstore"
 	"github.com/thanos-io/objstore/providers/azure"
 )
+
+const azureEnabled = true
 
 func newAzureBucket(cfg Config, metrics *bucketMetrics, supervised bool) (objstore.Bucket, error) {
 	providerConfig := azure.DefaultConfig

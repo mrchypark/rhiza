@@ -25,6 +25,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  GOFLAGS: -tags=s3,gcs,azure
+
 permissions:
   contents: read
 
@@ -42,7 +45,7 @@ jobs:
         run: |
           go test ./internal/objstore ./pkg/node ./pkg/network ./pkg/checkpoint ./pkg/recovery -count=1 -timeout=180s
           go test ./pkg/managedsql -count=1 -timeout=180s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection)$' -count=1 -timeout=60s
           go test ./cmd/rhiza-ha-init -run '^TestManagedReplacementLoop' -count=1 -timeout=60s
           go test ./pkg/quepaxa -run '^Test(ReadOnlyObserverWithReconfigurationNeverWritesMarker|RestoreCheckpointCompactsMarkerForReadOnlyObserver|WritableCoreRolesInstallReconfigurationMarkerOnce|ReconfigurationMarkerInstallPropagatesAppendAndSyncErrors|OpenLocalReadOnlyInspectionRequiresReadOnlyLocalWAL|LocalReadOnlyInspectionPreservesNormalAndCheckpointWALs)$' -count=1 -timeout=60s
           go test ./pkg/materializer -run '^TestSQLApplicationEvidence' -count=1 -timeout=60s
@@ -60,7 +63,7 @@ jobs:
       - name: Verify managedsql fixed-head recovery view under race detector
         run: |
           go test -race ./pkg/managedsql -count=1 -timeout=300s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection)$' -count=1 -timeout=60s
 
   fixed-head-race-core:
     runs-on: ubuntu-latest

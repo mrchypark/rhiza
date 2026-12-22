@@ -116,7 +116,7 @@ type replicaIdentity struct {
 	Voters                       []string                    `json:"voters"`
 	VerifyReconfigurationHistory bool                        `json:"verify_reconfiguration_history,omitempty"`
 	BootstrapMembers             []Member                    `json:"bootstrap_members,omitempty"`
-	ObjectStoreEnabled           bool                        `json:"object_store_enabled,omitempty"`
+	ObjectStoreEnabled           *bool                       `json:"object_store_enabled,omitempty"`
 	Provider                     string                      `json:"provider"`
 	Endpoint                     string                      `json:"endpoint"`
 	Bucket                       string                      `json:"bucket"`
@@ -237,8 +237,21 @@ func (c ReplicaConfig) hasObjectStoreConfig() bool {
 		c.ObjStoreDir != "" ||
 		c.ObjStoreBucket != "" ||
 		c.ObjStoreEndpoint != "" ||
+		c.ObjStorePrefix != "" ||
+		c.ObjStoreRegion != "" ||
+		c.ObjStoreInsecure ||
+		c.ObjStoreRetries != 0 ||
+		c.ObjStoreAccessKey != "" ||
+		c.ObjStoreSecretKey != "" ||
+		c.ObjStoreSessionToken != "" ||
+		c.ObjStoreServiceAccount != "" ||
+		c.ObjStoreAzureTenantID != "" ||
+		c.ObjStoreAzureClientID != "" ||
+		c.ObjStoreAzureClientSecret != "" ||
 		c.ObjStoreAzureStorageAccount != "" ||
-		c.ObjStoreAzureConnectionString != ""
+		c.ObjStoreAzureStorageAccountKey != "" ||
+		c.ObjStoreAzureConnectionString != "" ||
+		c.ObjStoreAzureUserAssignedID != ""
 }
 
 func (c ReplicaConfig) usesObjectStore(mode ReplicaMode, managed bool) bool {
@@ -544,7 +557,7 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 	}
 	want := replicaIdentity{ClusterID: config.ClusterID, ConfigID: 1, ReplicaID: config.ReplicaID, Voters: voters,
 		VerifyReconfigurationHistory: verification.enabled, BootstrapMembers: append([]Member(nil), verification.bootstrapMembers...),
-		ObjectStoreEnabled: useObjectStore,
+		ObjectStoreEnabled: &useObjectStore,
 		Provider:           config.ObjStoreProvider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket,
 		Directory: directory, Prefix: path.Clean(config.ObjStorePrefix), Account: config.ObjStoreAzureStorageAccount}
 	if verification.managed != nil {
@@ -557,9 +570,13 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 		if err := json.Unmarshal(data, &got); err != nil {
 			return fmt.Errorf("decode replica identity: %w", err)
 		}
+		gotEnabled := got.Provider != "" || got.Endpoint != "" || got.Bucket != "" || got.Directory != "" || got.Account != ""
+		if got.ObjectStoreEnabled != nil {
+			gotEnabled = *got.ObjectStoreEnabled
+		}
 		if !sameReplicaProfile(got.ManagedProfile, want.ManagedProfile) || !slices.Equal(got.Voters, want.Voters) || got.ClusterID != want.ClusterID || got.ConfigID != want.ConfigID ||
 			got.VerifyReconfigurationHistory != want.VerifyReconfigurationHistory || !slices.Equal(got.BootstrapMembers, want.BootstrapMembers) ||
-			got.ObjectStoreEnabled != want.ObjectStoreEnabled ||
+			gotEnabled != useObjectStore ||
 			got.ReplicaID != want.ReplicaID || got.Provider != want.Provider || got.Endpoint != want.Endpoint ||
 			got.Bucket != want.Bucket || got.Directory != want.Directory || got.Prefix != want.Prefix || got.Account != want.Account {
 			return fmt.Errorf("replica data directory identity mismatch")

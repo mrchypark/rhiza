@@ -70,7 +70,7 @@ for item in base-1 candidate-1 candidate-2 base-2; do
   name=${item%-*}
   echo "running $item"
   status=0
-  (cd "$tmp/$name" && RHIZA_LOCAL_COMPACTION_EVIDENCE=1 CGO_ENABLED=1 go test -v -count=1 -tags rhiza_local_testhooks -timeout=10m ./pkg/node -run '^TestLocalCompactionCIEvidence$') > "$evidence/$item.log" 2>&1 || status=$?
+  (cd "$tmp/$name" && RHIZA_LOCAL_COMPACTION_EVIDENCE=1 CGO_ENABLED=1 go test -v -count=1 -tags rhiza_local_testhooks,s3,gcs,azure -timeout=10m ./pkg/node -run '^TestLocalCompactionCIEvidence$') > "$evidence/$item.log" 2>&1 || status=$?
   printf '%s\n' "$status" > "$evidence/$item.exit"
   if [ "$status" -ne 0 ]; then cat "$evidence/$item.log"; overall=1; fi
   rg 'LOCAL_COMPACTION_(EVIDENCE|RESTORE)' "$evidence/$item.log" || true

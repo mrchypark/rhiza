@@ -89,6 +89,7 @@ fn main() {
                 .env("GOARCH", go_arch)
                 .args([
                     "build",
+                    "-tags=s3,gcs,azure",
                     "-trimpath",
                     "-buildmode=c-archive",
                     "-ldflags=-s -w",

@@ -1,4 +1,4 @@
-//go:build no_gcs
+//go:build !gcs
 
 package objstore
 
@@ -9,8 +9,10 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
+const gcsEnabled = false
+
 func newGCSBucket(Config, *bucketMetrics) (objstore.Bucket, error) {
-	return nil, fmt.Errorf("gcs provider is disabled in this build (no_gcs)")
+	return nil, fmt.Errorf("gcs provider is disabled in this build (rebuild with -tags gcs)")
 }
 
 func isGCSBucket(objstore.Bucket) bool { return false }
