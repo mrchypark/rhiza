@@ -762,7 +762,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 						continue
 					}
 					wantJSON, _ := json.Marshal(expectedCtr[key])
-					if isPrimary && key == "env" && len(profiles) > 0 {
+					if key == "env" && len(profiles) > 0 {
 						if !embeddedEnvironmentJSONEqual(raw, wantJSON) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}

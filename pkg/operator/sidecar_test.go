@@ -270,3 +270,88 @@ func TestManagedPVCGuardBootstrapInitIncludesStatefulIdentity(t *testing.T) {
 		t.Fatalf("expected PVC+Guard bootstrap init template to match configured stateful identity")
 	}
 }
+
+func TestGuardProbeContainerWithSidecarReordered(t *testing.T) {
+	pod := object{
+		"metadata": object{},
+		"spec": object{
+			"containers": []any{
+				object{"name": "app"},
+				object{"name": "sidecar"},
+			},
+		},
+		"status": object{
+			"phase": "Running",
+			"containerStatuses": []any{
+				object{
+					"name":  "sidecar",
+					"ready": false,
+					"state": object{"waiting": object{"reason": "PodInitializing"}},
+				},
+				object{
+					"name":  "app",
+					"ready": true,
+					"state": object{"running": object{"startedAt": "2026-12-22T00:00:00Z"}},
+				},
+			},
+		},
+	}
+	if !guardProbeRunning(pod) {
+		t.Fatalf("expected guardProbeRunning to find primary container 'app' despite reordered sidecar")
+	}
+	status, state := guardProbeContainer(pod)
+	if status["name"] != "app" || state["running"] == nil {
+		t.Fatalf("unexpected guardProbeContainer result: status=%v state=%v", status, state)
+	}
+}
+
+func TestPrimaryContainerStatusIDReordered(t *testing.T) {
+	var pod transitionPod
+	pod.Spec.Containers = []struct {
+		Name               string
+		RestartPolicy      *string
+		RestartPolicyRules []json.RawMessage
+	}{
+		{Name: "app"},
+		{Name: "sidecar"},
+	}
+	pod.Status.ContainerStatuses = []struct {
+		Name         string
+		ContainerID  string
+		Ready        bool
+		RestartCount *int
+		LastState    map[string]json.RawMessage
+		State        struct {
+			Running, Waiting *json.RawMessage
+			Terminated       *struct {
+				ExitCode    *int
+				Reason      string
+				Signal      int
+				ContainerID string
+			}
+		}
+	}{
+		{Name: "sidecar", ContainerID: "sidecar-id"},
+		{Name: "app", ContainerID: "app-id"},
+	}
+	id, ok := primaryContainerStatusID(pod)
+	if !ok || id != "app-id" {
+		t.Fatalf("primaryContainerStatusID = (%q, %v), want (\"app-id\", true)", id, ok)
+	}
+}
+
+func TestValidNoPVCImageUpdateRejectsSidecarImageChange(t *testing.T) {
+	oldImg := "example.com/app@sha256:" + strings.Repeat("1", 64)
+	newImg := "example.com/app@sha256:" + strings.Repeat("2", 64)
+	newSidecar := "example.com/sidecar@sha256:" + strings.Repeat("3", 64)
+	oldW := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
+	nextPrimary := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(newImg)}}}
+	if !validNoPVCImageUpdate(oldW, nextPrimary) {
+		t.Fatalf("expected primary @sha256 image upgrade with unchanged sidecar to be allowed")
+	}
+	nextSidecar := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
+	nextSidecar.PodTemplate.Spec.Containers[1].Image = newSidecar
+	if validNoPVCImageUpdate(oldW, nextSidecar) {
+		t.Fatalf("expected sidecar image change on NoPVC cluster to be rejected")
+	}
+}

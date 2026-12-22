@@ -219,7 +219,11 @@ func (w *WorkloadTransition) readRoster(ctx context.Context, kube *Kubernetes, s
 		if err := w.checkPod(p, stopped); err != nil {
 			return nil, err
 		}
-		roster[i] = WorkloadTransitionPod{m.Name, m.UID, w.NodeIDs[i], p.Status.ContainerStatuses[0].ContainerID, owner.Name, owner.UID}
+		containerID, ok := primaryContainerStatusID(p)
+		if !ok {
+			return nil, fmt.Errorf("ambiguous transition container identity")
+		}
+		roster[i] = WorkloadTransitionPod{m.Name, m.UID, w.NodeIDs[i], containerID, owner.Name, owner.UID}
 	}
 	if len(seen) != len(roster) {
 		return nil, fmt.Errorf("incomplete transition Pod roster")
@@ -234,6 +238,19 @@ func transitionPodName(name string) bool {
 		}
 	}
 	return len(name) <= 253
+}
+
+func primaryContainerStatusID(p transitionPod) (string, bool) {
+	if len(p.Spec.Containers) == 0 || p.Spec.Containers[0].Name == "" {
+		return "", false
+	}
+	name := p.Spec.Containers[0].Name
+	for _, s := range p.Status.ContainerStatuses {
+		if s.Name == name && s.ContainerID != "" {
+			return s.ContainerID, true
+		}
+	}
+	return "", false
 }
 
 func (w WorkloadTransition) checkPod(p transitionPod, stopped bool) error {
@@ -383,7 +400,8 @@ func (w WorkloadTransition) setHold(ctx context.Context, kube *Kubernetes, p Wor
 	if err := w.checkPod(pod, !add); err != nil {
 		return err
 	}
-	if pod.Status.ContainerStatuses[0].ContainerID != p.ContainerID {
+	containerID, ok := primaryContainerStatusID(pod)
+	if !ok || containerID != p.ContainerID {
 		return fmt.Errorf("transition container changed before hold update")
 	}
 	if add {

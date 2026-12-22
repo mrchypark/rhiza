@@ -561,6 +561,9 @@ func validNoPVCImageUpdate(old, next V1Alpha2Workload) bool {
 		return false
 	}
 	for i := range a {
+		if i > 0 && a[i].Image != b[i].Image {
+			return false
+		}
 		if a[i].Image != b[i].Image && !pinnedGuardImage(b[i].Image) {
 			return false
 		}

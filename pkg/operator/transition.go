@@ -45,9 +45,14 @@ func verifyCleanTransitionExit(pod transitionPod) error {
 		}
 		statuses[s.Name] = i
 	}
+	seenSpec := make(map[string]bool, len(pod.Spec.Containers))
 	for _, container := range pod.Spec.Containers {
+		if container.Name == "" || seenSpec[container.Name] {
+			return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
+		}
+		seenSpec[container.Name] = true
 		idx, ok := statuses[container.Name]
-		if container.Name == "" || !ok || container.RestartPolicy != nil || len(container.RestartPolicyRules) > 0 {
+		if !ok || container.RestartPolicy != nil || len(container.RestartPolicyRules) > 0 {
 			return fmt.Errorf("transition Pod has ambiguous container or restart evidence")
 		}
 		observed := pod.Status.ContainerStatuses[idx]

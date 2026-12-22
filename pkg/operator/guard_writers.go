@@ -143,16 +143,25 @@ func guardProbeContainer(pod object) (status, state object) {
 	}
 	main := list(nested(pod, "spec", "containers"))
 	statuses := list(nested(pod, "status", "containerStatuses"))
-	if len(main) != 1 || len(statuses) != 1 {
+	if len(main) == 0 || len(statuses) != len(main) {
 		return nil, nil
 	}
 	name := str(asObject(main[0])["name"])
-	status = asObject(statuses[0])
-	state = asObject(status["state"])
-	if name == "" || status["name"] != name || len(state) != 1 {
+	if name == "" {
 		return nil, nil
 	}
-	return status, state
+	for _, entry := range statuses {
+		cand := asObject(entry)
+		if cand["name"] != name {
+			continue
+		}
+		state = asObject(cand["state"])
+		if len(state) != 1 {
+			return nil, nil
+		}
+		return cand, state
+	}
+	return nil, nil
 }
 
 // Only source loss observations reach this path, after writer verification
@@ -453,7 +462,7 @@ func checkGuardPod(live, expected object) error {
 				}
 			}
 			for _, field := range []string{"name", "image", "args", "command", "env"} {
-				if field == "env" && key == "containers" && nested(w, "readinessProbe", "httpGet") != nil && embeddedEnvironmentJSONEqual(mustMarshal(c[field]), mustMarshal(w[field])) {
+				if field == "env" && key == "containers" && embeddedEnvironmentJSONEqual(mustMarshal(c[field]), mustMarshal(w[field])) {
 					continue
 				}
 				if !sameJSON(mustMarshal(c[field]), mustMarshal(w[field])) {
