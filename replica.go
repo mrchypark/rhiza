@@ -47,12 +47,6 @@ type ReplicaConfig struct {
 	MaxConcurrentReads int
 	MaxLongPollReads   int
 
-	// EnableObjectStore opts OpenLearner into object-storage checkpoint and
-	// archive sync. When false and no ObjStore* fields are supplied, OpenLearner
-	// runs in peer-only mode without opening any object storage bucket.
-	// Setting any ObjStore* field also enables object storage for backwards
-	// compatibility. OpenReadReplica and managed replica mode always enable it.
-	EnableObjectStore              bool
 	ObjStoreEndpoint               string
 	ObjStoreBucket                 string
 	ObjStoreProvider               string
@@ -75,6 +69,12 @@ type ReplicaConfig struct {
 	// LocalGraphNodePropertyIndexes are node-local derived indexes. Rhiza
 	// reconciles them when the replica opens and after checkpoint restore.
 	LocalGraphNodePropertyIndexes []GraphNodePropertyIndex
+	// EnableObjectStore opts OpenLearner into object-storage checkpoint and
+	// archive sync. When false and no ObjStore* fields are supplied, OpenLearner
+	// runs in peer-only mode without opening any object storage bucket.
+	// Setting any ObjStore* field also enables object storage for backwards
+	// compatibility. OpenReadReplica and managed replica mode always enable it.
+	EnableObjectStore bool
 }
 
 // ReplicaHistoryVerificationConfig opts a replica observer into verification

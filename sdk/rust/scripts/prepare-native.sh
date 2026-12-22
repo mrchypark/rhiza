@@ -265,7 +265,7 @@ esac
 # (even as embedded data) on any supported target. Compare the complete
 # selected Go input lists before and after pruning, not just import paths.
 vendor_inputs() {
-    for tags in '' purego noasm purego,noasm race; do
+    for tags in s3,gcs,azure s3,gcs,azure,purego s3,gcs,azure,noasm s3,gcs,azure,purego,noasm s3,gcs,azure,race; do
         inputs="$filter_dir/$target.$tags.inputs"
         (
             cd "$native_dir"
@@ -290,7 +290,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     (
         cd "$native_dir"
         CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
-            go list -mod=vendor -deps -f '{{printf "%s\t%s" .ImportPath .Dir}}' ./cmd/rhiza-ffi
+            go list -tags=s3,gcs,azure -mod=vendor -deps -f '{{printf "%s\t%s" .ImportPath .Dir}}' ./cmd/rhiza-ffi
     ) > "$package_list"
     awk -F '\t' 'NF != 2 || $1 == "" || $2 == "" { bad=1 } END { if (NR == 0 || bad) exit 1 }' "$package_list" || {
         echo "FAIL invalid Go package metadata for $target" >&2
@@ -611,7 +611,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
         darwin-amd64) target_os=darwin; target_arch=amd64 ;;
         darwin-arm64) target_os=darwin; target_arch=arm64 ;;
     esac
-    for tags in '' purego noasm purego,noasm race; do
+    for tags in s3,gcs,azure s3,gcs,azure,purego s3,gcs,azure,noasm s3,gcs,azure,purego,noasm s3,gcs,azure,race; do
         (
             cd "$native_dir"
             CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
@@ -656,7 +656,7 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     (
         cd "$native_dir"
         CGO_ENABLED=1 GOOS="$target_os" GOARCH="$target_arch" GOWORK=off \
-            go list -mod=vendor -deps -f '{{printf "%s\t%s" .ImportPath .Dir}}' ./cmd/rhiza-ffi
+            go list -tags=s3,gcs,azure -mod=vendor -deps -f '{{printf "%s\t%s" .ImportPath .Dir}}' ./cmd/rhiza-ffi
     ) > "$package_list"
     awk -F '\t' 'NF != 2 || $1 == "" || $2 == "" { bad=1 } END { if (NR == 0 || bad) exit 1 }' "$package_list" || {
         echo "FAIL invalid post-filter Go package metadata for $target" >&2
