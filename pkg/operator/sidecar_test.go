@@ -132,8 +132,8 @@ func TestValidateSupervisedPodWithSidecar(t *testing.T) {
 			},
 		},
 	}
-	if err := validateSupervisedPod(pod); err != nil {
-		t.Fatalf("expected supervised pod with safe sidecar to pass, got: %v", err)
+	if err := validateSupervisedPod(pod); err == nil {
+		t.Fatalf("expected supervised pod with unsupervised sidecar to be rejected fail-closed")
 	}
 	bad := object{
 		"metadata": object{
