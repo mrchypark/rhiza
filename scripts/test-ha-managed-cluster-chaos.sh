@@ -352,7 +352,7 @@ managed_bucket_setup() {
   bucket_pid=$!
   forward_port "$private/bucket-forward.log" "$bucket_pid"
   # Reuse the exact actual SDK helper; no ambient provider credentials or cloud.
-  (cd scripts/ha-managed-bucket-setup-src && go build -mod=readonly -o "$RUNNER_TEMP/ha-managed-cluster-bucket-setup" .)
+  (cd scripts/ha-managed-bucket-setup-src && go build -tags s3,gcs,azure -mod=readonly -o "$RUNNER_TEMP/ha-managed-cluster-bucket-setup" .)
   "$RUNNER_TEMP/ha-managed-cluster-bucket-setup" "http://127.0.0.1:$port" "$bucket"
   kill "$bucket_pid"
   wait "$bucket_pid" 2>/dev/null || :

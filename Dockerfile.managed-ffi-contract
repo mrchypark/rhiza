@@ -7,9 +7,9 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator
+    CGO_ENABLED=0 GOOS=linux go build -tags s3,gcs,azure -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' -o rhiza-ha-init ./cmd/rhiza-ha-init
+    CGO_ENABLED=0 GOOS=linux go build -tags s3,gcs,azure -trimpath -ldflags='-s -w' -o rhiza-ha-init ./cmd/rhiza-ha-init
 
 # SDK build.rs accepts linux-gnu, not musl. Digest verified at the official
 # registry library/rust manifest endpoint (1.98.0-bookworm).
@@ -19,7 +19,7 @@ ENV PATH="/usr/local/go/bin:${PATH}" GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/
 WORKDIR /app
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go test -trimpath -ldflags='-s -w' -tags rhiza_local_testhooks -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi
+    CGO_ENABLED=1 go test -trimpath -ldflags='-s -w' -tags rhiza_local_testhooks,s3,gcs,azure -c -o rhiza-managed-ffi-contract ./cmd/rhiza-ffi
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=1 go test -trimpath -ldflags='-s -w' -c -o rhiza-managed-materializer-contract ./pkg/materializer
 # This links the actual adjacent Go C archive, not a prebuilt substitute.

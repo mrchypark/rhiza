@@ -132,7 +132,7 @@ if [ "$ffi_required" -eq 1 ]; then
  [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ] || { echo 'required S3 FFI qualification needs Linux CI' >&2; exit 1; }
  : "${RUNNER_TEMP:?}"
  ffi_evidence=$(mktemp -d "$RUNNER_TEMP/rhiza-embedded-ffi.XXXXXX")
- CGO_ENABLED=1 go test -c -o "$run_dir/ffi.test" ./cmd/rhiza-ffi > "$ffi_evidence/build.log" 2>&1 &
+ CGO_ENABLED=1 go test -tags s3,gcs,azure -c -o "$run_dir/ffi.test" ./cmd/rhiza-ffi > "$ffi_evidence/build.log" 2>&1 &
  ffi_child=$!
  ffi_wait || { status=$?; cat "$ffi_evidence/build.log" >&2; exit "$status"; }
  "$run_dir/ffi.test" -test.list "$ffi_pattern" > "$ffi_evidence/selected-tests.txt"
@@ -140,9 +140,9 @@ if [ "$ffi_required" -eq 1 ]; then
  { git rev-parse HEAD; go version; printf 'CGO_ENABLED=1\n'; shasum -a 256 "$run_dir/ffi.test"; } > "$ffi_evidence/source.txt"
 fi
 if [ "$retention_required" -eq 1 ]; then
- CGO_ENABLED=0 GOOS=linux GOARCH="$arch" TMPDIR=/tmp go test -tags rhiza_local_testhooks -c -o "$run_dir/embedded.test" .
+ CGO_ENABLED=0 GOOS=linux GOARCH="$arch" TMPDIR=/tmp go test -tags rhiza_local_testhooks,s3,gcs,azure -c -o "$run_dir/embedded.test" .
 else
- CGO_ENABLED=0 GOOS=linux GOARCH="$arch" TMPDIR=/tmp go test -c -o "$run_dir/embedded.test" .
+ CGO_ENABLED=0 GOOS=linux GOARCH="$arch" TMPDIR=/tmp go test -tags s3,gcs,azure -c -o "$run_dir/embedded.test" .
 fi
 cat >"$run_dir/Dockerfile" <<'DOCKERFILE'
 FROM mirror.gcr.io/library/alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
@@ -205,7 +205,7 @@ for provider in $providers; do
  if [ "$provider" = s3 ] && [ "$ffi_required" -eq 1 ]; then
   # Run first: genesis requires an unused literal "bucket". Share only the
   # disposable emulator's network namespace, not its filesystem or host ports.
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$run_dir/guard.test" ./pkg/managedsql
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -tags s3,gcs,azure -c -o "$run_dir/guard.test" ./pkg/managedsql
   guard_id=$(docker create --label rhiza.embedded-test="$run_name" --network "container:$id" \
    -e "RHIZA_EMBEDDED_GUARD_S3_ENDPOINT=127.0.0.1:$port" --entrypoint /guard.test "$image" \
    -test.run '^TestEmbeddedGuardedGenerationTransition$' -test.v -test.count=1 -test.timeout=6m)

@@ -13,6 +13,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  GOFLAGS: -tags=s3,gcs,azure
+
 permissions:
   contents: read
 
@@ -553,7 +556,7 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -tags rhiza_local_testhooks .
+          go test -tags rhiza_local_testhooks,s3,gcs,azure .
           -run '^(TestLearnerHardKillAtAdoptionWALBoundaries|TestLearnerExpiredPinDuringBuildAllowsSuccessorGCAndRestart|TestLearnerExpiredPinAtManifestAllowsSuccessorGCAndRestart)$'
           -count=1 -timeout=8m
       - name: Learner checkpoint adoption crash and lease boundaries (race)
@@ -561,7 +564,7 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -race -tags rhiza_local_testhooks .
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure .
           -run '^(TestLearnerHardKillAtAdoptionWALBoundaries|TestLearnerExpiredPinDuringBuildAllowsSuccessorGCAndRestart|TestLearnerExpiredPinAtManifestAllowsSuccessorGCAndRestart)$'
           -count=1 -timeout=8m
       - name: Graph cancellation, close, and reentrant context boundaries
@@ -569,14 +572,14 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: |
-          go test -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
-          go test -race -tags rhiza_local_testhooks ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/materializer -run '^(TestCheckpointCanceledAfterGraphBackup|TestCheckpointCancelAndCloseStatePriority|TestCheckpointGraphBackupConcurrentClose|TestGraphReadConcurrentCloseReentrantContext|TestGraphReadFinalCancelMappingPreservesContext|TestGraphReadFinalCancelMappingRechecksState)$' -count=1 -timeout=1m
       - name: Node foreground certified GC preparation and attribution
         if: matrix.lane == 'boundaries-fg'
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -tags rhiza_local_testhooks ./pkg/node ./pkg/checkpoint ./pkg/network
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/checkpoint ./pkg/network
           -run '^(TestNodeForegroundCertifiedGCPreparationRequiresRealSealAndCurrent|TestNodeForegroundPreparationUsesFreshCanceledContexts|TestNodeForegroundPreparationDeadlineBridge|TestNodeArchiveExtentAttributionRowGate|TestNodeForegroundPublisherBusyCollectorBoundsConcurrentEvents|TestNodeForegroundArchiveBusy.*|TestNodeForegroundRecoveryPin.*|TestNodeForegroundOverloadSiteCollectorCountsFixedNames|TestCheckpointClaimLifecycle.*|TestNodeForegroundClaimLifecycle.*|TestNodeForegroundCheckpointClaimRetry.*|TestNodeForegroundBatchAdmissionCollectorAggregatesConcurrentEvents|TestInternalBatchAdmissionTaggedObserverAndDirectControlIsolation)$'
           -count=1 -timeout=1m
       - name: Node foreground certified GC preparation and attribution (race)
@@ -584,7 +587,7 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -race -tags rhiza_local_testhooks ./pkg/node ./pkg/checkpoint
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/checkpoint
           -run '^(TestNodeForegroundCertifiedGCPreparationRequiresRealSealAndCurrent|TestNodeForegroundPreparationUsesFreshCanceledContexts|TestNodeForegroundPreparationDeadlineBridge|TestNodeArchiveExtentAttributionRowGate|TestNodeForegroundPublisherBusyCollectorBoundsConcurrentEvents|TestNodeForegroundArchiveBusy.*|TestNodeForegroundRecoveryPin.*|TestNodeForegroundOverloadSiteCollectorCountsFixedNames|TestCheckpointClaimLifecycle.*|TestNodeForegroundClaimLifecycle.*|TestNodeForegroundCheckpointClaimRetry.*)$'
           -count=1 -timeout=1m
       - name: Terminal decision handshake cancellation
@@ -592,50 +595,50 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: |
-          go test -tags rhiza_local_testhooks ./pkg/network -run '^(TestTerminalDecisionCancelsUnneededPeerHandshake|TestServerGraphBatcherConstructedExactlyOnce|TestServerGraphBatcherPolicyAndClose)$' -count=1 -timeout=30s
-          go test -tags rhiza_local_testhooks ./pkg/network -run '^TestPostSubmitKVSecondLookupFailureIsUnknown$' -count=1 -timeout=30s
-          go test -tags rhiza_local_testhooks ./pkg/network -run '^(TestPostSubmitCertifiedExpirationOutsideBatcher|TestPostSubmitMissingReceiptBeforeProposerReturns)$' -count=1 -timeout=3m
-          go test -race -tags rhiza_local_testhooks ./pkg/network -run '^(TestPostSubmitCertifiedExpirationOutsideBatcher|TestPostSubmitMissingReceiptBeforeProposerReturns)$' -count=1 -timeout=3m
-          go test -tags rhiza_local_testhooks ./cmd/rhiza-ffi -run '^(TestManagedGraphStartupObserverPreservesFailureBoundary|TestManagedMutationDiagnosticPreservesWireAndRedacts|TestManagedStartupDiagnosticPreservesCodeAndRedactsCause|TestManagedReadyDiagnosticPreservesBoolABIAndRedactsCause)$' -count=1 -timeout=30s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedSQLCertifiedRecoveryGapHoldsPushAndPeriodicPull|TestManagedSQLRetainedOriginalAppliesCertifiedSuffixBeforeFinalize)$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedGraphLongPollCloseCancelsBorrow|TestManagedGraphActualUnknownRetainsNativeOriginal|TestManagedGraphInitialRootBlocksApplicationAndHonorsCancellation|TestManagedGraphInitialRootCloseCancelsBackgroundWait|TestManagedGraphInitialRootPUTReadFailureScope)$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedGraphPendingLearnedSlotMatchesExactTarget|TestManagedGraphPublic(RecoveryHealsPendingWithoutProposal|LinearizableReadHealsPendingWithoutProposal|NewWriteHealsPendingWithoutResubmission|RestartHealsCertifiedNativePending))$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphPublic(PublisherCreatesCertifiedPairAndSuffix|RestartInstallsCertifiedPairAndSuffix)$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphOriginalOpensAfterControlHeadBeforeFirstQCKP$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphPublicNodeRecoversRetainedInstallAndLaterSuffix$' -count=1 -timeout=60s -v
-          go test -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedGraphStartupInstallPreparedLearner' -count=1 -timeout=60s -v
-          go test -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedAppendOnly(OpenFailureDoesNotPublishDuringAbortCleanup|NormalShutdownArchivesExistingCertifiedSuffix)$' -count=1 -timeout=60s -v
-          go test -tags rhiza_local_testhooks ./pkg/node ./pkg/quepaxa -run '^(TestManagedGraphHigherFenceWithOlderRecordedSealMakesCertifiedProgress|TestCertifiedCheckpointRedeliveryPreservesFailedSync|TestCertifiedCheckpointRedeliveryPreservesCanceledSync|TestManagedGraphStalePromotionAuthenticatesNewerLocator|TestManagedGraphReconcileRefusesUncertifiedNativeStateBeforeOpen)$' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/network -run '^TestOverload(MutationAdmissionEmitsFixedSite|QueueReservationEmitsFixedSite|InputChannelFullEmitsFixedSite|WorkerInflightBytesEmitsFixedSite|ProposalAdmissionSubtypeEmitsFixedSite)$' -count=1 -timeout=30s
-          go test -tags rhiza_local_testhooks ./pkg/node -run '^TestAdvanceCheckpointReadBarriersRetriesRealPreAdmissionRefusal$' -count=1 -timeout=30s
-          go test -tags rhiza_local_testhooks ./pkg/recovery -run '^(TestArchiveCleanupReusesUnchangedPrefixAfterRealHeadConflict|TestArchiveCleanupReuseRequiresExactBaseAndRefPrefix|TestArchiveCleanupIncrementalPackingMatchesFullAtBoundaries|TestArchiveCleanupAmbiguousPublicationReloadsCommittedHead|TestArchiveCleanupCanceledAfterHeadConflictDoesNotRepublish)$' -count=1 -timeout=2m
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^(TestTerminalDecisionCancelsUnneededPeerHandshake|TestServerGraphBatcherConstructedExactlyOnce|TestServerGraphBatcherPolicyAndClose)$' -count=1 -timeout=30s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^TestPostSubmitKVSecondLookupFailureIsUnknown$' -count=1 -timeout=30s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^(TestPostSubmitCertifiedExpirationOutsideBatcher|TestPostSubmitMissingReceiptBeforeProposerReturns)$' -count=1 -timeout=3m
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^(TestPostSubmitCertifiedExpirationOutsideBatcher|TestPostSubmitMissingReceiptBeforeProposerReturns)$' -count=1 -timeout=3m
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./cmd/rhiza-ffi -run '^(TestManagedGraphStartupObserverPreservesFailureBoundary|TestManagedMutationDiagnosticPreservesWireAndRedacts|TestManagedStartupDiagnosticPreservesCodeAndRedactsCause|TestManagedReadyDiagnosticPreservesBoolABIAndRedactsCause)$' -count=1 -timeout=30s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedSQLCertifiedRecoveryGapHoldsPushAndPeriodicPull|TestManagedSQLRetainedOriginalAppliesCertifiedSuffixBeforeFinalize)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedGraphLongPollCloseCancelsBorrow|TestManagedGraphActualUnknownRetainsNativeOriginal|TestManagedGraphInitialRootBlocksApplicationAndHonorsCancellation|TestManagedGraphInitialRootCloseCancelsBackgroundWait|TestManagedGraphInitialRootPUTReadFailureScope)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedGraphPendingLearnedSlotMatchesExactTarget|TestManagedGraphPublic(RecoveryHealsPendingWithoutProposal|LinearizableReadHealsPendingWithoutProposal|NewWriteHealsPendingWithoutResubmission|RestartHealsCertifiedNativePending))$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphPublic(PublisherCreatesCertifiedPairAndSuffix|RestartInstallsCertifiedPairAndSuffix)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphOriginalOpensAfterControlHeadBeforeFirstQCKP$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphPublicNodeRecoversRetainedInstallAndLaterSuffix$' -count=1 -timeout=60s -v
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedGraphStartupInstallPreparedLearner' -count=1 -timeout=60s -v
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedAppendOnly(OpenFailureDoesNotPublishDuringAbortCleanup|NormalShutdownArchivesExistingCertifiedSuffix)$' -count=1 -timeout=60s -v
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/quepaxa -run '^(TestManagedGraphHigherFenceWithOlderRecordedSealMakesCertifiedProgress|TestCertifiedCheckpointRedeliveryPreservesFailedSync|TestCertifiedCheckpointRedeliveryPreservesCanceledSync|TestManagedGraphStalePromotionAuthenticatesNewerLocator|TestManagedGraphReconcileRefusesUncertifiedNativeStateBeforeOpen)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^TestOverload(MutationAdmissionEmitsFixedSite|QueueReservationEmitsFixedSite|InputChannelFullEmitsFixedSite|WorkerInflightBytesEmitsFixedSite|ProposalAdmissionSubtypeEmitsFixedSite)$' -count=1 -timeout=30s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestAdvanceCheckpointReadBarriersRetriesRealPreAdmissionRefusal$' -count=1 -timeout=30s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/recovery -run '^(TestArchiveCleanupReusesUnchangedPrefixAfterRealHeadConflict|TestArchiveCleanupReuseRequiresExactBaseAndRefPrefix|TestArchiveCleanupIncrementalPackingMatchesFullAtBoundaries|TestArchiveCleanupAmbiguousPublicationReloadsCommittedHead|TestArchiveCleanupCanceledAfterHeadConflictDoesNotRepublish)$' -count=1 -timeout=2m
       - name: Terminal decision handshake cancellation (race)
         if: matrix.lane == 'terminal-race'
         env:
           CGO_ENABLED: 1
         run: |
-          go test -race -tags rhiza_local_testhooks ./pkg/network -run '^(TestTerminalDecisionCancelsUnneededPeerHandshake|TestServerGraphBatcherConstructedExactlyOnce|TestServerGraphBatcherPolicyAndClose)$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./pkg/network -run '^TestPostSubmitKVSecondLookupFailureIsUnknown$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./cmd/rhiza-ffi -run '^(TestManagedGraphStartupObserverPreservesFailureBoundary|TestManagedMutationDiagnosticPreservesWireAndRedacts|TestManagedStartupDiagnosticPreservesCodeAndRedactsCause|TestManagedReadyDiagnosticPreservesBoolABIAndRedactsCause)$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedSQLCertifiedRecoveryGapHoldsPushAndPeriodicPull|TestManagedSQLRetainedOriginalAppliesCertifiedSuffixBeforeFinalize)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedGraphLongPollCloseCancelsBorrow|TestManagedGraphActualUnknownRetainsNativeOriginal|TestManagedGraphInitialRootBlocksApplicationAndHonorsCancellation|TestManagedGraphInitialRootCloseCancelsBackgroundWait|TestManagedGraphInitialRootPUTReadFailureScope)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestManagedGraphPendingLearnedSlotMatchesExactTarget|TestManagedGraphPublic(RecoveryHealsPendingWithoutProposal|LinearizableReadHealsPendingWithoutProposal|NewWriteHealsPendingWithoutResubmission|RestartHealsCertifiedNativePending))$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphPublic(PublisherCreatesCertifiedPairAndSuffix|RestartInstallsCertifiedPairAndSuffix)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphOriginalOpensAfterControlHeadBeforeFirstQCKP$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedGraphPublicNodeRecoversRetainedInstallAndLaterSuffix$' -count=1 -timeout=60s -v
-          go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedGraphStartupInstallPreparedLearner' -count=1 -timeout=60s -v
-          go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedAppendOnly(OpenFailureDoesNotPublishDuringAbortCleanup|NormalShutdownArchivesExistingCertifiedSuffix)$' -count=1 -timeout=60s -v
-          go test -race -tags rhiza_local_testhooks ./pkg/node ./pkg/quepaxa -run '^(TestManagedGraphHigherFenceWithOlderRecordedSealMakesCertifiedProgress|TestCertifiedCheckpointRedeliveryPreservesFailedSync|TestCertifiedCheckpointRedeliveryPreservesCanceledSync|TestManagedGraphStalePromotionAuthenticatesNewerLocator|TestManagedGraphReconcileRefusesUncertifiedNativeStateBeforeOpen)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/network -run '^TestOverload(MutationAdmissionEmitsFixedSite|QueueReservationEmitsFixedSite|InputChannelFullEmitsFixedSite|WorkerInflightBytesEmitsFixedSite|ProposalAdmissionSubtypeEmitsFixedSite)$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestAdvanceCheckpointReadBarriersRetriesRealPreAdmissionRefusal$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./pkg/node ./pkg/network ./internal/localtesthooks -run '^(TestRetentionObservationIncludesActualProgress|TestRetentionObservationPreservesActualStageError|TestRetentionControlWaitsForAcceptedProposalAfterCancellation|TestRetentionHooksRequireExplicitOptIn)$' -count=1 -timeout=30s
-          go test -race -tags rhiza_local_testhooks ./pkg/recovery -run '^(TestArchiveCleanupReusesUnchangedPrefixAfterRealHeadConflict|TestArchiveCleanupReuseRequiresExactBaseAndRefPrefix|TestArchiveCleanupIncrementalPackingMatchesFullAtBoundaries|TestArchiveCleanupAmbiguousPublicationReloadsCommittedHead|TestArchiveCleanupCanceledAfterHeadConflictDoesNotRepublish)$' -count=1 -timeout=2m
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^(TestTerminalDecisionCancelsUnneededPeerHandshake|TestServerGraphBatcherConstructedExactlyOnce|TestServerGraphBatcherPolicyAndClose)$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^TestPostSubmitKVSecondLookupFailureIsUnknown$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./cmd/rhiza-ffi -run '^(TestManagedGraphStartupObserverPreservesFailureBoundary|TestManagedMutationDiagnosticPreservesWireAndRedacts|TestManagedStartupDiagnosticPreservesCodeAndRedactsCause|TestManagedReadyDiagnosticPreservesBoolABIAndRedactsCause)$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedSQLCertifiedRecoveryGapHoldsPushAndPeriodicPull|TestManagedSQLRetainedOriginalAppliesCertifiedSuffixBeforeFinalize)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedGraphLongPollCloseCancelsBorrow|TestManagedGraphActualUnknownRetainsNativeOriginal|TestManagedGraphInitialRootBlocksApplicationAndHonorsCancellation|TestManagedGraphInitialRootCloseCancelsBackgroundWait|TestManagedGraphInitialRootPUTReadFailureScope)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestManagedGraphPendingLearnedSlotMatchesExactTarget|TestManagedGraphPublic(RecoveryHealsPendingWithoutProposal|LinearizableReadHealsPendingWithoutProposal|NewWriteHealsPendingWithoutResubmission|RestartHealsCertifiedNativePending))$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphPublic(PublisherCreatesCertifiedPairAndSuffix|RestartInstallsCertifiedPairAndSuffix)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphOriginalOpensAfterControlHeadBeforeFirstQCKP$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedGraphPublicNodeRecoversRetainedInstallAndLaterSuffix$' -count=1 -timeout=60s -v
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedGraphStartupInstallPreparedLearner' -count=1 -timeout=60s -v
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedAppendOnly(OpenFailureDoesNotPublishDuringAbortCleanup|NormalShutdownArchivesExistingCertifiedSuffix)$' -count=1 -timeout=60s -v
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/quepaxa -run '^(TestManagedGraphHigherFenceWithOlderRecordedSealMakesCertifiedProgress|TestCertifiedCheckpointRedeliveryPreservesFailedSync|TestCertifiedCheckpointRedeliveryPreservesCanceledSync|TestManagedGraphStalePromotionAuthenticatesNewerLocator|TestManagedGraphReconcileRefusesUncertifiedNativeStateBeforeOpen)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/network -run '^TestOverload(MutationAdmissionEmitsFixedSite|QueueReservationEmitsFixedSite|InputChannelFullEmitsFixedSite|WorkerInflightBytesEmitsFixedSite|ProposalAdmissionSubtypeEmitsFixedSite)$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestAdvanceCheckpointReadBarriersRetriesRealPreAdmissionRefusal$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/network ./internal/localtesthooks -run '^(TestRetentionObservationIncludesActualProgress|TestRetentionObservationPreservesActualStageError|TestRetentionControlWaitsForAcceptedProposalAfterCancellation|TestRetentionHooksRequireExplicitOptIn)$' -count=1 -timeout=30s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/recovery -run '^(TestArchiveCleanupReusesUnchangedPrefixAfterRealHeadConflict|TestArchiveCleanupReuseRequiresExactBaseAndRefPrefix|TestArchiveCleanupIncrementalPackingMatchesFullAtBoundaries|TestArchiveCleanupAmbiguousPublicationReloadsCommittedHead|TestArchiveCleanupCanceledAfterHeadConflictDoesNotRepublish)$' -count=1 -timeout=2m
       - name: Managed Graph certified-progress admission and marker regressions
         if: matrix.lane == 'managed'
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -tags rhiza_local_testhooks ./pkg/node ./pkg/managedsql ./pkg/quepaxa ./cmd/rhiza-ffi
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/managedsql ./pkg/quepaxa ./cmd/rhiza-ffi
           -run '^(TestManagedAddOnlyTerminalRequiresExactMemberIdentity|TestManagedScaleEnrollsLearnersSerially3To4To5|TestManagedTransitionWaitInstallsCertifiedTerminalBeforeAdmission|TestMembershipTransitionWaitDoesNotHoldHostMutex|TestManagedSQLLocalReadsRemainReadyWithoutQuorum|TestManagedLocalSQLAndKVReadsBypassWriteSerialization|TestManagedLocalGraphReadBypassesWriteSerialization|TestInternalRequestHostSerializesCloseBehindExecute|TestManagedGraphResolve.*|TestManagedGraphResolution.*|TestManagedRequestResolve.*|TestManagedRequestResolution.*|TestManagedGraphStartupPreparedLearnerAdoptsHBeforeLaterCurrentAndJ|TestCapturePreparedRepairRequiresExactRegisteredOldVoterAndFreshQuorum|TestManagedPreparedStartupRefusesUncertifiedRecorderTail|TestReplacementPlanSequenceMatchesSupportedProfiles|TestManagedGraphAppendOnlyAdmission.*|TestManagedObserved.*|TestManagedBarrierAdoptsUnobservedOriginalAtOriginalSlot|TestManagedGraphPostReadIndex.*|TestReplaceVoterCoordinatesActualPreparedLearner|TestReplaceVoterFreshInvocationCompletesActualAddThenRemove|TestReplaceVoterPromotedPreparedRestartRecoversRecordedControl|TestReplaceVoterAppendOnlyRejectsRemoveFirstBeforeRuntimeAccess|TestReplaceVoterAddFirstRejectsNonAppendOnlyBeforeRuntimeAccess|TestManagedGraphAdmission.*|TestManagedGraphInitialAdmission.*|TestManagedGraphStartupReconstruction.*|TestManagedGraphHostOperationContextRetainsCallerAndHostLifetime|TestManagedGraphAdmissionPublicHostPreservesCallerContext|TestManagedGraphLearnerAdmissionCannotProposePendingRecovery|TestManagedControlObservationRejectsMutation|TestManagedControlRequiresOwnCertificateAfterObservedBarrierCertifies|TestObserveManagedControl.*|TestUnpromotedLearnerWithoutRosterWALCannotQualifyAsVoter|TestManagedNoPVC.*|TestManagedStateWithoutContextRejectsUnstableProgressOnce|TestManagedGraphCloseCancelsActiveBackgroundAdmissionResampling|TestRuntimeProgressSnapshotIncludesActualPendingRecorder|TestPreparedCheckpointMarkersReopenAcrossCertifiedMembershipChanges|TestManagedGraphRustOffsetMaxOnPublicHost|TestManagedGraphAppliedPrefixFailureUsesOrdinaryFFIDiagnosticShape)$'
           -count=1 -timeout=5m
       - name: Managed Graph certified-progress admission and marker regressions (race)
@@ -643,7 +646,7 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -race -tags rhiza_local_testhooks ./pkg/node ./pkg/managedsql ./pkg/quepaxa ./cmd/rhiza-ffi
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/managedsql ./pkg/quepaxa ./cmd/rhiza-ffi
           -run '^(TestManagedAddOnlyTerminalRequiresExactMemberIdentity|TestManagedScaleEnrollsLearnersSerially3To4To5|TestManagedTransitionWaitInstallsCertifiedTerminalBeforeAdmission|TestMembershipTransitionWaitDoesNotHoldHostMutex|TestManagedSQLLocalReadsRemainReadyWithoutQuorum|TestManagedLocalSQLAndKVReadsBypassWriteSerialization|TestManagedLocalGraphReadBypassesWriteSerialization|TestInternalRequestHostSerializesCloseBehindExecute|TestManagedGraphResolve.*|TestManagedGraphResolution.*|TestManagedRequestResolve.*|TestManagedRequestResolution.*|TestManagedGraphStartupPreparedLearnerAdoptsHBeforeLaterCurrentAndJ|TestCapturePreparedRepairRequiresExactRegisteredOldVoterAndFreshQuorum|TestManagedPreparedStartupRefusesUncertifiedRecorderTail|TestReplacementPlanSequenceMatchesSupportedProfiles|TestManagedGraphAppendOnlyAdmission.*|TestManagedObserved.*|TestManagedBarrierAdoptsUnobservedOriginalAtOriginalSlot|TestManagedGraphPostReadIndex.*|TestReplaceVoterCoordinatesActualPreparedLearner|TestReplaceVoterFreshInvocationCompletesActualAddThenRemove|TestReplaceVoterPromotedPreparedRestartRecoversRecordedControl|TestReplaceVoterAppendOnlyRejectsRemoveFirstBeforeRuntimeAccess|TestReplaceVoterAddFirstRejectsNonAppendOnlyBeforeRuntimeAccess|TestManagedGraphAdmission.*|TestManagedGraphInitialAdmission.*|TestManagedGraphStartupReconstruction.*|TestManagedGraphHostOperationContextRetainsCallerAndHostLifetime|TestManagedGraphAdmissionPublicHostPreservesCallerContext|TestManagedGraphLearnerAdmissionCannotProposePendingRecovery|TestManagedControlObservationRejectsMutation|TestManagedControlRequiresOwnCertificateAfterObservedBarrierCertifies|TestObserveManagedControl.*|TestUnpromotedLearnerWithoutRosterWALCannotQualifyAsVoter|TestManagedNoPVC.*|TestManagedStateWithoutContextRejectsUnstableProgressOnce|TestManagedGraphCloseCancelsActiveBackgroundAdmissionResampling|TestRuntimeProgressSnapshotIncludesActualPendingRecorder|TestPreparedCheckpointMarkersReopenAcrossCertifiedMembershipChanges|TestManagedGraphRustOffsetMaxOnPublicHost|TestManagedGraphAppliedPrefixFailureUsesOrdinaryFFIDiagnosticShape)$'
           -count=1 -timeout=5m
       - name: Managed explicit voter leave
@@ -651,16 +654,16 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: |
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
-          go test -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedExplicitLeave' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^(TestFrozenReplicaLeaveRequiresExactRetainedTarget|TestFrozenReplicaLeaveRequiresStepBinding|TestManagedTenVoterLeaveCompletesWithUnavailableRetiree|TestManagedExternalClosedLeaveResumesFrozenRemoval|TestManagedExternalUpRenewalAfterRevisionChange)$' -count=1 -timeout=60s
       - name: Managed checkpoint durability and retained reopen
         if: matrix.lane == 'managed-ckpt'
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -tags rhiza_local_testhooks ./pkg/node ./pkg/network ./pkg/managedsql
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/network ./pkg/managedsql
           -run '^(TestManagedGraphAppliedHintCertificateSurvivesWALReopen|TestManagedGraphAdoptionReopen.*|TestServerCertifiedHintReplayPersistsBeforeApply|TestManagedInitialAdmissionCutAllowsOnlyLaterRecorderProgress|TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection|TestInternalRequestActualPostApplyCancellationRecoversExactOriginalWithControlISR|TestInternalRequestReopenedKVInitialAdmissionRetainsOwnedCutAcrossControlISR|TestInternalRequestReopenedKVInitialAdmissionRejectsApplicationISRAfterOwnedCut|TestManagedRequestStartupRetainsSelectedSealAcrossLaterCertifiedQCKP)$'
           -count=1 -timeout=60s
       - name: Managed checkpoint durability and retained reopen (race)
@@ -668,7 +671,7 @@ jobs:
         env:
           CGO_ENABLED: 1
         run: >-
-          go test -race -tags rhiza_local_testhooks ./pkg/node ./pkg/network ./pkg/managedsql
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node ./pkg/network ./pkg/managedsql
           -run '^(TestManagedGraphAppliedHintCertificateSurvivesWALReopen|TestManagedGraphAdoptionReopen.*|TestServerCertifiedHintReplayPersistsBeforeApply|TestManagedInitialAdmissionCutAllowsOnlyLaterRecorderProgress|TestInternalRequestActualPostApplyCancellationRecoversExactOriginal|TestInternalRequestReopenedKVInitialAdmissionAcrossCertifiedReadBarrierDuringInspection|TestInternalRequestActualPostApplyCancellationRecoversExactOriginalWithControlISR|TestInternalRequestReopenedKVInitialAdmissionRetainsOwnedCutAcrossControlISR|TestInternalRequestReopenedKVInitialAdmissionRejectsApplicationISRAfterOwnedCut|TestManagedRequestStartupRetainsSelectedSealAcrossLaterCertifiedQCKP)$'
           -count=1 -timeout=60s
       - name: Vulnerability scan

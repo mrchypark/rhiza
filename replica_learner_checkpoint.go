@@ -14,6 +14,9 @@ import (
 )
 
 func (r *ReadReplica) advanceLearnerCheckpoint(ctx context.Context) error {
+	if r.bucket == nil || r.archive == nil {
+		return nil
+	}
 	if failure := r.checkpointFailure.Load(); failure != nil {
 		return failure.err
 	}

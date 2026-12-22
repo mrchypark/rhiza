@@ -69,6 +69,12 @@ type ReplicaConfig struct {
 	// LocalGraphNodePropertyIndexes are node-local derived indexes. Rhiza
 	// reconciles them when the replica opens and after checkpoint restore.
 	LocalGraphNodePropertyIndexes []GraphNodePropertyIndex
+	// EnableObjectStore opts OpenLearner into object-storage checkpoint and
+	// archive sync. When false and no ObjStore* fields are supplied, OpenLearner
+	// runs in peer-only mode without opening any object storage bucket.
+	// Setting any ObjStore* field also enables object storage for backwards
+	// compatibility. OpenReadReplica and managed replica mode always enable it.
+	EnableObjectStore bool
 }
 
 // ReplicaHistoryVerificationConfig opts a replica observer into verification
@@ -110,6 +116,7 @@ type replicaIdentity struct {
 	Voters                       []string                    `json:"voters"`
 	VerifyReconfigurationHistory bool                        `json:"verify_reconfiguration_history,omitempty"`
 	BootstrapMembers             []Member                    `json:"bootstrap_members,omitempty"`
+	ObjectStoreEnabled           *bool                       `json:"object_store_enabled,omitempty"`
 	Provider                     string                      `json:"provider"`
 	Endpoint                     string                      `json:"endpoint"`
 	Bucket                       string                      `json:"bucket"`
@@ -225,6 +232,35 @@ func newReplicaHistoryVerification(config ReplicaHistoryVerificationConfig) repl
 	return replicaHistoryVerification{enabled: true, bootstrapMembers: append([]Member(nil), config.BootstrapMembers...)}
 }
 
+func (c ReplicaConfig) hasObjectStoreConfig() bool {
+	return c.ObjStoreProvider != "" ||
+		c.ObjStoreDir != "" ||
+		c.ObjStoreBucket != "" ||
+		c.ObjStoreEndpoint != "" ||
+		c.ObjStorePrefix != "" ||
+		c.ObjStoreRegion != "" ||
+		c.ObjStoreInsecure ||
+		c.ObjStoreRetries != 0 ||
+		c.ObjStoreAccessKey != "" ||
+		c.ObjStoreSecretKey != "" ||
+		c.ObjStoreSessionToken != "" ||
+		c.ObjStoreServiceAccount != "" ||
+		c.ObjStoreAzureTenantID != "" ||
+		c.ObjStoreAzureClientID != "" ||
+		c.ObjStoreAzureClientSecret != "" ||
+		c.ObjStoreAzureStorageAccount != "" ||
+		c.ObjStoreAzureStorageAccountKey != "" ||
+		c.ObjStoreAzureConnectionString != "" ||
+		c.ObjStoreAzureUserAssignedID != ""
+}
+
+func (c ReplicaConfig) usesObjectStore(mode ReplicaMode, managed bool) bool {
+	if mode != ReplicaModeLearner || managed {
+		return true
+	}
+	return c.EnableObjectStore || c.hasObjectStoreConfig()
+}
+
 func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, verification replicaHistoryVerification) (_ *ReadReplica, resultErr error) {
 	if config.MaxConcurrentReads < 0 || config.MaxLongPollReads < 0 || config.MaxLongPollReads > config.MaxConcurrentReads {
 		return nil, fmt.Errorf("read admission requires 0 <= max long-poll reads <= max concurrent reads")
@@ -295,21 +331,25 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 			}
 		}
 	}
-	if config.ObjStoreProvider == "" {
-		config.ObjStoreProvider = string(objstore.ProviderS3)
-	}
-	bucketConfig := objstore.Config{
-		Provider: objstore.Provider(config.ObjStoreProvider), FilesystemDir: config.ObjStoreDir,
-		Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket, Region: config.ObjStoreRegion,
-		Insecure: config.ObjStoreInsecure, MaxRetries: config.ObjStoreRetries, AccessKey: config.ObjStoreAccessKey,
-		SecretKey: config.ObjStoreSecretKey, SessionToken: config.ObjStoreSessionToken,
-		ServiceAccount: config.ObjStoreServiceAccount, AzureTenantID: config.ObjStoreAzureTenantID,
-		AzureClientID: config.ObjStoreAzureClientID, AzureClientSecret: config.ObjStoreAzureClientSecret,
-		AzureStorageAccount: config.ObjStoreAzureStorageAccount, AzureStorageAccountKey: config.ObjStoreAzureStorageAccountKey,
-		AzureConnectionString: config.ObjStoreAzureConnectionString, AzureUserAssignedID: config.ObjStoreAzureUserAssignedID,
-	}
-	if err := objstore.ValidateConfig(bucketConfig); err != nil {
-		return nil, fmt.Errorf("invalid replica object store: %w", err)
+	useObjectStore := config.usesObjectStore(mode, verification.managed != nil)
+	var bucketConfig objstore.Config
+	if useObjectStore {
+		if config.ObjStoreProvider == "" {
+			config.ObjStoreProvider = string(objstore.ProviderS3)
+		}
+		bucketConfig = objstore.Config{
+			Provider: objstore.Provider(config.ObjStoreProvider), FilesystemDir: config.ObjStoreDir,
+			Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket, Region: config.ObjStoreRegion,
+			Insecure: config.ObjStoreInsecure, MaxRetries: config.ObjStoreRetries, AccessKey: config.ObjStoreAccessKey,
+			SecretKey: config.ObjStoreSecretKey, SessionToken: config.ObjStoreSessionToken,
+			ServiceAccount: config.ObjStoreServiceAccount, AzureTenantID: config.ObjStoreAzureTenantID,
+			AzureClientID: config.ObjStoreAzureClientID, AzureClientSecret: config.ObjStoreAzureClientSecret,
+			AzureStorageAccount: config.ObjStoreAzureStorageAccount, AzureStorageAccountKey: config.ObjStoreAzureStorageAccountKey,
+			AzureConnectionString: config.ObjStoreAzureConnectionString, AzureUserAssignedID: config.ObjStoreAzureUserAssignedID,
+		}
+		if err := objstore.ValidateConfig(bucketConfig); err != nil {
+			return nil, fmt.Errorf("invalid replica object store: %w", err)
+		}
 	}
 	if config.SyncInterval < 0 {
 		return nil, fmt.Errorf("replica sync interval must not be negative")
@@ -334,7 +374,7 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 		return nil, fmt.Errorf("acquire replica lock: %w", err)
 	}
 	r.lock = lock
-	if err := ensureReplicaIdentity(config, verification); err != nil {
+	if err := ensureReplicaIdentity(config, verification, useObjectStore); err != nil {
 		return nil, err
 	}
 	r.wal, err = qlog.Open(path.Join(config.DataDir, "qlog"))
@@ -354,6 +394,10 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	if r.managed != nil {
 		if err := r.openManagedSource(childCtx, bucketConfig, prefix); err != nil {
 			return nil, err
+		}
+	} else if !useObjectStore {
+		if err := r.material.ConfigureLocalGraphNodePropertyIndexes(config.LocalGraphNodePropertyIndexes); err != nil {
+			return nil, fmt.Errorf("configure replica graph indexes: %w", err)
 		}
 	} else {
 		if err := r.material.ConfigureLocalGraphNodePropertyIndexes(config.LocalGraphNodePropertyIndexes); err != nil {
@@ -394,6 +438,9 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 		r.transport.BindCore(newManagedPinnedClusterResolver(r.core, config.Members))
 	}
 	r.core.SetCheckpointValidator(func(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+		if r.checkpoints == nil {
+			return fmt.Errorf("checkpoint verification requires object store")
+		}
 		return r.checkpoints.Verify(ctx, uint64(seal.Index), seal.RootHash, seal.StateHash)
 	})
 	if mode == ReplicaModeLearner {
@@ -410,6 +457,10 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 				return nil, err
 			}
 			initialManagedErr = err
+		}
+	} else if !useObjectStore {
+		if err := r.syncPeer(childCtx); err != nil {
+			return nil, err
 		}
 	} else {
 		objectErr := r.syncObjectStore(childCtx)
@@ -456,7 +507,12 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 			return nil, err
 		}
 	}
-	r.api.SetObjectStoreStats(func() (map[string]uint64, bool) { return objectStatsMap(r.bucket.Stats()), true })
+	r.api.SetObjectStoreStats(func() (map[string]uint64, bool) {
+		if r.bucket == nil {
+			return nil, false
+		}
+		return objectStatsMap(r.bucket.Stats()), true
+	})
 	r.api.SetReplicaStatus(func() network.ReplicaStatus {
 		status := r.Status()
 		lag := uint64(0)
@@ -485,7 +541,7 @@ func openReplica(ctx context.Context, config ReplicaConfig, mode ReplicaMode, ve
 	return r, nil
 }
 
-func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVerification) error {
+func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVerification, useObjectStore bool) error {
 	voters := make([]string, 0, len(config.Members))
 	for _, member := range config.Members {
 		voters = append(voters, fmt.Sprintf("%s:%x", member.ID, member.PublicKey))
@@ -501,7 +557,8 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 	}
 	want := replicaIdentity{ClusterID: config.ClusterID, ConfigID: 1, ReplicaID: config.ReplicaID, Voters: voters,
 		VerifyReconfigurationHistory: verification.enabled, BootstrapMembers: append([]Member(nil), verification.bootstrapMembers...),
-		Provider: config.ObjStoreProvider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket,
+		ObjectStoreEnabled: &useObjectStore,
+		Provider:           config.ObjStoreProvider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket,
 		Directory: directory, Prefix: path.Clean(config.ObjStorePrefix), Account: config.ObjStoreAzureStorageAccount}
 	if verification.managed != nil {
 		want.ManagedProfile = &verification.managed.profile
@@ -513,8 +570,13 @@ func ensureReplicaIdentity(config ReplicaConfig, verification replicaHistoryVeri
 		if err := json.Unmarshal(data, &got); err != nil {
 			return fmt.Errorf("decode replica identity: %w", err)
 		}
+		gotEnabled := got.Provider != "" || got.Endpoint != "" || got.Bucket != "" || got.Directory != "" || got.Account != ""
+		if got.ObjectStoreEnabled != nil {
+			gotEnabled = *got.ObjectStoreEnabled
+		}
 		if !sameReplicaProfile(got.ManagedProfile, want.ManagedProfile) || !slices.Equal(got.Voters, want.Voters) || got.ClusterID != want.ClusterID || got.ConfigID != want.ConfigID ||
 			got.VerifyReconfigurationHistory != want.VerifyReconfigurationHistory || !slices.Equal(got.BootstrapMembers, want.BootstrapMembers) ||
+			gotEnabled != useObjectStore ||
 			got.ReplicaID != want.ReplicaID || got.Provider != want.Provider || got.Endpoint != want.Endpoint ||
 			got.Bucket != want.Bucket || got.Directory != want.Directory || got.Prefix != want.Prefix || got.Account != want.Account {
 			return fmt.Errorf("replica data directory identity mismatch")
@@ -611,7 +673,9 @@ func (r *ReadReplica) Sync(ctx context.Context) error {
 		err = r.syncManaged(ctx)
 	} else if r.mode == ReplicaModeLearner {
 		err = r.syncPeer(ctx)
-		if err == nil {
+		if r.bucket == nil {
+			// Peer-only learner: object store and checkpoint adoption are disabled.
+		} else if err == nil {
 			err = r.advanceLearnerCheckpoint(ctx)
 		} else if !errors.Is(err, sqlpolicy.ErrIncompatible) && ctx.Err() == nil {
 			if failure := r.checkpointFailure.Load(); failure != nil {
@@ -826,7 +890,12 @@ func (r *ReadReplica) RequestStatus(ctx context.Context, req RequestStatusReques
 	}
 	return r.api.RequestStatus(ctx, req)
 }
-func (r *ReadReplica) ObjectStoreStats() ObjectStoreStats { return r.bucket.Stats() }
+func (r *ReadReplica) ObjectStoreStats() ObjectStoreStats {
+	if r.bucket == nil {
+		return ObjectStoreStats{}
+	}
+	return r.bucket.Stats()
+}
 
 func (r *ReadReplica) Close() error {
 	r.closeOnce.Do(func() {

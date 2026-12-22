@@ -272,7 +272,7 @@ func TestHistoryAwareReplicaRequiresExactPublicBootstrapIdentity(t *testing.T) {
 	base := ReplicaConfig{ClusterID: "history", ReplicaID: "reader", DataDir: t.TempDir(), Members: []ReplicaMember{peer},
 		ObjStoreProvider: "filesystem", ObjStoreDir: t.TempDir()}
 	verification := newReplicaHistoryVerification(ReplicaHistoryVerificationConfig{BootstrapMembers: []Member{member}})
-	if err := ensureReplicaIdentity(base, verification); err != nil {
+	if err := ensureReplicaIdentity(base, verification, true); err != nil {
 		t.Fatal(err)
 	}
 	for name, mutate := range map[string]func(*replicaHistoryVerification){
@@ -285,7 +285,7 @@ func TestHistoryAwareReplicaRequiresExactPublicBootstrapIdentity(t *testing.T) {
 			changed := verification
 			changed.bootstrapMembers = append([]Member(nil), verification.bootstrapMembers...)
 			mutate(&changed)
-			if err := ensureReplicaIdentity(base, changed); err == nil || !strings.Contains(err.Error(), "identity mismatch") {
+			if err := ensureReplicaIdentity(base, changed, true); err == nil || !strings.Contains(err.Error(), "identity mismatch") {
 				t.Fatalf("identity drift error=%v", err)
 			}
 		})

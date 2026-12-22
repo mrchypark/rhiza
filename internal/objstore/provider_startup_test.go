@@ -1,4 +1,4 @@
-//go:build !no_azure
+//go:build azure
 
 package objstore
 

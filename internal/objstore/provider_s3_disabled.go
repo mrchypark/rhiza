@@ -1,4 +1,4 @@
-//go:build no_s3
+//go:build !s3
 
 package objstore
 
@@ -10,8 +10,10 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
+const s3Enabled = false
+
 func newS3Bucket(Config, *bucketMetrics) (objstore.Bucket, error) {
-	return nil, fmt.Errorf("s3 provider is disabled in this build (no_s3)")
+	return nil, fmt.Errorf("s3 provider is disabled in this build (rebuild with -tags s3)")
 }
 
 func isS3Bucket(objstore.Bucket) bool { return false }

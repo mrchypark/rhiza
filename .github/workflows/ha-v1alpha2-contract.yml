@@ -26,6 +26,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  GOFLAGS: -tags=s3,gcs,azure
+
 permissions:
   contents: read
 
@@ -69,8 +72,8 @@ jobs:
         run: go install sigs.k8s.io/kind@v0.33.0
       - name: Actual baseline managed handoff qualification
         run: |
-          go test -tags rhiza_local_testhooks ./pkg/recovery -run '^TestManagedRecoveryBeforeCoreBase$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/recovery -run '^TestManagedRecoveryBeforeCoreBase$' -count=1 -timeout=60s
+          go test -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/recovery -run '^TestManagedRecoveryBeforeCoreBase$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/recovery -run '^TestManagedRecoveryBeforeCoreBase$' -count=1 -timeout=60s
           sh scripts/ci/ha-managed-kv-old-handoff.sh
       - name: API server admission contract
         run: sh scripts/test-ha-v1alpha2-contract.sh
@@ -93,17 +96,17 @@ jobs:
           cache: true
       - name: Actual migration admission progress and authority boundaries
         run: |
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualInitialRecorderGap|RechecksActualInitialSnapshotProgress|RechecksActualFinalCutProgress|RechecksActualInspectionStartProgress|RechecksActualBeforeInspectionReplayProgress)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedInitial(OwnedCutPendingRecorder|ProgressRequiresExactAnchorAndMonotonicRuntime|FinalCheckCanceledLifetimeDoesNotRetry|FinalCheckChangedBindingDoesNotRetry|InspectionStartChangesDoNotRetry)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualInitialRecorderGap|RechecksActualInitialSnapshotProgress|RechecksActualFinalCutProgress|RechecksActualInspectionStartProgress|RechecksActualBeforeInspectionReplayProgress)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedInitial(OwnedCutPendingRecorder|ProgressRequiresExactAnchorAndMonotonicRuntime|FinalCheckCanceledLifetimeDoesNotRetry|FinalCheckChangedBindingDoesNotRetry|InspectionStartChangesDoNotRetry)$' -count=1 -timeout=60s
       - name: Reject unrecoverable cross-configuration checkpoint publication
         run: go test -race ./pkg/quepaxa -run '^(TestManagedCheckpointRejectsOldCutAfterCompletedReconfiguration|TestCheckpointPrepareRejectsCutFromBeforeCompletedReconfiguration)$' -count=1 -timeout=60s
       - name: Actual ten-voter frozen leave resume
-        run: go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedExternalTenVoterClosedLeaveResumesFrozenRemoval$' -count=1 -timeout=120s
+        run: go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedExternalTenVoterClosedLeaveResumesFrozenRemoval$' -count=1 -timeout=120s
       - name: Actual learner promotion before embedded schema startup
         run: |
-          go test -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualPreparedLearnerStartup|CloseCancelsActualLearnerStartup)$' -count=1 -timeout=60s
-          go test -race -tags rhiza_local_testhooks ./pkg/node -run '^TestManagedLearnerPromotionRequiresVerifiedStartup$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualPreparedLearnerStartup|CloseCancelsActualLearnerStartup)$' -count=1 -timeout=60s
+          go test -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^TestManagedLearnerPromotionRequiresVerifiedStartup$' -count=1 -timeout=60s
       - name: Actual genesis catch-up before embedded schema startup
         run: |
-          go test -v -race -tags rhiza_local_testhooks ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualGenesisCatchup|PeerWinsBeforeSlotReservation|ConcurrentGenesisStartup|CloseCancelsGenesisStartup)$' -count=1 -timeout=60s
-          go test -v -race -tags rhiza_local_testhooks ./pkg/node -run '^(TestInitialCatchUpLatchRejectsFailureAndSurvivesLaterNotReady|TestInitialCatchUpLatchSingletonOpen|TestManagedInitialCatchUpCompletedSignalDoesNotBypassRuntimeErrors)$' -count=1 -timeout=60s
+          go test -v -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/managedsql -run '^TestManagedMigrate(WaitsForActualGenesisCatchup|PeerWinsBeforeSlotReservation|ConcurrentGenesisStartup|CloseCancelsGenesisStartup)$' -count=1 -timeout=60s
+          go test -v -race -tags rhiza_local_testhooks,s3,gcs,azure ./pkg/node -run '^(TestInitialCatchUpLatchRejectsFailureAndSurvivesLaterNotReady|TestInitialCatchUpLatchSingletonOpen|TestManagedInitialCatchUpCompletedSignalDoesNotBypassRuntimeErrors)$' -count=1 -timeout=60s

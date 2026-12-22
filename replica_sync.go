@@ -19,6 +19,9 @@ import (
 )
 
 func (r *ReadReplica) syncObjectStore(ctx context.Context) (resultErr error) {
+	if r.archive == nil {
+		return fmt.Errorf("object store is disabled on this learner")
+	}
 	if err := r.archive.Load(ctx); err != nil {
 		return err
 	}

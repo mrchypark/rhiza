@@ -1,4 +1,4 @@
-//go:build !no_s3
+//go:build s3
 
 package objstore
 

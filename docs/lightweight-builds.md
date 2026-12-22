@@ -1,16 +1,16 @@
 # Lightweight builds and dependency trimming
 
-Rhiza provides two opt-in ways to reduce Go binary sizes without changing default builds (`CGO_ENABLED=0`, `-ldflags="-s -w"`).
+Rhiza keeps cloud object-storage SDKs **opt-in** via positive Go build tags (`s3`, `gcs`, `azure`) and provides a dedicated lightweight partition learner package (`pkg/partitionclient`). All sizes below are `CGO_ENABLED=0`, `-ldflags="-s -w"`.
 
 ## Measured impact
 
-| Target | Mode / package | Stripped static binary | Transitive packages | Reduction vs baseline |
+| Target | Mode / package | Stripped static binary | Transitive packages | Reduction vs full |
 | --- | --- | ---: | ---: | ---: |
-| Partition learner | `pkg/partition` (legacy combined) | 42 MB | 1,079 | baseline |
+| Partition learner | `pkg/partition` (combined) | 42 MB | 1,079 | baseline |
 | Partition learner | `pkg/partitionclient` | **4.4 MB** | **275** | **-37.6 MB (-89.5%)** |
-| Managed host / replica | `pkg/managedsql` (default: `s3 + gcs + azure`) | 66 MB | 1,078 | baseline |
-| Managed host / replica | `pkg/managedsql` with `-tags no_gcs,no_azure` | **35 MB** | **514** | **-31 MB (-47.0%)** |
-| Managed host / replica | `pkg/managedsql` with `-tags no_s3,no_gcs,no_azure` | **17 MB** | **360** | **-49 MB (-74.2%)** |
+| Managed host / replica | `pkg/managedsql` with `-tags s3,gcs,azure` | 66 MB | 1,078 | baseline |
+| Managed host / replica | `pkg/managedsql` with `-tags s3` | **35 MB** | **514** | **-31 MB (-47.0%)** |
+| Managed host / replica | `pkg/managedsql` *(no tags — default)* | **17 MB** | **360** | **-49 MB (-74.2%)** |
 
 ## 1. Partition learner clients: `pkg/partitionclient`
 
@@ -51,22 +51,34 @@ func main() {
 }
 ```
 
-## 2. Optional cloud object-storage build tags
+## 2. Opt-in cloud object-storage build tags
 
-For any binary that imports `pkg/managedsql`, `pkg/node`, or `pkg/operator` (including the main application binary and full read-only replicas/learners), you can exclude unused cloud SDKs at compile time:
+For any binary that imports `pkg/managedsql`, `pkg/node`, or `pkg/operator` (including the main application binary and full read-only replicas/learners), cloud SDKs are excluded unless explicitly opted in:
 
 | Build flag | Enabled providers | Typical use case |
 | --- | --- | --- |
-| *(none — default)* | `s3`, `gcs`, `azure`, `filesystem` | Multi-cloud or standard builds |
-| `-tags no_gcs,no_azure` | `s3`, `filesystem` | AWS S3, VersityGW, MinIO, R2 |
-| `-tags no_s3,no_azure` | `gcs`, `filesystem` | Google Cloud Storage |
-| `-tags no_s3,no_gcs` | `azure`, `filesystem` | Azure Blob Storage |
-| `-tags no_s3,no_gcs,no_azure` | `filesystem` only | Peer/local-only replicas with no cloud bucket access |
+| *(none — default)* | `filesystem` only | Peer-only learners or local filesystem builds |
+| `-tags s3` | `s3`, `filesystem` | AWS S3, VersityGW, MinIO, R2 |
+| `-tags gcs` | `gcs`, `filesystem` | Google Cloud Storage |
+| `-tags azure` | `azure`, `filesystem` | Azure Blob Storage |
+| `-tags s3,gcs,azure` | `s3`, `gcs`, `azure`, `filesystem` | Multi-cloud operator / server builds |
 
-Example:
+Example (S3-only production binary):
 
 ```sh
-CGO_ENABLED=0 go build -tags no_gcs,no_azure -ldflags="-s -w" -o ./app ./cmd/app
+CGO_ENABLED=0 go build -tags s3 -ldflags="-s -w" -o ./app ./cmd/app
 ```
 
-> **Note:** Selecting a provider that was disabled at build time fails immediately with an explicit error (for example, `gcs provider is disabled in this build (no_gcs)`). If a full replica/learner reads checkpoints or archives from object storage, keep that single provider enabled.
+For `OpenLearner` without any object storage bucket or cloud SDKs, omit `EnableObjectStore` and all `ObjStore*` fields in `rhiza.ReplicaConfig`, and build with no cloud tags:
+
+```go
+learner, err := rhiza.OpenLearner(ctx, rhiza.ReplicaConfig{
+	ClusterID:  clusterID,
+	ReplicaID:  replicaID,
+	DataDir:    dataDir,
+	AdminToken: adminToken,
+	Members:    members,
+})
+```
+
+> **Note:** Selecting a provider that was not enabled at build time fails immediately with an explicit error (for example, `s3 provider is disabled in this build (rebuild with -tags s3)`). To opt `OpenLearner` into object-storage checkpoint/archive sync, set `EnableObjectStore: true` (or supply `ObjStore*` fields for backwards compatibility) and compile with the matching provider tag. `OpenReadReplica` and managed replica mode always require object storage.

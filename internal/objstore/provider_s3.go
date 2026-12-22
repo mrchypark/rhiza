@@ -1,4 +1,4 @@
-//go:build !no_s3
+//go:build s3
 
 package objstore
 
@@ -13,6 +13,8 @@ import (
 	"github.com/thanos-io/objstore"
 	"github.com/thanos-io/objstore/providers/s3"
 )
+
+const s3Enabled = true
 
 func newS3Bucket(cfg Config, metrics *bucketMetrics) (objstore.Bucket, error) {
 	return s3.NewBucketWithConfig(kitlog.NewNopLogger(), s3.Config{

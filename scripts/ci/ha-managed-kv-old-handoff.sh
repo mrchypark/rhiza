@@ -53,7 +53,7 @@ binary="$scratch/helper/old-handoff-$digest"
 (
   cd "$scratch/helper"
   go mod edit -replace "github.com/mrchypark/rhiza=$scratch/baseline"
-  exec go build -mod=readonly -o "$binary" .
+  exec go build -tags s3,gcs,azure -mod=readonly -o "$binary" .
 ) > "$logs/build.txt" 2>&1 &
 child=$!
 wait_owned || { result=$?; cat "$logs/build.txt" >&2; exit "$result"; }

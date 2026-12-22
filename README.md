@@ -476,10 +476,13 @@ replica, err := rhiza.OpenReadReplica(ctx, rhiza.ReplicaConfig{
 })
 ```
 
-Both modes require shared object storage for cold start and recovery. Learners
-authenticate the read-only `Sync` RPC with the voter `AdminToken`, but must not
-receive voter peer tokens. Build token-free pinned peer identities with
-`rhiza.NewReplicaMember(clusterID, voter)`.
+`OpenReadReplica` requires shared object storage for cold start and recovery.
+`OpenLearner` syncs from pinned voters over peer RPC without object storage by
+default when no `ObjStore*` fields are set; set `EnableObjectStore: true` (or
+provide `ObjStore*` fields) to enable object-storage checkpoint/archive sync.
+Learners authenticate the read-only `Sync` RPC with the voter `AdminToken`,
+but must not receive voter peer tokens. Build token-free pinned peer
+identities with `rhiza.NewReplicaMember(clusterID, voter)`.
 
 `GET /replica/status` reports the mode, applied slot, observed source tip, lag,
 source, last sync time, and last error. Replica `Ready` means local recovery
@@ -616,7 +619,7 @@ Common settings are:
 | `RHIZA_REPLICA_MEMBERS` | empty | Learner JSON pinned voter identities |
 | `RHIZA_REPLICA_SYNC_INTERVAL` | `0s` | Replica polling interval; zero selects the engine default |
 | `RHIZA_ADMIN_TOKEN` | empty | Learner-to-voter sync credential |
-| `RHIZA_OBJSTORE_PROVIDER` | empty | `filesystem`, `s3`, `gcs`, or `azure` |
+| `RHIZA_OBJSTORE_PROVIDER` | empty | `filesystem`, `s3` (`-tags s3`), `gcs` (`-tags gcs`), or `azure` (`-tags azure`) |
 | `RHIZA_OBJSTORE_DIR` | empty | Filesystem provider directory |
 | `RHIZA_OBJSTORE_BATCH_DELAY` | HA: unset; Local: `2ms` | Archive batching delay. If set, must be positive and at most `1s`. |
 
@@ -660,7 +663,7 @@ writes. This mechanism is not available to embedded applications or PVC workload
 Pod deletion alone is not proof of fencing.
 
 For smaller Go binaries (partition learners via `pkg/partitionclient` and
-optional `-tags no_s3,no_gcs,no_azure` cloud-provider trimming), see
+opt-in `-tags s3,gcs,azure` cloud-provider builds), see
 [lightweight builds](docs/lightweight-builds.md).
 
 Raw server and replica examples live under [`deploy/k8s`](deploy/k8s), including
@@ -688,10 +691,10 @@ deployment boundary when private-network trust is insufficient.
 ## Development and qualification
 
 ```bash
-go test ./...
-go test -race ./...
-go vet ./...
-go build ./cmd/rhiza
+go test -tags s3,gcs,azure ./...
+go test -race -tags s3,gcs,azure ./...
+go vet -tags s3,gcs,azure ./...
+go build -tags s3,gcs,azure ./cmd/rhiza
 ```
 
 For local Kubernetes qualification, preload `rhiza-e2e:dev`, apply one of the

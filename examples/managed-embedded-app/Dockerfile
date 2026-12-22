@@ -5,7 +5,7 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 WORKDIR /src/examples/managed-embedded-app
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -mod=mod -trimpath -ldflags='-s -w' -o /managed-embedded-app .
+    CGO_ENABLED=0 go build -mod=mod -tags s3,gcs,azure -trimpath -ldflags='-s -w' -o /managed-embedded-app .
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=builder /managed-embedded-app /managed-embedded-app

@@ -120,10 +120,16 @@ func ValidateConfig(cfg Config) error {
 	case ProviderFilesystem:
 		return nil
 	case ProviderS3:
+		if !s3Enabled {
+			return fmt.Errorf("s3 provider is disabled in this build (rebuild with -tags s3)")
+		}
 		if cfg.Bucket == "" {
 			return fmt.Errorf("S3 bucket is required")
 		}
 	case ProviderGCS:
+		if !gcsEnabled {
+			return fmt.Errorf("gcs provider is disabled in this build (rebuild with -tags gcs)")
+		}
 		if cfg.Bucket == "" {
 			return fmt.Errorf("GCS bucket is required")
 		}
@@ -131,6 +137,9 @@ func ValidateConfig(cfg Config) error {
 			return fmt.Errorf("GCS endpoint and insecure overrides are unsupported")
 		}
 	case ProviderAzure:
+		if !azureEnabled {
+			return fmt.Errorf("azure provider is disabled in this build (rebuild with -tags azure)")
+		}
 		if cfg.Bucket == "" || (cfg.AzureStorageAccount == "" && cfg.AzureConnectionString == "") {
 			return fmt.Errorf("Azure container and storage account are required")
 		}

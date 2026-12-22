@@ -226,7 +226,7 @@ managed_bucket_setup() {
     kill -0 "$bucket_pid" 2>/dev/null || return 1
     tries=$((tries+1)); [ "$tries" -lt 30 ] || return 1; sleep 1
   done
-  (cd scripts/ha-managed-bucket-setup-src && go build -mod=readonly -o "$RUNNER_TEMP/ha-managed-direct-host-bucket-setup" .)
+  (cd scripts/ha-managed-bucket-setup-src && go build -tags s3,gcs,azure -mod=readonly -o "$RUNNER_TEMP/ha-managed-direct-host-bucket-setup" .)
   "$RUNNER_TEMP/ha-managed-direct-host-bucket-setup" "http://127.0.0.1:$port" "$bucket"
   kill "$bucket_pid"; wait "$bucket_pid" 2>/dev/null || :; bucket_pid=
 }
