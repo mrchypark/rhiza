@@ -30,8 +30,19 @@ const (
 	V1Alpha2BootstrapHandoffLimit       = 1 << 20
 	V1Alpha2ManagedHostServiceAccount   = "rhiza-managed-host"
 	V1Alpha2ManagedDataSizeLimit        = "8Gi"
+	V1Alpha2ManagedTmpSizeLimitMiB      = 256
 	V1Alpha2ManagedTmpSizeLimit         = "256Mi"
 )
+
+func v1alpha2TmpSizeLimit(miB int) (string, error) {
+	if miB < 0 {
+		return "", fmt.Errorf("invalid tmp sizeLimitMiB: %d", miB)
+	}
+	if miB == 0 {
+		miB = V1Alpha2ManagedTmpSizeLimitMiB
+	}
+	return fmt.Sprintf("%dMi", miB), nil
+}
 
 // V1Alpha2ManagedPodSecurity is the initial managed profile. Application
 // images must support UID and GID 65532 and the shared data mount.
@@ -274,6 +285,15 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 	if err != nil {
 		return nil, err
 	}
+	tmpLimit, err := v1alpha2TmpSizeLimit(profile.TmpSizeLimitMiB)
+	if err != nil {
+		return nil, err
+	}
+	for _, rawVol := range pod["volumes"].([]any) {
+		if vol, ok := rawVol.(map[string]any); ok && vol["name"] == "tmp" {
+			vol["emptyDir"] = map[string]any{"sizeLimit": tmpLimit}
+		}
+	}
 	init := pod["initContainers"].([]map[string]any)
 	pod["serviceAccountName"] = V1Alpha2ManagedHostServiceAccount
 	pod["automountServiceAccountToken"] = true
@@ -472,6 +492,14 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		return nil, err
 	}
 	podSecurity := V1Alpha2ManagedPodSecurity()
+	expectedTmpLimit := V1Alpha2ManagedTmpSizeLimit
+	if len(profiles) == 1 {
+		if v, err := v1alpha2TmpSizeLimit(profiles[0].TmpSizeLimitMiB); err != nil {
+			return nil, err
+		} else {
+			expectedTmpLimit = v
+		}
+	}
 	if cluster.Spec.ManagedPVC() {
 		podSecurity = managedStatefulPodSecurity()
 		configureStatefulIdentity(init)
@@ -701,7 +729,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				dataVolumes++
 				continue
 			}
-			if v.Name == "tmp" && (sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+V1Alpha2ManagedTmpSizeLimit+`"}`)) || sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"64Mi"}`))) && len(v.Projected) == 0 {
+			if v.Name == "tmp" && (sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+expectedTmpLimit+`"}`)) || sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"64Mi"}`))) && len(v.Projected) == 0 {
 				tmpVolumes++
 				continue
 			}

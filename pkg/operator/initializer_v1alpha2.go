@@ -36,6 +36,7 @@ type V1Alpha2RuntimeProfile struct {
 	EvidenceFormat      string
 	Storage             types.ExecutionConfig
 	ProfileSecretName   string
+	TmpSizeLimitMiB     int `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.
@@ -81,6 +82,9 @@ func DecodeV1Alpha2RuntimeProfile(r io.Reader) (V1Alpha2RuntimeProfile, error) {
 		return V1Alpha2RuntimeProfile{}, fmt.Errorf("invalid managed runtime profile JSON")
 	}
 	if _, _, err := BuildV1Alpha2RuntimePlan(V1Alpha2ClusterRef{UID: "profile-validation"}, "profile-validation", "profile-validation", profile, nil); err != nil {
+		return V1Alpha2RuntimeProfile{}, fmt.Errorf("invalid managed runtime profile")
+	}
+	if _, err := v1alpha2TmpSizeLimit(profile.TmpSizeLimitMiB); err != nil {
 		return V1Alpha2RuntimeProfile{}, fmt.Errorf("invalid managed runtime profile")
 	}
 	return profile, nil

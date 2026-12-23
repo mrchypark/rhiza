@@ -351,3 +351,50 @@ func TestGuardServiceSelectionDistinguishesCutover(t *testing.T) {
 type bytesReadCloser struct{ *bytes.Reader }
 
 func (bytesReadCloser) Close() error { return nil }
+
+func TestManagedTmpSizeLimitConfig(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-tmp"}
+	for _, tc := range []struct {
+		miB     int
+		want    string
+		wantErr bool
+	}{
+		{0, "256Mi", false},
+		{128, "128Mi", false},
+		{512, "512Mi", false},
+		{-1, "", true},
+	} {
+		p := testGuardProfile()
+		p.TmpSizeLimitMiB = tc.miB
+		pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("miB=%d: expected error, got nil", tc.miB)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("miB=%d: unexpected error: %v", tc.miB, err)
+		}
+		var got string
+		for _, rawVol := range pod["volumes"].([]any) {
+			vol := rawVol.(map[string]any)
+			if vol["name"] == "tmp" {
+				got = vol["emptyDir"].(map[string]any)["sizeLimit"].(string)
+			}
+		}
+		if got != tc.want {
+			t.Fatalf("miB=%d: got tmp sizeLimit %q, want %q", tc.miB, got, tc.want)
+		}
+	}
+	raw := testGuardProfile()
+	raw.TmpSizeLimitMiB = 512
+	decoded, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw)))
+	if err != nil || decoded.TmpSizeLimitMiB != 512 {
+		t.Fatalf("DecodeV1Alpha2RuntimeProfile(512): got=%d err=%v", decoded.TmpSizeLimitMiB, err)
+	}
+	raw.TmpSizeLimitMiB = -10
+	if _, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw))); err == nil {
+		t.Fatal("DecodeV1Alpha2RuntimeProfile(-10): expected error")
+	}
+}
