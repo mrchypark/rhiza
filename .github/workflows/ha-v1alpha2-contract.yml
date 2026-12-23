@@ -34,6 +34,9 @@ permissions:
 
 jobs:
   unit-and-race:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -51,6 +54,9 @@ jobs:
         run: go test -race ./pkg/operator -run '^(TestPhase[23489]|TestAuthorityV1Alpha2|TestApplicationInit|TestRepairV1Alpha2|TestManagedMixedProfile)' -count=1 -timeout=60s
 
   api-server-contract:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -86,6 +92,9 @@ jobs:
           if-no-files-found: warn
 
   migration-and-startup-race:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

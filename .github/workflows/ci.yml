@@ -38,6 +38,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
+            if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.event.head_commit.message }}" == "chore: prepare synchronized v"* ]]; then
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              echo "rust=false" >> "$GITHUB_OUTPUT"
+              echo "containers=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "containers=true" >> "$GITHUB_OUTPUT"

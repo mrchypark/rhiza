@@ -30,6 +30,8 @@ permissions:
 
 jobs:
   image:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized ')))
     strategy:
       fail-fast: true
       matrix:
