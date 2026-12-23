@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
@@ -69,5 +70,30 @@ func TestRequestDurabilityContextAndValidation(t *testing.T) {
 	}
 	if got := aggregateBatchDurability([]*batchItem{{durability: ""}, {durability: types.ObjectStoreDurabilityBeforeAck}}); got != types.ObjectStoreDurabilityBeforeAck {
 		t.Fatalf("default + before-ack = %q, want before-ack", got)
+	}
+
+	// In-flight dedup joiner upgrade rules.
+	if durabilityJoinNeedsWait(types.ObjectStoreDurabilityAsync, types.ObjectStoreDurabilityAsync) {
+		t.Fatal("async joiner on async inflight must not wait")
+	}
+	if !durabilityJoinNeedsWait(types.ObjectStoreDurabilityAsync, types.ObjectStoreDurabilityBeforeAck) {
+		t.Fatal("before-ack joiner on async inflight must wait")
+	}
+	if !durabilityJoinNeedsWait(types.ObjectStoreDurabilityAsync, "") {
+		t.Fatal("default joiner on async inflight must wait")
+	}
+	if durabilityJoinNeedsWait(types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityBeforeAck) {
+		t.Fatal("before-ack joiner on before-ack inflight need not re-wait")
+	}
+	if !durabilityJoinNeedsWait("", types.ObjectStoreDurabilityBeforeAck) {
+		t.Fatal("before-ack joiner on default inflight must wait")
+	}
+
+	// proposalWorkContext preserves call.durability.
+	propSrv := &Server{proposalRoot: safeapply.NewRoot()}
+	propCtx, cancel := propSrv.proposalWorkContext(&proposalCall{durability: types.ObjectStoreDurabilityBeforeAck})
+	defer cancel()
+	if got := RequestDurabilityFromContext(propCtx); got != types.ObjectStoreDurabilityBeforeAck {
+		t.Fatalf("proposalWorkContext durability = %q, want before-ack", got)
 	}
 }

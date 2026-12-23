@@ -621,11 +621,11 @@ func finishRead[T any](ctx context.Context, s *Server, consistency string, appli
 			if s.durability == nil {
 				return zero, ErrDurabilityUnavailable
 			}
-			if err := s.waitDurable(ctx, quepaxa.Slot(applied)); err != nil {
+			if err := s.waitDurable(WithRequestDurability(ctx, ""), quepaxa.Slot(applied)); err != nil {
 				return zero, err
 			}
 		}
-		if err := s.checkGeneration(ctx, quepaxa.Slot(applied)); err != nil {
+		if err := s.checkGeneration(WithRequestDurability(ctx, ""), quepaxa.Slot(applied)); err != nil {
 			return zero, err
 		}
 	}
@@ -648,7 +648,7 @@ func (s *Server) EnableBeforeAckBatchOverlap() {
 }
 
 func (s *Server) waitBatchDurable(ctx context.Context, slot quepaxa.Slot, hint *publicationHint) error {
-	if hint != nil && !s.localMode && s.durability != nil {
+	if hint != nil && !s.localMode && s.durability != nil && RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityAsync {
 		hint.enter()
 		defer hint.waiting.Add(-1)
 	}
@@ -722,8 +722,12 @@ func (s *Server) waitReceiptDurable(ctx context.Context, receipt types.MutationR
 		return err
 	}
 	done := make(chan error, 1)
+	reqDurability := RequestDurabilityFromContext(ctx)
 	go func() {
 		durableCtx, cancel := context.WithTimeout(s.proposalCtx, 30*time.Second)
+		if reqDurability != "" {
+			durableCtx = WithRequestDurability(durableCtx, reqDurability)
+		}
 		err := s.waitDurable(durableCtx, quepaxa.Slot(receipt.Slot))
 		cancel()
 		s.finishLocalLifecycle(err)
@@ -947,6 +951,10 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			s.proposeMu.Unlock()
 			return 0, ErrNotReady
 		}
+		if req := RequestDurabilityFromContext(ctx); req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
+			s.proposeMu.Unlock()
+			return 0, fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, req)
+		}
 		if call := s.inflight[hash]; call != nil {
 			if retentionControl && !call.retentionControl {
 				s.proposeMu.Unlock()
@@ -969,6 +977,11 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 				}
 				return 0, fmt.Errorf("%w: %w", ErrCommitUnknown, ctx.Err())
 			case <-call.done:
+				if call.err == nil && durabilityJoinNeedsWait(call.durability, RequestDurabilityFromContext(ctx)) {
+					if err := s.waitDurable(ctx, call.slot); err != nil {
+						return call.slot, err
+					}
+				}
 				return call.slot, call.err
 			}
 		}
@@ -1213,6 +1226,16 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 		call.err = fmt.Errorf("%w: local lifecycle requires reopen: %w", ErrCommitUnknown, failure)
 	}
 	s.finishProposalLogical(hash, call, len(value))
+}
+
+func durabilityJoinNeedsWait(inFlight, joiner types.ObjectStoreDurability) bool {
+	if joiner == types.ObjectStoreDurabilityAsync {
+		return false
+	}
+	if inFlight == types.ObjectStoreDurabilityBeforeAck {
+		return false
+	}
+	return joiner == types.ObjectStoreDurabilityBeforeAck || inFlight == types.ObjectStoreDurabilityAsync
 }
 
 func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, context.CancelFunc) {
