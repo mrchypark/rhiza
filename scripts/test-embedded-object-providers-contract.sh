@@ -92,7 +92,7 @@ for mutation in '.Id="foreign"' '.State.Running=false' '.Config.Labels["rhiza.em
  jq ".[0] |= ($mutation)" "$scratch/inspect.json" > "$scratch/bad.json"
  if ffi_owned_endpoint "$scratch/bad.json" container network owned-s3 owner >/dev/null; then echo 'accepted unowned endpoint' >&2; exit 1; fi
 done
-grep -F 'CGO_ENABLED=1 go test -c' "$driver" >/dev/null
+grep -F 'CGO_ENABLED=1 go test -tags s3,gcs,azure -c' "$driver" >/dev/null
 grep -F 'env -i PATH=' "$driver" >/dev/null
 # shellcheck disable=SC2016
 grep -F 'printf '\''%s\n'\'' "$ffi_status"' "$driver" >/dev/null
