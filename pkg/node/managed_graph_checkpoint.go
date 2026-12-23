@@ -37,19 +37,23 @@ func (n *Node) startManagedGraphCheckpointPublisher(ctx context.Context) {
 	go func() {
 		defer n.wg.Done()
 		var last time.Time
+		failures := 0
 		for {
 			// First publication/recovery is attempted immediately. A failed
 			// attempt preserves its candidate/prepared seal for the next tick.
 			if last.IsZero() || time.Since(last) >= interval || n.wal.Bytes() >= tail {
 				if err := n.publishManagedGraphCheckpoint(ctx); err != nil {
+					failures++
 					if ctx.Err() == nil {
-						log.Printf("managed Graph checkpoint publication deferred: %v", err)
+						log.Printf("managed Graph checkpoint publication deferred (failures=%d): %v", failures, err)
 					}
 				} else {
 					last = time.Now()
+					failures = 0
 				}
 			}
-			timer := time.NewTimer(n.managedCheckpointPublisherDelay(interval))
+			base := n.managedCheckpointPublisherDelay(interval)
+			timer := time.NewTimer(checkpointPublisherRetryDelay(base, interval, failures))
 			select {
 			case <-ctx.Done():
 				if !timer.Stop() {

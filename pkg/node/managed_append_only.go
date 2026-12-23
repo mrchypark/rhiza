@@ -76,6 +76,21 @@ func (n *Node) managedCheckpointPublisherDelay(interval time.Duration) time.Dura
 	return delay
 }
 
+func checkpointPublisherRetryDelay(base, interval time.Duration, failures int) time.Duration {
+	if failures <= 0 {
+		return base
+	}
+	maxDelay := max(base, min(interval, 5*time.Minute))
+	delay := base
+	for range failures {
+		if delay >= maxDelay || delay > maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return min(delay, maxDelay)
+}
+
 func isManagedAppendOnlyProtocol(protocol string) bool {
 	return protocol == sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol || protocol == sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol
 }
@@ -773,17 +788,21 @@ func (n *Node) startManagedAppendOnlyPublisher(ctx context.Context) {
 			return
 		}
 		var last time.Time
+		failures := 0
 		for {
 			if last.IsZero() || time.Since(last) >= interval || n.wal.Bytes() >= tail {
 				if err := n.publishManagedAppendOnlyCheckpoint(ctx); err != nil {
+					failures++
 					if ctx.Err() == nil {
-						log.Printf("managed append-only checkpoint publication deferred: %v", err)
+						log.Printf("managed append-only checkpoint publication deferred (failures=%d): %v", failures, err)
 					}
 				} else {
 					last = time.Now()
+					failures = 0
 				}
 			}
-			timer := time.NewTimer(n.managedCheckpointPublisherDelay(interval))
+			base := n.managedCheckpointPublisherDelay(interval)
+			timer := time.NewTimer(checkpointPublisherRetryDelay(base, interval, failures))
 			select {
 			case <-ctx.Done():
 				if !timer.Stop() {
