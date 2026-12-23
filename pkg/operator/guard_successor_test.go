@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -280,3 +282,72 @@ func TestGuardCompletionOmitsLegacyManual(t *testing.T) {
 		t.Fatalf("guardCompletion JSON unexpectedly includes legacy manual field: %v", m)
 	}
 }
+
+type guardRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f guardRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGuardServiceSelectionDistinguishesCutover(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-a"}
+	p := testGuardProfile()
+	cases := []struct {
+		name           string
+		selector       object
+		wantSelected   bool
+		wantCutoverOut bool
+	}{
+		{
+			name:         "matches current generation",
+			selector:     object{guardClusterLabel: "uid-a", guardGenerationLabel: "0"},
+			wantSelected: true,
+		},
+		{
+			name:           "cut over to another cluster uid",
+			selector:       object{guardClusterLabel: "uid-b", guardGenerationLabel: "0"},
+			wantCutoverOut: true,
+		},
+		{
+			name:     "ordinary app label selector",
+			selector: object{"app.kubernetes.io/name": "operable-api-native"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := object{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata":   object{"name": p.Service, "namespace": ref.Namespace, "uid": "svc-uid", "resourceVersion": "1"},
+				"spec":       object{"type": "ClusterIP", "selector": tc.selector, "ports": []any{object{"port": float64(8080)}}},
+			}
+			body := mustMarshal(svc)
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte("test-token"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			k := &Kubernetes{
+				BaseURL:   "https://kube.test",
+				Namespace: ref.Namespace,
+				TokenFile: tokenPath,
+				Client: &http.Client{Transport: guardRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       bytesReadCloser{bytes.NewReader(body)},
+						Request:    r,
+					}, nil
+				})},
+			}
+			gotSelected, gotCutover, err := guardServiceSelection(context.Background(), k, ref, p)
+			if err != nil {
+				t.Fatalf("guardServiceSelection error: %v", err)
+			}
+			if gotSelected != tc.wantSelected || gotCutover != tc.wantCutoverOut {
+				t.Fatalf("got (selected=%v, cutover=%v), want (%v, %v)", gotSelected, gotCutover, tc.wantSelected, tc.wantCutoverOut)
+			}
+		})
+	}
+}
+
+type bytesReadCloser struct{ *bytes.Reader }
+
+func (bytesReadCloser) Close() error { return nil }

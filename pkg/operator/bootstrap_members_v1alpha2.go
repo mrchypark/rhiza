@@ -30,6 +30,7 @@ const (
 	V1Alpha2BootstrapHandoffLimit       = 1 << 20
 	V1Alpha2ManagedHostServiceAccount   = "rhiza-managed-host"
 	V1Alpha2ManagedDataSizeLimit        = "8Gi"
+	V1Alpha2ManagedTmpSizeLimit         = "256Mi"
 )
 
 // V1Alpha2ManagedPodSecurity is the initial managed profile. Application
@@ -117,7 +118,7 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
-	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "terminationGracePeriodSeconds": int64(30), "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}}}, nil
+	return map[string]any{"securityContext": V1Alpha2ManagedPodSecurity(), "topologySpreadConstraints": topology, "terminationGracePeriodSeconds": int64(30), "initContainers": init, "containers": main, "volumes": []any{map[string]any{"name": V1Alpha2BootstrapVolume, "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedDataSizeLimit}}, map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedTmpSizeLimit}}}}, nil
 }
 
 func v1alpha2ContainerEnv(env []V1Alpha2EnvVar) []any {
@@ -700,7 +701,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				dataVolumes++
 				continue
 			}
-			if v.Name == "tmp" && sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"64Mi"}`)) && len(v.Projected) == 0 {
+			if v.Name == "tmp" && (sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+V1Alpha2ManagedTmpSizeLimit+`"}`)) || sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"64Mi"}`))) && len(v.Projected) == 0 {
 				tmpVolumes++
 				continue
 			}

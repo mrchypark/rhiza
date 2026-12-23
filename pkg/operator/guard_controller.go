@@ -62,29 +62,37 @@ func guardSelector(svc object, uid string) bool {
 // routes to the application's HTTP listener, not a peer or management port.
 func validateGuardService(svc object, name string, app V1Alpha2Container) error {
 	ports := list(nested(svc, "spec", "ports"))
-	if nested(svc, "metadata", "name") != name || len(ports) != 1 {
+	if nested(svc, "metadata", "name") != name || len(ports) == 0 {
 		return fmt.Errorf("invalid guarded application Service")
 	}
-	port := asObject(ports[0])
-	if proto := port["protocol"]; proto != nil && proto != "TCP" {
-		return fmt.Errorf("guarded application Service must use TCP")
-	}
-	target := port["targetPort"]
-	if target == nil {
-		target = port["port"]
-	}
 	want := managedHTTPPort(app)
-	if target == float64(want) {
-		return nil
-	}
-	if target == "http" {
-		for _, p := range app.Ports {
-			if p.Name == "http" && p.ContainerPort == want {
-				return nil
+	matched := false
+	for _, raw := range ports {
+		port := asObject(raw)
+		if proto := port["protocol"]; proto != nil && proto != "TCP" {
+			return fmt.Errorf("guarded application Service must use TCP")
+		}
+		target := port["targetPort"]
+		if target == nil {
+			target = port["port"]
+		}
+		if target == float64(want) {
+			matched = true
+			continue
+		}
+		if target == "http" {
+			for _, p := range app.Ports {
+				if p.Name == "http" && p.ContainerPort == want {
+					matched = true
+					break
+				}
 			}
 		}
 	}
-	return fmt.Errorf("guarded Service does not target application HTTP")
+	if !matched {
+		return fmt.Errorf("guarded Service does not target application HTTP")
+	}
+	return nil
 }
 
 func embeddedGuardPodsReady(pods []object) bool {

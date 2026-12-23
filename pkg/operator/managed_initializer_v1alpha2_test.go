@@ -251,7 +251,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 			}
 		}
 		// Match V1Alpha2ManagedSQLPodSpec volume order: rhiza-data, tmp, rhiza-runtime-profile, ...
-		tmpVol := map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": "64Mi"}}
+		tmpVol := map[string]any{"name": "tmp", "emptyDir": map[string]any{"sizeLimit": V1Alpha2ManagedTmpSizeLimit}}
 		p["volumes"] = append([]any{vols[0], tmpVol}, vols[1:]...)
 		return mustManagedJSON(p)
 	}

@@ -302,4 +302,30 @@ func TestGuardReferenceServicePort(t *testing.T) {
 			t.Fatal("UDP accepted")
 		}
 	}
+	multiApp := V1Alpha2Container{Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8081}, {Name: "internal", ContainerPort: 8085}}}
+	multiSvc := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "TCP"},
+	}}}
+	if err := validateGuardService(multiSvc, "api", multiApp); err != nil {
+		t.Fatalf("multi-port TCP Service targeting http rejected: %v", err)
+	}
+	noHTTP := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "TCP"},
+		object{"name": "metrics", "port": float64(9090), "targetPort": float64(9090), "protocol": "TCP"},
+	}}}
+	if validateGuardService(noHTTP, "api", multiApp) == nil {
+		t.Fatal("multi-port Service without HTTP target accepted")
+	}
+	udpExtra := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "UDP"},
+	}}}
+	if validateGuardService(udpExtra, "api", multiApp) == nil {
+		t.Fatal("multi-port Service with UDP port accepted")
+	}
+	emptySvc := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{}}}
+	if validateGuardService(emptySvc, "api", multiApp) == nil {
+		t.Fatal("empty ports Service accepted")
+	}
 }

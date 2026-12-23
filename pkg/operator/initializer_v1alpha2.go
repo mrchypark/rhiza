@@ -754,6 +754,8 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 	})
 }
 
+var guardUnselectedLogged sync.Map
+
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
 	var snapshot V1Alpha2StatusSnapshot
 	var err error
@@ -775,12 +777,24 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		return err
 	}
 	guardActive := profile.HasGuardProfile() && !spec.ManagedPVC()
+	guardOK := false
 	if guardActive {
 		// Never rely on the incident annotation: rearming the current
 		// generation clears it, and the next incident overwrites it.
-		selected, err := guardSelected(ctx, kube, ref, profile)
-		if err != nil || !selected {
+		selected, cutoverToOther, err := guardServiceSelection(ctx, kube, ref, profile)
+		if err != nil {
 			return err
+		}
+		if cutoverToOther {
+			guardUnselectedLogged.Delete(ref.UID)
+			return nil
+		}
+		guardOK = selected
+		if selected {
+			guardUnselectedLogged.Delete(ref.UID)
+		} else if _, loaded := guardUnselectedLogged.LoadOrStore(ref.UID, struct{}{}); !loaded {
+			log.Printf("guard-only recovery skipped for %s/%s (uid=%s): Service %s selector does not match %s=%s %s=0; continuing managed production reconcile",
+				ref.Namespace, ref.Name, ref.UID, profile.Service, guardClusterLabel, ref.UID, guardGenerationLabel)
 		}
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
@@ -789,7 +803,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
 		return err
 	}
-	if guardActive {
+	if guardOK {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
 			return err
 		}
