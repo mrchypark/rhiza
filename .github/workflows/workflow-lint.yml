@@ -18,7 +18,7 @@ jobs:
         run: |
           ruby -ryaml -e '
             Dir.glob(".github/workflows/*.{yml,yaml}").sort.each do |f|
-              YAML.load_file(f)
+              YAML.parse_file(f)
               puts "OK #{f}"
             end
           '
