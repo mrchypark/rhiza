@@ -292,6 +292,7 @@ func (s *PeerServer) serveConnection(ctx context.Context, conn *quic.Conn) {
 				s.serveStream(conn, stream)
 			}()
 		default:
+			log.Printf("PEER_SERVER event=stream_rejected reason=capacity limit=%d", maxPeerStreams)
 			stream.CancelRead(1)
 			stream.CancelWrite(1)
 		}
@@ -305,6 +306,8 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	var learnedSlot quepaxa.Slot
 	var learnedSender quepaxa.NodeID
 	learned := false
+	opName := "unknown"
+	handleElapsed := time.Duration(0)
 	data, err := readPeerFrame(stream)
 	s.diagnosticPhase("request-read", err)
 	var certificateKey ed25519.PublicKey
@@ -321,6 +324,7 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 		request, err = decodePeerRequest(data)
 		s.diagnosticPhase("request-decode", err)
 		if err == nil {
+			opName = request.Operation.String()
 			if request.Operation == peerfb.OperationLearned && request.Decision != nil {
 				learned = true
 				learnedSlot = quepaxa.Slot(request.Decision.Slot)
@@ -336,7 +340,12 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			if learned && s.trustStream {
 				ctx = safeapply.QUICStream(stream)
 			}
+			handleStarted := time.Now()
 			response, err = s.handle(ctx, certificateKey, request)
+			handleElapsed = time.Since(handleStarted)
+			if handleElapsed >= 5*time.Second {
+				log.Printf("PEER_SERVER event=slow_handler op=%s elapsed=%s err=%v", opName, handleElapsed, err)
+			}
 			if learned && localtesthooks.Enabled {
 				message := ""
 				if err != nil {
@@ -362,6 +371,7 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	writeErr := writeFramedPeerMessage(stream, encodePeerResponseFrame(response))
 	s.diagnosticPhase("response-write", writeErr)
 	if writeErr != nil {
+		log.Printf("PEER_SERVER event=response_write_failed op=%s handle_elapsed=%s err=%v", opName, handleElapsed, writeErr)
 		stream.CancelWrite(1)
 		return
 	}

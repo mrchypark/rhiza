@@ -552,7 +552,7 @@ func memberQUICAddr(member quepaxa.Member) (string, error) {
 
 // PeerRPCDiagnostic contains bounded transport observations, never payloads.
 type PeerRPCDiagnostic struct {
-	Phase                                                    string
+	Phase, Operation                                         string
 	Elapsed, GateWait, MutexWait, DialElapsed, DialRemaining time.Duration
 	DialDeadlineKnown                                        bool
 	ConnectionElapsed, RequestElapsed, TotalElapsed          time.Duration
@@ -567,6 +567,9 @@ type peerRPCError struct {
 }
 
 func (e *peerRPCError) Error() string {
+	if e.diagnostic.Operation != "" {
+		return fmt.Sprintf("peer RPC op=%s phase=%s elapsed=%s cause_type=%T: %v", e.diagnostic.Operation, e.diagnostic.Phase, e.diagnostic.Elapsed, e.cause, e.cause)
+	}
 	return fmt.Sprintf("peer RPC phase=%s elapsed=%s cause_type=%T: %v", e.diagnostic.Phase, e.diagnostic.Elapsed, e.cause, e.cause)
 }
 func (e *peerRPCError) Unwrap() error                    { return e.cause }
@@ -741,7 +744,7 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	if localtesthooks.Enabled && operation == peerfb.OperationReadIndex {
 		localtesthooks.Hit(fmt.Sprintf("network:read-tip:peer=%s:before-open", to))
 	}
-	response, err = t.callConnection(ctx, conn, frame)
+	response, err = t.callConnection(ctx, conn, operation, frame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
 		transportFailure = true
@@ -787,9 +790,15 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	return response, nil
 }
 
-func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, frame func() []byte) (response *peerfb.ResponseT, err error) {
+func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, operation peerfb.Operation, frame func() []byte) (response *peerfb.ResponseT, err error) {
 	started, phase := time.Now(), "stream-open"
-	defer func() { err = peerRPCPhaseError(phase, started, err) }()
+	defer func() {
+		err = peerRPCPhaseError(phase, started, err)
+		var rpcErr *peerRPCError
+		if errors.As(err, &rpcErr) && rpcErr.diagnostic.Operation == "" {
+			rpcErr.diagnostic.Operation = operation.String()
+		}
+	}()
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
