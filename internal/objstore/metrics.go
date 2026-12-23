@@ -66,8 +66,58 @@ type Stats struct {
 	ReplayOpenReaders             uint64 `json:"replay_open_readers"`
 }
 
+type uploadETagContextKey struct{}
+
+type uploadETagCapture struct {
+	mu    sync.Mutex
+	count int
+	etag  string
+}
+
+func (c *uploadETagCapture) record(request *http.Request, response *http.Response) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.count++
+	if c.count != 1 || response == nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+		c.etag = ""
+		return
+	}
+	if request.URL != nil {
+		q := request.URL.Query()
+		if q.Get("uploadId") != "" || q.Get("partNumber") != "" {
+			c.etag = ""
+			return
+		}
+	}
+	raw := strings.TrimSpace(response.Header.Get("ETag"))
+	// Accept only strong quoted ETags matching minio-go's unquoted ObjectInfo.ETag.
+	if len(raw) < 3 || !strings.HasPrefix(raw, "\"") || !strings.HasSuffix(raw, "\"") {
+		c.etag = ""
+		return
+	}
+	c.etag = raw[1 : len(raw)-1]
+}
+
+func (c *uploadETagCapture) version() *thanosobjstore.ObjectVersion {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.count != 1 || c.etag == "" {
+		return nil
+	}
+	return &thanosobjstore.ObjectVersion{Type: thanosobjstore.ETag, Value: c.etag}
+}
+
+// WithUploadETag records the strong ETag returned by a single-shot HTTP PUT
+// executed on ctx. The returned getter yields nil for non-S3, multipart,
+// retried, weak-ETag, or failed uploads so callers fall back to readback.
+func WithUploadETag(ctx context.Context) (context.Context, func() *thanosobjstore.ObjectVersion) {
+	capture := &uploadETagCapture{}
+	return context.WithValue(ctx, uploadETagContextKey{}, capture), capture.version
+}
+
 type bucketMetrics struct {
 	azureVersioned bool
+	s3UploadETag   bool
 
 	mutations                                                       mutationDrain
 	uploads, gets, lists, heads, deletes                            atomic.Uint64
@@ -535,12 +585,22 @@ func (m *bucketMetrics) transport(next http.RoundTripper) http.RoundTripper {
 			}
 		}
 		if err != nil {
+			if m.s3UploadETag && request.Method == http.MethodPut {
+				if capture, ok := request.Context().Value(uploadETagContextKey{}).(*uploadETagCapture); ok {
+					capture.record(request, nil)
+				}
+			}
 			if mutating {
 				m.mutations.end(false)
 			}
 			m.transportFailures.Add(1)
 			m.httpFailures.Add(1)
 			return response, err
+		}
+		if m.s3UploadETag && request.Method == http.MethodPut {
+			if capture, ok := request.Context().Value(uploadETagContextKey{}).(*uploadETagCapture); ok {
+				capture.record(request, response)
+			}
 		}
 		// A server error can follow acceptance. Keep this attempt unresolved even
 		// when the SDK retries the logical operation successfully.
