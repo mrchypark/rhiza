@@ -1,7 +1,5 @@
 name: Guarded Graph quorum loss
 on:
-  push:
-    branches: [feature/graph-managed-040]
   workflow_dispatch:
 permissions:
   contents: read

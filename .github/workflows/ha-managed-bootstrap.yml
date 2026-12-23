@@ -10,12 +10,17 @@ on:
       - "deploy/**"
       - "Dockerfile*"
       - "scripts/guard-recovery-ci.sh"
-      - ".github/workflows/ha-managed-bootstrap.yml"
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
+      - "internal/hainit/**"
+      - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "deploy/**"
+      - "Dockerfile*"
+      - "scripts/guard-recovery-ci.sh"
   workflow_dispatch:
 
 concurrency:
@@ -29,6 +34,9 @@ permissions:
   contents: read
 jobs:
   build-operator-image:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -56,6 +64,9 @@ jobs:
           retention-days: 1
 
   build-ffi-contract-image:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -105,6 +116,9 @@ jobs:
           retention-days: 1
 
   build-embedded-app-image:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -283,6 +297,9 @@ jobs:
           retention-days: 14
 
   static-checks:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

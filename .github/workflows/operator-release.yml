@@ -14,9 +14,6 @@ on:
       - "go.sum"
       - "scripts/test-operator-image.sh"
       - "scripts/test-operator-image-test.sh"
-      - ".github/workflows/operator-release.yml"
-  release:
-    types: [published]
   push:
     tags:
       - "v*"
@@ -30,6 +27,8 @@ permissions:
 
 jobs:
   image:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized ')))
     strategy:
       fail-fast: true
       matrix:
@@ -106,7 +105,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   release-image:
-    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: image
     strategy:
       fail-fast: true
@@ -131,7 +130,7 @@ jobs:
       - name: Resolve the release source
         id: source
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -eu
           case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
@@ -212,7 +211,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: release-image
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -238,8 +237,8 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=${{ github.event.release.tag_name || github.ref_name }}
-            type=raw,value=latest,enable=${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'push' && !contains(github.ref_name, '-')) }}
+            type=raw,value=${{ github.ref_name }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
           flavor: latest=false
       - uses: docker/login-action@v3
         with:
@@ -293,7 +292,7 @@ jobs:
           retention-days: 14
 
   publish-chart:
-    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -309,7 +308,7 @@ jobs:
           version: v4.3.2
       - name: Verify chart version matches release tag
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -eu
           chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)

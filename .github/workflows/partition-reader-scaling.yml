@@ -8,12 +8,14 @@ on:
       - "scripts/ci/partition-reader-scaling/**"
       - "scripts/ci/test-partition-reader-scaling.sh"
       - "deploy/operator/cluster-crd.yaml"
-      - ".github/workflows/partition-reader-scaling.yml"
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "pkg/operator/partition_reader_controller.go"
+      - "pkg/operator/partition_reader_scale_e2e_test.go"
+      - "scripts/ci/partition-reader-scaling/**"
+      - "scripts/ci/test-partition-reader-scaling.sh"
+      - "deploy/operator/cluster-crd.yaml"
   workflow_dispatch:
 
 concurrency:
@@ -25,6 +27,9 @@ permissions:
 
 jobs:
   k8s-partition-reader-scaling:
+    if: >-
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

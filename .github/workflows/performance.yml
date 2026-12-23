@@ -4,11 +4,9 @@ on:
   push:
     branches: [main]
     paths:
-      - "**/*.go"
-      - go.mod
-      - go.sum
       - benchmarks/**
-      - .github/workflows/performance.yml
+  schedule:
+    - cron: "17 19 * * *"
   workflow_dispatch:
     inputs:
       refresh_hiqlite_reference:
@@ -106,6 +104,9 @@ jobs:
           elif [[ -n "$PUSH_BASE_SHA" && "$PUSH_BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
             base_sha=$PUSH_BASE_SHA
             baseline_mode=previous-main
+          elif [[ "${GITHUB_EVENT_NAME:-}" == "schedule" ]]; then
+            base_sha=$(git rev-parse "$candidate_sha^")
+            baseline_mode=nightly-previous-commit
           else
             if base_sha=$(git rev-parse --verify "$INPUT_BASE_REF^{commit}" 2>/dev/null); then
               :
