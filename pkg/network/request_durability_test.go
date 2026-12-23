@@ -47,4 +47,27 @@ func TestRequestDurabilityContextAndValidation(t *testing.T) {
 	if len(saw) != 3 {
 		t.Fatalf("invalid durability must not invoke barrier, got %v", saw)
 	}
+
+	// Nil barrier rejects explicit before-ack override instead of silently succeeding.
+	noBarrier := &Server{}
+	if err := noBarrier.waitDurable(WithBeforeAckWrite(context.Background()), 1); !errors.Is(err, ErrDurabilityUnavailable) {
+		t.Fatalf("nil barrier before-ack err = %v, want ErrDurabilityUnavailable", err)
+	}
+	if err := noBarrier.waitDurable(WithAsyncWrite(context.Background()), 1); err != nil {
+		t.Fatalf("nil barrier async err = %v, want nil", err)
+	}
+
+	// Mixed-mode batch aggregation rules.
+	if got := aggregateBatchDurability([]*batchItem{{durability: types.ObjectStoreDurabilityAsync}, {durability: types.ObjectStoreDurabilityAsync}}); got != types.ObjectStoreDurabilityAsync {
+		t.Fatalf("all async = %q, want async", got)
+	}
+	if got := aggregateBatchDurability([]*batchItem{{durability: types.ObjectStoreDurabilityAsync}, {durability: ""}}); got != "" {
+		t.Fatalf("async + default = %q, want default", got)
+	}
+	if got := aggregateBatchDurability([]*batchItem{{durability: types.ObjectStoreDurabilityAsync}, {durability: types.ObjectStoreDurabilityBeforeAck}}); got != types.ObjectStoreDurabilityBeforeAck {
+		t.Fatalf("async + before-ack = %q, want before-ack", got)
+	}
+	if got := aggregateBatchDurability([]*batchItem{{durability: ""}, {durability: types.ObjectStoreDurabilityBeforeAck}}); got != types.ObjectStoreDurabilityBeforeAck {
+		t.Fatalf("default + before-ack = %q, want before-ack", got)
+	}
 }

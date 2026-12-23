@@ -864,7 +864,9 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 	}
 	n.managedArchiveHeadObserved.Store(true)
 	// BeforeAck coverage is per response, even when the live read was shared.
-	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync && through > tip {
+	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync &&
+		network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityAsync &&
+		through > tip {
 		return fmt.Errorf("%w: managed archive does not cover response", network.ErrDurabilityUnavailable)
 	}
 	return nil

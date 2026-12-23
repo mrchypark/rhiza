@@ -309,6 +309,7 @@ func (s *Server) lockRequest(ctx context.Context, id string) (func(), error) {
 
 type proposalCall struct {
 	publication      *publicationHint
+	durability       types.ObjectStoreDurability
 	done             chan struct{}
 	slot             quepaxa.Slot
 	err              error
@@ -688,10 +689,14 @@ func RequestDurabilityFromContext(ctx context.Context) types.ObjectStoreDurabili
 }
 
 func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
-	if req := RequestDurabilityFromContext(ctx); req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
+	req := RequestDurabilityFromContext(ctx)
+	if req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
 		return fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, req)
 	}
 	if s.durability == nil {
+		if req == types.ObjectStoreDurabilityBeforeAck {
+			return fmt.Errorf("%w: before-ack durability is unavailable", ErrDurabilityUnavailable)
+		}
 		return nil
 	}
 	if err := s.durability(ctx, slot); err != nil {
@@ -1045,7 +1050,7 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			s.proposeMu.Unlock()
 			return 0, proposalAdmissionOverload{}
 		}
-		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl}
+		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl, durability: RequestDurabilityFromContext(ctx)}
 		if batch, ok := ctx.(publishingBatchContext); ok {
 			call.publication = batch.hint
 		}
@@ -1211,14 +1216,21 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 }
 
 func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, context.CancelFunc) {
+	var workCtx context.Context
+	var cancel context.CancelFunc
 	if s.localMode && call.retentionControl {
-		return s.proposalRoot.WithCancel()
+		workCtx, cancel = s.proposalRoot.WithCancel()
+	} else {
+		deadline := time.Now().Add(30 * time.Second)
+		if call.hasDeadline && call.deadline.Before(deadline) {
+			deadline = call.deadline
+		}
+		workCtx, cancel = s.proposalRoot.WithDeadline(deadline)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	if call.hasDeadline && call.deadline.Before(deadline) {
-		deadline = call.deadline
+	if call.durability != "" {
+		workCtx = WithRequestDurability(workCtx, call.durability)
 	}
-	return s.proposalRoot.WithDeadline(deadline)
+	return workCtx, cancel
 }
 
 func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention bool) (quepaxa.Slot, error, bool, bool) {
