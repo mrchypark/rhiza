@@ -12,9 +12,15 @@ on:
       - "scripts/guard-recovery-ci.sh"
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "cmd/rhiza-operator/**"
+      - "cmd/rhiza-ha-init/**"
+      - "internal/hainit/**"
+      - "pkg/operator/**"
+      - "pkg/managedbootstrap/**"
+      - "deploy/**"
+      - "Dockerfile*"
+      - "scripts/guard-recovery-ci.sh"
   workflow_dispatch:
 
 concurrency:

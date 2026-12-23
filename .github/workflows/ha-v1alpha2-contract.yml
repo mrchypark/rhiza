@@ -16,9 +16,19 @@ on:
       - "scripts/ci/ha-managed-kv-old-handoff.sh"
   push:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
+    paths:
+      - "cmd/rhiza-operator/**"
+      - "pkg/operator/**"
+      - "pkg/managedsql/**"
+      - "pkg/node/**"
+      - "pkg/recovery/**"
+      - "pkg/quepaxa/**"
+      - "internal/types/**"
+      - "deploy/operator/**"
+      - "go.mod"
+      - "go.sum"
+      - "scripts/test-ha-v1alpha2-contract.sh"
+      - "scripts/ci/ha-managed-kv-old-handoff.sh"
   workflow_dispatch:
 
 concurrency:

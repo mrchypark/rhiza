@@ -7,14 +7,13 @@ on:
       - deploy/operator/**
       - deploy/operator-managed/**
       - scripts/check-operator-chart.sh
-      - .github/workflows/operator-chart.yml
   push:
+    branches: [main]
     paths:
       - deploy/helm/rhiza-operator/**
       - deploy/operator/**
       - deploy/operator-managed/**
       - scripts/check-operator-chart.sh
-      - .github/workflows/operator-chart.yml
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
