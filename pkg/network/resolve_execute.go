@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
@@ -66,6 +67,9 @@ func (s *Server) ResolveExecute(ctx context.Context, req ExecuteRequest) (Resolv
 	}
 	result := ResolveExecuteResult{State: ResolveExecuteRetained, Receipt: &receipt, Statements: sqlResult.Statements, Durability: ResolveExecuteDurabilityUnknown}
 	if s.durability == nil {
+		if RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck {
+			return result, fmt.Errorf("%w: before-ack durability is unavailable", ErrDurabilityUnavailable)
+		}
 		result.Durability = ResolveExecuteDurabilityNotConfigured
 		return result, s.checkGeneration(ctx, quepaxa.Slot(receipt.Slot))
 	}
