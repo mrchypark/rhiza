@@ -309,6 +309,7 @@ func (s *Server) lockRequest(ctx context.Context, id string) (func(), error) {
 
 type proposalCall struct {
 	publication      *publicationHint
+	durability       types.ObjectStoreDurability
 	done             chan struct{}
 	slot             quepaxa.Slot
 	err              error
@@ -620,11 +621,11 @@ func finishRead[T any](ctx context.Context, s *Server, consistency string, appli
 			if s.durability == nil {
 				return zero, ErrDurabilityUnavailable
 			}
-			if err := s.waitDurable(ctx, quepaxa.Slot(applied)); err != nil {
+			if err := s.waitDurable(WithRequestDurability(ctx, ""), quepaxa.Slot(applied)); err != nil {
 				return zero, err
 			}
 		}
-		if err := s.checkGeneration(ctx, quepaxa.Slot(applied)); err != nil {
+		if err := s.checkGeneration(WithRequestDurability(ctx, ""), quepaxa.Slot(applied)); err != nil {
 			return zero, err
 		}
 	}
@@ -647,15 +648,55 @@ func (s *Server) EnableBeforeAckBatchOverlap() {
 }
 
 func (s *Server) waitBatchDurable(ctx context.Context, slot quepaxa.Slot, hint *publicationHint) error {
-	if hint != nil && !s.localMode && s.durability != nil {
+	if hint != nil && !s.localMode && s.durability != nil && RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityAsync {
 		hint.enter()
 		defer hint.waiting.Add(-1)
 	}
 	return s.waitDurable(ctx, slot)
 }
 
+type requestDurabilityContextKey struct{}
+
+// WithRequestDurability attaches a per-write object-store durability override
+// to ctx. Valid values are "" (cluster default), "async" (quorum/local WAL ACK
+// without waiting for object-store publication), and "before-ack" (wait for
+// object-store publication through the write's slot, including any preceding
+// async prefix).
+func WithRequestDurability(ctx context.Context, durability types.ObjectStoreDurability) context.Context {
+	return context.WithValue(ctx, requestDurabilityContextKey{}, durability)
+}
+
+// WithAsyncWrite requests that a write ACK after quorum/local WAL durability
+// without waiting for foreground object-store publication.
+func WithAsyncWrite(ctx context.Context) context.Context {
+	return WithRequestDurability(ctx, types.ObjectStoreDurabilityAsync)
+}
+
+// WithBeforeAckWrite requests that a write wait for foreground object-store
+// publication through its slot (and any preceding async prefix) before ACKing.
+func WithBeforeAckWrite(ctx context.Context) context.Context {
+	return WithRequestDurability(ctx, types.ObjectStoreDurabilityBeforeAck)
+}
+
+// RequestDurabilityFromContext returns the per-write object-store durability
+// override on ctx, or "" when unset.
+func RequestDurabilityFromContext(ctx context.Context) types.ObjectStoreDurability {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestDurabilityContextKey{}).(types.ObjectStoreDurability)
+	return v
+}
+
 func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
+	req := RequestDurabilityFromContext(ctx)
+	if req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
+		return fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, req)
+	}
 	if s.durability == nil {
+		if req == types.ObjectStoreDurabilityBeforeAck {
+			return fmt.Errorf("%w: before-ack durability is unavailable", ErrDurabilityUnavailable)
+		}
 		return nil
 	}
 	if err := s.durability(ctx, slot); err != nil {
@@ -681,8 +722,12 @@ func (s *Server) waitReceiptDurable(ctx context.Context, receipt types.MutationR
 		return err
 	}
 	done := make(chan error, 1)
+	reqDurability := RequestDurabilityFromContext(ctx)
 	go func() {
 		durableCtx, cancel := context.WithTimeout(s.proposalCtx, 30*time.Second)
+		if reqDurability != "" {
+			durableCtx = WithRequestDurability(durableCtx, reqDurability)
+		}
 		err := s.waitDurable(durableCtx, quepaxa.Slot(receipt.Slot))
 		cancel()
 		s.finishLocalLifecycle(err)
@@ -906,6 +951,10 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			s.proposeMu.Unlock()
 			return 0, ErrNotReady
 		}
+		if req := RequestDurabilityFromContext(ctx); req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
+			s.proposeMu.Unlock()
+			return 0, fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, req)
+		}
 		if call := s.inflight[hash]; call != nil {
 			if retentionControl && !call.retentionControl {
 				s.proposeMu.Unlock()
@@ -928,6 +977,11 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 				}
 				return 0, fmt.Errorf("%w: %w", ErrCommitUnknown, ctx.Err())
 			case <-call.done:
+				if call.err == nil && durabilityJoinNeedsWait(call.durability, RequestDurabilityFromContext(ctx)) {
+					if err := s.waitDurable(ctx, call.slot); err != nil {
+						return call.slot, err
+					}
+				}
 				return call.slot, call.err
 			}
 		}
@@ -1009,7 +1063,7 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			s.proposeMu.Unlock()
 			return 0, proposalAdmissionOverload{}
 		}
-		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl}
+		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl, durability: RequestDurabilityFromContext(ctx)}
 		if batch, ok := ctx.(publishingBatchContext); ok {
 			call.publication = batch.hint
 		}
@@ -1174,15 +1228,32 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 	s.finishProposalLogical(hash, call, len(value))
 }
 
+func durabilityJoinNeedsWait(inFlight, joiner types.ObjectStoreDurability) bool {
+	if joiner == types.ObjectStoreDurabilityAsync {
+		return false
+	}
+	if inFlight == types.ObjectStoreDurabilityBeforeAck {
+		return false
+	}
+	return joiner == types.ObjectStoreDurabilityBeforeAck || inFlight == types.ObjectStoreDurabilityAsync
+}
+
 func (s *Server) proposalWorkContext(call *proposalCall) (context.Context, context.CancelFunc) {
+	var workCtx context.Context
+	var cancel context.CancelFunc
 	if s.localMode && call.retentionControl {
-		return s.proposalRoot.WithCancel()
+		workCtx, cancel = s.proposalRoot.WithCancel()
+	} else {
+		deadline := time.Now().Add(30 * time.Second)
+		if call.hasDeadline && call.deadline.Before(deadline) {
+			deadline = call.deadline
+		}
+		workCtx, cancel = s.proposalRoot.WithDeadline(deadline)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	if call.hasDeadline && call.deadline.Before(deadline) {
-		deadline = call.deadline
+	if call.durability != "" {
+		workCtx = WithRequestDurability(workCtx, call.durability)
 	}
-	return s.proposalRoot.WithDeadline(deadline)
+	return workCtx, cancel
 }
 
 func (s *Server) runProposalAttempt(ctx context.Context, value []byte, retention bool) (quepaxa.Slot, error, bool, bool) {

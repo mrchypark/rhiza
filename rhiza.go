@@ -83,6 +83,29 @@ const (
 type ObjectStoreStats = objstore.Stats
 type ObjectStoreDurability = types.ObjectStoreDurability
 
+// WithAsyncWrite returns a context that requests quorum/local WAL durability
+// without waiting for foreground object-store publication on HA clusters.
+// Because the QLog is strictly ordered, the next before-ack write (or background
+// archive flush) durably archives the entire preceding async prefix atomically.
+// On Local before-ack nodes, the synchronous local backup barrier still runs.
+func WithAsyncWrite(ctx context.Context) context.Context {
+	return network.WithAsyncWrite(ctx)
+}
+
+// WithBeforeAckWrite returns a context that waits for foreground object-store
+// publication through the write's slot (including any preceding async prefix)
+// before acknowledging the write. Fails with ErrDurabilityUnavailable when no
+// object-store durability barrier is configured (e.g., disk-only or Local async).
+func WithBeforeAckWrite(ctx context.Context) context.Context {
+	return network.WithBeforeAckWrite(ctx)
+}
+
+// WithRequestDurability returns a context carrying an explicit per-write
+// object-store durability override ("", "async", or "before-ack").
+func WithRequestDurability(ctx context.Context, durability ObjectStoreDurability) context.Context {
+	return network.WithRequestDurability(ctx, durability)
+}
+
 // Config contains the durable local path, fixed membership, and peer endpoint.
 type Config struct {
 	// PreparedStartup selects non-serving, authority-checked prepared recovery.

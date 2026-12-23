@@ -1262,6 +1262,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			if n.config.Local {
 				return n.syncLocalBackupThrough(ctx, slot)
 			}
+			if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync {
+				return nil
+			}
 			started = time.Now()
 			err = n.syncBeforeAckArchive(ctx, core, slot)
 			if n.managedStartup != nil {
@@ -1270,6 +1273,16 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			return err
 		})
 		server.EnableBeforeAckBatchOverlap()
+	} else if !n.config.Local && archive != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync && (n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard) {
+		server.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
+			if network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+				return nil
+			}
+			if err := core.EnsureDurable(slot); err != nil {
+				return err
+			}
+			return n.syncBeforeAckArchive(ctx, core, slot)
+		})
 	}
 	n.server = server
 	server.SetCompactedHandler(n.wakeCatchUp)

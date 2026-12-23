@@ -3,6 +3,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,14 +36,15 @@ type batchResult struct {
 }
 
 type batchItem struct {
-	singleton bool
-	ctx       context.Context
-	requestID string
-	encoded   []byte
-	reserved  int
-	enqueued  time.Time
-	result    chan batchResult
-	lease     *mutationLease
+	singleton  bool
+	ctx        context.Context
+	requestID  string
+	encoded    []byte
+	reserved   int
+	enqueued   time.Time
+	result     chan batchResult
+	lease      *mutationLease
+	durability types.ObjectStoreDurability
 }
 
 type batchJob struct {
@@ -185,12 +187,17 @@ func (b *mutationBatcher[T]) submit(ctx context.Context, command T, leases ...*m
 }
 
 func (b *mutationBatcher[T]) submitEncoded(ctx context.Context, command T, encoded []byte, leases ...*mutationLease) (quepaxa.Slot, error) {
+	durability := RequestDurabilityFromContext(ctx)
+	if durability != "" && durability != types.ObjectStoreDurabilityAsync && durability != types.ObjectStoreDurabilityBeforeAck {
+		return 0, fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, durability)
+	}
 	if b.baseSize+len(encoded) > b.encodedValueLimit() {
 		return 0, ErrInvalidRequest
 	}
 	item := &batchItem{
 		ctx: ctx, requestID: b.requestID(command), encoded: encoded,
 		reserved: len(encoded) + batchItemOverhead, enqueued: time.Now(), result: make(chan batchResult, 1),
+		durability: durability,
 	}
 	// A schema proposal may reuse a peer's receipt. Never skip unrelated SQL
 	// alongside it when its original is already in the certified prefix.
@@ -526,8 +533,31 @@ func (b *mutationBatcher[T]) releaseInflight(size int) {
 	<-b.inflight
 }
 
+func aggregateBatchDurability(items []*batchItem) types.ObjectStoreDurability {
+	if len(items) == 0 {
+		return ""
+	}
+	allAsync := true
+	for _, item := range items {
+		switch item.durability {
+		case types.ObjectStoreDurabilityBeforeAck:
+			return types.ObjectStoreDurabilityBeforeAck
+		case types.ObjectStoreDurabilityAsync:
+		default:
+			allAsync = false
+		}
+	}
+	if allAsync {
+		return types.ObjectStoreDurabilityAsync
+	}
+	return ""
+}
+
 func (b *mutationBatcher[T]) execute(items []*batchItem, value []byte) {
 	ctx, cancel := context.WithTimeout(b.ctx, 30*time.Second)
+	if d := aggregateBatchDurability(items); d != "" {
+		ctx = WithRequestDurability(ctx, d)
+	}
 	if b.publication != nil {
 		ctx = publishingBatchContext{ctx, b.publication}
 	}
