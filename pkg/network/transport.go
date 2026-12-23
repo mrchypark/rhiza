@@ -719,12 +719,16 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 			return
 		}
 		diagnostic := observation
+		diagnostic.Operation = operation.String()
 		diagnostic.Phase = "response-code"
 		diagnostic.Elapsed = observation.RequestElapsed
 		var inner interface{ RPCDiagnostic() PeerRPCDiagnostic }
 		if errors.As(err, &inner) {
 			diagnostic.Phase = inner.RPCDiagnostic().Phase
 			diagnostic.Elapsed = inner.RPCDiagnostic().Elapsed
+			if inner.RPCDiagnostic().Operation != "" {
+				diagnostic.Operation = inner.RPCDiagnostic().Operation
+			}
 		}
 		diagnostic.TotalElapsed, diagnostic.TotalKnown = time.Since(started), true
 		// Log only genuine transport/connection failures (captured before any
