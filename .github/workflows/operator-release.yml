@@ -14,7 +14,6 @@ on:
       - "go.sum"
       - "scripts/test-operator-image.sh"
       - "scripts/test-operator-image-test.sh"
-      - ".github/workflows/operator-release.yml"
   release:
     types: [published]
   push:

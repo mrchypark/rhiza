@@ -14,7 +14,6 @@ on:
       - "go.sum"
       - "scripts/test-ha-v1alpha2-contract.sh"
       - "scripts/ci/ha-managed-kv-old-handoff.sh"
-      - ".github/workflows/ha-v1alpha2-contract.yml"
   push:
     branches: [main]
     paths-ignore:

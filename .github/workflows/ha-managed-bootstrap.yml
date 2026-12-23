@@ -10,7 +10,6 @@ on:
       - "deploy/**"
       - "Dockerfile*"
       - "scripts/guard-recovery-ci.sh"
-      - ".github/workflows/ha-managed-bootstrap.yml"
   push:
     branches: [main]
     paths-ignore:
