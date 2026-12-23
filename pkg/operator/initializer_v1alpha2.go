@@ -412,6 +412,30 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 	}
 	normalizeVolumeDefaults(pod)
 	normalizeVolumeDefaults(expectedPod)
+	normalizeLegacyTmpLimit := func(actualPod, wantPod map[string]json.RawMessage) {
+		var actualVols, wantVols []map[string]json.RawMessage
+		if json.Unmarshal(actualPod["volumes"], &actualVols) != nil || json.Unmarshal(wantPod["volumes"], &wantVols) != nil {
+			return
+		}
+		var wantTmp json.RawMessage
+		for _, v := range wantVols {
+			if sameJSON(v["name"], json.RawMessage(`"tmp"`)) {
+				wantTmp = v["emptyDir"]
+				break
+			}
+		}
+		if len(wantTmp) == 0 {
+			return
+		}
+		for _, v := range actualVols {
+			if sameJSON(v["name"], json.RawMessage(`"tmp"`)) && sameJSON(v["emptyDir"], json.RawMessage(`{"sizeLimit":"64Mi"}`)) {
+				v["emptyDir"] = wantTmp
+				actualPod["volumes"], _ = json.Marshal(actualVols)
+				return
+			}
+		}
+	}
+	normalizeLegacyTmpLimit(pod, expectedPod)
 	expectedTemplate["spec"], _ = json.Marshal(expectedPod)
 	expectedSpec["template"], _ = json.Marshal(expectedTemplate)
 	expected, _ = json.Marshal(expectedSpec)

@@ -398,3 +398,38 @@ func TestManagedTmpSizeLimitConfig(t *testing.T) {
 		t.Fatal("DecodeV1Alpha2RuntimeProfile(-10): expected error")
 	}
 }
+
+func TestManagedCandidateSpecAcceptsLegacyTmpLimit(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-legacy-tmp"}
+	p := testGuardProfile()
+	expectedPod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap := func(pod map[string]any) json.RawMessage {
+		return mustMarshal(object{"template": object{"metadata": object{}, "spec": pod}})
+	}
+	expected := wrap(expectedPod)
+	var actualPod map[string]any
+	if err := json.Unmarshal(mustMarshal(expectedPod), &actualPod); err != nil {
+		t.Fatal(err)
+	}
+	for _, rawVol := range actualPod["volumes"].([]any) {
+		vol := rawVol.(map[string]any)
+		if vol["name"] == "tmp" {
+			vol["emptyDir"] = map[string]any{"sizeLimit": "64Mi"}
+		}
+	}
+	if !managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("legacy 64Mi tmp volume should match expected 256Mi candidate template during upgrade")
+	}
+	for _, rawVol := range actualPod["volumes"].([]any) {
+		vol := rawVol.(map[string]any)
+		if vol["name"] == "tmp" {
+			vol["emptyDir"] = map[string]any{"sizeLimit": "128Mi"}
+		}
+	}
+	if managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("non-legacy 128Mi tmp volume must not match expected 256Mi candidate template")
+	}
+}
