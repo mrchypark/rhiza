@@ -17,6 +17,7 @@ import (
 const s3Enabled = true
 
 func newS3Bucket(cfg Config, metrics *bucketMetrics) (objstore.Bucket, error) {
+	metrics.s3UploadETag = true
 	return s3.NewBucketWithConfig(kitlog.NewNopLogger(), s3.Config{
 		Bucket: cfg.Bucket, Endpoint: cfg.Endpoint, Region: cfg.Region, Insecure: cfg.Insecure,
 		AWSSDKAuth: cfg.AccessKey == "", AccessKey: cfg.AccessKey, SecretKey: cfg.SecretKey,

@@ -722,7 +722,30 @@ func (p publishedExtents) metadata(current []Extent) []Extent {
 	return append(slices.Clip(p.prefix), p.suffix...)
 }
 
-func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, publication publishedExtents) error {
+func (m *Manager) installPublishedHead(ctx context.Context, expected archiveHead, priorCAS *objstore.ObjectVersion, publication publishedExtents, uploaded ...*objstore.ObjectVersion) error {
+	if len(uploaded) == 1 && uploaded[0] != nil && uploaded[0].Value != "" && m.cas {
+		// Conditional single-shot PUT returned a strong ETag directly from the
+		// object store. Skip redundant GET+HEAD readback; the next write uses
+		// If-Match on this exact version.
+		m.mu.Lock()
+		if !sameNullableObjectVersion(m.headCAS, priorCAS) {
+			if archiveHeadsEqual(m.head, expected) && sameObjectVersion(m.headCAS, uploaded[0]) {
+				m.mu.Unlock()
+				return nil
+			}
+			m.mu.Unlock()
+			return errArchiveStateChanged
+		}
+		m.extents, m.head, m.tip, m.headCAS = publication.metadata(m.extents), expected, expected.Tip, uploaded[0]
+		m.chainChecked = publication.chainChecked
+		m.mu.Unlock()
+		for _, ref := range publication.candidates {
+			if len(ref.Decisions) != 0 {
+				m.rememberExtent(ref)
+			}
+		}
+		return nil
+	}
 	name := m.key("archive/head.bin")
 	attributes, head, err := m.readPublishedHead(ctx, name, expected.Generation, priorCAS != nil)
 	if err != nil {
@@ -1391,11 +1414,11 @@ retry:
 			from = extent.End + 1
 		}
 		head.Generation = nextGeneration
-		if err := m.publishHead(ctx, head, headCAS); err == nil {
+		if uploaded, err := m.publishHeadVersioned(ctx, head, headCAS); err == nil {
 			return m.installPublishedHead(ctx, head, headCAS, publishedExtents{
 				prefix: refs, suffix: added, candidates: cacheTail[:cacheTailCount],
 				chainChecked: head.InlineFormat && checked,
-			})
+			}, uploaded)
 		} else if !m.cas {
 			return err
 		} else if optimistic {
@@ -1412,23 +1435,28 @@ retry:
 }
 
 func (m *Manager) publishHead(ctx context.Context, head archiveHead, headCAS *objstore.ObjectVersion) error {
+	_, err := m.publishHeadVersioned(ctx, head, headCAS)
+	return err
+}
+
+func (m *Manager) publishHeadVersioned(ctx context.Context, head archiveHead, headCAS *objstore.ObjectVersion) (*objstore.ObjectVersion, error) {
 	if head.InlineFormat != m.inline.Load() {
-		return fmt.Errorf("archive inline format does not match publication policy")
+		return nil, fmt.Errorf("archive inline format does not match publication policy")
 	}
 	if err := checkInlineAdmission(ctx, head); err != nil {
-		return err
+		return nil, err
 	}
 	if _, optimistic := ctx.Value(optimisticSyncContextKey{}).(bool); !optimistic {
 		if err := m.confirmPublicationLease(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	data, err := encodeHead(head)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(data) > maxInlineHeadSize {
-		return fmt.Errorf("archive head exceeds %d bytes", maxInlineHeadSize)
+		return nil, fmt.Errorf("archive head exceeds %d bytes", maxInlineHeadSize)
 	}
 	var options []objstore.ObjectUploadOption
 	if m.cas {
@@ -1438,7 +1466,14 @@ func (m *Manager) publishHead(ctx context.Context, head archiveHead, headCAS *ob
 			options = append(options, objstore.WithIfMatch(headCAS))
 		}
 	}
-	return m.bucket.Upload(ctx, m.key("archive/head.bin"), bytes.NewReader(data), options...)
+	uploadCtx, getVersion := objmetrics.WithUploadETag(ctx)
+	if err := m.bucket.Upload(uploadCtx, m.key("archive/head.bin"), bytes.NewReader(data), options...); err != nil {
+		return nil, err
+	}
+	if !m.cas {
+		return nil, nil
+	}
+	return getVersion(), nil
 }
 
 func (m *Manager) confirmPublicationLease(ctx context.Context) error {
