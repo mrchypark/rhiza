@@ -175,7 +175,7 @@ func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V
 			return zero, p, err
 		}
 	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return zero, p, err
 	}
 	init, err := parseV1Alpha2ApplicationInit(a.status)

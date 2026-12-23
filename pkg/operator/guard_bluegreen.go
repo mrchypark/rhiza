@@ -119,7 +119,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if s.repair != nil && s.repair.State == "Closed" {
 		return fmt.Errorf("NoPVC blue-green upgrade blocked while 1-Pod repair is in progress")
 	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return err
 	}
 	if !guardSelector(svc, ref.UID) {

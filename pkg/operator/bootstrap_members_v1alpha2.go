@@ -31,17 +31,30 @@ const (
 	V1Alpha2ManagedHostServiceAccount   = "rhiza-managed-host"
 	V1Alpha2ManagedDataSizeLimit        = "8Gi"
 	V1Alpha2ManagedTmpSizeLimitMiB      = 256
+	V1Alpha2ManagedTmpSizeLimitMaxMiB   = 8192
 	V1Alpha2ManagedTmpSizeLimit         = "256Mi"
 )
 
 func v1alpha2TmpSizeLimit(miB int) (string, error) {
-	if miB < 0 {
+	if miB < 0 || miB > V1Alpha2ManagedTmpSizeLimitMaxMiB {
 		return "", fmt.Errorf("invalid tmp sizeLimitMiB: %d", miB)
 	}
 	if miB == 0 {
 		miB = V1Alpha2ManagedTmpSizeLimitMiB
 	}
 	return fmt.Sprintf("%dMi", miB), nil
+}
+
+func tmpEmptyDirSizeMatches(raw json.RawMessage, wantSize string) bool {
+	var cfg struct {
+		SizeLimit string `json:"sizeLimit"`
+	}
+	if decodeV1Alpha2(raw, &cfg) != nil {
+		return false
+	}
+	got, okGot := managedQuantity(cfg.SizeLimit)
+	want, okWant := managedQuantity(wantSize)
+	return okGot && okWant && got.Cmp(want) == 0
 }
 
 // V1Alpha2ManagedPodSecurity is the initial managed profile. Application
@@ -729,7 +742,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 				dataVolumes++
 				continue
 			}
-			if v.Name == "tmp" && (sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"`+expectedTmpLimit+`"}`)) || sameJSON(v.EmptyDir, json.RawMessage(`{"sizeLimit":"64Mi"}`))) && len(v.Projected) == 0 {
+			if v.Name == "tmp" && (tmpEmptyDirSizeMatches(v.EmptyDir, expectedTmpLimit) || tmpEmptyDirSizeMatches(v.EmptyDir, "64Mi")) && len(v.Projected) == 0 {
 				tmpVolumes++
 				continue
 			}

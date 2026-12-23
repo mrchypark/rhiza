@@ -84,9 +84,6 @@ func DecodeV1Alpha2RuntimeProfile(r io.Reader) (V1Alpha2RuntimeProfile, error) {
 	if _, _, err := BuildV1Alpha2RuntimePlan(V1Alpha2ClusterRef{UID: "profile-validation"}, "profile-validation", "profile-validation", profile, nil); err != nil {
 		return V1Alpha2RuntimeProfile{}, fmt.Errorf("invalid managed runtime profile")
 	}
-	if _, err := v1alpha2TmpSizeLimit(profile.TmpSizeLimitMiB); err != nil {
-		return V1Alpha2RuntimeProfile{}, fmt.Errorf("invalid managed runtime profile")
-	}
 	return profile, nil
 }
 
@@ -412,30 +409,34 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 	}
 	normalizeVolumeDefaults(pod)
 	normalizeVolumeDefaults(expectedPod)
-	normalizeLegacyTmpLimit := func(actualPod, wantPod map[string]json.RawMessage) {
+	normalizeTmpVolume := func(actualPod, wantPod map[string]json.RawMessage) {
 		var actualVols, wantVols []map[string]json.RawMessage
 		if json.Unmarshal(actualPod["volumes"], &actualVols) != nil || json.Unmarshal(wantPod["volumes"], &wantVols) != nil {
 			return
 		}
 		var wantTmp json.RawMessage
+		var wantCfg struct {
+			SizeLimit string `json:"sizeLimit"`
+		}
 		for _, v := range wantVols {
 			if sameJSON(v["name"], json.RawMessage(`"tmp"`)) {
 				wantTmp = v["emptyDir"]
 				break
 			}
 		}
-		if len(wantTmp) == 0 {
+		if len(wantTmp) == 0 || decodeV1Alpha2(wantTmp, &wantCfg) != nil {
 			return
 		}
 		for _, v := range actualVols {
-			if sameJSON(v["name"], json.RawMessage(`"tmp"`)) && sameJSON(v["emptyDir"], json.RawMessage(`{"sizeLimit":"64Mi"}`)) {
+			if sameJSON(v["name"], json.RawMessage(`"tmp"`)) &&
+				(tmpEmptyDirSizeMatches(v["emptyDir"], wantCfg.SizeLimit) || tmpEmptyDirSizeMatches(v["emptyDir"], "64Mi")) {
 				v["emptyDir"] = wantTmp
 				actualPod["volumes"], _ = json.Marshal(actualVols)
 				return
 			}
 		}
 	}
-	normalizeLegacyTmpLimit(pod, expectedPod)
+	normalizeTmpVolume(pod, expectedPod)
 	expectedTemplate["spec"], _ = json.Marshal(expectedPod)
 	expectedSpec["template"], _ = json.Marshal(expectedTemplate)
 	expected, _ = json.Marshal(expectedSpec)
@@ -498,6 +499,9 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	}
 	if !validV1Alpha2ProfileSecretName(profile.ProfileSecretName) {
 		return assignment, plan, fmt.Errorf("invalid managed profile Secret name")
+	}
+	if _, err := v1alpha2TmpSizeLimit(profile.TmpSizeLimitMiB); err != nil {
+		return assignment, plan, err
 	}
 	config := profile.Storage
 	if err := types.ValidateManagedGraphIndexes(profile.ApplicationProtocol, config.LocalGraphNodePropertyIndexes); err != nil {
@@ -784,6 +788,21 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 
 var guardUnselectedLogged sync.Map
 
+func pruneGuardUnselectedLogged(scopeNamespace string, seenUID map[string]bool) {
+	guardUnselectedLogged.Range(func(k, v any) bool {
+		uid, okUID := k.(string)
+		ns, okNS := v.(string)
+		if !okUID || !okNS {
+			guardUnselectedLogged.Delete(k)
+			return true
+		}
+		if (scopeNamespace == "" || ns == scopeNamespace) && !seenUID[uid] {
+			guardUnselectedLogged.Delete(k)
+		}
+		return true
+	})
+}
+
 func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile) error {
 	var snapshot V1Alpha2StatusSnapshot
 	var err error
@@ -813,6 +832,15 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		if err != nil {
 			return err
 		}
+		if !selected && !cutoverToOther {
+			admission, err := parseV1Alpha2Admission(snapshot)
+			if err != nil {
+				return err
+			}
+			if hasV1Alpha2Transition(admission.Transition()) {
+				cutoverToOther = true
+			}
+		}
 		if cutoverToOther {
 			guardUnselectedLogged.Delete(ref.UID)
 			return nil
@@ -820,7 +848,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		guardOK = selected
 		if selected {
 			guardUnselectedLogged.Delete(ref.UID)
-		} else if _, loaded := guardUnselectedLogged.LoadOrStore(ref.UID, struct{}{}); !loaded {
+		} else if _, loaded := guardUnselectedLogged.LoadOrStore(ref.UID, ref.Namespace); !loaded {
 			log.Printf("guard-only recovery skipped for %s/%s (uid=%s): Service %s selector does not match %s=%s %s=0; continuing managed production reconcile",
 				ref.Namespace, ref.Name, ref.UID, profile.Service, guardClusterLabel, ref.UID, guardGenerationLabel)
 		}
@@ -974,11 +1002,12 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		base = "/apis/rhiza.mrchypark.dev/v1alpha2/rhizaclusters"
 	}
 	var refs []V1Alpha2ClusterRef
+	var seenUID map[string]bool
 	goneRetries := 0
 	for {
 		refs = nil
 		seen := map[string]bool{}
-		seenUID := map[string]bool{}
+		seenUID = map[string]bool{}
 		tokens := map[string]bool{}
 		token, version := "", ""
 		restart := false
@@ -1049,6 +1078,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 			break
 		}
 	}
+	pruneGuardUnselectedLogged(kube.Namespace, seenUID)
 	reconcileOne := func(ref V1Alpha2ClusterRef) {
 		timeout := clusterReconcileTimeout()
 		clusterCtx, cancel := context.WithTimeout(ctx, timeout)

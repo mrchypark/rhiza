@@ -362,7 +362,9 @@ func TestManagedTmpSizeLimitConfig(t *testing.T) {
 		{0, "256Mi", false},
 		{128, "128Mi", false},
 		{512, "512Mi", false},
+		{V1Alpha2ManagedTmpSizeLimitMaxMiB, "8192Mi", false},
 		{-1, "", true},
+		{V1Alpha2ManagedTmpSizeLimitMaxMiB + 1, "", true},
 	} {
 		p := testGuardProfile()
 		p.TmpSizeLimitMiB = tc.miB
@@ -371,10 +373,16 @@ func TestManagedTmpSizeLimitConfig(t *testing.T) {
 			if err == nil {
 				t.Fatalf("miB=%d: expected error, got nil", tc.miB)
 			}
+			if _, _, planErr := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil); planErr == nil {
+				t.Fatalf("miB=%d: BuildV1Alpha2RuntimePlan should reject invalid TmpSizeLimitMiB", tc.miB)
+			}
 			continue
 		}
 		if err != nil {
 			t.Fatalf("miB=%d: unexpected error: %v", tc.miB, err)
+		}
+		if _, _, planErr := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil); planErr != nil {
+			t.Fatalf("miB=%d: BuildV1Alpha2RuntimePlan unexpected error: %v", tc.miB, planErr)
 		}
 		var got string
 		for _, rawVol := range pod["volumes"].([]any) {
@@ -397,6 +405,10 @@ func TestManagedTmpSizeLimitConfig(t *testing.T) {
 	if _, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw))); err == nil {
 		t.Fatal("DecodeV1Alpha2RuntimeProfile(-10): expected error")
 	}
+	raw.TmpSizeLimitMiB = V1Alpha2ManagedTmpSizeLimitMaxMiB + 1
+	if _, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw))); err == nil {
+		t.Fatal("DecodeV1Alpha2RuntimeProfile(max+1): expected error")
+	}
 }
 
 func TestManagedCandidateSpecAcceptsLegacyTmpLimit(t *testing.T) {
@@ -409,27 +421,79 @@ func TestManagedCandidateSpecAcceptsLegacyTmpLimit(t *testing.T) {
 	wrap := func(pod map[string]any) json.RawMessage {
 		return mustMarshal(object{"template": object{"metadata": object{}, "spec": pod}})
 	}
+	setTmpEmptyDir := func(pod map[string]any, val map[string]any) {
+		for _, rawVol := range pod["volumes"].([]any) {
+			vol := rawVol.(map[string]any)
+			if vol["name"] == "tmp" {
+				vol["emptyDir"] = val
+			}
+		}
+	}
 	expected := wrap(expectedPod)
 	var actualPod map[string]any
 	if err := json.Unmarshal(mustMarshal(expectedPod), &actualPod); err != nil {
 		t.Fatal(err)
 	}
-	for _, rawVol := range actualPod["volumes"].([]any) {
-		vol := rawVol.(map[string]any)
-		if vol["name"] == "tmp" {
-			vol["emptyDir"] = map[string]any{"sizeLimit": "64Mi"}
-		}
-	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "64Mi"})
 	if !managedCandidateSpecMatches(wrap(actualPod), expected) {
 		t.Fatal("legacy 64Mi tmp volume should match expected 256Mi candidate template during upgrade")
 	}
-	for _, rawVol := range actualPod["volumes"].([]any) {
-		vol := rawVol.(map[string]any)
-		if vol["name"] == "tmp" {
-			vol["emptyDir"] = map[string]any{"sizeLimit": "128Mi"}
-		}
-	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "128Mi"})
 	if managedCandidateSpecMatches(wrap(actualPod), expected) {
 		t.Fatal("non-legacy 128Mi tmp volume must not match expected 256Mi candidate template")
+	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "256Mi", "medium": "Memory"})
+	if managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("tmp volume with unexpected medium field must not match candidate template")
+	}
+	// Kubernetes canonicalizes 1024Mi to 1Gi on readback.
+	p1024 := testGuardProfile()
+	p1024.TmpSizeLimitMiB = 1024
+	expected1024Pod, err := V1Alpha2ManagedSQLPodSpec(ref, p1024, []V1Alpha2Container{{Name: "app", Image: p1024.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canonicalPod map[string]any
+	if err := json.Unmarshal(mustMarshal(expected1024Pod), &canonicalPod); err != nil {
+		t.Fatal(err)
+	}
+	setTmpEmptyDir(canonicalPod, map[string]any{"sizeLimit": "1Gi"})
+	if !managedCandidateSpecMatches(wrap(canonicalPod), wrap(expected1024Pod)) {
+		t.Fatal("canonicalized 1Gi tmp volume should match 1024Mi candidate template")
+	}
+	if !tmpEmptyDirSizeMatches(json.RawMessage(`{"sizeLimit":"1Gi"}`), "1024Mi") {
+		t.Fatal("tmpEmptyDirSizeMatches should treat 1Gi == 1024Mi")
+	}
+	if tmpEmptyDirSizeMatches(json.RawMessage(`{"sizeLimit":"1Gi","medium":"Memory"}`), "1024Mi") {
+		t.Fatal("tmpEmptyDirSizeMatches must reject unknown emptyDir fields")
+	}
+}
+
+func TestGuardUnselectedLoggedNamespacePruning(t *testing.T) {
+	t.Cleanup(func() {
+		guardUnselectedLogged.Delete("uid-a1")
+		guardUnselectedLogged.Delete("uid-a2")
+		guardUnselectedLogged.Delete("uid-b1")
+	})
+	guardUnselectedLogged.Store("uid-a1", "ns-a")
+	guardUnselectedLogged.Store("uid-a2", "ns-a")
+	guardUnselectedLogged.Store("uid-b1", "ns-b")
+
+	// Pruning ns-a with only uid-a1 seen must delete uid-a2 while preserving ns-b's uid-b1.
+	pruneGuardUnselectedLogged("ns-a", map[string]bool{"uid-a1": true})
+	if _, ok := guardUnselectedLogged.Load("uid-a1"); !ok {
+		t.Fatal("seen uid-a1 unexpectedly pruned")
+	}
+	if _, ok := guardUnselectedLogged.Load("uid-a2"); ok {
+		t.Fatal("deleted uid-a2 in ns-a was not pruned")
+	}
+	if _, ok := guardUnselectedLogged.Load("uid-b1"); !ok {
+		t.Fatal("uid-b1 in another namespace ns-b was unexpectedly pruned")
+	}
+
+	// Cluster-wide scan (empty scopeNamespace) prunes unseen UIDs across all namespaces.
+	pruneGuardUnselectedLogged("", map[string]bool{"uid-a1": true})
+	if _, ok := guardUnselectedLogged.Load("uid-b1"); ok {
+		t.Fatal("unseen uid-b1 was not pruned on cluster-wide scan")
 	}
 }

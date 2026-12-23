@@ -60,7 +60,7 @@ func guardSelector(svc object, uid string) bool {
 
 // Only the selector is changed at cutover. Verify the existing Service
 // routes to the application's HTTP listener, not a peer or management port.
-func validateGuardService(svc object, name string, app V1Alpha2Container) error {
+func validateGuardService(svc object, name string, app V1Alpha2Container, peerPort int) error {
 	ports := list(nested(svc, "spec", "ports"))
 	if nested(svc, "metadata", "name") != name || len(ports) == 0 {
 		return fmt.Errorf("invalid guarded application Service")
@@ -72,9 +72,23 @@ func validateGuardService(svc object, name string, app V1Alpha2Container) error 
 		if proto := port["protocol"]; proto != nil && proto != "TCP" {
 			return fmt.Errorf("guarded application Service must use TCP")
 		}
+		svcPort, ok := port["port"].(float64)
+		if !ok || svcPort != float64(int(svcPort)) || svcPort < 1 || svcPort > 65535 {
+			return fmt.Errorf("invalid guarded application Service port")
+		}
 		target := port["targetPort"]
 		if target == nil {
-			target = port["port"]
+			target = svcPort
+		}
+		if target == "peer-quic" || (peerPort > 0 && target == float64(peerPort)) {
+			return fmt.Errorf("guarded Service must not target peer port")
+		}
+		if targetName, ok := target.(string); ok && peerPort > 0 {
+			for _, p := range app.Ports {
+				if p.Name == targetName && int(p.ContainerPort) == peerPort {
+					return fmt.Errorf("guarded Service must not target peer port")
+				}
+			}
 		}
 		if target == float64(want) {
 			matched = true
@@ -382,7 +396,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return err
 	}
 	if !guardSelector(svc, ref.UID) {
