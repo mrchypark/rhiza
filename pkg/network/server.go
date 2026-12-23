@@ -654,7 +654,43 @@ func (s *Server) waitBatchDurable(ctx context.Context, slot quepaxa.Slot, hint *
 	return s.waitDurable(ctx, slot)
 }
 
+type requestDurabilityContextKey struct{}
+
+// WithRequestDurability attaches a per-write object-store durability override
+// to ctx. Valid values are "" (cluster default), "async" (quorum/local WAL ACK
+// without waiting for object-store publication), and "before-ack" (wait for
+// object-store publication through the write's slot, including any preceding
+// async prefix).
+func WithRequestDurability(ctx context.Context, durability types.ObjectStoreDurability) context.Context {
+	return context.WithValue(ctx, requestDurabilityContextKey{}, durability)
+}
+
+// WithAsyncWrite requests that a write ACK after quorum/local WAL durability
+// without waiting for foreground object-store publication.
+func WithAsyncWrite(ctx context.Context) context.Context {
+	return WithRequestDurability(ctx, types.ObjectStoreDurabilityAsync)
+}
+
+// WithBeforeAckWrite requests that a write wait for foreground object-store
+// publication through its slot (and any preceding async prefix) before ACKing.
+func WithBeforeAckWrite(ctx context.Context) context.Context {
+	return WithRequestDurability(ctx, types.ObjectStoreDurabilityBeforeAck)
+}
+
+// RequestDurabilityFromContext returns the per-write object-store durability
+// override on ctx, or "" when unset.
+func RequestDurabilityFromContext(ctx context.Context) types.ObjectStoreDurability {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestDurabilityContextKey{}).(types.ObjectStoreDurability)
+	return v
+}
+
 func (s *Server) waitDurable(ctx context.Context, slot quepaxa.Slot) error {
+	if req := RequestDurabilityFromContext(ctx); req != "" && req != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityBeforeAck {
+		return fmt.Errorf("%w: invalid per-request durability %q", ErrInvalidRequest, req)
+	}
 	if s.durability == nil {
 		return nil
 	}
