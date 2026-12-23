@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,6 +87,7 @@ func TestInitializeV1Alpha2ListWithContextConcurrentAndPaginated(t *testing.T) {
 	var active, maxActive, done atomic.Int64
 	var c0TimedOut atomic.Bool
 	releasePeers := make(chan struct{})
+	var releaseOnce sync.Once
 	var peerArrived atomic.Int64
 
 	err := initializeV1Alpha2ListWithContext(context.Background(), kube, func(ctx context.Context, ref V1Alpha2ClusterRef) error {
@@ -107,11 +109,7 @@ func TestInitializeV1Alpha2ListWithContextConcurrentAndPaginated(t *testing.T) {
 			return ctx.Err()
 		}
 		if peerArrived.Add(1) >= 2 {
-			select {
-			case <-releasePeers:
-			default:
-				close(releasePeers)
-			}
+			releaseOnce.Do(func() { close(releasePeers) })
 		}
 		select {
 		case <-releasePeers:
