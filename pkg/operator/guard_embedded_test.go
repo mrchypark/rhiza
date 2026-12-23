@@ -134,7 +134,7 @@ func TestEmbeddedGuardAssignmentAndPod(t *testing.T) {
 			svc := object{"metadata": object{"name": p.Service}, "spec": object{"ports": []any{port}}}
 			for _, v := range []any{"http", float64(8181), float64(8080), "peer-quic", nil} {
 				port["targetPort"] = v
-				if (validateGuardService(svc, p.Service, app) == nil) != (v == "http" || v == float64(8181)) {
+				if (validateGuardService(svc, p.Service, app, p.PeerPort) == nil) != (v == "http" || v == float64(8181)) {
 					t.Fatalf("targetPort=%v", v)
 				}
 			}
@@ -294,12 +294,63 @@ func TestGuardReferenceServicePort(t *testing.T) {
 		}
 		port := object{"port": float64(8080), "targetPort": tc.target}
 		svc := object{"metadata": object{"name": "sql"}, "spec": object{"ports": []any{port}}}
-		if (validateGuardService(svc, "sql", app) == nil) != tc.ok {
+		if (validateGuardService(svc, "sql", app, 9443) == nil) != tc.ok {
 			t.Fatalf("listener=%d target=%v", tc.port, tc.target)
 		}
 		port["protocol"] = "UDP"
-		if validateGuardService(svc, "sql", app) == nil {
+		if validateGuardService(svc, "sql", app, 9443) == nil {
 			t.Fatal("UDP accepted")
 		}
+	}
+	multiApp := V1Alpha2Container{Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8081}, {Name: "internal", ContainerPort: 8085}}}
+	multiSvc := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "TCP"},
+	}}}
+	if err := validateGuardService(multiSvc, "api", multiApp, 9443); err != nil {
+		t.Fatalf("multi-port TCP Service targeting http rejected: %v", err)
+	}
+	noHTTP := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "TCP"},
+		object{"name": "metrics", "port": float64(9090), "targetPort": float64(9090), "protocol": "TCP"},
+	}}}
+	if validateGuardService(noHTTP, "api", multiApp, 9443) == nil {
+		t.Fatal("multi-port Service without HTTP target accepted")
+	}
+	udpExtra := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "internal", "port": float64(8085), "targetPort": float64(8085), "protocol": "UDP"},
+	}}}
+	if validateGuardService(udpExtra, "api", multiApp, 9443) == nil {
+		t.Fatal("multi-port Service with UDP port accepted")
+	}
+	peerNumeric := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "peer", "port": float64(9443), "targetPort": float64(9443), "protocol": "TCP"},
+	}}}
+	if validateGuardService(peerNumeric, "api", multiApp, 9443) == nil {
+		t.Fatal("multi-port Service targeting numeric peer port accepted")
+	}
+	peerNamed := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "peer", "port": float64(9443), "targetPort": "peer-quic", "protocol": "TCP"},
+	}}}
+	if validateGuardService(peerNamed, "api", multiApp, 9443) == nil {
+		t.Fatal("multi-port Service targeting peer-quic accepted")
+	}
+	aliasApp := V1Alpha2Container{Ports: []V1Alpha2ContainerPort{
+		{Name: "http", ContainerPort: 8081},
+		{Name: "cluster-mesh", ContainerPort: 9443},
+	}}
+	peerAlias := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{
+		object{"name": "http", "port": float64(8081), "targetPort": "http", "protocol": "TCP"},
+		object{"name": "mesh", "port": float64(9443), "targetPort": "cluster-mesh", "protocol": "TCP"},
+	}}}
+	if validateGuardService(peerAlias, "api", aliasApp, 9443) == nil {
+		t.Fatal("multi-port Service targeting named peerPort alias accepted")
+	}
+	emptySvc := object{"metadata": object{"name": "api"}, "spec": object{"ports": []any{}}}
+	if validateGuardService(emptySvc, "api", multiApp, 9443) == nil {
+		t.Fatal("empty ports Service accepted")
 	}
 }

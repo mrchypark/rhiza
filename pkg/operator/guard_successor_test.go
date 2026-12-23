@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -278,5 +280,220 @@ func TestGuardCompletionOmitsLegacyManual(t *testing.T) {
 	}
 	if _, ok := m["manual"]; ok {
 		t.Fatalf("guardCompletion JSON unexpectedly includes legacy manual field: %v", m)
+	}
+}
+
+type guardRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f guardRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGuardServiceSelectionDistinguishesCutover(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-a"}
+	p := testGuardProfile()
+	cases := []struct {
+		name           string
+		selector       object
+		wantSelected   bool
+		wantCutoverOut bool
+	}{
+		{
+			name:         "matches current generation",
+			selector:     object{guardClusterLabel: "uid-a", guardGenerationLabel: "0"},
+			wantSelected: true,
+		},
+		{
+			name:           "cut over to another cluster uid",
+			selector:       object{guardClusterLabel: "uid-b", guardGenerationLabel: "0"},
+			wantCutoverOut: true,
+		},
+		{
+			name:     "ordinary app label selector",
+			selector: object{"app.kubernetes.io/name": "operable-api-native"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := object{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata":   object{"name": p.Service, "namespace": ref.Namespace, "uid": "svc-uid", "resourceVersion": "1"},
+				"spec":       object{"type": "ClusterIP", "selector": tc.selector, "ports": []any{object{"port": float64(8080)}}},
+			}
+			body := mustMarshal(svc)
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte("test-token"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			k := &Kubernetes{
+				BaseURL:   "https://kube.test",
+				Namespace: ref.Namespace,
+				TokenFile: tokenPath,
+				Client: &http.Client{Transport: guardRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       bytesReadCloser{bytes.NewReader(body)},
+						Request:    r,
+					}, nil
+				})},
+			}
+			gotSelected, gotCutover, err := guardServiceSelection(context.Background(), k, ref, p)
+			if err != nil {
+				t.Fatalf("guardServiceSelection error: %v", err)
+			}
+			if gotSelected != tc.wantSelected || gotCutover != tc.wantCutoverOut {
+				t.Fatalf("got (selected=%v, cutover=%v), want (%v, %v)", gotSelected, gotCutover, tc.wantSelected, tc.wantCutoverOut)
+			}
+		})
+	}
+}
+
+type bytesReadCloser struct{ *bytes.Reader }
+
+func (bytesReadCloser) Close() error { return nil }
+
+func TestManagedTmpSizeLimitConfig(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-tmp"}
+	for _, tc := range []struct {
+		miB     int
+		want    string
+		wantErr bool
+	}{
+		{0, "256Mi", false},
+		{128, "128Mi", false},
+		{512, "512Mi", false},
+		{V1Alpha2ManagedTmpSizeLimitMaxMiB, "8192Mi", false},
+		{-1, "", true},
+		{V1Alpha2ManagedTmpSizeLimitMaxMiB + 1, "", true},
+	} {
+		p := testGuardProfile()
+		p.TmpSizeLimitMiB = tc.miB
+		pod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("miB=%d: expected error, got nil", tc.miB)
+			}
+			if _, _, planErr := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil); planErr == nil {
+				t.Fatalf("miB=%d: BuildV1Alpha2RuntimePlan should reject invalid TmpSizeLimitMiB", tc.miB)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("miB=%d: unexpected error: %v", tc.miB, err)
+		}
+		if _, _, planErr := BuildV1Alpha2RuntimePlan(ref, "logical", "dep", p, nil); planErr != nil {
+			t.Fatalf("miB=%d: BuildV1Alpha2RuntimePlan unexpected error: %v", tc.miB, planErr)
+		}
+		var got string
+		for _, rawVol := range pod["volumes"].([]any) {
+			vol := rawVol.(map[string]any)
+			if vol["name"] == "tmp" {
+				got = vol["emptyDir"].(map[string]any)["sizeLimit"].(string)
+			}
+		}
+		if got != tc.want {
+			t.Fatalf("miB=%d: got tmp sizeLimit %q, want %q", tc.miB, got, tc.want)
+		}
+	}
+	raw := testGuardProfile()
+	raw.TmpSizeLimitMiB = 512
+	decoded, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw)))
+	if err != nil || decoded.TmpSizeLimitMiB != 512 {
+		t.Fatalf("DecodeV1Alpha2RuntimeProfile(512): got=%d err=%v", decoded.TmpSizeLimitMiB, err)
+	}
+	raw.TmpSizeLimitMiB = -10
+	if _, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw))); err == nil {
+		t.Fatal("DecodeV1Alpha2RuntimeProfile(-10): expected error")
+	}
+	raw.TmpSizeLimitMiB = V1Alpha2ManagedTmpSizeLimitMaxMiB + 1
+	if _, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(mustMarshal(raw))); err == nil {
+		t.Fatal("DecodeV1Alpha2RuntimeProfile(max+1): expected error")
+	}
+}
+
+func TestManagedCandidateSpecAcceptsLegacyTmpLimit(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-legacy-tmp"}
+	p := testGuardProfile()
+	expectedPod, err := V1Alpha2ManagedSQLPodSpec(ref, p, []V1Alpha2Container{{Name: "app", Image: p.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap := func(pod map[string]any) json.RawMessage {
+		return mustMarshal(object{"template": object{"metadata": object{}, "spec": pod}})
+	}
+	setTmpEmptyDir := func(pod map[string]any, val map[string]any) {
+		for _, rawVol := range pod["volumes"].([]any) {
+			vol := rawVol.(map[string]any)
+			if vol["name"] == "tmp" {
+				vol["emptyDir"] = val
+			}
+		}
+	}
+	expected := wrap(expectedPod)
+	var actualPod map[string]any
+	if err := json.Unmarshal(mustMarshal(expectedPod), &actualPod); err != nil {
+		t.Fatal(err)
+	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "64Mi"})
+	if !managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("legacy 64Mi tmp volume should match expected 256Mi candidate template during upgrade")
+	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "128Mi"})
+	if managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("non-legacy 128Mi tmp volume must not match expected 256Mi candidate template")
+	}
+	setTmpEmptyDir(actualPod, map[string]any{"sizeLimit": "256Mi", "medium": "Memory"})
+	if managedCandidateSpecMatches(wrap(actualPod), expected) {
+		t.Fatal("tmp volume with unexpected medium field must not match candidate template")
+	}
+	// Kubernetes canonicalizes 1024Mi to 1Gi on readback.
+	p1024 := testGuardProfile()
+	p1024.TmpSizeLimitMiB = 1024
+	expected1024Pod, err := V1Alpha2ManagedSQLPodSpec(ref, p1024, []V1Alpha2Container{{Name: "app", Image: p1024.WriterImage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canonicalPod map[string]any
+	if err := json.Unmarshal(mustMarshal(expected1024Pod), &canonicalPod); err != nil {
+		t.Fatal(err)
+	}
+	setTmpEmptyDir(canonicalPod, map[string]any{"sizeLimit": "1Gi"})
+	if !managedCandidateSpecMatches(wrap(canonicalPod), wrap(expected1024Pod)) {
+		t.Fatal("canonicalized 1Gi tmp volume should match 1024Mi candidate template")
+	}
+	if !tmpEmptyDirSizeMatches(json.RawMessage(`{"sizeLimit":"1Gi"}`), "1024Mi") {
+		t.Fatal("tmpEmptyDirSizeMatches should treat 1Gi == 1024Mi")
+	}
+	if tmpEmptyDirSizeMatches(json.RawMessage(`{"sizeLimit":"1Gi","medium":"Memory"}`), "1024Mi") {
+		t.Fatal("tmpEmptyDirSizeMatches must reject unknown emptyDir fields")
+	}
+}
+
+func TestGuardUnselectedLoggedNamespacePruning(t *testing.T) {
+	t.Cleanup(func() {
+		guardUnselectedLogged.Delete("uid-a1")
+		guardUnselectedLogged.Delete("uid-a2")
+		guardUnselectedLogged.Delete("uid-b1")
+	})
+	guardUnselectedLogged.Store("uid-a1", "ns-a")
+	guardUnselectedLogged.Store("uid-a2", "ns-a")
+	guardUnselectedLogged.Store("uid-b1", "ns-b")
+
+	// Pruning ns-a with only uid-a1 seen must delete uid-a2 while preserving ns-b's uid-b1.
+	pruneGuardUnselectedLogged("ns-a", map[string]bool{"uid-a1": true})
+	if _, ok := guardUnselectedLogged.Load("uid-a1"); !ok {
+		t.Fatal("seen uid-a1 unexpectedly pruned")
+	}
+	if _, ok := guardUnselectedLogged.Load("uid-a2"); ok {
+		t.Fatal("deleted uid-a2 in ns-a was not pruned")
+	}
+	if _, ok := guardUnselectedLogged.Load("uid-b1"); !ok {
+		t.Fatal("uid-b1 in another namespace ns-b was unexpectedly pruned")
+	}
+
+	// Cluster-wide scan (empty scopeNamespace) prunes unseen UIDs across all namespaces.
+	pruneGuardUnselectedLogged("", map[string]bool{"uid-a1": true})
+	if _, ok := guardUnselectedLogged.Load("uid-b1"); ok {
+		t.Fatal("unseen uid-b1 was not pruned on cluster-wide scan")
 	}
 }

@@ -95,11 +95,21 @@ func guardCutoverDigest(svc object, source V1Alpha2AdmissionSnapshot, target, op
 }
 
 func guardSelected(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (bool, error) {
+	selected, _, err := guardServiceSelection(ctx, k, ref, p)
+	return selected, err
+}
+
+func guardServiceSelection(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile) (selected bool, cutoverToOther bool, err error) {
 	svc, err := guardedService(ctx, k, "/api/v1/namespaces/"+ref.Namespace+"/services/"+p.Service)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return guardSelector(svc, ref.UID), nil
+	if guardSelector(svc, ref.UID) {
+		return true, false, nil
+	}
+	sel := asObject(nested(svc, "spec", "selector"))
+	other := str(sel[guardClusterLabel]) != "" && str(sel[guardClusterLabel]) != ref.UID
+	return false, other, nil
 }
 
 // resolveGuardSuccessorProfile returns the immutable per-generation runtime
@@ -165,7 +175,7 @@ func selectedGuardSuccessorWithProfile(ctx context.Context, k *Kubernetes, ref V
 			return zero, p, err
 		}
 	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0]); err != nil {
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return zero, p, err
 	}
 	init, err := parseV1Alpha2ApplicationInit(a.status)
