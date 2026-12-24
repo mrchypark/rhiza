@@ -88,19 +88,21 @@ type ManagedRuntimeState struct {
 // internalApplicationBinding is published only after actual startup/adoption
 // validation. It is a runtime identity, not a substitute for quorum or ACK.
 type internalApplicationBinding struct {
-	mu       sync.Mutex
-	closing  bool
-	active   sync.WaitGroup
-	lifetime context.Context
-	cancel   context.CancelFunc
-	identity ManagedStartupIdentity
-	policy   sqlpolicy.MaterializationPolicy
-	window   uint64
-	wal      string
-	walStore *qlog.WAL
-	member   quepaxa.Member
-	core     *quepaxa.Core
-	material *materializer.Materializer
+	mu           sync.Mutex
+	closing      bool
+	active       sync.WaitGroup
+	lifetime     context.Context
+	cancel       context.CancelFunc
+	identity     ManagedStartupIdentity
+	policy       sqlpolicy.MaterializationPolicy
+	window       uint64
+	wal          string
+	walStore     *qlog.WAL
+	member       quepaxa.Member
+	core         *quepaxa.Core
+	material     *materializer.Materializer
+	sourceDigest string
+	configDigest string
 }
 
 // A canceled caller has not started resolution. An expired runtime instead
@@ -247,7 +249,7 @@ func (n *Node) installInternalApplicationBinding(ctx context.Context) error {
 		return fmt.Errorf("internal application WAL manifest is not registered")
 	}
 	lifetime, cancel := localtesthooks.WithLifecycleCancel(context.Background())
-	b := &internalApplicationBinding{identity: i, policy: n.materializationPolicy(), window: n.receiptWindow(), wal: n.core.WALIdentity(), walStore: n.wal, member: member, core: n.core, material: n.material, lifetime: lifetime, cancel: cancel}
+	b := &internalApplicationBinding{identity: i, policy: n.materializationPolicy(), window: n.receiptWindow(), wal: n.core.WALIdentity(), walStore: n.wal, member: member, core: n.core, material: n.material, sourceDigest: source, configDigest: config, lifetime: lifetime, cancel: cancel}
 	if !n.internalApplication.CompareAndSwap(nil, b) {
 		cancel()
 		return fmt.Errorf("internal application binding already installed")
@@ -283,9 +285,8 @@ func (n *Node) checkInternalApplicationRuntimeObserved(ctx context.Context, retr
 	if !registered || hex.EncodeToString(nonce) != b.wal {
 		return ManagedRuntimeState{}, fmt.Errorf("internal application WAL manifest identity changed")
 	}
-	source, config, err := n.preparedBindingDigestsForProtocol(b.identity.ApplicationProtocol)
-	if err != nil || source != b.identity.Member.SourceBinding || config != b.identity.Member.ConfigDigest {
-		return ManagedRuntimeState{}, errors.Join(fmt.Errorf("internal application current source differs"), err)
+	if b.sourceDigest != b.identity.Member.SourceBinding || b.configDigest != b.identity.Member.ConfigDigest {
+		return ManagedRuntimeState{}, fmt.Errorf("internal application current source differs")
 	}
 	memberFound := false
 	for _, member := range n.core.CurrentCluster().Members {

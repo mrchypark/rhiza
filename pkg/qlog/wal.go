@@ -40,8 +40,10 @@ type WAL struct {
 	segments              []*Segment
 	current               *Segment
 	mu                    sync.RWMutex
+	syncMu                sync.Mutex
 	compactMu             sync.Mutex
 	generation            uint64
+	appendSeq             uint64
 	maxSize               int64
 	maxBytes              int64
 	totalBytes            int64
@@ -778,6 +780,7 @@ func (w *WAL) AppendAt(entry Entry) (EntryLocation, error) {
 	}
 	w.current.offset += int64(n)
 	w.totalBytes += int64(n)
+	w.appendSeq++
 	w.dirty = true
 
 	return EntryLocation{
@@ -788,27 +791,45 @@ func (w *WAL) AppendAt(entry Entry) (EntryLocation, error) {
 }
 
 // Sync flushes the current segment. Older segments are immutable and synced
-// before rollover.
+// before rollover. file.Sync() runs outside w.mu so concurrent pwrite appends
+// (and Core.mu callers) are not stalled behind fsync(2).
 func (w *WAL) Sync() error {
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
+
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.readOnly {
+		w.mu.Unlock()
 		return nil
 	}
 	if w.fatal != nil {
-		return w.fatal
+		err := w.fatal
+		w.mu.Unlock()
+		return err
 	}
-
 	if w.current == nil || !w.dirty {
+		w.mu.Unlock()
 		return nil
 	}
-	w.current.mu.Lock()
-	defer w.current.mu.Unlock()
-	if err := w.current.file.Sync(); err != nil {
+	seg := w.current
+	file := seg.file
+	seq := w.appendSeq
+	syncFn := w.syncFile
+	if syncFn == nil {
+		syncFn = (*os.File).Sync
+	}
+	w.mu.Unlock()
+
+	if err := syncFn(file); err != nil {
 		return err
 	}
 	w.syncCount.Add(1)
-	w.dirty = false
+
+	w.mu.Lock()
+	if w.current == seg && w.appendSeq == seq {
+		w.dirty = false
+	}
+	w.mu.Unlock()
 	return nil
 }
 
@@ -1044,6 +1065,8 @@ func (w *WAL) RestoreSegment(index uint32, data []byte) error {
 		return fmt.Errorf("invalid segment %d: %w", index, err)
 	}
 
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.compactionReserved != 0 {
@@ -1416,11 +1439,13 @@ func (c *Compaction) Commit() error {
 	c.done = true
 	defer w.compactMu.Unlock()
 	hitLocalWALCrashBoundary("after-manifest-switch-before-old-cleanup")
+	w.syncMu.Lock()
 	for _, seg := range old {
 		seg.mu.Lock()
 		_ = seg.file.Close()
 		seg.mu.Unlock()
 	}
+	w.syncMu.Unlock()
 	if publishErr != nil {
 		return publishErr
 	}
@@ -1510,6 +1535,8 @@ func syncDir(dir string) error {
 
 // Close closes all segment files.
 func (w *WAL) Close() error {
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

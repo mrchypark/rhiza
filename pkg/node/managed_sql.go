@@ -996,6 +996,12 @@ func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slo
 }
 
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
+	if n.managedApplicationStartDone.Load() {
+		// Steady state: coalesce concurrent writers' pre-proposal generation
+		// guard checks through responseChecks instead of issuing one
+		// uncoalesced S3/GCS HEAD per write.
+		return n.checkResponseGeneration(ctx, 0)
+	}
 	if err := n.checkManagedGeneration(ctx, 0); err != nil {
 		// Only a verified, freshly initialized original voter can originate
 		// the very first publication. Never apply this exception to an ACK,
