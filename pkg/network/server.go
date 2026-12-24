@@ -107,6 +107,7 @@ type Server struct {
 	localCheckpointQuiescing bool
 	localMode                bool
 	lifecycleFailure         error
+	lifecycleFailureAtomic   atomic.Pointer[error]
 	localFailureHandler      func(error)
 	localReclaimHandler      func(context.Context) error
 	operationCap             chan struct{}
@@ -456,6 +457,7 @@ func (s *Server) FailLocalLifecycle(err error) {
 	s.proposeMu.Lock()
 	if s.lifecycleFailure == nil {
 		s.lifecycleFailure = err
+		s.lifecycleFailureAtomic.Store(&err)
 		s.signalAdmissionLocked(true)
 		if s.localFailureHandler != nil {
 			s.localFailureHandler(err)
@@ -480,18 +482,17 @@ func (s *Server) Ready() bool {
 	if s.ready == nil || !s.ready() {
 		return false
 	}
-	s.proposeMu.Lock()
-	defer s.proposeMu.Unlock()
-	return s.lifecycleFailure == nil
+	return s.lifecycleFailureAtomic.Load() == nil
 }
 
 func (s *Server) localFailure() error {
 	if s.replicaStatus != nil && !s.ready() {
 		return ErrNotReady
 	}
-	s.proposeMu.Lock()
-	defer s.proposeMu.Unlock()
-	return s.lifecycleFailure
+	if p := s.lifecycleFailureAtomic.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // SetReadAdmissionLimits replaces admission limits for subsequently started
@@ -1387,6 +1388,7 @@ func (s *Server) finishLocalLifecycle(err error) {
 	s.proposeMu.Lock()
 	if err != nil && s.lifecycleFailure == nil {
 		s.lifecycleFailure = err
+		s.lifecycleFailureAtomic.Store(&err)
 		if s.localFailureHandler != nil {
 			s.localFailureHandler(err)
 		}

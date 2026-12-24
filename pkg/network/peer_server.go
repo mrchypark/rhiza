@@ -601,15 +601,24 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		for i := range decisions {
 			wireDecisions[i] = decidedToWire(decisions[i])
 		}
-		low, high, fit := 1, len(wireDecisions), 0
-		for low <= high {
-			mid := low + (high-low)/2
-			response.Decisions = wireDecisions[:mid]
-			if len(encodePeerResponse(response)) <= maxPeerFrame {
-				fit = mid
-				low = mid + 1
-			} else {
-				high = mid - 1
+		fit := len(wireDecisions)
+		if fit > 0 {
+			// Fast path: most catch-up pages fit in a single frame. Try the full
+			// page once before falling back to binary search (avoids 7x encodes).
+			response.Decisions = wireDecisions
+			if len(encodePeerResponse(response)) > maxPeerFrame {
+				low, high := 1, len(wireDecisions)-1
+				fit = 0
+				for low <= high {
+					mid := low + (high-low)/2
+					response.Decisions = wireDecisions[:mid]
+					if len(encodePeerResponse(response)) <= maxPeerFrame {
+						fit = mid
+						low = mid + 1
+					} else {
+						high = mid - 1
+					}
+				}
 			}
 		}
 		if len(wireDecisions) > 0 && fit == 0 {
