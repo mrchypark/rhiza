@@ -663,6 +663,69 @@ func (h *Host) Ready(ctx context.Context) error {
 	return nil
 }
 
+func (h *Host) apiServer() (*network.Server, error) {
+	h.mu.Lock()
+	closed := h.closed
+	n := h.node
+	h.mu.Unlock()
+	if closed || n == nil || h.admissionLifetime != nil && h.admissionLifetime.Err() != nil {
+		return nil, network.ErrNotReady
+	}
+	api, err := n.API()
+	if err != nil {
+		return nil, network.ErrNotReady
+	}
+	return api, nil
+}
+
+// WatchTip returns a coalescing channel emitting the latest durable
+// materialized tip whenever local state advances via commit or restore.
+func (h *Host) WatchTip() (<-chan uint64, func(), error) {
+	api, err := h.apiServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return api.WatchTip()
+}
+
+// WatchTables returns a coalescing channel emitting the latest durable
+// materialized tip whenever a commit modifies any of the named tables.
+func (h *Host) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	api, err := h.apiServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return api.WatchTables(tables...)
+}
+
+// EphemeralPublish delivers a best-effort non-replicated message locally and
+// to active peers over the existing QUIC pool without consensus or S3 traffic.
+func (h *Host) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	api, err := h.apiServer()
+	if err != nil {
+		return err
+	}
+	return api.EphemeralPublish(ctx, topic, payload)
+}
+
+// EphemeralSubscribe subscribes to best-effort non-replicated messages on topic.
+func (h *Host) EphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	api, err := h.apiServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return api.EphemeralSubscribe(topic)
+}
+
+// EphemeralDrops reports ephemeral messages dropped by full subscriber buffers.
+func (h *Host) EphemeralDrops() uint64 {
+	api, err := h.apiServer()
+	if err != nil {
+		return 0
+	}
+	return api.EphemeralDrops()
+}
+
 // RemoveRepairVoter excludes the old voter from consensus only. It does not
 // claim physical process death, stop old I/O, publish a learner handoff, or
 // complete/open the logical repair after its REMOVE-only intermediate state.

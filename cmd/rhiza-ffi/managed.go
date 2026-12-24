@@ -375,6 +375,73 @@ func dispatchManaged(ctx context.Context, entry *ffiEntry, call callEnvelope) (a
 			return nil, err
 		}
 		return entry.managed.GraphStreamOffset(ctx, request)
+	case "watch_tip":
+		if err := decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return entry.subscribeTip(false, nil)
+	case "watch_tables":
+		var r struct {
+			Tables []string `json:"tables"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.subscribeTip(true, r.Tables)
+	case "tip_recv":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.recvTip(ctx, r.SubscriptionID)
+	case "tip_unsubscribe":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, entry.unsubscribe(r.SubscriptionID)
+	case "ephemeral_publish":
+		var r struct {
+			Topic   string `json:"topic"`
+			Payload []byte `json:"payload"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, entry.managed.EphemeralPublish(ctx, r.Topic, r.Payload)
+	case "ephemeral_subscribe":
+		var r struct {
+			Topic string `json:"topic"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.subscribeEphemeral(r.Topic)
+	case "ephemeral_recv":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.recv(ctx, r.SubscriptionID)
+	case "ephemeral_unsubscribe":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, entry.unsubscribe(r.SubscriptionID)
+	case "ephemeral_drops":
+		if err := decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return entry.managed.EphemeralDrops(), nil
 	default:
 		return nil, &ffiError{Code: "invalid_request", Message: "operation unavailable on managed SQL handle"}
 	}

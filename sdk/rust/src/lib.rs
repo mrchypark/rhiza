@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 mod app;
-pub use app::App;
+pub use app::{App, AppEphemeralSubscription, AppTipSubscription};
 mod guard;
 pub use guard::GuardProbeResponse;
 mod reader;
@@ -420,13 +420,31 @@ impl Db {
     pub fn call<T: DeserializeOwned>(&self, operation: &str, request: Value) -> Result<T> {
         self.call_timeout(operation, request, DEFAULT_TIMEOUT_MS)
     }
+    pub fn call_with_durability<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        durability: WriteDurability,
+    ) -> Result<T> {
+        self.call_timeout_with_durability(operation, request, DEFAULT_TIMEOUT_MS, durability)
+    }
     pub fn call_timeout<T: DeserializeOwned>(
         &self,
         operation: &str,
         request: Value,
         timeout_ms: u64,
     ) -> Result<T> {
-        self.call_detailed(operation, request, timeout_ms)
+        self.call_detailed(operation, request, timeout_ms, None)
+            .map_err(ManagedMutationError::into_error)
+    }
+    pub fn call_timeout_with_durability<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        timeout_ms: u64,
+        durability: WriteDurability,
+    ) -> Result<T> {
+        self.call_detailed(operation, request, timeout_ms, Some(durability))
             .map_err(ManagedMutationError::into_error)
     }
     fn call_detailed<T: DeserializeOwned>(
@@ -434,6 +452,7 @@ impl Db {
         operation: &str,
         request: Value,
         timeout_ms: u64,
+        durability: Option<WriteDurability>,
     ) -> std::result::Result<T, ManagedMutationError> {
         if self.closed {
             return Err(Error {
@@ -442,14 +461,23 @@ impl Db {
             }
             .into());
         }
-        native_call_detailed(
-            self.handle,
-            json!({"operation": operation, "request": request}),
-            timeout_ms,
-        )
+        let mut envelope = json!({"operation": operation, "request": request});
+        if let Some(mode) = durability {
+            envelope["durability"] = Value::String(mode.as_wire().into());
+        }
+        native_call_detailed(self.handle, envelope, timeout_ms)
     }
     pub fn execute(&self, request_id: &str, sql: &str, args: Value) -> Result<MutationReceipt> {
-        self.mutation("execute", request_id, sql, args)
+        self.mutation("execute", request_id, sql, args, None)
+    }
+    pub fn execute_with_durability(
+        &self,
+        request_id: &str,
+        sql: &str,
+        args: Value,
+        durability: WriteDurability,
+    ) -> Result<MutationReceipt> {
+        self.mutation("execute", request_id, sql, args, Some(durability))
     }
     pub fn execute_returning(
         &self,
@@ -462,17 +490,32 @@ impl Db {
             json!({"request_id":request_id,"sql":sql,"args":args}),
         )
     }
+    pub fn execute_returning_with_durability(
+        &self,
+        request_id: &str,
+        sql: &str,
+        args: Value,
+        durability: WriteDurability,
+    ) -> Result<ExecuteReturningResult> {
+        self.call_with_durability(
+            "execute_returning",
+            json!({"request_id":request_id,"sql":sql,"args":args}),
+            durability,
+        )
+    }
     fn mutation(
         &self,
         operation: &str,
         request_id: &str,
         sql: &str,
         args: Value,
+        durability: Option<WriteDurability>,
     ) -> Result<MutationReceipt> {
-        self.call(
-            operation,
-            json!({"request_id":request_id,"sql":sql,"args":args}),
-        )
+        let request = json!({"request_id":request_id,"sql":sql,"args":args});
+        match durability {
+            Some(mode) => self.call_with_durability(operation, request, mode),
+            None => self.call(operation, request),
+        }
     }
     pub fn query(&self, sql: &str, args: Value) -> Result<QueryResult> {
         self.call(
@@ -498,10 +541,31 @@ impl Db {
         }
     }
     pub fn kv_put(&self, request_id: &str, key: &str, value: &[u8]) -> Result<MutationReceipt> {
-        self.kv_mutation("kv_put", request_id, key, value, None)
+        self.kv_mutation("kv_put", request_id, key, value, None, None)
+    }
+    pub fn kv_put_with_durability(
+        &self,
+        request_id: &str,
+        key: &str,
+        value: &[u8],
+        durability: WriteDurability,
+    ) -> Result<MutationReceipt> {
+        self.kv_mutation("kv_put", request_id, key, value, None, Some(durability))
     }
     pub fn kv_delete(&self, request_id: &str, key: &str) -> Result<MutationReceipt> {
         self.call("kv_delete", json!({"request_id":request_id,"key":key}))
+    }
+    pub fn kv_delete_with_durability(
+        &self,
+        request_id: &str,
+        key: &str,
+        durability: WriteDurability,
+    ) -> Result<MutationReceipt> {
+        self.call_with_durability(
+            "kv_delete",
+            json!({"request_id":request_id,"key":key}),
+            durability,
+        )
     }
     pub fn kv_cas(
         &self,
@@ -510,7 +574,24 @@ impl Db {
         expected: &[u8],
         value: &[u8],
     ) -> Result<MutationReceipt> {
-        self.kv_mutation("kv_cas", request_id, key, value, Some(expected))
+        self.kv_mutation("kv_cas", request_id, key, value, Some(expected), None)
+    }
+    pub fn kv_cas_with_durability(
+        &self,
+        request_id: &str,
+        key: &str,
+        expected: &[u8],
+        value: &[u8],
+        durability: WriteDurability,
+    ) -> Result<MutationReceipt> {
+        self.kv_mutation(
+            "kv_cas",
+            request_id,
+            key,
+            value,
+            Some(expected),
+            Some(durability),
+        )
     }
     fn kv_mutation(
         &self,
@@ -519,13 +600,17 @@ impl Db {
         key: &str,
         value: &[u8],
         expected: Option<&[u8]>,
+        durability: Option<WriteDurability>,
     ) -> Result<MutationReceipt> {
         let mut request = json!({"request_id":request_id,"key":key,"value":STANDARD.encode(value)});
         if let Some(expected) = expected {
             request["expected"] = Value::String(STANDARD.encode(expected));
             request["expected_exists"] = Value::Bool(true);
         }
-        self.call(operation, request)
+        match durability {
+            Some(mode) => self.call_with_durability(operation, request, mode),
+            None => self.call(operation, request),
+        }
     }
     pub fn graph_execute(
         &self,
@@ -536,6 +621,19 @@ impl Db {
         self.call(
             "graph_execute",
             json!({"request_id":request_id,"cypher":cypher,"args":args}),
+        )
+    }
+    pub fn graph_execute_with_durability(
+        &self,
+        request_id: &str,
+        cypher: &str,
+        args: Value,
+        durability: WriteDurability,
+    ) -> Result<MutationReceipt> {
+        self.call_with_durability(
+            "graph_execute",
+            json!({"request_id":request_id,"cypher":cypher,"args":args}),
+            durability,
         )
     }
     pub fn graph_query(&self, cypher: &str, args: Value) -> Result<QueryResult> {
@@ -626,6 +724,46 @@ impl Db {
     pub fn notification_drops(&self) -> Result<u64> {
         self.call("notification_drops", json!({}))
     }
+    /// Subscribes to local materializer tip advances with zero consensus or S3 overhead.
+    pub fn watch_tip(&self) -> Result<TipSubscription<'_>> {
+        let response: NotificationSubscriptionResponse = self.call("watch_tip", json!({}))?;
+        Ok(TipSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Subscribes to local materializer tip advances filtered to one or more SQL tables.
+    pub fn watch_tables(&self, tables: &[&str]) -> Result<TipSubscription<'_>> {
+        let response: NotificationSubscriptionResponse =
+            self.call("watch_tables", json!({"tables": tables}))?;
+        Ok(TipSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Broadcasts a best-effort ephemeral message over QUIC with zero consensus or S3 overhead.
+    pub fn ephemeral_publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        self.call(
+            "ephemeral_publish",
+            json!({"topic": topic, "payload": STANDARD.encode(payload)}),
+        )
+    }
+    /// Starts a bounded, live subscription for ephemeral pub/sub messages on `topic`.
+    pub fn ephemeral_subscribe(&self, topic: &str) -> Result<EphemeralSubscription<'_>> {
+        let response: NotificationSubscriptionResponse =
+            self.call("ephemeral_subscribe", json!({"topic": topic}))?;
+        Ok(EphemeralSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Reports node-local ephemeral deliveries dropped by saturated subscriber queues.
+    pub fn ephemeral_drops(&self) -> Result<u64> {
+        self.call("ephemeral_drops", json!({}))
+    }
 }
 
 #[derive(Deserialize)]
@@ -698,6 +836,21 @@ impl ManagedDb {
         self.call_detailed(
             "graph_execute",
             json!({"frame_b64": STANDARD.encode(frame)}),
+        )
+    }
+
+    pub fn graph_execute_with_durability(
+        &self,
+        original: &ManagedGraphCommand,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedGraphReceipt, ManagedMutationError> {
+        let frame = original
+            .encode_execution()
+            .map_err(ManagedMutationError::from)?;
+        self.call_detailed_with_durability(
+            "graph_execute",
+            json!({"frame_b64": STANDARD.encode(frame)}),
+            durability,
         )
     }
 
@@ -832,6 +985,17 @@ impl ManagedDb {
     pub fn execute(&self, request: &ManagedExecuteRequest) -> Result<ExecuteReturningResult> {
         self.call("execute", serde_json::to_value(request).map_err(internal)?)
     }
+    pub fn execute_with_durability(
+        &self,
+        request: &ManagedExecuteRequest,
+        durability: WriteDurability,
+    ) -> Result<ExecuteReturningResult> {
+        self.call_with_durability(
+            "execute",
+            serde_json::to_value(request).map_err(internal)?,
+            durability,
+        )
+    }
     /// Executes a managed SQL request while preserving `mutation_context` on
     /// `commit_unknown` failures.
     pub fn execute_detailed(
@@ -839,6 +1003,17 @@ impl ManagedDb {
         request: &ManagedExecuteRequest,
     ) -> std::result::Result<ExecuteReturningResult, ManagedMutationError> {
         self.call_detailed("execute", serde_json::to_value(request).map_err(internal)?)
+    }
+    pub fn execute_detailed_with_durability(
+        &self,
+        request: &ManagedExecuteRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ExecuteReturningResult, ManagedMutationError> {
+        self.call_detailed_with_durability(
+            "execute",
+            serde_json::to_value(request).map_err(internal)?,
+            durability,
+        )
     }
     pub fn query(&self, request: &ManagedQueryRequest) -> Result<QueryResult> {
         self.call("query", serde_json::to_value(request).map_err(internal)?)
@@ -861,26 +1036,55 @@ impl ManagedDb {
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("put", request)
+        self.kv_mutate("put", request, None)
+    }
+    pub fn kv_put_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("put", request, Some(durability))
     }
     pub fn kv_delete(
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("delete", request)
+        self.kv_mutate("delete", request, None)
+    }
+    pub fn kv_delete_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("delete", request, Some(durability))
     }
     pub fn kv_cas(
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("cas", request)
+        self.kv_mutate("cas", request, None)
+    }
+    pub fn kv_cas_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("cas", request, Some(durability))
     }
     fn kv_mutate(
         &self,
         operation: &str,
         request: &ManagedKVRequest,
+        durability: Option<WriteDurability>,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.call_detailed(&format!("kv_{operation}"), request.wire(operation))
+        match durability {
+            Some(mode) => self.call_detailed_with_durability(
+                &format!("kv_{operation}"),
+                request.wire(operation),
+                mode,
+            ),
+            None => self.call_detailed(&format!("kv_{operation}"), request.wire(operation)),
+        }
     }
     pub fn kv_get(&self, key: &[u8], consistency: &str) -> Result<ManagedKVRead> {
         let wire = self.call(
@@ -919,10 +1123,66 @@ impl ManagedDb {
         )?;
         wire.result().map_err(Into::into)
     }
+    /// Subscribes to local materializer tip advances with zero consensus or S3 overhead.
+    pub fn watch_tip(&self) -> Result<ManagedTipSubscription<'_>> {
+        let response: NotificationSubscriptionResponse = self.call("watch_tip", json!({}))?;
+        Ok(ManagedTipSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Subscribes to local materializer tip advances filtered to one or more SQL tables.
+    pub fn watch_tables(&self, tables: &[&str]) -> Result<ManagedTipSubscription<'_>> {
+        let response: NotificationSubscriptionResponse =
+            self.call("watch_tables", json!({"tables": tables}))?;
+        Ok(ManagedTipSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Broadcasts a best-effort ephemeral message over QUIC with zero consensus or S3 overhead.
+    pub fn ephemeral_publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        self.call(
+            "ephemeral_publish",
+            json!({"topic": topic, "payload": STANDARD.encode(payload)}),
+        )
+    }
+    /// Starts a bounded, live subscription for ephemeral pub/sub messages on `topic`.
+    pub fn ephemeral_subscribe(&self, topic: &str) -> Result<ManagedEphemeralSubscription<'_>> {
+        let response: NotificationSubscriptionResponse =
+            self.call("ephemeral_subscribe", json!({"topic": topic}))?;
+        Ok(ManagedEphemeralSubscription {
+            db: self,
+            id: response.subscription_id,
+            closed: false,
+        })
+    }
+    /// Reports node-local ephemeral deliveries dropped by saturated subscriber queues.
+    pub fn ephemeral_drops(&self) -> Result<u64> {
+        self.call("ephemeral_drops", json!({}))
+    }
     fn call_detailed<T: DeserializeOwned>(
         &self,
         operation: &str,
         request: Value,
+    ) -> std::result::Result<T, ManagedMutationError> {
+        self.call_detailed_inner(operation, request, None)
+    }
+    fn call_detailed_with_durability<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        durability: WriteDurability,
+    ) -> std::result::Result<T, ManagedMutationError> {
+        self.call_detailed_inner(operation, request, Some(durability))
+    }
+    fn call_detailed_inner<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        durability: Option<WriteDurability>,
     ) -> std::result::Result<T, ManagedMutationError> {
         if self.closed {
             return Err(Error {
@@ -931,11 +1191,11 @@ impl ManagedDb {
             }
             .into());
         }
-        native_call_detailed(
-            self.handle,
-            json!({"operation":operation,"request":request}),
-            DEFAULT_TIMEOUT_MS,
-        )
+        let mut envelope = json!({"operation": operation, "request": request});
+        if let Some(mode) = durability {
+            envelope["durability"] = Value::String(mode.as_wire().into());
+        }
+        native_call_detailed(self.handle, envelope, DEFAULT_TIMEOUT_MS)
     }
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
@@ -947,6 +1207,28 @@ impl ManagedDb {
     }
     fn call<T: DeserializeOwned>(&self, operation: &str, request: Value) -> Result<T> {
         self.call_with_timeout(operation, request, DEFAULT_TIMEOUT_MS)
+    }
+    fn call_with_durability<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: Value,
+        durability: WriteDurability,
+    ) -> Result<T> {
+        if self.closed {
+            return Err(Error {
+                code: "closed".into(),
+                message: "Rhiza managed DB is closed".into(),
+            });
+        }
+        native_call(
+            self.handle,
+            json!({
+                "operation": operation,
+                "request": request,
+                "durability": durability.as_wire(),
+            }),
+            DEFAULT_TIMEOUT_MS,
+        )
     }
     fn call_with_timeout<T: DeserializeOwned>(
         &self,
@@ -1091,6 +1373,27 @@ impl Drop for Db {
     }
 }
 
+/// Per-request archive durability override for a single replicated write.
+///
+/// Overrides the node's default archive mode for that write:
+/// - `WriteDurability::Async`: commits via quorum consensus without blocking
+///   on synchronous object-store archival (still archived in the background).
+/// - `WriteDurability::BeforeAck`: waits for synchronous object-store archival
+///   before returning (requires an enabled archive sink on the node).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteDurability {
+    Async,
+    BeforeAck,
+}
+impl WriteDurability {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Async => "async",
+            Self::BeforeAck => "before-ack",
+        }
+    }
+}
+
 /// A borrowed, pull-based live notification subscription. It has no replay;
 /// callers must reconcile missed events from durable application state. Safe
 /// Rust serializes receive and unsubscribe with `&mut self`; raw FFI users can
@@ -1125,6 +1428,144 @@ impl NotificationSubscription<'_> {
     }
 }
 impl Drop for NotificationSubscription<'_> {
+    fn drop(&mut self) {
+        let _ = self.unsubscribe();
+    }
+}
+
+/// A borrowed, coalesced local materializer tip subscription on [`Db`].
+/// Emits monotonically increasing applied slots whenever the local node
+/// commits a slot (or a watched table is mutated).
+pub struct TipSubscription<'a> {
+    db: &'a Db,
+    id: u64,
+    closed: bool,
+}
+impl TipSubscription<'_> {
+    /// Waits for the next tip advance. A deadline expiry returns `Error { code: "timeout", .. }`.
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<u64> {
+        let response: TipResponse =
+            self.db
+                .call_timeout("tip_recv", json!({"subscription_id": self.id}), timeout_ms)?;
+        Ok(response.tip)
+    }
+    /// Stops the subscription. It is also stopped when dropped.
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.db
+            .call::<()>("tip_unsubscribe", json!({"subscription_id": self.id}))?;
+        self.closed = true;
+        Ok(())
+    }
+}
+impl Drop for TipSubscription<'_> {
+    fn drop(&mut self) {
+        let _ = self.unsubscribe();
+    }
+}
+
+/// A borrowed, coalesced local materializer tip subscription on [`ManagedDb`].
+pub struct ManagedTipSubscription<'a> {
+    db: &'a ManagedDb,
+    id: u64,
+    closed: bool,
+}
+impl ManagedTipSubscription<'_> {
+    /// Waits for the next tip advance. A deadline expiry returns `Error { code: "timeout", .. }`.
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<u64> {
+        let response: TipResponse = self.db.call_with_timeout(
+            "tip_recv",
+            json!({"subscription_id": self.id}),
+            timeout_ms,
+        )?;
+        Ok(response.tip)
+    }
+    /// Stops the subscription. It is also stopped when dropped.
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.db
+            .call::<()>("tip_unsubscribe", json!({"subscription_id": self.id}))?;
+        self.closed = true;
+        Ok(())
+    }
+}
+impl Drop for ManagedTipSubscription<'_> {
+    fn drop(&mut self) {
+        let _ = self.unsubscribe();
+    }
+}
+
+/// A borrowed, pull-based best-effort ephemeral pub/sub subscription on [`Db`].
+pub struct EphemeralSubscription<'a> {
+    db: &'a Db,
+    id: u64,
+    closed: bool,
+}
+impl EphemeralSubscription<'_> {
+    /// Waits for one payload. A deadline expiry returns `Error { code: "timeout", .. }`.
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<Vec<u8>> {
+        let response: NotificationResponse = self.db.call_timeout(
+            "ephemeral_recv",
+            json!({"subscription_id": self.id}),
+            timeout_ms,
+        )?;
+        STANDARD.decode(response.payload).map_err(|error| Error {
+            code: "invalid_response".into(),
+            message: error.to_string(),
+        })
+    }
+    /// Stops the subscription. It is also stopped when dropped.
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.db
+            .call::<()>("ephemeral_unsubscribe", json!({"subscription_id": self.id}))?;
+        self.closed = true;
+        Ok(())
+    }
+}
+impl Drop for EphemeralSubscription<'_> {
+    fn drop(&mut self) {
+        let _ = self.unsubscribe();
+    }
+}
+
+/// A borrowed, pull-based best-effort ephemeral pub/sub subscription on [`ManagedDb`].
+pub struct ManagedEphemeralSubscription<'a> {
+    db: &'a ManagedDb,
+    id: u64,
+    closed: bool,
+}
+impl ManagedEphemeralSubscription<'_> {
+    /// Waits for one payload. A deadline expiry returns `Error { code: "timeout", .. }`.
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<Vec<u8>> {
+        let response: NotificationResponse = self.db.call_with_timeout(
+            "ephemeral_recv",
+            json!({"subscription_id": self.id}),
+            timeout_ms,
+        )?;
+        STANDARD.decode(response.payload).map_err(|error| Error {
+            code: "invalid_response".into(),
+            message: error.to_string(),
+        })
+    }
+    /// Stops the subscription. It is also stopped when dropped.
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.db
+            .call::<()>("ephemeral_unsubscribe", json!({"subscription_id": self.id}))?;
+        self.closed = true;
+        Ok(())
+    }
+}
+impl Drop for ManagedEphemeralSubscription<'_> {
     fn drop(&mut self) {
         let _ = self.unsubscribe();
     }
@@ -1201,6 +1642,10 @@ struct NotificationSubscriptionResponse {
 #[derive(Clone, Debug, Deserialize)]
 struct NotificationResponse {
     payload: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+struct TipResponse {
+    tip: u64,
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct RequestStatus {
