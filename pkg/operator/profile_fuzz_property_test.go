@@ -31,11 +31,13 @@ func TestNormalizePVCDefaultsIdempotentProperty(t *testing.T) {
 func FuzzValidRuntimeProfileKey(f *testing.F) {
 	f.Add("runtime.json")
 	f.Add("")
+	f.Add(".")
+	f.Add("..")
 	f.Add("../secret.json")
 	f.Add("a/b.json")
 	f.Fuzz(func(t *testing.T, key string) {
 		ok := validRuntimeProfileKey(key)
-		if ok && (key == "" || strings.Contains(key, "/") || strings.Contains(key, "..")) {
+		if ok && (key == "" || key == "." || strings.Contains(key, "/") || strings.Contains(key, "..")) {
 			t.Fatalf("accepted unsafe runtime profile key %q", key)
 		}
 	})
