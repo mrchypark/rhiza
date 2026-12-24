@@ -996,7 +996,7 @@ func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slo
 }
 
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
-	if n.managedApplicationStartDone.Load() {
+	if n.managedApplicationStartDone.Load() && !n.canWaitForPeerInitialArchiveHead() {
 		// Steady state: coalesce concurrent writers' pre-proposal generation
 		// guard checks through responseChecks instead of issuing one
 		// uncoalesced S3/GCS HEAD per write.

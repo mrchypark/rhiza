@@ -402,6 +402,42 @@ func managedApplicationValue(value []byte) (bool, error) {
 	return false, fmt.Errorf("unknown mixed application value")
 }
 
+// checkManagedPolicyFast verifies the 4 immutable policy rows in _rhiza_meta
+// in a single indexed query without opening an explicit transaction.
+func checkManagedPolicyFast(ctx context.Context, db *sql.DB, protocol string, window uint64) error {
+	want := map[string]string{
+		"managed_application_protocol": protocol,
+		"managed_application_policy":   managedApplicationPolicy,
+		"sql_execution_policy":         strconv.Itoa(int(policyForProtocol(protocol))),
+		"sql_idempotency_window":       strconv.FormatUint(window, 10),
+	}
+	rows, err := db.QueryContext(ctx, `SELECT key, value FROM _rhiza_meta WHERE key IN ('managed_application_protocol','managed_application_policy','sql_execution_policy','sql_idempotency_window')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := 0
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		expected, ok := want[key]
+		if !ok || value != expected {
+			return fmt.Errorf("managed metadata %q differs from active protocol", key)
+		}
+		delete(want, key)
+		matched++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if matched != 4 || len(want) != 0 {
+		return fmt.Errorf("managed metadata missing required policy keys")
+	}
+	return nil
+}
+
 // ValidateManagedLocalSchema checks only fixed policy values and internal schema
 // shape. It never scans application rows, receipts, or retained originals.
 func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
@@ -413,16 +449,20 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 	if err := m.sqlReceiptReadLocked(); err != nil {
 		return err
 	}
-	// Fast path: if the internal schema and policy were already validated for
-	// the current SQLite schema_version, avoid a full transaction and
-	// sqlite_schema scan on every read/write/readiness check. Any DDL (including
-	// corrupting or dropping an internal table/index) increments schema_version.
-	if m.managedSchemaValidated.Load() {
+	// Fast path: SQLite increments PRAGMA schema_version on every DDL statement
+	// (CREATE/DROP/ALTER/VACUUM). When schema_version matches the last validated
+	// version, skip the full sqlite_schema scan and DDL normalization while
+	// still verifying the 4 _rhiza_meta policy rows in a single indexed query.
+	if cachedVersion := m.managedSchemaVersion.Load(); cachedVersion > 0 {
 		var currentVersion int64
 		if err := m.readers[0].QueryRowContext(ctx, "PRAGMA schema_version").Scan(&currentVersion); err != nil {
 			return err
 		}
-		if currentVersion == m.managedSchemaVersion.Load() {
+		if currentVersion == cachedVersion {
+			if err := checkManagedPolicyFast(ctx, m.readers[0], m.managedProtocol, m.idempotencyWindow); err != nil {
+				m.managedSchemaVersion.Store(0)
+				return err
+			}
 			return nil
 		}
 	}
@@ -436,6 +476,7 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 		return err
 	}
 	if err := checkManagedPolicy(ctx, tx, m.managedProtocol, m.idempotencyWindow); err != nil {
+		m.managedSchemaVersion.Store(0)
 		return err
 	}
 	internal := managedInternalSchema(m.managedProtocol, m.idempotencyWindow)
@@ -451,7 +492,7 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 		}
 		want, ok := internal[name]
 		if !ok || strings.Join(strings.Fields(ddl), " ") != want {
-			m.managedSchemaValidated.Store(false)
+			m.managedSchemaVersion.Store(0)
 			return fmt.Errorf("invalid internal schema %q", name)
 		}
 		delete(internal, name)
@@ -460,11 +501,12 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 		return err
 	}
 	if len(internal) != 0 {
-		m.managedSchemaValidated.Store(false)
+		m.managedSchemaVersion.Store(0)
 		return fmt.Errorf("missing internal schema")
 	}
-	m.managedSchemaVersion.Store(schemaVersion)
-	m.managedSchemaValidated.Store(true)
+	if schemaVersion > 0 {
+		m.managedSchemaVersion.Store(schemaVersion)
+	}
 	return nil
 }
 
