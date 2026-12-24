@@ -55,7 +55,7 @@ stabilization or reuse past repair completion certificates.
 
 The profile-reference and multi-namespace options below require v0.30.4 or
 later. The previously published v0.28.0 image predates these options.
-The manifests select v0.54.0 for the operator, profile `InitImage` and workload
+The manifests select v0.54.1 for the operator, profile `InitImage` and workload
 image. For an unreleased candidate, override all three with the same tested
 image.
 
@@ -129,7 +129,7 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the v0.54.0 reference-host image.
+The example CR selects policy 9 and the v0.54.1 reference-host image.
 Both paths require exactly one workload container, even though the CRD
 permits up to 64. Allow UDP traffic on the profile's `PeerPort`. If
 specified, `peer-quic` must match that port and differ from the HTTP port.
