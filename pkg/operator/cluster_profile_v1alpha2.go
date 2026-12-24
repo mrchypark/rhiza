@@ -21,7 +21,7 @@ func runtimeProfileKey(ref *V1Alpha2RuntimeProfileRef) string {
 }
 
 func validRuntimeProfileKey(key string) bool {
-	return len(key) <= 253 && runtimeProfileKeyPattern.MatchString(key)
+	return len(key) <= 253 && key != "." && !strings.Contains(key, "..") && runtimeProfileKeyPattern.MatchString(key)
 }
 
 // ParseV1Alpha2WatchNamespaces keeps the control namespace separate from the

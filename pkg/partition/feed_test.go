@@ -36,9 +36,11 @@ func TestFeedSingleflightAndDiskCache(t *testing.T) {
 	store := NewFeedStore(FeedConfig{Cache: cache})
 	scope := Scope{SourceID: "src-1", Table: "grants", Partition: "tenant-a"}
 
+	var arrived atomic.Int32
 	var calls atomic.Int32
 	gate := make(chan struct{})
 	srv := httptest.NewServer(FeedHandler(func(r *http.Request) (ResolvedSource, error) {
+		arrived.Add(1)
 		return ResolvedSource{
 			Scope: scope,
 			Key:   "token-a",
@@ -74,10 +76,12 @@ func TestFeedSingleflightAndDiskCache(t *testing.T) {
 		}()
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
+	deadline := time.Now().Add(5 * time.Second)
+	for (arrived.Load() < workers || calls.Load() == 0) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	// Give the final goroutine time to enter singleflight.Do after resolve returns.
+	time.Sleep(25 * time.Millisecond)
 	close(gate)
 	wg.Wait()
 	close(errs)
