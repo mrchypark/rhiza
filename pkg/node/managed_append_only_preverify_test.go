@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/thanos-io/objstore"
 )
@@ -18,16 +20,20 @@ type countingGetBucket struct {
 	mu        sync.Mutex
 	blockGets map[string]int
 	rootGets  int
-	delay     time.Duration
+	gateOnce  sync.Once
+	entered   chan struct{}
+	release   chan struct{}
 }
 
 func (b *countingGetBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
-	if b.delay > 0 && strings.Contains(name, "checkpoint/blocks/") {
-		select {
-		case <-time.After(b.delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if b.entered != nil && strings.Contains(name, "checkpoint/blocks/") {
+		b.gateOnce.Do(func() {
+			close(b.entered)
+			select {
+			case <-b.release:
+			case <-ctx.Done():
+			}
+		})
 	}
 	b.mu.Lock()
 	if strings.Contains(name, "checkpoint/blocks/") {
@@ -124,19 +130,27 @@ func TestManagedAppendOnlyInflightDedupSurvivesCallerTimeout(t *testing.T) {
 		t.Fatalf("actual checkpoint fixture: exists=%t err=%v", ok, err)
 	}
 
-	counter := &countingGetBucket{Bucket: bucket.Bucket, delay: 120 * time.Millisecond}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	counter := &countingGetBucket{Bucket: bucket.Bucket, entered: entered, release: release}
 	bucket.Bucket = counter
 
-	// First caller has a very short RPC deadline and times out, simulating a
-	// 5s peer Record timeout. The shared verification continues in the
-	// background so the retry immediately reuses it without restarting S3 reads.
-	shortCtx, shortCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-	defer shortCancel()
-	if err := n.preVerifyManagedAppendOnlySeal(shortCtx, sealed.CheckpointSeal); err == nil {
-		t.Fatal("expected short-timeout caller to time out")
+	// First caller has a short RPC context that is canceled while the S3 block
+	// download is deterministically paused at `entered`. The shared verification
+	// keeps running so concurrent retries deduplicate onto it.
+	shortCtx, shortCancel := context.WithCancel(t.Context())
+	firstErr := make(chan error, 1)
+	go func() {
+		firstErr <- n.preVerifyManagedAppendOnlySeal(shortCtx, sealed.CheckpointSeal)
+	}()
+	<-entered
+	shortCancel()
+	if err := <-firstErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled caller error, got %v", err)
 	}
 
-	// Concurrent retries deduplicate onto the same in-flight verification.
+	// Launch 3 concurrent retries while the single in-flight verification is
+	// still blocked at `release`, then release it.
 	var wg sync.WaitGroup
 	var errs atomic.Int32
 	for range 3 {
@@ -148,12 +162,52 @@ func TestManagedAppendOnlyInflightDedupSurvivesCallerTimeout(t *testing.T) {
 			}
 		}()
 	}
+	close(release)
 	wg.Wait()
 	if errs.Load() != 0 {
 		t.Fatalf("retry pre-verify failed: errs=%d", errs.Load())
 	}
 	if maxGets := counter.maxBlockGets(); maxGets != 1 {
 		t.Fatalf("expected deduplicated single block download across timeout + retries, max=%d", maxGets)
+	}
+}
+
+func TestManagedCandidateInflightCapAndContextBounds(t *testing.T) {
+	n := New(nil)
+	n.managedCandidateInflight = make(map[managedCandidateCacheKey]*managedCandidateVerifyCall)
+	for i := uint64(1); i <= maxInflightManagedCandidates; i++ {
+		n.managedCandidateInflight[managedCandidateCacheKey{index: i}] = &managedCandidateVerifyCall{done: make(chan struct{})}
+	}
+	err := n.verifyManagedAppendOnlyCandidateContent(t.Context(), n.checkpointValidation.Load(), 0, [32]byte{}, maxInflightManagedCandidates+1, [32]byte{}, [32]byte{})
+	if !errors.Is(err, network.ErrOverloaded) {
+		t.Fatalf("expected ErrOverloaded at inflight cap, got %v", err)
+	}
+
+	// Unbounded caller context (cold startup) must not be capped at 30s.
+	unboundedCtx, cancelUnbounded := managedCandidateVerifyContext(context.Background())
+	defer cancelUnbounded()
+	if _, hasDeadline := unboundedCtx.Deadline(); hasDeadline {
+		t.Fatal("unbounded caller context unexpectedly received a 30s cap")
+	}
+
+	// Longer caller deadline (>30s) must be preserved.
+	longParent, cancelLong := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancelLong()
+	longCtx, cancelLongDerived := managedCandidateVerifyContext(longParent)
+	defer cancelLongDerived()
+	dl, ok := longCtx.Deadline()
+	if !ok || time.Until(dl) < time.Minute {
+		t.Fatalf("longer caller deadline was truncated: ok=%t remaining=%s", ok, time.Until(dl))
+	}
+
+	// Short caller deadline (<30s, e.g. 5s Record RPC) uses the 30s floor.
+	shortParent, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShort()
+	shortCtx, cancelShortDerived := managedCandidateVerifyContext(shortParent)
+	defer cancelShortDerived()
+	sdl, sok := shortCtx.Deadline()
+	if !sok || time.Until(sdl) < 20*time.Second {
+		t.Fatalf("short caller deadline did not get 30s floor: ok=%t remaining=%s", sok, time.Until(sdl))
 	}
 }
 

@@ -986,12 +986,14 @@ const checkpointPreVerifyPeerTimeout = 30 * time.Second
 // voter peers to download and verify an immutable managed append-only
 // checkpoint candidate before the publisher proposes its QCKP consensus slot.
 // Keeping this slow object-store and SQLite work off the consensus Record path
-// prevents head-of-line stalls on linearizable reads and writes.
+// prevents head-of-line stalls on linearizable reads and writes. It returns as
+// soon as a remote quorum succeeds (giving a majority together with the
+// publisher) so a single degraded follower cannot stall publication.
 func (t *Transport) PreVerifyCheckpoint(ctx context.Context, value []byte) {
 	if t == nil || len(value) == 0 {
 		return
 	}
-	active, err := t.transportFor(t.currentCluster())
+	active, err := t.transportForCurrent()
 	if err != nil {
 		return
 	}
@@ -1011,17 +1013,33 @@ func (t *Transport) PreVerifyCheckpoint(ctx context.Context, value []byte) {
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	payload := append([]byte(nil), value...)
-	var wg sync.WaitGroup
+	results := make(chan error, len(targets))
 	for _, peerID := range targets {
-		wg.Add(1)
 		go func(to quepaxa.NodeID) {
-			defer wg.Done()
 			req := active.request(peerfb.OperationPreVerifyCheckpoint)
 			req.Value = payload
-			_, _ = active.callWithTimeout(callCtx, to, req, timeout)
+			_, callErr := active.callWithTimeout(callCtx, to, req, timeout)
+			results <- callErr
 		}(peerID)
 	}
-	wg.Wait()
+	required := len(active.members) / 2
+	if required < 1 {
+		required = 1
+	}
+	successes := 0
+	for range targets {
+		select {
+		case <-callCtx.Done():
+			return
+		case callErr := <-results:
+			if callErr == nil {
+				successes++
+				if successes >= required {
+					return
+				}
+			}
+		}
+	}
 }
 
 func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {

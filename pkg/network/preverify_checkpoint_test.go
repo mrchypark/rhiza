@@ -41,15 +41,29 @@ func TestPreVerifyCheckpointFansOutBestEffort(t *testing.T) {
 	})
 
 	transport.PreVerifyCheckpoint(ctx, encoded)
-	if n2Calls.Load() != 1 || n3Calls.Load() != 1 {
-		t.Fatalf("expected both peers pre-verified once, got n2=%d n3=%d", n2Calls.Load(), n3Calls.Load())
+	if n2Calls.Load()+n3Calls.Load() < 1 {
+		t.Fatalf("expected at least quorum peer pre-verified, got n2=%d n3=%d", n2Calls.Load(), n3Calls.Load())
 	}
 
-	// Best-effort: one peer failing or lacking a pre-verifier does not prevent
-	// the healthy peer from being pre-verified.
-	peers.servers["n3"].SetCheckpointPreVerifier(nil)
+	// Best-effort quorum early-return: even if n3 hangs indefinitely, n2
+	// succeeding satisfies the 3-node quorum (self + 1 peer) and returns fast.
+	releaseN3 := make(chan struct{})
+	defer close(releaseN3)
+	n2Before := n2Calls.Load()
+	peers.servers["n3"].SetCheckpointPreVerifier(func(callCtx context.Context, _ quepaxa.CheckpointSeal) error {
+		select {
+		case <-callCtx.Done():
+			return callCtx.Err()
+		case <-releaseN3:
+			return nil
+		}
+	})
+	start := time.Now()
 	transport.PreVerifyCheckpoint(ctx, encoded)
-	if n2Calls.Load() != 2 {
-		t.Fatalf("expected healthy peer pre-verified despite peer error, got n2=%d", n2Calls.Load())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("PreVerifyCheckpoint stalled on slow follower: elapsed=%s", elapsed)
+	}
+	if n2Calls.Load() <= n2Before {
+		t.Fatalf("expected healthy peer pre-verified despite slow follower, before=%d after=%d", n2Before, n2Calls.Load())
 	}
 }

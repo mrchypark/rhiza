@@ -2074,6 +2074,7 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	if validation != nil {
 		validation.active.Wait()
 	}
+	n.clearManagedCandidateCache()
 	if n.peerControl != nil {
 		n.peerControl.Close()
 	}

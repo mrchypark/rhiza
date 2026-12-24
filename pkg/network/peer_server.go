@@ -767,7 +767,7 @@ func (s *PeerServer) configurationFor(request *peerfb.RequestT) (quepaxa.Cluster
 		if request.From != 0 {
 			return s.server.core.ClusterForSlot(quepaxa.Slot(request.From)), nil
 		}
-	case peerfb.OperationPrepareCheckpoint, peerfb.OperationPreVerifyCheckpoint:
+	case peerfb.OperationPrepareCheckpoint:
 		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
 		if err != nil {
 			return quepaxa.Cluster{}, err

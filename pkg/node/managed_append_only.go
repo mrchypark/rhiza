@@ -180,6 +180,7 @@ func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate q
 
 const (
 	maxVerifiedManagedCandidates     = 32
+	maxInflightManagedCandidates     = 4
 	managedCandidateContentVerifyMax = 30 * time.Second
 )
 
@@ -194,6 +195,13 @@ type managedCandidateCacheKey struct {
 type managedCandidateVerifyCall struct {
 	done chan struct{}
 	err  error
+}
+
+func (n *Node) clearManagedCandidateCache() {
+	n.managedCandidateMu.Lock()
+	n.managedCandidateVerified = nil
+	n.managedCandidateOrder = nil
+	n.managedCandidateMu.Unlock()
 }
 
 func (n *Node) recordVerifiedManagedCandidate(key managedCandidateCacheKey) {
@@ -222,7 +230,7 @@ func (n *Node) isVerifiedManagedCandidate(key managedCandidateCacheKey) bool {
 }
 
 func (n *Node) preVerifyManagedAppendOnlySeal(ctx context.Context, seal quepaxa.CheckpointSeal) error {
-	if n == nil || n.checkpoints == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+	if n == nil || n.config == nil || n.checkpoints == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
 		return fmt.Errorf("managed append-only candidate verifier unavailable")
 	}
 	if seal.Index == 0 || seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {
@@ -235,6 +243,19 @@ func (n *Node) preVerifyManagedAppendOnlySeal(ctx context.Context, seal quepaxa.
 	}
 	defer release()
 	return n.verifyManagedAppendOnlyCandidateContent(ctx, lifetime, n.materializationPolicy(), n.managedStartup.RecoveryAnchorHash, uint64(seal.Index), seal.RootHash, seal.StateHash)
+}
+
+func managedCandidateVerifyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		if time.Until(deadline) > managedCandidateContentVerifyMax {
+			return context.WithDeadline(context.Background(), deadline)
+		}
+		return context.WithTimeout(context.Background(), managedCandidateContentVerifyMax)
+	}
+	// Callers without a deadline (e.g. cold startup root selection for large
+	// checkpoints) must not be capped at 30s; lifetime.borrow still bounds work
+	// to the node's shutdown lifecycle.
+	return context.WithCancel(context.Background())
 }
 
 func (n *Node) verifyManagedAppendOnlyCandidateContent(ctx context.Context, lifetime *checkpointValidationLifetime, policy sqlpolicy.MaterializationPolicy, anchor [32]byte, index uint64, rootHash, stateHash [32]byte) error {
@@ -255,20 +276,41 @@ func (n *Node) verifyManagedAppendOnlyCandidateContent(ctx context.Context, life
 	}
 	call, running := n.managedCandidateInflight[key]
 	if !running {
-		call = &managedCandidateVerifyCall{done: make(chan struct{})}
+		if len(n.managedCandidateInflight) >= maxInflightManagedCandidates {
+			n.managedCandidateMu.Unlock()
+			return network.ErrOverloaded
+		}
+		call = &managedCandidateVerifyCall{
+			done: make(chan struct{}),
+			err:  fmt.Errorf("managed append-only candidate verification aborted"),
+		}
 		n.managedCandidateInflight[key] = call
 		n.managedCandidateMu.Unlock()
 
-		// Run the immutable object-store + SQLite verification in a shared
-		// goroutine bound to the node's checkpointValidation lifetime so a
-		// short-lived Record RPC timeout does not abort an in-progress
-		// verification that retries can immediately reuse.
+		// Borrow the validation lifetime synchronously BEFORE spawning the
+		// shared goroutine so Shutdown's validation.active.Wait() can never
+		// return before the goroutine has registered its active reference.
+		verifyBase, verifyCancel := managedCandidateVerifyContext(ctx)
+		verifyCtx, verifyRelease, borrowErr := lifetime.borrow(verifyBase)
+		if borrowErr != nil {
+			verifyCancel()
+			call.err = borrowErr
+			n.managedCandidateMu.Lock()
+			delete(n.managedCandidateInflight, key)
+			n.managedCandidateMu.Unlock()
+			close(call.done)
+			return borrowErr
+		}
+
 		go func() {
+			completed := false
 			defer close(call.done)
+			defer verifyRelease()
+			defer verifyCancel()
 			defer func() {
 				n.managedCandidateMu.Lock()
 				delete(n.managedCandidateInflight, key)
-				if call.err == nil {
+				if completed && call.err == nil {
 					if n.managedCandidateVerified == nil {
 						n.managedCandidateVerified = make(map[managedCandidateCacheKey]struct{})
 					}
@@ -284,15 +326,8 @@ func (n *Node) verifyManagedAppendOnlyCandidateContent(ctx context.Context, life
 				}
 				n.managedCandidateMu.Unlock()
 			}()
-			verifyBase, verifyCancel := context.WithTimeout(context.Background(), managedCandidateContentVerifyMax)
-			defer verifyCancel()
-			verifyCtx, verifyRelease, borrowErr := lifetime.borrow(verifyBase)
-			if borrowErr != nil {
-				call.err = borrowErr
-				return
-			}
-			defer verifyRelease()
 			call.err = n.verifyManagedAppendOnlyCandidateContentOnce(verifyCtx, policy, index, rootHash, stateHash)
+			completed = true
 		}()
 	} else {
 		n.managedCandidateMu.Unlock()
@@ -349,7 +384,7 @@ func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context,
 	}
 	defer release()
 	defer func() { resultErr = errors.Join(resultErr, ctx.Err(), lifetime.ctx.Err()) }()
-	if n == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+	if n == nil || n.config == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
 		return fmt.Errorf("managed append-only candidate verifier unavailable")
 	}
 	if candidate.DecisionSlot <= candidate.Seal.Index || candidate.Seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {

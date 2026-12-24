@@ -64,10 +64,7 @@ func TestManagedAppendOnlyCandidateShutdownDrainsValidation(t *testing.T) {
 		t.Fatalf("pre-canceled candidate lost cancellation: %v", err)
 	}
 	n.lifetime, n.cancel = context.WithCancel(context.Background())
-	n.managedCandidateMu.Lock()
-	n.managedCandidateVerified = nil
-	n.managedCandidateOrder = nil
-	n.managedCandidateMu.Unlock()
+	n.clearManagedCandidateCache()
 	pause := &checkpointValidationPauseBucket{Bucket: bucket.Bucket, entered: make(chan context.Context, 1), release: make(chan struct{})}
 	bucket.Bucket = pause
 	var once sync.Once
