@@ -285,7 +285,15 @@ func (n *Node) checkInternalApplicationRuntimeObserved(ctx context.Context, retr
 	if !registered || hex.EncodeToString(nonce) != b.wal {
 		return ManagedRuntimeState{}, fmt.Errorf("internal application WAL manifest identity changed")
 	}
-	if b.sourceDigest != b.identity.Member.SourceBinding || b.configDigest != b.identity.Member.ConfigDigest {
+	source, config := b.sourceDigest, b.configDigest
+	if source == "" || config == "" {
+		var digestErr error
+		source, config, digestErr = n.preparedBindingDigestsForProtocol(b.identity.ApplicationProtocol)
+		if digestErr != nil {
+			return ManagedRuntimeState{}, errors.Join(fmt.Errorf("internal application current source differs"), digestErr)
+		}
+	}
+	if source != b.identity.Member.SourceBinding || config != b.identity.Member.ConfigDigest {
 		return ManagedRuntimeState{}, fmt.Errorf("internal application current source differs")
 	}
 	memberFound := false
