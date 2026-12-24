@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
@@ -569,6 +570,33 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 }
 
 func encodedJSONSize(value any) (int, error) {
+	switch v := value.(type) {
+	case nil:
+		return 4, nil // "null"
+	case bool:
+		if v {
+			return 4, nil // "true"
+		}
+		return 5, nil // "false"
+	case int64:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], v, 10)), nil
+	case int:
+		var buf [24]byte
+		return len(strconv.AppendInt(buf[:0], int64(v), 10)), nil
+	case string:
+		simple := true
+		for i := 0; i < len(v); i++ {
+			c := v[i]
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+				simple = false
+				break
+			}
+		}
+		if simple {
+			return len(v) + 2, nil
+		}
+	}
 	var size countingWriter
 	if err := json.NewEncoder(&size).Encode(value); err != nil {
 		return 0, err

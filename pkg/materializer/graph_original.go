@@ -283,53 +283,55 @@ func (g *graphState) validateOriginalAccounting() error {
 	if g.durableTip > math.MaxInt64 || g.idempotencyWindow == 0 {
 		return fmt.Errorf("invalid graph original accounting position")
 	}
-	data, err := g.getMetadata(graphOriginalBytesKey)
-	if err != nil {
-		return err
-	}
-	charged, err := decodeGraphTip(data)
-	if err != nil {
-		return err
-	}
-	start := uint64(1)
-	if g.durableTip >= g.idempotencyWindow {
-		start = g.durableTip - g.idempotencyWindow + 1
-	}
-	var actual uint64
-	for slot := start; slot <= g.durableTip; slot++ {
-		ids, err := g.getMetadata(graphSlotKey(slot))
+	return g.db.View(func(tx *latticedb.Tx) error {
+		data, _, err := tx.GetAppMetadata(graphOriginalBytesKey)
 		if err != nil {
 			return err
 		}
-		count := 0
-		for len(ids) > 0 {
-			length, n := binary.Uvarint(ids)
-			if n <= 0 || length == 0 || length > types.MaxRequestIDBytes || length > uint64(len(ids)-n) {
-				return fmt.Errorf("invalid graph original slot index")
-			}
-			ids = ids[n:]
-			id := string(ids[:int(length)])
-			ids = ids[int(length):]
-			count++
-			if count > 1 {
-				return fmt.Errorf("multiple originals for singleton Graph slot")
-			}
-			encoded, err := g.getMetadata(graphRequestKey(id))
+		charged, err := decodeGraphTip(data)
+		if err != nil {
+			return err
+		}
+		start := uint64(1)
+		if g.durableTip >= g.idempotencyWindow {
+			start = g.durableTip - g.idempotencyWindow + 1
+		}
+		var actual uint64
+		for slot := start; slot <= g.durableTip; slot++ {
+			ids, _, err := tx.GetAppMetadata(graphSlotKey(slot))
 			if err != nil {
 				return err
 			}
-			request, found, err := decodeGraphOriginalRequest(encoded)
-			if err != nil || !found || request.Original == nil || request.Original.RequestID != id || request.Receipt.Slot != slot {
-				return fmt.Errorf("graph original slot index differs from record")
+			count := 0
+			for len(ids) > 0 {
+				length, n := binary.Uvarint(ids)
+				if n <= 0 || length == 0 || length > types.MaxRequestIDBytes || length > uint64(len(ids)-n) {
+					return fmt.Errorf("invalid graph original slot index")
+				}
+				ids = ids[n:]
+				id := string(ids[:int(length)])
+				ids = ids[int(length):]
+				count++
+				if count > 1 {
+					return fmt.Errorf("multiple originals for singleton Graph slot")
+				}
+				encoded, _, err := tx.GetAppMetadata(graphRequestKey(id))
+				if err != nil {
+					return err
+				}
+				request, found, err := decodeGraphOriginalRequest(encoded)
+				if err != nil || !found || request.Original == nil || request.Original.RequestID != id || request.Receipt.Slot != slot {
+					return fmt.Errorf("graph original slot index differs from record")
+				}
+				if uint64(len(encoded)) > math.MaxUint64-actual {
+					return fmt.Errorf("graph original accounting overflow")
+				}
+				actual += uint64(len(encoded))
 			}
-			if uint64(len(encoded)) > math.MaxUint64-actual {
-				return fmt.Errorf("graph original accounting overflow")
-			}
-			actual += uint64(len(encoded))
 		}
-	}
-	if actual != charged {
-		return fmt.Errorf("graph original byte accounting differs from retained index")
-	}
-	return nil
+		if actual != charged {
+			return fmt.Errorf("graph original byte accounting differs from retained index")
+		}
+		return nil
+	})
 }
