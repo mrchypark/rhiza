@@ -253,9 +253,9 @@ func managedCandidateVerifyContext(ctx context.Context) (context.Context, contex
 		return context.WithTimeout(context.Background(), managedCandidateContentVerifyMax)
 	}
 	// Callers without a deadline (e.g. cold startup root selection for large
-	// checkpoints) must not be capped at 30s; lifetime.borrow still bounds work
-	// to the node's shutdown lifecycle.
-	return context.WithCancel(context.Background())
+	// checkpoints) must not be capped at 30s, but still inherit caller
+	// cancellation so canceled callers never leak detached unbounded goroutines.
+	return context.WithCancel(ctx)
 }
 
 func (n *Node) verifyManagedAppendOnlyCandidateContent(ctx context.Context, lifetime *checkpointValidationLifetime, policy sqlpolicy.MaterializationPolicy, anchor [32]byte, index uint64, rootHash, stateHash [32]byte) error {

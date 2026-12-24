@@ -135,18 +135,19 @@ func TestManagedAppendOnlyInflightDedupSurvivesCallerTimeout(t *testing.T) {
 	counter := &countingGetBucket{Bucket: bucket.Bucket, entered: entered, release: release}
 	bucket.Bucket = counter
 
-	// First caller has a short RPC context that is canceled while the S3 block
-	// download is deterministically paused at `entered`. The shared verification
-	// keeps running so concurrent retries deduplicate onto it.
-	shortCtx, shortCancel := context.WithCancel(t.Context())
+	// First caller has a short RPC deadline (simulating a 5s Record RPC timeout)
+	// while the S3 block download is deterministically paused at `entered`.
+	// Because the caller has a deadline, the shared verification gets the 30s
+	// floor and continues in the background so concurrent retries deduplicate.
+	shortCtx, shortCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer shortCancel()
 	firstErr := make(chan error, 1)
 	go func() {
 		firstErr <- n.preVerifyManagedAppendOnlySeal(shortCtx, sealed.CheckpointSeal)
 	}()
 	<-entered
-	shortCancel()
-	if err := <-firstErr; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled caller error, got %v", err)
+	if err := <-firstErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timed-out caller error, got %v", err)
 	}
 
 	// Launch 3 concurrent retries while the single in-flight verification is

@@ -2074,7 +2074,6 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	if validation != nil {
 		validation.active.Wait()
 	}
-	n.clearManagedCandidateCache()
 	if n.peerControl != nil {
 		n.peerControl.Close()
 	}
@@ -2093,6 +2092,7 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 		shutdownErr = errors.Join(shutdownErr, n.peer.Close())
 		n.peer = nil
 	}
+	n.clearManagedCandidateCache()
 	n.transportMu.Lock()
 	transport := n.transport
 	n.transport = nil

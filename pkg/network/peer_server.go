@@ -333,10 +333,17 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 					localtesthooks.Hit(fmt.Sprintf("network:learned:phase=received:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), learnedSender, learnedSlot))
 				}
 			}
+			ctx := stream.Context()
 			if request.Operation == peerfb.OperationPrepareCheckpoint || request.Operation == peerfb.OperationPreVerifyCheckpoint {
 				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
+				var cancelRPC context.CancelFunc
+				ctx, cancelRPC = context.WithTimeout(ctx, checkpointPrepareTimeout)
+				defer cancelRPC()
+			} else if request.Operation == peerfb.OperationRecord {
+				var cancelRPC context.CancelFunc
+				ctx, cancelRPC = context.WithTimeout(ctx, 30*time.Second)
+				defer cancelRPC()
 			}
-			ctx := stream.Context()
 			if learned && s.trustStream {
 				ctx = safeapply.QUICStream(stream)
 			}
