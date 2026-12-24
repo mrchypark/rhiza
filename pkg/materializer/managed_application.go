@@ -150,21 +150,42 @@ func (m *Materializer) managedCheckpointFilesAt(ctx context.Context) ([]Checkpoi
 
 func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]CheckpointFile, uint64, func(), error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if err := m.sqlReceiptReadLocked(); err != nil {
+		m.mu.RUnlock()
 		return nil, 0, nil, err
 	}
 	if err := validateManagedGraphAbsence(m.dbPath); err != nil {
+		m.mu.RUnlock()
 		return nil, 0, nil, err
 	}
 	snapshot, err := m.beginSQLiteSnapshotLocked(ctx)
 	if err != nil {
+		m.mu.RUnlock()
 		return nil, 0, nil, err
 	}
-	defer snapshot.Close()
+	dbPath := m.dbPath
+	policy := m.materializationPolicy
+	window := m.idempotencyWindow
+	protocol := m.managedProtocol
+	// Pin the live reader connection against Close/RestoreCheckpoint and
+	// release m.mu immediately so foreground reads and ApplyBatch writes are
+	// never stalled across snapshot.Backup or inspectApplicationFile.
+	m.snapshotPins.Add(1)
+	m.mu.RUnlock()
+
+	pinReleased := false
+	releasePin := func() {
+		if !pinReleased {
+			pinReleased = true
+			_ = snapshot.Close()
+			m.snapshotPins.Done()
+		}
+	}
+	defer releasePin()
+
 	// An abandoned upload copy is not an interrupted restore. Keep it on
 	// the same filesystem but outside the live directory's evidence namespace.
-	dir, err := os.MkdirTemp(filepath.Dir(m.dbPath), "rhiza-managed-snapshot-*")
+	dir, err := os.MkdirTemp(filepath.Dir(dbPath), "rhiza-managed-snapshot-*")
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -181,12 +202,15 @@ func (m *Materializer) managedCheckpointFilesAtInternal(ctx context.Context) ([]
 		cleanup()
 		return nil, 0, nil, err
 	}
-	if err := snapshot.Close(); err != nil {
+	closeErr := snapshot.Close()
+	pinReleased = true
+	m.snapshotPins.Done()
+	if closeErr != nil {
 		cleanup()
-		return nil, 0, nil, err
+		return nil, 0, nil, closeErr
 	}
-	if m.materializationPolicy == sqlpolicy.ManagedRequestMaterializationPolicy {
-		if _, _, err := inspectApplicationFile(ctx, path, m.idempotencyWindow, m.managedProtocol); err != nil {
+	if policy == sqlpolicy.ManagedRequestMaterializationPolicy {
+		if _, _, err := inspectApplicationFile(ctx, path, window, protocol); err != nil {
 			cleanup()
 			return nil, 0, nil, err
 		}
@@ -378,6 +402,42 @@ func managedApplicationValue(value []byte) (bool, error) {
 	return false, fmt.Errorf("unknown mixed application value")
 }
 
+// checkManagedPolicyFast verifies the 4 immutable policy rows in _rhiza_meta
+// in a single indexed query without opening an explicit transaction.
+func checkManagedPolicyFast(ctx context.Context, db *sql.DB, protocol string, window uint64) error {
+	want := map[string]string{
+		"managed_application_protocol": protocol,
+		"managed_application_policy":   managedApplicationPolicy,
+		"sql_execution_policy":         strconv.Itoa(int(policyForProtocol(protocol))),
+		"sql_idempotency_window":       strconv.FormatUint(window, 10),
+	}
+	rows, err := db.QueryContext(ctx, `SELECT key, value FROM _rhiza_meta WHERE key IN ('managed_application_protocol','managed_application_policy','sql_execution_policy','sql_idempotency_window')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	matched := 0
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		expected, ok := want[key]
+		if !ok || value != expected {
+			return fmt.Errorf("managed metadata %q differs from active protocol", key)
+		}
+		delete(want, key)
+		matched++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if matched != 4 || len(want) != 0 {
+		return fmt.Errorf("managed metadata missing required policy keys")
+	}
+	return nil
+}
+
 // ValidateManagedLocalSchema checks only fixed policy values and internal schema
 // shape. It never scans application rows, receipts, or retained originals.
 func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
@@ -389,12 +449,34 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 	if err := m.sqlReceiptReadLocked(); err != nil {
 		return err
 	}
+	// Fast path: SQLite increments PRAGMA schema_version on every DDL statement
+	// (CREATE/DROP/ALTER/VACUUM). When schema_version matches the last validated
+	// version, skip the full sqlite_schema scan and DDL normalization while
+	// still verifying the 4 _rhiza_meta policy rows in a single indexed query.
+	if cachedVersion := m.managedSchemaVersion.Load(); cachedVersion > 0 {
+		var currentVersion int64
+		if err := m.readers[0].QueryRowContext(ctx, "PRAGMA schema_version").Scan(&currentVersion); err != nil {
+			return err
+		}
+		if currentVersion == cachedVersion {
+			if err := checkManagedPolicyFast(ctx, m.readers[0], m.managedProtocol, m.idempotencyWindow); err != nil {
+				m.managedSchemaVersion.Store(0)
+				return err
+			}
+			return nil
+		}
+	}
 	tx, err := m.readers[0].BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var schemaVersion int64
+	if err := tx.QueryRowContext(ctx, "PRAGMA schema_version").Scan(&schemaVersion); err != nil {
+		return err
+	}
 	if err := checkManagedPolicy(ctx, tx, m.managedProtocol, m.idempotencyWindow); err != nil {
+		m.managedSchemaVersion.Store(0)
 		return err
 	}
 	internal := managedInternalSchema(m.managedProtocol, m.idempotencyWindow)
@@ -410,6 +492,7 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 		}
 		want, ok := internal[name]
 		if !ok || strings.Join(strings.Fields(ddl), " ") != want {
+			m.managedSchemaVersion.Store(0)
 			return fmt.Errorf("invalid internal schema %q", name)
 		}
 		delete(internal, name)
@@ -418,7 +501,11 @@ func (m *Materializer) ValidateManagedLocalSchema(ctx context.Context) error {
 		return err
 	}
 	if len(internal) != 0 {
+		m.managedSchemaVersion.Store(0)
 		return fmt.Errorf("missing internal schema")
+	}
+	if schemaVersion > 0 {
+		m.managedSchemaVersion.Store(schemaVersion)
 	}
 	return nil
 }

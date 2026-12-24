@@ -117,6 +117,8 @@ type Materializer struct {
 	walCheckpointOnce        sync.Once
 	walCheckpointWG          sync.WaitGroup
 	walCheckpointIO          sync.WaitGroup
+	snapshotPins             sync.WaitGroup
+	managedSchemaVersion     atomic.Int64 // 0 means unvalidated; >0 is last validated PRAGMA schema_version
 }
 
 type notificationSubscription struct {
@@ -2452,9 +2454,11 @@ func (m *Materializer) Close() error {
 }
 
 func (m *Materializer) closeConnections() error {
-	// Caller owns m.mu exclusively, so no new checkpoint can register while
-	// retirement waits. Completion does not need m.mu or the whole worker.
+	// Caller owns m.mu exclusively, so no new checkpoint or snapshot can
+	// register while retirement waits. Completion does not need m.mu.
 	m.walCheckpointIO.Wait()
+	m.snapshotPins.Wait()
+	m.managedSchemaVersion.Store(0)
 	var graphErr error
 	if m.graph != nil {
 		graphErr = m.graph.close()
