@@ -262,14 +262,13 @@ func (c *DiskCache) Get(scope Scope, slot uint64) (*cachedSnapshot, bool) {
 		c.mu.Unlock()
 		return existing, true
 	}
-	if _, tracked := c.sizes[key]; !tracked {
-		sz := int64(len(data))
-		c.sizes[key] = sz
-		c.total += sz
+	// Only populate inMem if the entry is still tracked on disk; if a
+	// concurrent evictLocked() deleted key while we read it, do not resurrect
+	// a diskless ghost entry.
+	if _, tracked := c.sizes[key]; tracked {
+		c.inMem[key] = snap
+		c.accessed[key] = time.Now()
 	}
-	c.inMem[key] = snap
-	c.accessed[key] = time.Now()
-	c.evictLocked()
 	c.mu.Unlock()
 	return snap, true
 }
@@ -290,12 +289,13 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 		return nil
 	}
 
+	var tmpName string
 	if c.dir != "" {
 		tmp, err := os.CreateTemp(c.dir, ".tmp-"+key+"-*")
 		if err != nil {
 			return err
 		}
-		tmpName := tmp.Name()
+		tmpName = tmp.Name()
 		_, writeErr := tmp.Write(record)
 		closeErr := tmp.Close()
 		if writeErr != nil || closeErr != nil {
@@ -305,14 +305,16 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 			}
 			return closeErr
 		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tmpName != "" {
 		if err := os.Rename(tmpName, filepath.Join(c.dir, key+".rhc")); err != nil {
 			_ = os.Remove(tmpName)
 			return err
 		}
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if old, exists := c.sizes[key]; exists {
 		c.total -= old
 	}
