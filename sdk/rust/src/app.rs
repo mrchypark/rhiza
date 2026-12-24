@@ -75,13 +75,33 @@ impl App {
         &self,
         request: &ManagedExecuteRequest,
     ) -> std::result::Result<ExecuteReturningResult, ManagedMutationError> {
+        self.execute_inner(request, None)
+    }
+
+    pub fn execute_with_durability(
+        &self,
+        request: &ManagedExecuteRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ExecuteReturningResult, ManagedMutationError> {
+        self.execute_inner(request, Some(durability))
+    }
+
+    fn execute_inner(
+        &self,
+        request: &ManagedExecuteRequest,
+        durability: Option<WriteDurability>,
+    ) -> std::result::Result<ExecuteReturningResult, ManagedMutationError> {
         match self {
             Self::Direct(db) => db.call_detailed(
                 "execute",
                 serde_json::to_value(request).map_err(internal)?,
                 DEFAULT_TIMEOUT_MS,
+                durability,
             ),
-            Self::Managed(db) => db.execute_detailed(request),
+            Self::Managed(db) => match durability {
+                Some(mode) => db.execute_detailed_with_durability(request, mode),
+                None => db.execute_detailed(request),
+            },
         }
     }
 
@@ -108,27 +128,52 @@ impl App {
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("put", request)
+        self.kv_mutate("put", request, None)
+    }
+
+    pub fn kv_put_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("put", request, Some(durability))
     }
 
     pub fn kv_delete(
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("delete", request)
+        self.kv_mutate("delete", request, None)
+    }
+
+    pub fn kv_delete_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("delete", request, Some(durability))
     }
 
     pub fn kv_cas(
         &self,
         request: &ManagedKVRequest,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
-        self.kv_mutate("cas", request)
+        self.kv_mutate("cas", request, None)
+    }
+
+    pub fn kv_cas_with_durability(
+        &self,
+        request: &ManagedKVRequest,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
+        self.kv_mutate("cas", request, Some(durability))
     }
 
     fn kv_mutate(
         &self,
         operation: &str,
         request: &ManagedKVRequest,
+        durability: Option<WriteDurability>,
     ) -> std::result::Result<ManagedKVReceipt, ManagedMutationError> {
         match self {
             Self::Direct(db) => {
@@ -140,11 +185,15 @@ impl App {
                     "expected":request.expected.as_ref().map(|v| STANDARD.encode(v)),
                     "expected_exists":request.expected_exists, "ttl_ms":request.ttl_ms,
                 });
-                let receipt =
-                    db.call_detailed(&format!("kv_{operation}"), wire, DEFAULT_TIMEOUT_MS)?;
+                let receipt = db.call_detailed(
+                    &format!("kv_{operation}"),
+                    wire,
+                    DEFAULT_TIMEOUT_MS,
+                    durability,
+                )?;
                 Ok(direct_receipt(receipt)?)
             }
-            Self::Managed(db) => db.kv_mutate(operation, request),
+            Self::Managed(db) => db.kv_mutate(operation, request, durability),
         }
     }
 
@@ -178,20 +227,45 @@ impl App {
         request_id: &str,
         cypher: &str,
     ) -> std::result::Result<ManagedGraphReceipt, ManagedMutationError> {
+        self.graph_execute_inner(request_id, cypher, None)
+    }
+
+    pub fn graph_execute_with_durability(
+        &self,
+        request_id: &str,
+        cypher: &str,
+        durability: WriteDurability,
+    ) -> std::result::Result<ManagedGraphReceipt, ManagedMutationError> {
+        self.graph_execute_inner(request_id, cypher, Some(durability))
+    }
+
+    fn graph_execute_inner(
+        &self,
+        request_id: &str,
+        cypher: &str,
+        durability: Option<WriteDurability>,
+    ) -> std::result::Result<ManagedGraphReceipt, ManagedMutationError> {
         match self {
             Self::Direct(db) => {
                 let receipt = db.call_detailed(
                     "graph_execute",
                     json!({"request_id":request_id,"cypher":cypher}),
                     DEFAULT_TIMEOUT_MS,
+                    durability,
                 )?;
                 Ok(direct_receipt(receipt)?)
             }
-            Self::Managed(db) => db.graph_execute(&ManagedGraphCommand {
-                request_id: request_id.as_bytes().to_vec(),
-                cypher: cypher.as_bytes().to_vec(),
-                ..Default::default()
-            }),
+            Self::Managed(db) => {
+                let cmd = ManagedGraphCommand {
+                    request_id: request_id.as_bytes().to_vec(),
+                    cypher: cypher.as_bytes().to_vec(),
+                    ..Default::default()
+                };
+                match durability {
+                    Some(mode) => db.graph_execute_with_durability(&cmd, mode),
+                    None => db.graph_execute(&cmd),
+                }
+            }
         }
     }
 
@@ -264,6 +338,92 @@ impl App {
                 json!({"stream":stream,"consumer":consumer,"consistency":consistency}),
             ),
             Self::Managed(db) => db.graph_stream_offset(stream, consumer, consistency),
+        }
+    }
+
+    /// Subscribes to local materializer tip advances with zero consensus or S3 overhead.
+    pub fn watch_tip(&self) -> Result<AppTipSubscription<'_>> {
+        match self {
+            Self::Direct(db) => Ok(AppTipSubscription::Direct(db.watch_tip()?)),
+            Self::Managed(db) => Ok(AppTipSubscription::Managed(db.watch_tip()?)),
+        }
+    }
+
+    /// Subscribes to local materializer tip advances filtered to one or more SQL tables.
+    pub fn watch_tables(&self, tables: &[&str]) -> Result<AppTipSubscription<'_>> {
+        match self {
+            Self::Direct(db) => Ok(AppTipSubscription::Direct(db.watch_tables(tables)?)),
+            Self::Managed(db) => Ok(AppTipSubscription::Managed(db.watch_tables(tables)?)),
+        }
+    }
+
+    /// Broadcasts a best-effort ephemeral message over QUIC with zero consensus or S3 overhead.
+    pub fn ephemeral_publish(&self, topic: &str, payload: &[u8]) -> Result<()> {
+        match self {
+            Self::Direct(db) => db.ephemeral_publish(topic, payload),
+            Self::Managed(db) => db.ephemeral_publish(topic, payload),
+        }
+    }
+
+    /// Starts a bounded, live subscription for ephemeral pub/sub messages on `topic`.
+    pub fn ephemeral_subscribe(&self, topic: &str) -> Result<AppEphemeralSubscription<'_>> {
+        match self {
+            Self::Direct(db) => Ok(AppEphemeralSubscription::Direct(
+                db.ephemeral_subscribe(topic)?,
+            )),
+            Self::Managed(db) => Ok(AppEphemeralSubscription::Managed(
+                db.ephemeral_subscribe(topic)?,
+            )),
+        }
+    }
+
+    /// Reports node-local ephemeral deliveries dropped by saturated subscriber queues.
+    pub fn ephemeral_drops(&self) -> Result<u64> {
+        match self {
+            Self::Direct(db) => db.ephemeral_drops(),
+            Self::Managed(db) => db.ephemeral_drops(),
+        }
+    }
+}
+
+pub enum AppTipSubscription<'a> {
+    Direct(TipSubscription<'a>),
+    Managed(ManagedTipSubscription<'a>),
+}
+
+impl AppTipSubscription<'_> {
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<u64> {
+        match self {
+            Self::Direct(sub) => sub.recv_timeout(timeout_ms),
+            Self::Managed(sub) => sub.recv_timeout(timeout_ms),
+        }
+    }
+
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        match self {
+            Self::Direct(sub) => sub.unsubscribe(),
+            Self::Managed(sub) => sub.unsubscribe(),
+        }
+    }
+}
+
+pub enum AppEphemeralSubscription<'a> {
+    Direct(EphemeralSubscription<'a>),
+    Managed(ManagedEphemeralSubscription<'a>),
+}
+
+impl AppEphemeralSubscription<'_> {
+    pub fn recv_timeout(&mut self, timeout_ms: u64) -> Result<Vec<u8>> {
+        match self {
+            Self::Direct(sub) => sub.recv_timeout(timeout_ms),
+            Self::Managed(sub) => sub.recv_timeout(timeout_ms),
+        }
+    }
+
+    pub fn unsubscribe(&mut self) -> Result<()> {
+        match self {
+            Self::Direct(sub) => sub.unsubscribe(),
+            Self::Managed(sub) => sub.unsubscribe(),
         }
     }
 }

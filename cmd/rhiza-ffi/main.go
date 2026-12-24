@@ -60,6 +60,7 @@ type ffiEntry struct {
 
 type ffiSubscription struct {
 	ch     <-chan []byte
+	tipCh  <-chan uint64
 	cancel func()
 	ctx    context.Context
 	stop   context.CancelFunc
@@ -92,8 +93,9 @@ type ffiMutationContext struct {
 func (e *ffiError) Error() string { return e.Message }
 
 type callEnvelope struct {
-	Operation string          `json:"operation"`
-	Request   json.RawMessage `json:"request"`
+	Operation  string          `json:"operation"`
+	Request    json.RawMessage `json:"request"`
+	Durability string          `json:"durability,omitempty"`
 }
 
 func main() {}
@@ -299,6 +301,15 @@ func goCall(handle uint64, input []byte, timeoutMS uint64) []byte {
 	if call.Operation == "" || len(call.Request) == 0 || bytes.Equal(bytes.TrimSpace(call.Request), []byte("null")) {
 		return errorJSON(&ffiError{Code: "invalid_request", Message: "operation and request are required"})
 	}
+	switch call.Durability {
+	case "":
+	case "async":
+		ctx = rhiza.WithAsyncWrite(ctx)
+	case "before-ack":
+		ctx = rhiza.WithBeforeAckWrite(ctx)
+	default:
+		return errorJSON(&ffiError{Code: "invalid_request", Message: "durability must be \"async\" or \"before-ack\""})
+	}
 	result, err := dispatch(ctx, entry, call)
 	if err != nil {
 		if entry.managed != nil {
@@ -466,6 +477,73 @@ func dispatch(ctx context.Context, entry *ffiEntry, call callEnvelope) (any, err
 			return nil, err
 		}
 		return db.NotificationDrops(), nil
+	case "watch_tip":
+		if err := decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return entry.subscribeTip(false, nil)
+	case "watch_tables":
+		var r struct {
+			Tables []string `json:"tables"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.subscribeTip(true, r.Tables)
+	case "tip_recv":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.recvTip(ctx, r.SubscriptionID)
+	case "tip_unsubscribe":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, entry.unsubscribe(r.SubscriptionID)
+	case "ephemeral_publish":
+		var r struct {
+			Topic   string `json:"topic"`
+			Payload []byte `json:"payload"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, db.EphemeralPublish(ctx, r.Topic, r.Payload)
+	case "ephemeral_subscribe":
+		var r struct {
+			Topic string `json:"topic"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.subscribeEphemeral(r.Topic)
+	case "ephemeral_recv":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return entry.recv(ctx, r.SubscriptionID)
+	case "ephemeral_unsubscribe":
+		var r struct {
+			SubscriptionID uint64 `json:"subscription_id"`
+		}
+		if err := decode(&r); err != nil {
+			return nil, err
+		}
+		return nil, entry.unsubscribe(r.SubscriptionID)
+	case "ephemeral_drops":
+		if err := decode(&struct{}{}); err != nil {
+			return nil, err
+		}
+		return db.EphemeralDrops(), nil
 	case "execute", "execute_returning":
 		var r rhiza.ExecuteRequest
 		if err := decode(&r); err != nil {
@@ -626,7 +704,7 @@ func (entry *ffiEntry) recv(ctx context.Context, id uint64) (map[string][]byte, 
 	entry.mu.Lock()
 	sub := entry.subscriptions[id]
 	entry.mu.Unlock()
-	if sub == nil {
+	if sub == nil || sub.ch == nil {
 		return nil, &ffiError{Code: "invalid_subscription", Message: "unknown or closed notification subscription"}
 	}
 	select {
@@ -639,6 +717,121 @@ func (entry *ffiEntry) recv(ctx context.Context, id uint64) (map[string][]byte, 
 			return nil, context.Canceled
 		}
 		return map[string][]byte{"payload": payload}, nil
+	}
+}
+
+func (entry *ffiEntry) subscribeTip(byTables bool, tables []string) (map[string]uint64, error) {
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		return nil, &ffiError{Code: "closed", Message: "Rhiza handle is closing"}
+	}
+	if len(entry.subscriptions)+entry.pendingSubs >= maxSubscriptions {
+		entry.mu.Unlock()
+		return nil, &ffiError{Code: "overloaded", Message: "subscription limit reached"}
+	}
+	entry.pendingSubs++
+	entry.mu.Unlock()
+
+	var (
+		ch     <-chan uint64
+		cancel func()
+		err    error
+	)
+	if entry.managed != nil {
+		if !byTables {
+			ch, cancel, err = entry.managed.WatchTip()
+		} else {
+			ch, cancel, err = entry.managed.WatchTables(tables...)
+		}
+	} else {
+		if !byTables {
+			ch, cancel, err = entry.db.WatchTip()
+		} else {
+			ch, cancel, err = entry.db.WatchTables(tables...)
+		}
+	}
+	if err != nil {
+		entry.mu.Lock()
+		entry.pendingSubs--
+		entry.mu.Unlock()
+		return nil, err
+	}
+	return entry.registerSubscription(nil, ch, cancel)
+}
+
+func (entry *ffiEntry) subscribeEphemeral(topic string) (map[string]uint64, error) {
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		return nil, &ffiError{Code: "closed", Message: "Rhiza handle is closing"}
+	}
+	if len(entry.subscriptions)+entry.pendingSubs >= maxSubscriptions {
+		entry.mu.Unlock()
+		return nil, &ffiError{Code: "overloaded", Message: "subscription limit reached"}
+	}
+	entry.pendingSubs++
+	entry.mu.Unlock()
+
+	var (
+		ch     <-chan []byte
+		cancel func()
+		err    error
+	)
+	if entry.managed != nil {
+		ch, cancel, err = entry.managed.EphemeralSubscribe(topic)
+	} else {
+		ch, cancel, err = entry.db.EphemeralSubscribe(topic)
+	}
+	if err != nil {
+		entry.mu.Lock()
+		entry.pendingSubs--
+		entry.mu.Unlock()
+		return nil, err
+	}
+	return entry.registerSubscription(ch, nil, cancel)
+}
+
+func (entry *ffiEntry) registerSubscription(ch <-chan []byte, tipCh <-chan uint64, cancel func()) (map[string]uint64, error) {
+	ctx, stop := context.WithCancel(entry.ctx)
+	entry.mu.Lock()
+	entry.pendingSubs--
+	if entry.closed {
+		entry.mu.Unlock()
+		stop()
+		cancel()
+		return nil, &ffiError{Code: "closed", Message: "Rhiza handle is closing"}
+	}
+	id := entry.nextSub
+	if id == 0 || id == math.MaxUint64 {
+		entry.mu.Unlock()
+		stop()
+		cancel()
+		return nil, &ffiError{Code: "handle_exhausted", Message: "subscription space exhausted"}
+	}
+	entry.nextSub++
+	entry.subscriptions[id] = &ffiSubscription{ch: ch, tipCh: tipCh, cancel: cancel, ctx: ctx, stop: stop}
+	entry.mu.Unlock()
+	return map[string]uint64{"subscription_id": id}, nil
+}
+
+func (entry *ffiEntry) recvTip(ctx context.Context, id uint64) (map[string]uint64, error) {
+	entry.mu.Lock()
+	sub := entry.subscriptions[id]
+	entry.mu.Unlock()
+	if sub == nil || sub.tipCh == nil {
+		return nil, &ffiError{Code: "invalid_subscription", Message: "unknown or closed tip subscription"}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-sub.ctx.Done():
+		return nil, context.Canceled
+	case tip, ok := <-sub.tipCh:
+		if !ok {
+			return nil, context.Canceled
+		}
+		return map[string]uint64{"tip": tip}, nil
 	}
 }
 
@@ -689,13 +882,15 @@ func managedCallError(operation string, err error) *ffiError {
 	}
 	switch operation {
 	case "execute", "query", "ready", "request_status", "recover_pending", "recover_pending_detailed",
-		"kv_put", "kv_delete", "kv_cas", "kv_get", "graph_execute", "graph_query", "graph_reachable", "graph_changes", "graph_stream_read", "graph_stream_offset":
+		"kv_put", "kv_delete", "kv_cas", "kv_get", "graph_execute", "graph_query", "graph_reachable", "graph_changes", "graph_stream_read", "graph_stream_offset",
+		"watch_tip", "watch_tables", "tip_recv", "tip_unsubscribe",
+		"ephemeral_publish", "ephemeral_subscribe", "ephemeral_recv", "ephemeral_unsubscribe", "ephemeral_drops":
 	default:
 		operation = "unsupported"
 	}
 	code := result.Code
 	switch code {
-	case "internal", "commit_unknown", "kv_recovery_required", "kv_not_submitted", "sql_recovery_required", "sql_not_submitted", "timeout", "canceled", "invalid_request", "not_ready", "quorum_unavailable", "request_conflict", "durability_unavailable", "overloaded", "graph_resource_limit", "read_version_mismatch":
+	case "internal", "commit_unknown", "kv_recovery_required", "kv_not_submitted", "sql_recovery_required", "sql_not_submitted", "timeout", "canceled", "invalid_request", "invalid_subscription", "closed", "handle_exhausted", "not_ready", "quorum_unavailable", "request_conflict", "durability_unavailable", "overloaded", "graph_resource_limit", "read_version_mismatch":
 	default:
 		code = "unclassified"
 	}
