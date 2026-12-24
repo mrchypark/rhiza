@@ -371,7 +371,9 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	writeErr := writeFramedPeerMessage(stream, encodePeerResponseFrame(response))
 	s.diagnosticPhase("response-write", writeErr)
 	if writeErr != nil {
-		log.Printf("PEER_SERVER event=response_write_failed op=%s handle_elapsed=%s err=%v", opName, handleElapsed, writeErr)
+		if handleElapsed >= 5*time.Second || !isRemotePeerStreamCancel(writeErr) {
+			log.Printf("PEER_SERVER event=response_write_failed op=%s handle_elapsed=%s err=%v", opName, handleElapsed, writeErr)
+		}
 		stream.CancelWrite(1)
 		return
 	}
@@ -380,6 +382,11 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	}
 	closeErr := stream.Close()
 	s.diagnosticPhase("response-close", closeErr)
+}
+
+func isRemotePeerStreamCancel(err error) bool {
+	var streamErr *quic.StreamError
+	return errors.As(err, &streamErr) && streamErr.Remote
 }
 
 func peerMember(config quepaxa.Cluster, id quepaxa.NodeID) (quepaxa.Member, bool) {

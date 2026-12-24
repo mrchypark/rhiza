@@ -81,7 +81,8 @@ jobs:
           echo "containers=$container_hit" >> "$GITHUB_OUTPUT"
 
   managed-retention-process:
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -108,7 +109,8 @@ jobs:
             /tmp/rhiza-embedded-providers.*/selected-tests.txt
 
   embedded-object-storage-providers:
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -143,7 +145,8 @@ jobs:
             ${{ runner.temp }}/rhiza-embedded-ffi.*/*
 
   legacy-recovery-rejection:
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
