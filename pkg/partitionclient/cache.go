@@ -234,18 +234,21 @@ func (c *DiskCache) Get(scope Scope, slot uint64) (*cachedSnapshot, bool) {
 	key := cacheSlotKey(scope, slot)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if snap, ok := c.inMem[key]; ok {
 		if !matchesScopeSlot(snap, scope, slot) {
+			c.mu.Unlock()
 			return nil, false
 		}
 		c.accessed[key] = time.Now()
+		c.mu.Unlock()
 		return snap, true
 	}
-	if c.dir == "" {
+	dir := c.dir
+	c.mu.Unlock()
+	if dir == "" {
 		return nil, false
 	}
-	data, err := os.ReadFile(filepath.Join(c.dir, key+".rhc"))
+	data, err := os.ReadFile(filepath.Join(dir, key+".rhc"))
 	if err != nil {
 		return nil, false
 	}
@@ -253,14 +256,20 @@ func (c *DiskCache) Get(scope Scope, slot uint64) (*cachedSnapshot, bool) {
 	if err != nil || !matchesScopeSlot(snap, scope, slot) {
 		return nil, false
 	}
-	if _, tracked := c.sizes[key]; !tracked {
-		sz := int64(len(data))
-		c.sizes[key] = sz
-		c.total += sz
+	c.mu.Lock()
+	if existing, ok := c.inMem[key]; ok && matchesScopeSlot(existing, scope, slot) {
+		c.accessed[key] = time.Now()
+		c.mu.Unlock()
+		return existing, true
 	}
-	c.inMem[key] = snap
-	c.accessed[key] = time.Now()
-	c.evictLocked()
+	// Only populate inMem if the entry is still tracked on disk; if a
+	// concurrent evictLocked() deleted key while we read it, do not resurrect
+	// a diskless ghost entry.
+	if _, tracked := c.sizes[key]; tracked {
+		c.inMem[key] = snap
+		c.accessed[key] = time.Now()
+	}
+	c.mu.Unlock()
 	return snap, true
 }
 
@@ -280,15 +289,13 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 		return nil
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	var tmpName string
 	if c.dir != "" {
 		tmp, err := os.CreateTemp(c.dir, ".tmp-"+key+"-*")
 		if err != nil {
 			return err
 		}
-		tmpName := tmp.Name()
+		tmpName = tmp.Name()
 		_, writeErr := tmp.Write(record)
 		closeErr := tmp.Close()
 		if writeErr != nil || closeErr != nil {
@@ -298,12 +305,16 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 			}
 			return closeErr
 		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tmpName != "" {
 		if err := os.Rename(tmpName, filepath.Join(c.dir, key+".rhc")); err != nil {
 			_ = os.Remove(tmpName)
 			return err
 		}
 	}
-
 	if old, exists := c.sizes[key]; exists {
 		c.total -= old
 	}

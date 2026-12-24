@@ -429,24 +429,27 @@ func (fs *FeedStore) tryFeed(scope Scope, since uint64) ([]byte, uint64, string,
 	}
 	ps := fs.state(scope)
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
 	if ps.needsCompact || len(ps.baseColumns) == 0 || since < ps.baseSlot || len(ps.batches) == 0 || ps.latestSlot <= since {
+		ps.mu.Unlock()
 		return nil, 0, "", false
 	}
+	baseCols := slices.Clone(ps.baseColumns)
+	latestSlot := ps.latestSlot
 	var ops []feedBatch
 	for _, b := range ps.batches {
 		if b.slot > since {
 			ops = append(ops, b)
 		}
 	}
+	ps.mu.Unlock()
 	if len(ops) == 0 {
 		return nil, 0, "", false
 	}
-	raw, err := encodeFeed(scope, ps.baseColumns, fs.pkCols, since, ps.latestSlot, ops)
+	raw, err := encodeFeed(scope, baseCols, fs.pkCols, since, latestSlot, ops)
 	if err != nil {
 		return nil, 0, "", false
 	}
-	return raw, ps.latestSlot, checksum(raw), true
+	return raw, latestSlot, checksum(raw), true
 }
 
 // FeedHandler serves multi-partition snapshots, deltas, ETag/304, and cursor

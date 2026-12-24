@@ -111,6 +111,9 @@ func TestReconcileV1Alpha2ManagedProductionPolicies(t *testing.T) {
 					return phase2Response(201, "{}"), nil
 				}
 				if strings.Contains(r.URL.Path, "/poddisruptionbudgets/") && r.Method == http.MethodGet {
+					if pdb == nil {
+						return phase2Response(404, ""), nil
+					}
 					b, _ := json.Marshal(pdb)
 					return phase2Response(200, string(b)), nil
 				}

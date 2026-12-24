@@ -24,7 +24,11 @@ const (
 )
 
 // Direct Pod requests carry a bearer; never delegate routing to HTTP_PROXY.
-var guardTransport = &http.Transport{DisableKeepAlives: true}
+var guardTransport = &http.Transport{
+	MaxIdleConns:        64,
+	MaxIdleConnsPerHost: 4,
+	IdleConnTimeout:     30 * time.Second,
+}
 
 func guardHTTPClient() *http.Client {
 	return &http.Client{Timeout: operatorTimeouts().HTTPTimeout, Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

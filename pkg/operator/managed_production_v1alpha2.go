@@ -50,16 +50,22 @@ func ReconcileV1Alpha2ManagedProduction(ctx context.Context, kube *Kubernetes, r
 		"spec":     map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": labels}},
 	}
 	base := "/apis/policy/v1/namespaces/" + ref.Namespace + "/poddisruptionbudgets"
-	postErr := kube.Post(ctx, base, desired, nil)
-	if postErr != nil {
-		var apiErr *APIError
-		if !errors.As(postErr, &apiErr) || apiErr.StatusCode != http.StatusConflict {
-			return fmt.Errorf("create managed PodDisruptionBudget: %w", postErr)
-		}
-	}
 	var live map[string]json.RawMessage
 	if err := kube.Get(ctx, base+"/"+pdbName, &live); err != nil {
-		return fmt.Errorf("read managed PodDisruptionBudget: %w", err)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+			return fmt.Errorf("read managed PodDisruptionBudget: %w", err)
+		}
+		postErr := kube.Post(ctx, base, desired, nil)
+		if postErr != nil {
+			var postAPIErr *APIError
+			if !errors.As(postErr, &postAPIErr) || postAPIErr.StatusCode != http.StatusConflict {
+				return fmt.Errorf("create managed PodDisruptionBudget: %w", postErr)
+			}
+		}
+		if err := kube.Get(ctx, base+"/"+pdbName, &live); err != nil {
+			return fmt.Errorf("read managed PodDisruptionBudget: %w", err)
+		}
 	}
 	var got struct {
 		APIVersion, Kind string
