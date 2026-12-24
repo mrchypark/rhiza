@@ -642,6 +642,34 @@ func (db *DB) NotificationDrops() uint64 {
 func (db *DB) WatchTip() (<-chan uint64, func(), error) {
 	return db.api.WatchTip()
 }
+
+// WatchTables returns a coalescing channel that receives the latest durable
+// materialized tip whenever a committed batch modifies at least one of the
+// named tables (case-insensitive) or a checkpoint restore advances the tip,
+// without triggering any consensus round or object-store traffic.
+func (db *DB) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	return db.api.WatchTables(tables...)
+}
+
+// EphemeralPublish delivers a best-effort, non-replicated message on topic to
+// local subscribers and all active peers over the existing QUIC peer pool,
+// without consensus, QLog, SQLite, or object-store traffic. Ideal for chat
+// typing indicators, online presence, and transient hints.
+func (db *DB) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	return db.api.EphemeralPublish(ctx, topic, payload)
+}
+
+// EphemeralSubscribe subscribes to best-effort, non-replicated messages on
+// topic delivered locally or received from peers over QUIC. Call cancel when
+// done; the channel closes when the DB closes.
+func (db *DB) EphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	return db.api.EphemeralSubscribe(topic)
+}
+
+// EphemeralDrops reports ephemeral messages dropped due to full subscriber buffers.
+func (db *DB) EphemeralDrops() uint64 {
+	return db.api.EphemeralDrops()
+}
 func (db *DB) RequestStatus(ctx context.Context, req RequestStatusRequest) (RequestStatusResponse, error) {
 	return db.api.RequestStatus(ctx, req)
 }

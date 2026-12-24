@@ -118,3 +118,93 @@ func TestMaterializerWatchTipSubscriberLimit(t *testing.T) {
 		c()
 	}
 }
+
+func TestMaterializerWatchTablesFiltersAndCoalesces(t *testing.T) {
+	ctx := context.Background()
+	m, err := Open(filepath.Join(t.TempDir(), "tables.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Create two tables first.
+	ddl, err := types.EncodeSQLBatch([]types.SQLCommand{{
+		RequestID: "ddl",
+		Statements: []types.SQLStatement{
+			{SQL: "CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)"},
+			{SQL: "CREATE TABLE audit_logs (id INTEGER PRIMARY KEY, note TEXT)"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(ctx, 1, ddl); err != nil {
+		t.Fatalf("Apply DDL: %v", err)
+	}
+
+	// Reject invalid table watch arguments.
+	if _, _, err := m.WatchTables(); err == nil {
+		t.Fatal("expected error for empty table list")
+	}
+	if _, _, err := m.WatchTables("  "); err == nil {
+		t.Fatal("expected error for blank table name")
+	}
+
+	msgCh, cancelMsg, err := m.WatchTables("Messages")
+	if err != nil {
+		t.Fatalf("WatchTables: %v", err)
+	}
+	if m.tableWatchers.Load() != 1 {
+		t.Fatalf("tableWatchers = %d, want 1", m.tableWatchers.Load())
+	}
+
+	// Write to unrelated table must NOT wake msgCh.
+	auditWrite, err := types.EncodeSQLBatch([]types.SQLCommand{{
+		RequestID: "audit-1",
+		SQL:       "INSERT INTO audit_logs (id, note) VALUES (1, 'login')",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(ctx, 2, auditWrite); err != nil {
+		t.Fatalf("Apply audit write: %v", err)
+	}
+	select {
+	case got := <-msgCh:
+		t.Fatalf("WatchTables(messages) unexpectedly woke on audit_logs write (slot %d)", got)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Two consecutive writes to messages must coalesce to slot 4.
+	for _, tc := range []struct {
+		slot uint64
+		id   int
+	}{{3, 1}, {4, 2}} {
+		val, err := types.EncodeSQLBatch([]types.SQLCommand{{
+			RequestID: "msg-" + string(rune('0'+tc.id)),
+			SQL:       "INSERT INTO messages (id, body) VALUES (?, 'hi')",
+			Args:      []any{tc.id},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(ctx, tc.slot, val); err != nil {
+			t.Fatalf("Apply msg %d: %v", tc.id, err)
+		}
+	}
+	select {
+	case got := <-msgCh:
+		if got != 4 {
+			t.Fatalf("coalesced messages tip = %d, want 4", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for WatchTables(messages)")
+	}
+
+	// Idempotent cancel decrements tableWatchers back to 0.
+	cancelMsg()
+	cancelMsg()
+	if m.tableWatchers.Load() != 0 {
+		t.Fatalf("tableWatchers after cancel = %d, want 0", m.tableWatchers.Load())
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -413,6 +414,32 @@ func (s *Server) WatchTip() (<-chan uint64, func(), error) {
 		return nil, nil, ErrNotReady
 	}
 	ch, cancel, err := s.material.WatchTip()
+	if err != nil {
+		if errors.Is(err, materializer.ErrClosed) {
+			return nil, nil, ErrNotReady
+		}
+		return nil, nil, fmt.Errorf("%w: %v", ErrOverloaded, err)
+	}
+	return ch, cancel, nil
+}
+
+// WatchTables returns a coalescing channel that emits the latest durable
+// materialized tip whenever a commit modifies any of the named tables (or a
+// checkpoint restore advances the tip).
+func (s *Server) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	if s.localFailure() != nil {
+		return nil, nil, ErrNotReady
+	}
+	if len(tables) == 0 || len(tables) > 64 {
+		return nil, nil, ErrInvalidRequest
+	}
+	for _, name := range tables {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || len(trimmed) > 128 {
+			return nil, nil, ErrInvalidRequest
+		}
+	}
+	ch, cancel, err := s.material.WatchTables(tables...)
 	if err != nil {
 		if errors.Is(err, materializer.ErrClosed) {
 			return nil, nil, ErrNotReady
