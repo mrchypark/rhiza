@@ -153,7 +153,9 @@ func TestResolveKVBarrierAndNoWriteGates(t *testing.T) {
 		t.Fatal("canceled lookup accepted", err)
 	}
 	s.proposeMu.Lock()
-	s.lifecycleFailure = errors.New("terminal")
+	terminalErr := errors.New("terminal")
+	s.lifecycleFailure = terminalErr
+	s.lifecycleFailureAtomic.Store(&terminalErr)
 	s.proposeMu.Unlock()
 	if _, err := s.ResolveKV(context.Background(), "put", req); !errors.Is(err, ErrNotReady) {
 		t.Fatal("terminal accepted", err)
