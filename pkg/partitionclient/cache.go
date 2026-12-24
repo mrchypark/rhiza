@@ -234,24 +234,33 @@ func (c *DiskCache) Get(scope Scope, slot uint64) (*cachedSnapshot, bool) {
 	key := cacheSlotKey(scope, slot)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if snap, ok := c.inMem[key]; ok {
 		if !matchesScopeSlot(snap, scope, slot) {
+			c.mu.Unlock()
 			return nil, false
 		}
 		c.accessed[key] = time.Now()
+		c.mu.Unlock()
 		return snap, true
 	}
-	if c.dir == "" {
+	dir := c.dir
+	c.mu.Unlock()
+	if dir == "" {
 		return nil, false
 	}
-	data, err := os.ReadFile(filepath.Join(c.dir, key+".rhc"))
+	data, err := os.ReadFile(filepath.Join(dir, key+".rhc"))
 	if err != nil {
 		return nil, false
 	}
 	snap, err := decodeDiskCacheRecord(data)
 	if err != nil || !matchesScopeSlot(snap, scope, slot) {
 		return nil, false
+	}
+	c.mu.Lock()
+	if existing, ok := c.inMem[key]; ok && matchesScopeSlot(existing, scope, slot) {
+		c.accessed[key] = time.Now()
+		c.mu.Unlock()
+		return existing, true
 	}
 	if _, tracked := c.sizes[key]; !tracked {
 		sz := int64(len(data))
@@ -261,6 +270,7 @@ func (c *DiskCache) Get(scope Scope, slot uint64) (*cachedSnapshot, bool) {
 	c.inMem[key] = snap
 	c.accessed[key] = time.Now()
 	c.evictLocked()
+	c.mu.Unlock()
 	return snap, true
 }
 
@@ -279,9 +289,6 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 	if size > c.maxBytes {
 		return nil
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	if c.dir != "" {
 		tmp, err := os.CreateTemp(c.dir, ".tmp-"+key+"-*")
@@ -304,6 +311,8 @@ func (c *DiskCache) Put(snap *cachedSnapshot) error {
 		}
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if old, exists := c.sizes[key]; exists {
 		c.total -= old
 	}

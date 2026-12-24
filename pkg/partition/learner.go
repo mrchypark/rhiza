@@ -309,7 +309,20 @@ func (v *view) populate(db *sqlite3.Conn) error {
 	for i, name := range v.Columns {
 		cols[i] = quote(name)
 	}
-	if err := db.Exec("PRAGMA temp_store=MEMORY; CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
+	if err := db.Exec("PRAGMA temp_store=MEMORY; PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY"); err != nil {
+		return err
+	}
+	if err := db.Exec("BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			db.SetInterrupt(context.Background())
+			_ = db.Exec("ROLLBACK")
+		}
+	}()
+	if err := db.Exec("CREATE TABLE " + quote(v.Table) + "(" + strings.Join(cols, ",") + ")"); err != nil {
 		return err
 	}
 	insert, _, err := db.Prepare("INSERT INTO " + quote(v.Table) + " VALUES (?" + strings.Repeat(",?", len(cols)-1) + ")")
@@ -330,6 +343,10 @@ func (v *view) populate(db *sqlite3.Conn) error {
 			return err
 		}
 	}
+	if err := db.Exec("COMMIT"); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
