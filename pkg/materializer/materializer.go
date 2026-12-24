@@ -107,6 +107,7 @@ type Materializer struct {
 	subs                     map[uint64]notificationSubscription
 	tipSubs                  map[uint64]tipWatcher
 	tableWatchers            atomic.Int64
+	activeChangedTables      map[string]struct{}
 	notifyQueue              chan pendingNotification
 	notifyStop               chan struct{}
 	notifyStopOnce           sync.Once
@@ -1319,6 +1320,8 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	var changedTables map[string]struct{}
 	if m.tableWatchers.Load() > 0 {
 		changedTables = make(map[string]struct{})
+		m.activeChangedTables = changedTables
+		defer func() { m.activeChangedTables = nil }()
 		if hookErr := conn.Raw(func(raw any) error {
 			raw.(sqlite3driver.Conn).Raw().UpdateHook(func(_ sqlite3.AuthorizerActionCode, schema, table string, _ int64) {
 				if schema == "main" && !strings.HasPrefix(table, "_rhiza_") {
@@ -1764,7 +1767,7 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 			return err
 		}
 		var encodedResult []byte
-		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult)
+		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult, m.activeChangedTables)
 		if errors.Is(executeErr, errSQLPolicyState) {
 			return executeErr
 		}

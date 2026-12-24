@@ -240,7 +240,7 @@ func validatePublicSQL(query string) error {
 	return nil
 }
 
-func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared map[string]*sql.Stmt, command types.SQLCommand, encodedResult *[]byte) (types.SQLCommandResult, error) {
+func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared map[string]*sql.Stmt, command types.SQLCommand, encodedResult *[]byte, changedTables map[string]struct{}) (types.SQLCommandResult, error) {
 	statements := command.Statements
 	if len(statements) == 0 {
 		statements = []types.SQLStatement{{SQL: command.SQL, Args: command.Args, WantRows: command.WantRows}}
@@ -359,7 +359,7 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 					return types.SQLStatementResult{}, err
 				}
 			}
-			finishRowID, err = watchRowID(ctx, conn, tx)
+			finishRowID, err = watchRowID(ctx, conn, tx, changedTables)
 			if err != nil {
 				return out, err
 			}

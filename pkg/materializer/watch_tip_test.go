@@ -207,4 +207,40 @@ func TestMaterializerWatchTablesFiltersAndCoalesces(t *testing.T) {
 	if m.tableWatchers.Load() != 0 {
 		t.Fatalf("tableWatchers after cancel = %d, want 0", m.tableWatchers.Load())
 	}
+
+	// WITHOUT ROWID tables must also wake WatchTables (SQLite UpdateHook does
+	// not fire for WITHOUT ROWID tables, so PreUpdateHook must capture them).
+	ddlWR, err := types.EncodeSQLBatch([]types.SQLCommand{{
+		RequestID: "ddl-wr",
+		SQL:       "CREATE TABLE presence (user_id TEXT PRIMARY KEY, status TEXT) WITHOUT ROWID",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(ctx, 5, ddlWR); err != nil {
+		t.Fatalf("Apply WITHOUT ROWID DDL: %v", err)
+	}
+	wrCh, cancelWR, err := m.WatchTables("presence")
+	if err != nil {
+		t.Fatalf("WatchTables(presence): %v", err)
+	}
+	defer cancelWR()
+	wrWrite, err := types.EncodeSQLBatch([]types.SQLCommand{{
+		RequestID: "wr-1",
+		SQL:       "INSERT INTO presence (user_id, status) VALUES ('u1', 'online')",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(ctx, 6, wrWrite); err != nil {
+		t.Fatalf("Apply WITHOUT ROWID insert: %v", err)
+	}
+	select {
+	case got := <-wrCh:
+		if got != 6 {
+			t.Fatalf("WITHOUT ROWID tip = %d, want 6", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for WatchTables on WITHOUT ROWID table")
+	}
 }

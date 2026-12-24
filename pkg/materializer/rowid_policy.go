@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"strings"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
@@ -15,10 +16,13 @@ var errSQLRowIDExhausted = errors.New("maximum SQLite rowid is reserved by execu
 // watchRowID watches effective native writes, including transient trigger writes.
 // Classification is needed only for maximum-rowid events: WITHOUT ROWID hook
 // arguments are undefined and must never be interpreted as actual rowids.
-func watchRowID(ctx context.Context, conn *sql.Conn, tx *sql.Tx) (func() error, error) {
+func watchRowID(ctx context.Context, conn *sql.Conn, tx *sql.Tx, changedTables map[string]struct{}) (func() error, error) {
 	var targets map[string]bool
 	if err := conn.Raw(func(raw any) error {
 		raw.(driver.Conn).Raw().PreUpdateHook(func(p sqlite3.PreUpdateData) {
+			if changedTables != nil && p.Schema == "main" && !strings.HasPrefix(p.Table, "_rhiza_") {
+				changedTables[strings.ToLower(p.Table)] = struct{}{}
+			}
 			if (p.Op == sqlite3.AUTH_INSERT || p.Op == sqlite3.AUTH_UPDATE) && p.NewRowID == math.MaxInt64 {
 				if targets == nil {
 					targets = make(map[string]bool)
