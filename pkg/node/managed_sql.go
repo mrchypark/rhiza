@@ -1185,3 +1185,62 @@ func logManagedSQLQueryFailure(ctx context.Context, stage string, err error) err
 	}
 	return err
 }
+
+func (n *Node) managedWatchServer() (*network.Server, error) {
+	if n == nil || n.server == nil || n.managedStartup == nil || !n.opened.Load() {
+		return nil, network.ErrNotReady
+	}
+	return n.server, nil
+}
+
+// ManagedWatchTip subscribes to local materializer tip advances on a managed node.
+func (n *Node) ManagedWatchTip() (<-chan uint64, func(), error) {
+	srv, err := n.managedWatchServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return srv.WatchTip()
+}
+
+// ManagedWatchTables subscribes to local materializer tip advances filtered by
+// SQL table names on a managed node.
+func (n *Node) ManagedWatchTables(tables ...string) (<-chan uint64, func(), error) {
+	srv, err := n.managedWatchServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return srv.WatchTables(tables...)
+}
+
+// ManagedEphemeralPublish broadcasts a best-effort non-replicated message on a
+// managed node without consensus or object-store traffic.
+func (n *Node) ManagedEphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	srv, err := n.managedWatchServer()
+	if err != nil {
+		return err
+	}
+	return srv.EphemeralPublish(ctx, topic, payload)
+}
+
+// ManagedEphemeralSubscribe subscribes to best-effort non-replicated messages
+// on topic for a managed node.
+func (n *Node) ManagedEphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	srv, err := n.managedWatchServer()
+	if err != nil {
+		return nil, nil, err
+	}
+	return srv.EphemeralSubscribe(topic)
+}
+
+// ManagedEphemeralDrops reports node-local ephemeral messages dropped by
+// saturated subscriber buffers on a managed node.
+func (n *Node) ManagedEphemeralDrops() uint64 {
+	srv, err := n.managedWatchServer()
+	if err != nil {
+		return 0
+	}
+	return srv.EphemeralDrops()
+}
