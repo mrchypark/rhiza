@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -908,20 +909,29 @@ func (m *Manager) uploadFile(ctx context.Context, source Source, generation uint
 		hash   [32]byte
 		offset int64
 	}
-	var uploads []uploadBlock
 	var scanStarted time.Time
 	if onScan != nil {
 		scanStarted = time.Now()
 	}
-	for offset := int64(0); offset < file.Size; offset += blockSize {
+	numBlocks := 0
+	if file.Size > 0 {
+		numBlocks = int((file.Size + int64(blockSize) - 1) / int64(blockSize))
+	}
+	file.Blocks = make([]Block, numBlocks)
+	uploads := make([]uploadBlock, numBlocks)
+	if err := runParallel(ctx, numBlocks, func(ctx context.Context, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		offset := int64(i) * int64(blockSize)
 		size := min(int64(blockSize), file.Size-offset)
 		hasher := sha256.New()
 		read, err := io.Copy(hasher, io.NewSectionReader(input, offset, size))
 		if err != nil {
-			return File{}, fmt.Errorf("hash checkpoint block: %w", err)
+			return fmt.Errorf("hash checkpoint block: %w", err)
 		}
 		if read != size {
-			return File{}, fmt.Errorf("hash checkpoint block: read %d of %d bytes", read, size)
+			return fmt.Errorf("hash checkpoint block: read %d of %d bytes", read, size)
 		}
 		var hash [32]byte
 		copy(hash[:], hasher.Sum(nil))
@@ -929,8 +939,11 @@ func (m *Manager) uploadFile(ctx context.Context, source Source, generation uint
 		if existing, ok := known[block.Hash]; ok && existing.Size == block.Size {
 			block.Generation = existing.Generation
 		}
-		file.Blocks = append(file.Blocks, block)
-		uploads = append(uploads, uploadBlock{block: block, hash: hash, offset: offset})
+		file.Blocks[i] = block
+		uploads[i] = uploadBlock{block: block, hash: hash, offset: offset}
+		return nil
+	}); err != nil {
+		return File{}, err
 	}
 	if onScan != nil {
 		onScan(source.Role, time.Since(scanStarted))
@@ -1211,11 +1224,13 @@ func (m *Manager) downloadFile(ctx context.Context, index uint64, file File) err
 			return err
 		}
 		hasher := sha256.New()
-		written, copyErr := io.Copy(io.NewOffsetWriter(output, offsets[blockIndex]), io.TeeReader(io.LimitReader(r, block.Size+1), hasher))
+		bw := bufio.NewWriterSize(io.NewOffsetWriter(output, offsets[blockIndex]), 1<<20)
+		written, copyErr := io.Copy(bw, io.TeeReader(io.LimitReader(r, block.Size+1), hasher))
+		flushErr := bw.Flush()
 		closeErr := r.Close()
 		var got [32]byte
 		copy(got[:], hasher.Sum(nil))
-		if copyErr != nil || closeErr != nil || written != block.Size || got != hash {
+		if copyErr != nil || flushErr != nil || closeErr != nil || written != block.Size || got != hash {
 			return fmt.Errorf("checkpoint %d block integrity mismatch", index)
 		}
 		return nil
