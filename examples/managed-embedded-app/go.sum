@@ -176,8 +176,8 @@ github.com/mitchellh/mapstructure v1.5.0 h1:jeMsZIYE/09sWLaz43PL7Gy6RuMjD2eJVyua
 github.com/mitchellh/mapstructure v1.5.0/go.mod h1:bFUtVrKA4DC2yAKiSyO/QUcy7e+RRV2QTWOzhPopBRo=
 github.com/mozillazg/go-httpheader v0.2.1 h1:geV7TrjbL8KXSyvghnFm+NyTux/hxwueTSrwhe88TQQ=
 github.com/mozillazg/go-httpheader v0.2.1/go.mod h1:jJ8xECTlalr6ValeXYdOF8fFUISeBAdw6E61aqQma60=
-github.com/mrchypark/latticedb-go v0.17.2 h1:G8rLHnbr2UMM45T3EzZ4AJPIuT4WLWSCuAcdjjKP1FY=
-github.com/mrchypark/latticedb-go v0.17.2/go.mod h1:m/w+Veg+JhzPDccZ0vkOzwZnihYzIZn56g2UFaNmPBI=
+github.com/mrchypark/latticedb-go v0.18.0 h1:M2/uAUUsqEhndSOzJnsEwlCGSrTcm0W3hTyXuNFk1pM=
+github.com/mrchypark/latticedb-go v0.18.0/go.mod h1:m/w+Veg+JhzPDccZ0vkOzwZnihYzIZn56g2UFaNmPBI=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=

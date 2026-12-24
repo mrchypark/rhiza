@@ -180,22 +180,20 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 		return guardStage{}, err
 	}
 	scale, err := guardScaleState(s)
-	closedAddThenRemove := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" && s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove
-	var closedReplacementUID string
-	var closedReplacementNode types.NodeID
-	if closedAddThenRemove {
-		closedReplacementUID = s.repair.Plan.Replacement.PodUID
-		closedReplacementNode = s.repair.Plan.Replacement.NodeID
+	if err != nil {
+		return guardStage{}, err
+	}
+	repairPreemption, err := guardRepairPreemptionState(s)
+	if err != nil {
+		return guardStage{}, err
 	}
 	return guardStage{
-		scale:                 scale,
-		closedAddThenRemove:   closedAddThenRemove,
-		closedReplacementUID:  closedReplacementUID,
-		closedReplacementNode: closedReplacementNode,
-		Target:                V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs},
-		Spec:                  spec,
-		Deployment:            name,
-	}, err
+		scale:            scale,
+		repairPreemption: repairPreemption,
+		Target:           V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: init.Plan, Bootstrap: boot, StorageRoot: p.Storage.ObjStorePrefix, VoterIDs: voterIDs},
+		Spec:             spec,
+		Deployment:       name,
+	}, nil
 }
 
 // GuardServiceRecoveryActive reads the guarded Service intent without
@@ -415,34 +413,34 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	// An operator-committed 1-Pod replacement (Closed repair with no replicaStep)
-	// must be allowed to finish when no recovery transition is reserved.
-	// If a stale quorum-lost-since annotation is still present, fall through so
-	// a healthy quorum automatically clears it instead of deadlocking the
-	// replacement Pod on closed-candidate-blocked.
-	if !hasV1Alpha2Transition(admission.Transition()) && s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
-		(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) &&
-		annotations[guardSuspect] == nil {
-		return nil
-	}
+	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
+		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
 	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
 		}
-		if s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
-			(s.repair.Plan.Sequence == V1Alpha2RepairAddThenRemove || s.repair.Plan.Sequence == V1Alpha2RepairRemoveThenAdd) {
+		if closedReplacement {
 			return nil
 		}
 	}
-	if upgrade {
+	if upgrade && !closedReplacement {
 		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
 	}
+	sourceSpec := spec
+	if upgrade && closedReplacement {
+		sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
+		sourceContainers[0].Image = p.WriterImage
+		sourceSpec.Workload.PodTemplate.Spec.Containers = sourceContainers
+		if err := validateGuardWorkload(sourceSpec, p); err != nil {
+			return err
+		}
+	}
 	store := &V1Alpha2StatusStore{Kube: k}
-	source, err := guardSourceStage(s, spec, p)
+	source, err := guardSourceStage(s, sourceSpec, p)
 	if err != nil {
 		return err
 	}
-	if !hasV1Alpha2Transition(admission.Transition()) && !source.closedAddThenRemove {
+	if !hasV1Alpha2Transition(admission.Transition()) && !source.isClosedAddThenRemove() {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
 		} else if corrected {
@@ -482,8 +480,11 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		// must demonstrate a healthy source before any failure clock can start.
 		// Arming attests a specific Service and immutable application, not
 		// a desired count. The roster is revalidated on every probe.
-		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, spec.Workload})
+		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, sourceSpec.Workload})
 		if annotations[guardArmed] != stamp {
+			if source.repairPreemption != nil && annotations[guardSuspect] == nil {
+				return nil
+			}
 			armStart := time.Now().UTC()
 			if err := armEmbeddedGuard(ctx, annotations, stamp, sourcePods, source.Target, p.Storage.AdminToken, defaultV1Alpha2RecoveryProbe(guardHTTPClient())); err != nil {
 				return err

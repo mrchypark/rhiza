@@ -18,12 +18,14 @@ import (
 
 type guardStage struct {
 	scale                    *guardScale
-	closedAddThenRemove      bool
-	closedReplacementUID     string
-	closedReplacementNode    types.NodeID
+	repairPreemption         *guardRepairPreemption
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
+}
+
+func (stage guardStage) isClosedAddThenRemove() bool {
+	return stage.repairPreemption != nil && stage.repairPreemption.sequence == V1Alpha2RepairAddThenRemove
 }
 
 type guardWriters struct {
@@ -119,7 +121,7 @@ func (g *guardIntent) verifiedProbePods(ctx context.Context, s V1Alpha2StatusSna
 		return nil, fmt.Errorf("guard probe authority changed")
 	}
 	current, err := s.AppliedVoterIDs()
-	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) || !w.source.scale.matches(s) {
+	if err != nil || !slices.Equal(current, guardExpectedVoterIDs(w.source.Target)) || !w.source.scale.matches(s) || !w.source.repairPreemption.matches(s) {
 		return nil, errors.Join(fmt.Errorf("guard probe roster changed"), err)
 	}
 	live, err := w.verifySourceWriters(ctx, w.source)
@@ -279,7 +281,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	rawReplicas := nested(dep, "spec", "replicas")
 	depReplicas := number(rawReplicas)
 	replicasOK := stage.matchesDeployment(len(expectedIDs), depReplicas) ||
-		(allowSourceReplacements && rawReplicas != nil && (depReplicas == 0 || (stage.closedAddThenRemove && depReplicas == int64(len(expectedIDs)+1))))
+		(allowSourceReplacements && rawReplicas != nil && (depReplicas == 0 || (stage.isClosedAddThenRemove() && depReplicas == int64(len(expectedIDs)+1))))
 	depRevision := str(nested(dep, "metadata", "annotations", "deployment.kubernetes.io/revision"))
 	depRev, depRevOK := parseGuardRevision(depRevision)
 	if !guardOwner(dep, "RhizaCluster", ref.UID) || str(nested(dep, "metadata", "uid")) != plan.DeploymentUID || number(nested(dep, "metadata", "generation")) < 1 ||
@@ -327,10 +329,10 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	}
 	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
 	maxPods := len(expectedIDs)
-	if hasLearner || (allowSourceReplacements && stage.closedAddThenRemove) {
+	if hasLearner || (allowSourceReplacements && stage.isClosedAddThenRemove()) {
 		maxPods++
 	}
-	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) || (allowSourceReplacements && len(pods.Items) > maxPods) {
+	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
 	roster := make(map[types.NodeID]bool, len(expectedIDs))
@@ -339,6 +341,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	}
 	voters := make([]object, 0, len(expectedIDs))
 	seenLearner := false
+	livePods := 0
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
@@ -346,11 +349,36 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		id := types.NodeID(nodeID)
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
-		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
-		isClosedReplacement := stage.closedAddThenRemove && idErr == nil && uid == stage.closedReplacementUID && id == stage.closedReplacementNode
-		if allowSourceReplacements && idErr == nil && !isVoter && !isLearner && ownerOK && (!guardMainContainerStarted(pod) || isClosedReplacement) {
+		labelsOK := str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
+		ownerRefsOK := guardOwnerRefsOnly(pod, "ReplicaSet", rsUID) && labelsOK
+		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && labelsOK
+		isClosedReplacement := stage.repairPreemption != nil && idErr == nil && uid == stage.repairPreemption.replacementUID && id == stage.repairPreemption.replacementNode
+		phase := str(nested(pod, "status", "phase"))
+		terminatingOrTerminal := nested(pod, "metadata", "deletionTimestamp") != nil || phase == "Failed" || phase == "Succeeded"
+		if allowSourceReplacements && idErr == nil && ownerRefsOK && terminatingOrTerminal && (isVoter || isLearner || isClosedReplacement || !guardMainContainerStarted(pod)) {
 			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
 				return nil, err
+			}
+			if isVoter {
+				delete(roster, id)
+			} else if isLearner {
+				seenLearner = true
+			}
+			continue
+		}
+		livePods++
+		if allowSourceReplacements && livePods > maxPods {
+			return nil, fmt.Errorf("writer inventory incomplete")
+		}
+		if allowSourceReplacements && idErr == nil && ownerOK && ((!isVoter && !isLearner && (!guardMainContainerStarted(pod) || isClosedReplacement)) || isLearner) {
+			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
+				return nil, err
+			}
+			if isLearner {
+				seenLearner = true
+			}
+			if (isClosedReplacement || isLearner) && ip != nil && ip.IsGlobalUnicast() && (guardProbeRunning(pod) || guardProbeRestarting(pod)) {
+				voters = append(voters, pod)
 			}
 			continue
 		}
@@ -400,13 +428,17 @@ func guardWriterDeploymentMatches(specReplicas *int32, certified int, deployment
 	return guardWriterSpecReplicasValid(specReplicas) && certified >= 3 && certified <= 64 && deploymentReplicas == int64(certified)
 }
 
-func guardOwner(obj object, kind, uid string) bool {
+func guardOwnerRefsOnly(obj object, kind, uid string) bool {
 	refs := list(nested(obj, "metadata", "ownerReferences"))
-	if len(refs) != 1 || uid == "" || nested(obj, "metadata", "deletionTimestamp") != nil {
+	if len(refs) != 1 || uid == "" {
 		return false
 	}
 	ref := asObject(refs[0])
 	return ref["kind"] == kind && ref["uid"] == uid && ref["controller"] == true
+}
+
+func guardOwner(obj object, kind, uid string) bool {
+	return nested(obj, "metadata", "deletionTimestamp") == nil && guardOwnerRefsOnly(obj, kind, uid)
 }
 
 func checkGuardPod(live, expected object) error {

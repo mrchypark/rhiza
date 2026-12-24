@@ -27,6 +27,7 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 // rosters and assignments so that even a retry with rotated keys is distinct.
 type beforeAckSealRequest struct {
 	scale            *guardScale
+	repairPreemption *guardRepairPreemption
 	graphIndexes     []types.GraphNodePropertyIndex
 	archiveCodec     string
 	guardVersion     string
@@ -87,12 +88,27 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 	if err != nil {
 		return zero, err
 	}
+	if intent == nil && a.status.replicaStep == nil && a.status.repair != nil && a.status.repair.State == "Closed" {
+		return zero, fmt.Errorf("closed repair blocks guarded recovery without a GuardOnly Service intent")
+	}
+	repairPreemption, err := guardRepairPreemptionState(a.status)
+	if err != nil {
+		return zero, err
+	}
 	if scale != nil {
 		if !source.Reconfiguration || requestID != intent.requestID(a.status.ref) {
 			return zero, fmt.Errorf("invalid scale preemption binding")
 		}
 		if w, ok := intent.guardChecks.(*guardWriters); ok && !w.source.scale.matches(a.status) {
 			return zero, fmt.Errorf("source scale step changed after inventory verification")
+		}
+	}
+	if repairPreemption != nil {
+		if !source.Reconfiguration || requestID != intent.requestID(a.status.ref) {
+			return zero, fmt.Errorf("invalid repair preemption binding")
+		}
+		if w, ok := intent.guardChecks.(*guardWriters); ok && !w.source.repairPreemption.matches(a.status) {
+			return zero, fmt.Errorf("source repair changed after inventory verification")
 		}
 	}
 	sourceVoterIDs, err := a.AppliedVoterIDs()
@@ -156,10 +172,16 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 	for _, id := range sourceVoterIDs {
 		sourceIDs[id] = true
 	}
+	if repairPreemption != nil {
+		sourceIDs[repairPreemption.replacementNode] = true
+	}
 	for _, next := range t.Bootstrap.Members {
 		id, idErr := types.ManagedNodeID(next.PodUID)
 		if idErr != nil || sourceIDs[types.NodeID(id)] {
 			return zero, errors.Join(fmt.Errorf("replacement reuses current source member"), idErr)
+		}
+		if repairPreemption != nil && (next.PodUID == repairPreemption.replacementUID || next.Member.PublicKey == a.status.repair.Plan.Replacement.PublicKey) {
+			return zero, fmt.Errorf("replacement reuses closed repair member")
 		}
 	}
 	requestVoterIDs := sourceVoterIDs
@@ -168,7 +190,7 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 		// field omitted whenever the certified roster is exactly genesis.
 		requestVoterIDs = nil
 	}
-	request := beforeAckSealRequest{scale: scale, guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source, SourceVoterIDs: requestVoterIDs,
+	request := beforeAckSealRequest{scale: scale, repairPreemption: repairPreemption, guardVersion: version, RequestID: requestID, Source: auth, SourcePrefix: prefix, SourceBootstrap: source, SourceVoterIDs: requestVoterIDs,
 		Target: t.Ref, TargetPrefix: targetPrefix, TargetAssignment: plan, TargetBootstrap: t.Bootstrap}
 	if _, err := request.operationID(); err != nil {
 		return zero, err
@@ -199,6 +221,9 @@ func (r beforeAckSealRequest) operationID() (string, error) {
 	}
 	if r.scale != nil {
 		return "managed-" + string(r.SourceBootstrap.Durability) + "/v1/" + hashJSON([]any{r.guardVersion, r, r.scale.digest}), nil
+	}
+	if r.repairPreemption != nil {
+		return "managed-" + string(r.SourceBootstrap.Durability) + "/v1/" + hashJSON([]any{r.guardVersion, r, "repair", r.repairPreemption.digest}), nil
 	}
 	if r.SourceBootstrap.Durability == types.ObjectStoreDurabilityAsync {
 		return "managed-async/v1/" + hashJSON([]any{r.guardVersion, r}), nil
@@ -529,6 +554,9 @@ func (r beforeAckSealRequest) transition(owner string, guards V1Alpha2GuardVerif
 	if r.scale != nil {
 		fields["scalePreemption"] = r.scale.digest
 	}
+	if r.repairPreemption != nil {
+		fields["repairPreemption"] = r.repairPreemption.digest
+	}
 	if intent, ok := guards.(*guardIntent); ok {
 		fields["serviceUID"] = intent.originalUID
 		if intent.version == AsyncVersion {
@@ -666,7 +694,17 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 
 func (req V1Alpha2BeforeAckRequest) canPreempt(a V1Alpha2AdmissionSnapshot) bool {
 	_, ok := req.Guards.(*guardIntent)
-	return ok && a.status.replicaStep != nil && (req.Automatic != nil || hasV1Alpha2Transition(a.Transition()))
+	if !ok || (req.Automatic == nil && !hasV1Alpha2Transition(a.Transition())) {
+		return false
+	}
+	if a.status.replicaStep != nil {
+		return true
+	}
+	if a.status.repair != nil && a.status.repair.State == "Closed" {
+		seq := repairSequence(a.status.repair.Plan)
+		return seq == V1Alpha2RepairAddThenRemove || seq == V1Alpha2RepairRemoveThenAdd
+	}
+	return false
 }
 
 // Only an open repair or an active replica step owns membership mutation.

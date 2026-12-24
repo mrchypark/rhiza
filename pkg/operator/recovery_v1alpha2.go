@@ -145,10 +145,12 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	}
 	var expectedRoster []types.NodeID
 	var scale *guardScale
+	var repairPreemption *guardRepairPreemption
 	if guard != nil {
-		if writers, ok := guard.guardChecks.(*guardWriters); ok && (len(writers.source.Target.VoterIDs) != 0 || writers.source.scale != nil) {
+		if writers, ok := guard.guardChecks.(*guardWriters); ok && (len(writers.source.Target.VoterIDs) != 0 || writers.source.scale != nil || writers.source.repairPreemption != nil) {
 			expectedRoster = guardExpectedVoterIDs(writers.source.Target)
 			scale = writers.source.scale
+			repairPreemption = writers.source.repairPreemption
 		}
 	}
 	reachable, quorumReported, readOnlyNode := v1alpha2ProbeHealth(results, expectedRoster)
@@ -163,9 +165,14 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		// An enrollee is not an extra vote. Nor may two incompatible
 		// configurations be pooled to manufacture a quorum.
 		voters, reachable, quorumReported, readOnlyNode = scale.probeHealth(results, expectedRoster)
+	} else if repairPreemption != nil {
+		// Evaluate the original, intermediate, and final replacement configs
+		// separately so a healthy 1-Pod replacement never triggers DR while
+		// genuine quorum loss still advances the failure clock.
+		voters, reachable, quorumReported, readOnlyNode = repairPreemption.probeHealth(results, expectedRoster)
 	}
 	quorumVerified := quorumReported && voters > 0 && reachable >= voters/2+1
-	if guard != nil && !quorumVerified {
+	if guard != nil && !quorumVerified && scale == nil && repairPreemption == nil {
 		if err := guardLossEvidence(results); err != nil {
 			return V1Alpha2QuorumHealth{}, err
 		}
@@ -179,7 +186,7 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		Durability:     string(bootstrap.Durability),
 	}
 	decision, reason := DecideAutoRecovery(policy, obs, now, suspectedSince, completed)
-	if scale != nil && !quorumVerified {
+	if (scale != nil || repairPreemption != nil) && !quorumVerified {
 		for _, result := range results {
 			if result.ok && result.status.Quorum {
 				// Any authenticated ReadIndex success contradicts a failed
