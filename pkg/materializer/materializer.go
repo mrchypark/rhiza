@@ -105,7 +105,9 @@ type Materializer struct {
 	notifyMu                 sync.Mutex
 	nextSub                  uint64
 	subs                     map[uint64]notificationSubscription
-	tipSubs                  map[uint64]chan uint64
+	tipSubs                  map[uint64]tipWatcher
+	tableWatchers            atomic.Int64
+	activeChangedTables      map[string]struct{}
 	notifyQueue              chan pendingNotification
 	notifyStop               chan struct{}
 	notifyStopOnce           sync.Once
@@ -120,6 +122,11 @@ type Materializer struct {
 type notificationSubscription struct {
 	topic string
 	ch    chan []byte
+}
+
+type tipWatcher struct {
+	ch     chan uint64
+	tables map[string]struct{}
 }
 
 type snapshotParts struct {
@@ -387,7 +394,7 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 		materializationPolicy: policyForProtocol(protocol),
 		recentSQLReceipts:     make(map[string]storedReceipt),
 		subs:                  make(map[uint64]notificationSubscription),
-		tipSubs:               make(map[uint64]chan uint64),
+		tipSubs:               make(map[uint64]tipWatcher),
 		notifyQueue:           make(chan pendingNotification, notificationDispatchDepth),
 		notifyStop:            make(chan struct{}),
 		walCheckpointStop:     make(chan struct{}),
@@ -1310,6 +1317,28 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	if err != nil {
 		return fmt.Errorf("begin apply batch: %w", err)
 	}
+	var changedTables map[string]struct{}
+	if m.tableWatchers.Load() > 0 {
+		changedTables = make(map[string]struct{})
+		m.activeChangedTables = changedTables
+		defer func() { m.activeChangedTables = nil }()
+		if hookErr := conn.Raw(func(raw any) error {
+			raw.(sqlite3driver.Conn).Raw().UpdateHook(func(_ sqlite3.AuthorizerActionCode, schema, table string, _ int64) {
+				if schema == "main" && !strings.HasPrefix(table, "_rhiza_") {
+					changedTables[strings.ToLower(table)] = struct{}{}
+				}
+			})
+			return nil
+		}); hookErr != nil {
+			return fmt.Errorf("install table watch hook: %w", hookErr)
+		}
+		defer func() {
+			_ = conn.Raw(func(raw any) error {
+				raw.(sqlite3driver.Conn).Raw().UpdateHook(nil)
+				return nil
+			})
+		}()
+	}
 	oldTip, oldStateTip, oldHash := m.tip, m.stateTip, m.tipHash
 	oldRetention := m.sqlReceiptRetention
 	commitAttempted := false
@@ -1464,7 +1493,7 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 		m.enqueueNotification(notification)
 	}
 	if m.tip > oldTip {
-		m.notifyTipWatchers(m.tip)
+		m.notifyTipWatchers(m.tip, changedTables)
 	}
 	return nil
 }
@@ -1738,7 +1767,7 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 			return err
 		}
 		var encodedResult []byte
-		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult)
+		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult, m.activeChangedTables)
 		if errors.Is(executeErr, errSQLPolicyState) {
 			return executeErr
 		}
@@ -1886,6 +1915,30 @@ func (m *Materializer) Subscribe(topic string) (<-chan []byte, func(), error) {
 // than every intermediate slot. The channel is closed when the materializer
 // closes; the returned cancel function unsubscribes idempotently.
 func (m *Materializer) WatchTip() (<-chan uint64, func(), error) {
+	return m.watchTipFiltered(nil)
+}
+
+// WatchTables returns a coalescing channel that receives the latest durable
+// materialized tip whenever a committed batch modifies at least one of the
+// named main-schema tables (case-insensitive) or a checkpoint restore advances
+// the tip. The channel is closed when the materializer closes; the returned
+// cancel function unsubscribes idempotently.
+func (m *Materializer) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	if len(tables) == 0 || len(tables) > 64 {
+		return nil, nil, fmt.Errorf("invalid table watch list")
+	}
+	filter := make(map[string]struct{}, len(tables))
+	for _, raw := range tables {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" || len(name) > 128 {
+			return nil, nil, fmt.Errorf("invalid table name in watch list")
+		}
+		filter[name] = struct{}{}
+	}
+	return m.watchTipFiltered(filter)
+}
+
+func (m *Materializer) watchTipFiltered(filter map[string]struct{}) (<-chan uint64, func(), error) {
 	m.notifyMu.Lock()
 	select {
 	case <-m.notifyStop:
@@ -1900,16 +1953,24 @@ func (m *Materializer) WatchTip() (<-chan uint64, func(), error) {
 	id := m.nextSub
 	m.nextSub++
 	ch := make(chan uint64, 1)
-	m.tipSubs[id] = ch
+	m.tipSubs[id] = tipWatcher{ch: ch, tables: filter}
+	if filter != nil {
+		m.tableWatchers.Add(1)
+	}
 	m.notifyMu.Unlock()
 	return ch, func() {
 		m.notifyMu.Lock()
-		delete(m.tipSubs, id)
+		if w, ok := m.tipSubs[id]; ok {
+			delete(m.tipSubs, id)
+			if w.tables != nil {
+				m.tableWatchers.Add(-1)
+			}
+		}
 		m.notifyMu.Unlock()
 	}, nil
 }
 
-func (m *Materializer) notifyTipWatchers(tip uint64) {
+func (m *Materializer) notifyTipWatchers(tip uint64, changedTables map[string]struct{}) {
 	m.notifyMu.Lock()
 	defer m.notifyMu.Unlock()
 	select {
@@ -1917,16 +1978,28 @@ func (m *Materializer) notifyTipWatchers(tip uint64) {
 		return
 	default:
 	}
-	for _, ch := range m.tipSubs {
+	for _, w := range m.tipSubs {
+		if w.tables != nil && changedTables != nil {
+			matched := false
+			for name := range w.tables {
+				if _, ok := changedTables[name]; ok {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
 		select {
-		case ch <- tip:
+		case w.ch <- tip:
 		default:
 			select {
-			case <-ch:
+			case <-w.ch:
 			default:
 			}
 			select {
-			case ch <- tip:
+			case w.ch <- tip:
 			default:
 			}
 		}
@@ -2363,9 +2436,12 @@ func (m *Materializer) Close() error {
 		close(sub.ch)
 		delete(m.subs, id)
 	}
-	for id, ch := range m.tipSubs {
-		close(ch)
+	for id, w := range m.tipSubs {
+		close(w.ch)
 		delete(m.tipSubs, id)
+		if w.tables != nil {
+			m.tableWatchers.Add(-1)
+		}
 	}
 	m.notifyMu.Unlock()
 	err := m.closeConnections()

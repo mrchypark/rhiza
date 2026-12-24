@@ -815,7 +815,7 @@ func (m *Materializer) adopt(source *Materializer) {
 	m.sqlReceiptRetention = source.sqlReceiptRetention
 	m.sqlRetentionPlan = sqlRetentionBarrierPlan{}
 	if m.tip > oldTip {
-		m.notifyTipWatchers(m.tip)
+		m.notifyTipWatchers(m.tip, nil)
 	}
 	m.graphNodePropertyIndexes = slices.Clone(source.graphNodePropertyIndexes)
 	source.db, source.writer, source.readers, source.graph = nil, nil, nil, nil

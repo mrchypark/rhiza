@@ -111,6 +111,7 @@ type Server struct {
 	localReclaimHandler      func(context.Context) error
 	operationCap             chan struct{}
 	localCap                 chan struct{}
+	ephemeral                ephemeralHub
 	operationB               int
 	localB                   int
 	objectStats              func() (map[string]uint64, bool)
@@ -539,6 +540,7 @@ func (s *Server) Close() {
 		s.signalAdmissionLocked(true)
 		s.proposalStop()
 		s.proposeMu.Unlock()
+		s.ephemeral.close()
 		if s.sqlBatcher != nil {
 			s.sqlBatcher.Close()
 		}

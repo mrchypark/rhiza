@@ -719,6 +719,13 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			return nil, err
 		}
 		return &peerfb.ResponseT{ClusterId: string(s.server.cluster), ConfigId: request.ConfigId, ProposerId: string(s.server.core.NodeID()), Value: digest[:]}, nil
+	case peerfb.OperationEphemeral:
+		topic, payload, err := decodeEphemeralFrame(request.Value)
+		if err != nil {
+			return nil, err
+		}
+		s.server.ephemeral.deliver(topic, payload)
+		return &peerfb.ResponseT{}, nil
 	default:
 		return nil, fmt.Errorf("unknown peer operation %d", request.Operation)
 	}
