@@ -305,10 +305,14 @@ spec:
                   message: replica step must bind the current authority
                 - rule: '!has(self.replicaStep) || ((!has(self.authority.transition) || self.authority.transition == null || has(self.authority.transition.scalePreemption)) && (!has(self.authority.pendingWrite) || !self.authority.pendingWrite))'
                   message: replica step cannot overlap a transition or pending write except a reserved guarded recovery preemption
-                - rule: '!has(self.authority.transition) || !has(self.authority.transition.scalePreemption) || (has(self.replicaStep) && has(oldSelf.replicaStep) && self.replicaStep == oldSelf.replicaStep && has(self.replicaCheck) == has(oldSelf.replicaCheck) && (!has(self.replicaCheck) || self.replicaCheck == oldSelf.replicaCheck) && has(self.repair) == has(oldSelf.repair) && (!has(self.repair) || self.repair == oldSelf.repair))'
+                - rule: '!has(self.authority) || !has(self.authority.transition) || !has(self.authority.transition.scalePreemption) || (has(self.replicaStep) && has(oldSelf.replicaStep) && self.replicaStep == oldSelf.replicaStep && has(self.replicaCheck) == has(oldSelf.replicaCheck) && (!has(self.replicaCheck) || self.replicaCheck == oldSelf.replicaCheck) && has(self.repair) == has(oldSelf.repair) && (!has(self.repair) || self.repair == oldSelf.repair))'
                   message: a scale preemption must preserve the exact step, proof and repair evidence
-                - rule: '!has(oldSelf.authority.transition) || !has(oldSelf.authority.transition.scalePreemption) || (has(self.authority.transition) && self.authority.transition == oldSelf.authority.transition)'
+                - rule: '!has(oldSelf.authority) || !has(oldSelf.authority.transition) || !has(oldSelf.authority.transition.scalePreemption) || (has(self.authority) && has(self.authority.transition) && self.authority.transition == oldSelf.authority.transition)'
                   message: the source scale preemption reservation is irreversible
+                - rule: '!has(self.authority) || !has(self.authority.transition) || !has(self.authority.transition.repairPreemption) || (!has(self.replicaStep) && !has(oldSelf.replicaStep) && !has(self.authority.transition.scalePreemption) && has(self.repair) && has(oldSelf.repair) && oldSelf.repair.state == "Closed" && self.repair == oldSelf.repair && (!has(self.repair.plan.sequence) || self.repair.plan.sequence == "addThenRemove" || self.repair.plan.sequence == "removeThenAdd"))'
+                  message: a repair preemption must preserve the exact closed repair evidence
+                - rule: '!has(oldSelf.authority) || !has(oldSelf.authority.transition) || !has(oldSelf.authority.transition.repairPreemption) || (has(self.authority) && has(self.authority.transition) && self.authority.transition == oldSelf.authority.transition)'
+                  message: the source repair preemption reservation is irreversible
                 - rule: '!has(self.replicaStep) || !has(self.repair) || self.repair.state != "Closed" || (has(self.repair.plan) && self.repair.plan.expectedConfigID == self.replicaStep.configID && self.repair.plan.finalVoterIDs.size() == self.replicaStep.to && ((self.replicaStep.to < self.replicaStep.from && self.repair.plan.sequence == "leave") || (self.replicaStep.to > self.replicaStep.from && self.repair.plan.sequence == "add")))'
                   message: closed repair must exactly implement the replica step
                 - rule: '!has(oldSelf.replicaStep) || !has(self.replicaStep) || (self.replicaStep.from == oldSelf.replicaStep.from && self.replicaStep.to == oldSelf.replicaStep.to && self.replicaStep.generation == oldSelf.replicaStep.generation && self.replicaStep.deploymentUID == oldSelf.replicaStep.deploymentUID && self.replicaStep.configID == oldSelf.replicaStep.configID)'
@@ -341,7 +345,7 @@ spec:
                   message: handoff capture requires an existing closed repair operation
                 - rule: '!has(self.repair) || !has(self.repair.preparedHandoff) || (has(self.applicationInit) && self.repair.preparedHandoff.physicalBinding == self.applicationInit.plan.physicalBinding)'
                   message: handoff physical binding must match immutable initialization
-                - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && (!has(self.authority.transition) || (has(self.replicaStep) && has(self.authority.transition.scalePreemption))) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
+                - rule: '!has(self.repair) || self.repair.state != "Closed" || (has(self.authority) && has(self.authority.owner) && has(self.authority.owner.uid) && has(self.authority.binding) && has(self.authority.binding.deploymentUID) && has(self.authority.binding.storageID) && has(self.authority.generation) && (!has(self.authority.transition) || (has(self.replicaStep) && has(self.authority.transition.scalePreemption)) || (!has(self.replicaStep) && has(self.authority.transition.repairPreemption))) && self.repair.plan.clusterUID == self.authority.owner.uid && self.repair.plan.generation == self.authority.generation && self.repair.plan.deploymentUID == self.authority.binding.deploymentUID && self.repair.plan.storageID == self.authority.binding.storageID)'
                   message: closed repair must match authority and cannot overlap a transition except a reserved guarded recovery preemption
                 - rule: '!has(oldSelf.repair) || !has(self.repair) || self.repair.plan.operationID != oldSelf.repair.plan.operationID || self.repair.plan == oldSelf.repair.plan'
                   message: repair intent is immutable per operation
@@ -455,6 +459,7 @@ spec:
                       x-kubernetes-preserve-unknown-fields: true
                       properties:
                         scalePreemption: {type: string, pattern: '^[0-9a-f]{64}$'}
+                        repairPreemption: {type: string, pattern: '^[0-9a-f]{64}$'}
                     pendingWrite: {type: boolean}
                     pendingRequest:
                       type: object

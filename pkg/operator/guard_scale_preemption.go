@@ -18,11 +18,22 @@ type guardScale struct {
 	digest string
 }
 
+// guardRepairPreemption is a snapshot of an in-flight 1-Pod replacement
+// (Closed repair without a replicaStep). It lets automatic DR probe all legal
+// intermediate/final configurations so a healthy replacement never triggers DR,
+// while genuine quorum loss can preempt and seal safely.
+type guardRepairPreemption struct {
+	configID        uint64
+	sequence        V1Alpha2RepairSequence
+	replacementUID  string
+	replacementNode types.NodeID
+	mid             []types.NodeID
+	final           []types.NodeID
+	digest          string
+}
+
 func guardScaleState(s V1Alpha2StatusSnapshot) (*guardScale, error) {
 	if s.replicaStep == nil {
-		if s.repair != nil && s.repair.State == "Closed" {
-			return nil, fmt.Errorf("closed repair blocks guarded recovery without an approved scale step")
-		}
 		return nil, nil
 	}
 	step := *s.replicaStep
@@ -97,6 +108,76 @@ func (scale *guardScale) probeHealth(results []v1alpha2ProbeResult, applied []ty
 	return len(applied), 0, false, false
 }
 
+func guardRepairPreemptionState(s V1Alpha2StatusSnapshot) (*guardRepairPreemption, error) {
+	if s.replicaStep != nil || s.repair == nil || s.repair.State != "Closed" {
+		return nil, nil
+	}
+	r := s.repair
+	seq := repairSequence(r.Plan)
+	if seq != V1Alpha2RepairAddThenRemove && seq != V1Alpha2RepairRemoveThenAdd {
+		return nil, fmt.Errorf("closed repair blocks guarded recovery without an approved scale step")
+	}
+	ids, err := s.AppliedVoterIDs()
+	if err != nil || !validGuardVoterIDs(ids) {
+		return nil, fmt.Errorf("guard repair source differs from applied voter roster")
+	}
+	if r.Plan.Replacement.PodUID == "" || !validRepairText(string(r.Plan.Replacement.NodeID), 256) || !slices.Contains(ids, r.Plan.OldNodeID) || slices.Contains(ids, r.Plan.Replacement.NodeID) {
+		return nil, fmt.Errorf("guard closed repair does not identify a valid one-voter replacement")
+	}
+	var mid []types.NodeID
+	if seq == V1Alpha2RepairAddThenRemove {
+		mid = append(slices.Clone(ids), r.Plan.Replacement.NodeID)
+		slices.Sort(mid)
+		if !validGuardVoterIDs(mid) {
+			return nil, fmt.Errorf("guard closed repair intermediate roster is invalid")
+		}
+	} else {
+		mid = slices.DeleteFunc(slices.Clone(ids), func(id types.NodeID) bool { return id == r.Plan.OldNodeID })
+		if len(mid) < 2 {
+			return nil, fmt.Errorf("guard closed repair intermediate roster is invalid")
+		}
+	}
+	final := slices.DeleteFunc(slices.Clone(ids), func(id types.NodeID) bool { return id == r.Plan.OldNodeID })
+	final = append(final, r.Plan.Replacement.NodeID)
+	slices.Sort(final)
+	if !validGuardVoterIDs(final) || !slices.Equal(final, r.Plan.FinalVoterIDs) {
+		return nil, fmt.Errorf("guard closed repair does not identify the exact one-voter replacement")
+	}
+	return &guardRepairPreemption{
+		configID:        r.Plan.ExpectedConfigID,
+		sequence:        seq,
+		replacementUID:  r.Plan.Replacement.PodUID,
+		replacementNode: r.Plan.Replacement.NodeID,
+		mid:             mid,
+		final:           final,
+		digest:          hashJSON([]any{ids, r}),
+	}, nil
+}
+
+func (rp *guardRepairPreemption) matches(s V1Alpha2StatusSnapshot) bool {
+	live, err := guardRepairPreemptionState(s)
+	return err == nil && (live == nil && rp == nil || live != nil && rp != nil && live.digest == rp.digest)
+}
+
+func (rp *guardRepairPreemption) probeHealth(results []v1alpha2ProbeResult, applied []types.NodeID) (int, int, bool, bool) {
+	for i, ids := range [][]types.NodeID{applied, rp.mid, rp.final} {
+		if len(ids) == 0 {
+			continue
+		}
+		var responses []v1alpha2ProbeResult
+		for _, res := range results {
+			if res.ok && res.status.ConfigID == rp.configID+uint64(i) && slices.Contains(ids, types.NodeID(res.status.NodeID)) {
+				responses = append(responses, res)
+			}
+		}
+		n, quorum, ready := v1alpha2ProbeHealth(responses, ids)
+		if quorum && n > len(ids)/2 {
+			return len(ids), n, true, ready
+		}
+	}
+	return len(applied), 0, false, false
+}
+
 func (r beforeAckSealRequest) verifyMembership(current, frozen quepaxa.Cluster) error {
 	applied := r.SourceVoterIDs
 	if len(applied) == 0 {
@@ -120,6 +201,16 @@ func (r beforeAckSealRequest) verifyMembership(current, frozen quepaxa.Cluster) 
 			return len(scale.next) != 0 && uint64(c.ConfigID) == scale.step.ConfigID+1 && slices.Equal(ids(c), scale.next)
 		}
 		valid = before && (frozen.ConfigID == 0 || next(frozen)) || next(current) && frozen.ConfigID == 0
+	} else if rp := r.repairPreemption; rp != nil {
+		matches := func(c quepaxa.Cluster, wantCfg uint64, wantIDs []types.NodeID) bool {
+			return len(wantIDs) != 0 && uint64(c.ConfigID) == wantCfg && slices.Equal(ids(c), wantIDs)
+		}
+		c0 := old && uint64(current.ConfigID) == rp.configID
+		c1 := func(c quepaxa.Cluster) bool { return matches(c, rp.configID+1, rp.mid) }
+		c2 := func(c quepaxa.Cluster) bool { return matches(c, rp.configID+2, rp.final) }
+		valid = c0 && (frozen.ConfigID == 0 || c1(frozen)) ||
+			c1(current) && (frozen.ConfigID == 0 || c2(frozen)) ||
+			c2(current) && frozen.ConfigID == 0
 	}
 	if !valid {
 		return fmt.Errorf("certified archive membership at config %d (frozen %d) does not match applied roster or reserved replica repair; inspect membership history", current.ConfigID, frozen.ConfigID)
@@ -178,5 +269,12 @@ func matchesScaleReservation(s V1Alpha2StatusSnapshot, transition json.RawMessag
 	var record struct{ ScalePreemption, OperationID, ServiceUID, TargetClusterUID string }
 	scale, err := guardScaleState(s)
 	return err == nil && scale != nil && json.Unmarshal(transition, &record) == nil && record.ScalePreemption == scale.digest &&
+		record.OperationID != "" && record.ServiceUID != "" && record.TargetClusterUID != ""
+}
+
+func matchesRepairPreemptionReservation(s V1Alpha2StatusSnapshot, transition json.RawMessage) bool {
+	var record struct{ RepairPreemption, OperationID, ServiceUID, TargetClusterUID string }
+	rp, err := guardRepairPreemptionState(s)
+	return err == nil && rp != nil && json.Unmarshal(transition, &record) == nil && record.RepairPreemption == rp.digest &&
 		record.OperationID != "" && record.ServiceUID != "" && record.TargetClusterUID != ""
 }
