@@ -105,6 +105,10 @@ type Node struct {
 	managedPeerVerified          atomic.Bool
 	internalApplication          atomic.Pointer[internalApplicationBinding]
 	checkpointValidation         atomic.Pointer[checkpointValidationLifetime]
+	managedCandidateMu           sync.Mutex
+	managedCandidateVerified     map[managedCandidateCacheKey]struct{}
+	managedCandidateOrder        []managedCandidateCacheKey
+	managedCandidateInflight     map[managedCandidateCacheKey]*managedCandidateVerifyCall
 }
 
 type managedGraphControlOperation struct {
@@ -1180,6 +1184,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 	if n.checkpoints != nil {
 		server.SetCheckpointPrepare(n.preparePeerCheckpoint)
+		if n.managedStartup != nil && isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+			server.SetCheckpointPreVerifier(n.preVerifyManagedAppendOnlySeal)
+		}
 	} else if diskOnly {
 		server.SetCheckpointPrepare(n.prepareDiskCheckpoint)
 		server.SetDiskCheckpointFetch(n.serveDiskCheckpoint)
@@ -1302,6 +1309,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		peerServer.SetCompactedHandler(n.wakeCatchUp)
 		if n.checkpoints != nil {
 			peerServer.SetCheckpointPrepare(n.preparePeerCheckpoint)
+			if n.managedStartup != nil && isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+				peerServer.SetCheckpointPreVerifier(n.preVerifyManagedAppendOnlySeal)
+			}
 		}
 		n.peerControl = peerServer
 	}

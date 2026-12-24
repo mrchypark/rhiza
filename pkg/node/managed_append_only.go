@@ -178,22 +178,140 @@ func (n *Node) verifyManagedAppendOnlyCandidate(ctx context.Context, candidate q
 	return n.verifyManagedAppendOnlyCandidateWithLifetime(ctx, candidate, n.checkpointValidation.Load())
 }
 
-func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate, lifetime *checkpointValidationLifetime) (resultErr error) {
+const (
+	maxVerifiedManagedCandidates     = 32
+	managedCandidateContentVerifyMax = 30 * time.Second
+)
+
+type managedCandidateCacheKey struct {
+	policy    sqlpolicy.MaterializationPolicy
+	anchor    [32]byte
+	index     uint64
+	rootHash  [32]byte
+	stateHash [32]byte
+}
+
+type managedCandidateVerifyCall struct {
+	done chan struct{}
+	err  error
+}
+
+func (n *Node) recordVerifiedManagedCandidate(key managedCandidateCacheKey) {
+	n.managedCandidateMu.Lock()
+	defer n.managedCandidateMu.Unlock()
+	if n.managedCandidateVerified == nil {
+		n.managedCandidateVerified = make(map[managedCandidateCacheKey]struct{})
+	}
+	if _, exists := n.managedCandidateVerified[key]; exists {
+		return
+	}
+	if len(n.managedCandidateOrder) >= maxVerifiedManagedCandidates {
+		oldest := n.managedCandidateOrder[0]
+		n.managedCandidateOrder = n.managedCandidateOrder[1:]
+		delete(n.managedCandidateVerified, oldest)
+	}
+	n.managedCandidateVerified[key] = struct{}{}
+	n.managedCandidateOrder = append(n.managedCandidateOrder, key)
+}
+
+func (n *Node) isVerifiedManagedCandidate(key managedCandidateCacheKey) bool {
+	n.managedCandidateMu.Lock()
+	_, ok := n.managedCandidateVerified[key]
+	n.managedCandidateMu.Unlock()
+	return ok
+}
+
+func (n *Node) preVerifyManagedAppendOnlySeal(ctx context.Context, seal quepaxa.CheckpointSeal) error {
+	if n == nil || n.checkpoints == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+		return fmt.Errorf("managed append-only candidate verifier unavailable")
+	}
+	if seal.Index == 0 || seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {
+		return fmt.Errorf("managed append-only candidate slot or anchor is invalid")
+	}
+	lifetime := n.checkpointValidation.Load()
 	ctx, release, err := lifetime.borrow(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
-	defer func() { resultErr = errors.Join(resultErr, ctx.Err(), lifetime.ctx.Err()) }()
-	if n == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
-		return fmt.Errorf("managed append-only candidate verifier unavailable")
+	return n.verifyManagedAppendOnlyCandidateContent(ctx, lifetime, n.materializationPolicy(), n.managedStartup.RecoveryAnchorHash, uint64(seal.Index), seal.RootHash, seal.StateHash)
+}
+
+func (n *Node) verifyManagedAppendOnlyCandidateContent(ctx context.Context, lifetime *checkpointValidationLifetime, policy sqlpolicy.MaterializationPolicy, anchor [32]byte, index uint64, rootHash, stateHash [32]byte) error {
+	key := managedCandidateCacheKey{
+		policy:    policy,
+		anchor:    anchor,
+		index:     index,
+		rootHash:  rootHash,
+		stateHash: stateHash,
 	}
-	policy := n.materializationPolicy()
-	root, err := n.checkpoints.OpenRoot(ctx, uint64(candidate.Seal.Index), candidate.Seal.RootHash)
+	n.managedCandidateMu.Lock()
+	if _, ok := n.managedCandidateVerified[key]; ok {
+		n.managedCandidateMu.Unlock()
+		return nil
+	}
+	if n.managedCandidateInflight == nil {
+		n.managedCandidateInflight = make(map[managedCandidateCacheKey]*managedCandidateVerifyCall)
+	}
+	call, running := n.managedCandidateInflight[key]
+	if !running {
+		call = &managedCandidateVerifyCall{done: make(chan struct{})}
+		n.managedCandidateInflight[key] = call
+		n.managedCandidateMu.Unlock()
+
+		// Run the immutable object-store + SQLite verification in a shared
+		// goroutine bound to the node's checkpointValidation lifetime so a
+		// short-lived Record RPC timeout does not abort an in-progress
+		// verification that retries can immediately reuse.
+		go func() {
+			defer close(call.done)
+			defer func() {
+				n.managedCandidateMu.Lock()
+				delete(n.managedCandidateInflight, key)
+				if call.err == nil {
+					if n.managedCandidateVerified == nil {
+						n.managedCandidateVerified = make(map[managedCandidateCacheKey]struct{})
+					}
+					if _, exists := n.managedCandidateVerified[key]; !exists {
+						if len(n.managedCandidateOrder) >= maxVerifiedManagedCandidates {
+							oldest := n.managedCandidateOrder[0]
+							n.managedCandidateOrder = n.managedCandidateOrder[1:]
+							delete(n.managedCandidateVerified, oldest)
+						}
+						n.managedCandidateVerified[key] = struct{}{}
+						n.managedCandidateOrder = append(n.managedCandidateOrder, key)
+					}
+				}
+				n.managedCandidateMu.Unlock()
+			}()
+			verifyBase, verifyCancel := context.WithTimeout(context.Background(), managedCandidateContentVerifyMax)
+			defer verifyCancel()
+			verifyCtx, verifyRelease, borrowErr := lifetime.borrow(verifyBase)
+			if borrowErr != nil {
+				call.err = borrowErr
+				return
+			}
+			defer verifyRelease()
+			call.err = n.verifyManagedAppendOnlyCandidateContentOnce(verifyCtx, policy, index, rootHash, stateHash)
+		}()
+	} else {
+		n.managedCandidateMu.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-call.done:
+		return call.err
+	}
+}
+
+func (n *Node) verifyManagedAppendOnlyCandidateContentOnce(ctx context.Context, policy sqlpolicy.MaterializationPolicy, index uint64, rootHash, stateHash [32]byte) error {
+	root, err := n.checkpoints.OpenRoot(ctx, index, rootHash)
 	if err != nil {
 		return err
 	}
-	if root.SQLExecutionPolicy != int(policy) || root.Index != uint64(candidate.Seal.Index) || root.Generation != uint64(candidate.Seal.Index) || root.Hash != candidate.Seal.StateHash {
+	if root.SQLExecutionPolicy != int(policy) || root.Index != index || root.Generation != index || root.Hash != stateHash {
 		return fmt.Errorf("managed append-only candidate root does not match its QCKP")
 	}
 	if policy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
@@ -207,23 +325,38 @@ func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context,
 	} else {
 		return fmt.Errorf("unsupported managed append-only candidate policy")
 	}
-	if candidate.DecisionSlot <= candidate.Seal.Index || candidate.Seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {
-		return fmt.Errorf("managed append-only candidate slot or anchor is invalid")
-	}
-	if err := n.checkpoints.Verify(ctx, uint64(candidate.Seal.Index), candidate.Seal.RootHash, candidate.Seal.StateHash); err != nil {
-		return fmt.Errorf("managed append-only immutable objects failed content verification: %w", err)
-	}
 	stage, err := os.MkdirTemp(n.config.DataDir, ".rhiza-managed-append-only-candidate-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(stage)
-	files, err := n.checkpoints.DownloadRootFiles(ctx, uint64(candidate.Seal.Index), candidate.Seal.RootHash, stage)
+	// Single-pass download + SHA-256 block integrity verification + SQL policy
+	// check (avoids downloading the entire checkpoint twice from object storage).
+	files, err := n.checkpoints.DownloadAndVerifyRootFiles(ctx, root, stage)
+	if err != nil {
+		return fmt.Errorf("managed append-only immutable objects failed content verification: %w", err)
+	}
+	if err := n.validateCheckpointFiles(ctx, files, index); err != nil {
+		return fmt.Errorf("managed append-only candidate contents are invalid: %w", err)
+	}
+	return ctx.Err()
+}
+
+func (n *Node) verifyManagedAppendOnlyCandidateWithLifetime(ctx context.Context, candidate quepaxa.ManagedCheckpointCandidate, lifetime *checkpointValidationLifetime) (resultErr error) {
+	ctx, release, err := lifetime.borrow(ctx)
 	if err != nil {
 		return err
 	}
-	if err := n.validateCheckpointFiles(ctx, files, uint64(candidate.Seal.Index)); err != nil {
-		return fmt.Errorf("managed append-only candidate contents are invalid: %w", err)
+	defer release()
+	defer func() { resultErr = errors.Join(resultErr, ctx.Err(), lifetime.ctx.Err()) }()
+	if n == nil || n.checkpoints == nil || n.archive == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) {
+		return fmt.Errorf("managed append-only candidate verifier unavailable")
+	}
+	if candidate.DecisionSlot <= candidate.Seal.Index || candidate.Seal.GenerationAnchorHash != n.managedStartup.RecoveryAnchorHash {
+		return fmt.Errorf("managed append-only candidate slot or anchor is invalid")
+	}
+	if err := n.verifyManagedAppendOnlyCandidateContent(ctx, lifetime, n.materializationPolicy(), n.managedStartup.RecoveryAnchorHash, uint64(candidate.Seal.Index), candidate.Seal.RootHash, candidate.Seal.StateHash); err != nil {
+		return err
 	}
 	if n.core != nil {
 		if err := n.verifyManagedAppendOnlyLocalHistory(ctx, candidate.Seal); err == nil {
@@ -870,16 +1003,30 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 		return err
 	}
 	var root *checkpoint.Checkpoint
+	reusedAnchor := false
 	if base := n.managedStartup.recoveryBase; base.Index != 0 && cut == uint64(base.Index) {
 		// Reuse the verified generation-anchor root at the exact anchor slot
 		// instead of publishing a second root with generation-tagged block refs
 		// that would conflict with InstallFencedGenerationBase on chained DR.
 		root, err = n.checkpoints.OpenRoot(ctx, uint64(base.Index), base.RootHash)
+		reusedAnchor = true
 	} else {
 		root, err = n.checkpoints.CreateManagedAppendOnlyCandidate(ctx, sources, cut)
 	}
 	if err != nil {
 		return err
+	}
+	if !reusedAnchor {
+		// Publisher already validated the exact local snapshot files and just
+		// uploaded the content-addressed blocks and root. Seed the local cache
+		// so the publisher's own Record path does not re-download from S3.
+		n.recordVerifiedManagedCandidate(managedCandidateCacheKey{
+			policy:    n.materializationPolicy(),
+			anchor:    n.managedStartup.RecoveryAnchorHash,
+			index:     cut,
+			rootHash:  root.RootHash,
+			stateHash: root.Hash,
+		})
 	}
 	if err := n.archive.SyncThrough(ctx, n.core, quepaxa.Slot(cut)); err != nil {
 		return err
@@ -903,6 +1050,14 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 	value, err := quepaxa.EncodeCheckpointSeal(seal)
 	if err != nil {
 		return err
+	}
+	// Best-effort pre-verify on voter peers BEFORE acquiring a consensus slot
+	// so peers download and validate the checkpoint off the Record critical path.
+	n.transportMu.RLock()
+	transport := n.transport
+	n.transportMu.RUnlock()
+	if transport != nil {
+		transport.PreVerifyCheckpoint(ctx, value)
 	}
 	if _, _, err := n.core.Propose(ctx, value); err != nil {
 		return err

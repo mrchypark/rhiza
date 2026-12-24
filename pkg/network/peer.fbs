@@ -12,7 +12,9 @@ enum Operation:ubyte {
   PrepareCheckpoint = 8,
   VerifyPrefix = 9,
   FetchDiskCheckpoint = 10,
-  LearnerReadFence = 11
+  LearnerReadFence = 11,
+  Ephemeral = 12,
+  PreVerifyCheckpoint = 13
 }
 
 table Proposal {

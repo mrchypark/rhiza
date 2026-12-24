@@ -333,7 +333,7 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 					localtesthooks.Hit(fmt.Sprintf("network:learned:phase=received:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), learnedSender, learnedSlot))
 				}
 			}
-			if request.Operation == peerfb.OperationPrepareCheckpoint {
+			if request.Operation == peerfb.OperationPrepareCheckpoint || request.Operation == peerfb.OperationPreVerifyCheckpoint {
 				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
 			}
 			ctx := stream.Context()
@@ -726,6 +726,24 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		}
 		s.server.ephemeral.deliver(topic, payload)
 		return &peerfb.ResponseT{}, nil
+	case peerfb.OperationPreVerifyCheckpoint:
+		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
+		if err != nil || !checkpoint {
+			if err == nil {
+				err = fmt.Errorf("checkpoint seal is required")
+			}
+			return nil, err
+		}
+		s.server.proposeMu.Lock()
+		preVerify := s.server.checkpointPreVerify
+		s.server.proposeMu.Unlock()
+		if preVerify == nil {
+			return nil, fmt.Errorf("checkpoint pre-verification disabled")
+		}
+		if err := preVerify(ctx, seal); err != nil {
+			return nil, err
+		}
+		return &peerfb.ResponseT{}, nil
 	default:
 		return nil, fmt.Errorf("unknown peer operation %d", request.Operation)
 	}
@@ -749,7 +767,7 @@ func (s *PeerServer) configurationFor(request *peerfb.RequestT) (quepaxa.Cluster
 		if request.From != 0 {
 			return s.server.core.ClusterForSlot(quepaxa.Slot(request.From)), nil
 		}
-	case peerfb.OperationPrepareCheckpoint:
+	case peerfb.OperationPrepareCheckpoint, peerfb.OperationPreVerifyCheckpoint:
 		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
 		if err != nil {
 			return quepaxa.Cluster{}, err

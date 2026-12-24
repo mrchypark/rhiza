@@ -20,6 +20,7 @@ const (
 	OperationFetchDiskCheckpoint Operation = 10
 	OperationLearnerReadFence    Operation = 11
 	OperationEphemeral           Operation = 12
+	OperationPreVerifyCheckpoint Operation = 13
 )
 
 var EnumNamesOperation = map[Operation]string{
@@ -36,6 +37,7 @@ var EnumNamesOperation = map[Operation]string{
 	OperationFetchDiskCheckpoint: "FetchDiskCheckpoint",
 	OperationLearnerReadFence:    "LearnerReadFence",
 	OperationEphemeral:           "Ephemeral",
+	OperationPreVerifyCheckpoint: "PreVerifyCheckpoint",
 }
 
 var EnumValuesOperation = map[string]Operation{
@@ -52,6 +54,7 @@ var EnumValuesOperation = map[string]Operation{
 	"FetchDiskCheckpoint": OperationFetchDiskCheckpoint,
 	"LearnerReadFence":    OperationLearnerReadFence,
 	"Ephemeral":           OperationEphemeral,
+	"PreVerifyCheckpoint": OperationPreVerifyCheckpoint,
 }
 
 func (v Operation) String() string {
