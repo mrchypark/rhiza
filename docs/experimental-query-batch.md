@@ -1,6 +1,6 @@
 # Experimental managed SQL QueryBatch
 
-Still experimental in v0.52.0: build the Go client and private reference host from
+Still experimental in v0.53.0: build the Go client and private reference host from
 the same release. The SQL-scoped `POST /v1/sql/query-batch` route requires an explicitly
 guarded `BeforeAck` host. Use trusted application SQL, not caller-supplied SQL.
 Requests and successful responses use only
