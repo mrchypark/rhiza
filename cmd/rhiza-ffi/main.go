@@ -67,10 +67,14 @@ type ffiSubscription struct {
 }
 
 var ffiRegistry = struct {
-	sync.Mutex
+	sync.RWMutex
 	next uint64
 	m    map[uint64]*ffiEntry
 }{next: 1, m: make(map[uint64]*ffiEntry)}
+
+type ffiDataEnvelope struct {
+	Data any `json:"data"`
+}
 
 type ffiEnvelope struct {
 	Data  any       `json:"data,omitempty"`
@@ -372,9 +376,9 @@ func goClose(handle uint64) []byte {
 }
 
 func acquire(handle uint64) (*ffiEntry, func(), error) {
-	ffiRegistry.Lock()
+	ffiRegistry.RLock()
 	entry := ffiRegistry.m[handle]
-	ffiRegistry.Unlock()
+	ffiRegistry.RUnlock()
 	if entry == nil {
 		return nil, nil, &ffiError{Code: "invalid_handle", Message: "unknown or closed Rhiza handle"}
 	}
@@ -851,7 +855,7 @@ func (entry *ffiEntry) unsubscribe(id uint64) error {
 }
 
 func dataJSON(value any) []byte {
-	b, err := json.Marshal(map[string]any{"data": value})
+	b, err := json.Marshal(ffiDataEnvelope{Data: value})
 	if err != nil {
 		return marshalError("internal", "encode response: "+err.Error())
 	}
