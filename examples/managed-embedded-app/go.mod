@@ -2,7 +2,7 @@ module example.com/managed-embedded-app
 
 go 1.27.5
 
-require github.com/mrchypark/rhiza v0.53.0
+require github.com/mrchypark/rhiza v0.54.0
 
 require (
 	cel.dev/expr v0.27.0 // indirect
