@@ -131,6 +131,7 @@ type Server struct {
 	syncMu                   sync.Mutex
 	syncSources              map[quepaxa.NodeID]chan struct{}
 	checkpointPrepare        func(context.Context, quepaxa.NodeID, quepaxa.CheckpointSeal) error
+	checkpointPreVerify      func(context.Context, quepaxa.CheckpointSeal) error
 	diskCheckpointFetch      func(context.Context, quepaxa.NodeID, []byte) ([]byte, error)
 	compactedHandler         func()
 	readAdmissionMu          sync.RWMutex
@@ -184,6 +185,14 @@ type ReplicaStatus struct {
 func (s *Server) SetCheckpointPrepare(prepare func(context.Context, quepaxa.NodeID, quepaxa.CheckpointSeal) error) {
 	s.proposeMu.Lock()
 	s.checkpointPrepare = prepare
+	s.proposeMu.Unlock()
+}
+
+// SetCheckpointPreVerifier replaces the best-effort pre-verification handler
+// invoked by peers before proposing a managed append-only QCKP slot.
+func (s *Server) SetCheckpointPreVerifier(preVerify func(context.Context, quepaxa.CheckpointSeal) error) {
+	s.proposeMu.Lock()
+	s.checkpointPreVerify = preVerify
 	s.proposeMu.Unlock()
 }
 

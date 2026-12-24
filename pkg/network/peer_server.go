@@ -333,10 +333,17 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 					localtesthooks.Hit(fmt.Sprintf("network:learned:phase=received:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), learnedSender, learnedSlot))
 				}
 			}
-			if request.Operation == peerfb.OperationPrepareCheckpoint {
-				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
-			}
 			ctx := stream.Context()
+			if request.Operation == peerfb.OperationPrepareCheckpoint || request.Operation == peerfb.OperationPreVerifyCheckpoint {
+				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
+				var cancelRPC context.CancelFunc
+				ctx, cancelRPC = context.WithTimeout(ctx, checkpointPrepareTimeout)
+				defer cancelRPC()
+			} else if request.Operation == peerfb.OperationRecord {
+				var cancelRPC context.CancelFunc
+				ctx, cancelRPC = context.WithTimeout(ctx, 30*time.Second)
+				defer cancelRPC()
+			}
 			if learned && s.trustStream {
 				ctx = safeapply.QUICStream(stream)
 			}
@@ -725,6 +732,24 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			return nil, err
 		}
 		s.server.ephemeral.deliver(topic, payload)
+		return &peerfb.ResponseT{}, nil
+	case peerfb.OperationPreVerifyCheckpoint:
+		seal, checkpoint, err := quepaxa.DecodeCheckpointSeal(request.Value)
+		if err != nil || !checkpoint {
+			if err == nil {
+				err = fmt.Errorf("checkpoint seal is required")
+			}
+			return nil, err
+		}
+		s.server.proposeMu.Lock()
+		preVerify := s.server.checkpointPreVerify
+		s.server.proposeMu.Unlock()
+		if preVerify == nil {
+			return nil, fmt.Errorf("checkpoint pre-verification disabled")
+		}
+		if err := preVerify(ctx, seal); err != nil {
+			return nil, err
+		}
 		return &peerfb.ResponseT{}, nil
 	default:
 		return nil, fmt.Errorf("unknown peer operation %d", request.Operation)

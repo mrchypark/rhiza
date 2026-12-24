@@ -103,19 +103,19 @@ type Transport struct {
 	quic       *quic.Config
 	peers      map[quepaxa.NodeID]*peerConnection
 
-	resolverMu              sync.RWMutex
-	resolver                clusterResolver
-	bound                   atomic.Bool
-	dynamicMu               sync.Mutex
-	dynamic                 map[uint]*Transport
-	dynamicCount            atomic.Int32
-	closed                  bool
-	retired                 atomic.Bool
-	connectionOwner         *Transport
-	connectionsCreated      atomic.Uint64
-	connectionsReused       atomic.Uint64
-	connectionsClosed       atomic.Uint64
-	connectionsLive         atomic.Int64
+	resolverMu                sync.RWMutex
+	resolver                  clusterResolver
+	bound                     atomic.Bool
+	dynamicMu                 sync.Mutex
+	dynamic                   map[uint]*Transport
+	dynamicCount              atomic.Int32
+	closed                    bool
+	retired                   atomic.Bool
+	connectionOwner           *Transport
+	connectionsCreated        atomic.Uint64
+	connectionsReused         atomic.Uint64
+	connectionsClosed         atomic.Uint64
+	connectionsLive           atomic.Int64
 	connectionRequests        atomic.Int64
 	connectionFailureLoggedAt atomic.Int64
 	connectionPoolID          atomic.Uint64
@@ -978,6 +978,68 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 		return fmt.Errorf("%w: prepare checkpoint: %v", quepaxa.ErrQuorumUnavailable, firstErr)
 	}
 	return quepaxa.ErrQuorumUnavailable
+}
+
+const checkpointPreVerifyPeerTimeout = 30 * time.Second
+
+// PreVerifyCheckpoint performs a best-effort parallel fan-out asking active
+// voter peers to download and verify an immutable managed append-only
+// checkpoint candidate before the publisher proposes its QCKP consensus slot.
+// Keeping this slow object-store and SQLite work off the consensus Record path
+// prevents head-of-line stalls on linearizable reads and writes. It returns as
+// soon as a remote quorum succeeds (giving a majority together with the
+// publisher) so a single degraded follower cannot stall publication.
+func (t *Transport) PreVerifyCheckpoint(ctx context.Context, value []byte) {
+	if t == nil || len(value) == 0 {
+		return
+	}
+	active, err := t.transportForCurrent()
+	if err != nil {
+		return
+	}
+	targets := make([]quepaxa.NodeID, 0, len(active.members))
+	for id := range active.members {
+		if id != active.localID {
+			targets = append(targets, id)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	timeout := checkpointPreVerifyPeerTimeout
+	if checkpointPrepareTimeout > 0 && checkpointPrepareTimeout < timeout {
+		timeout = checkpointPrepareTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	payload := append([]byte(nil), value...)
+	results := make(chan error, len(targets))
+	for _, peerID := range targets {
+		go func(to quepaxa.NodeID) {
+			req := active.request(peerfb.OperationPreVerifyCheckpoint)
+			req.Value = payload
+			_, callErr := active.callWithTimeout(callCtx, to, req, timeout)
+			results <- callErr
+		}(peerID)
+	}
+	required := len(active.members) / 2
+	if required < 1 {
+		required = 1
+	}
+	successes := 0
+	for range targets {
+		select {
+		case <-callCtx.Done():
+			return
+		case callErr := <-results:
+			if callErr == nil {
+				successes++
+				if successes >= required {
+					return
+				}
+			}
+		}
+	}
 }
 
 func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {
