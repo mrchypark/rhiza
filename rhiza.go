@@ -633,6 +633,15 @@ func (db *DB) NotifySubscribe(topic string) (<-chan []byte, func(), error) {
 func (db *DB) NotificationDrops() uint64 {
 	return db.api.NotificationDrops()
 }
+
+// WatchTip returns a coalescing channel that receives the latest durable
+// materialized tip whenever local state advances via commit or checkpoint
+// restore, without triggering any consensus round or object-store traffic.
+// Call cancel when done to release the subscription; the channel closes when
+// the DB closes.
+func (db *DB) WatchTip() (<-chan uint64, func(), error) {
+	return db.api.WatchTip()
+}
 func (db *DB) RequestStatus(ctx context.Context, req RequestStatusRequest) (RequestStatusResponse, error) {
 	return db.api.RequestStatus(ctx, req)
 }

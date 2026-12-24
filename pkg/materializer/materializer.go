@@ -71,6 +71,9 @@ const migrationTableDDL = `CREATE TABLE IF NOT EXISTS _rhiza_migrations (
 	checksum TEXT NOT NULL CHECK(length(checksum) = 64)
 ) STRICT`
 
+// ErrClosed reports operations attempted after Materializer.Close.
+var ErrClosed = errors.New("materializer is closed")
+
 var errSQLPreconditionFailed = errors.New("SQL precondition failed")
 
 // Materializer applies decided values to SQLite.
@@ -102,6 +105,7 @@ type Materializer struct {
 	notifyMu                 sync.Mutex
 	nextSub                  uint64
 	subs                     map[uint64]notificationSubscription
+	tipSubs                  map[uint64]chan uint64
 	notifyQueue              chan pendingNotification
 	notifyStop               chan struct{}
 	notifyStopOnce           sync.Once
@@ -383,6 +387,7 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 		materializationPolicy: policyForProtocol(protocol),
 		recentSQLReceipts:     make(map[string]storedReceipt),
 		subs:                  make(map[uint64]notificationSubscription),
+		tipSubs:               make(map[uint64]chan uint64),
 		notifyQueue:           make(chan pendingNotification, notificationDispatchDepth),
 		notifyStop:            make(chan struct{}),
 		walCheckpointStop:     make(chan struct{}),
@@ -1458,6 +1463,9 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	for _, notification := range pending {
 		m.enqueueNotification(notification)
 	}
+	if m.tip > oldTip {
+		m.notifyTipWatchers(m.tip)
+	}
 	return nil
 }
 
@@ -1853,7 +1861,7 @@ func (m *Materializer) Subscribe(topic string) (<-chan []byte, func(), error) {
 	select {
 	case <-m.notifyStop:
 		m.notifyMu.Unlock()
-		return nil, nil, fmt.Errorf("materializer is closed")
+		return nil, nil, ErrClosed
 	default:
 	}
 	if len(m.subs) >= notificationSubscriberLimit {
@@ -1870,6 +1878,59 @@ func (m *Materializer) Subscribe(topic string) (<-chan []byte, func(), error) {
 		delete(m.subs, id)
 		m.notifyMu.Unlock()
 	}, nil
+}
+
+// WatchTip returns a coalescing channel that receives the latest durable
+// materialized tip whenever ApplyBatch commits or a checkpoint restore
+// advances the tip. Subscribers that fall behind receive the newest tip rather
+// than every intermediate slot. The channel is closed when the materializer
+// closes; the returned cancel function unsubscribes idempotently.
+func (m *Materializer) WatchTip() (<-chan uint64, func(), error) {
+	m.notifyMu.Lock()
+	select {
+	case <-m.notifyStop:
+		m.notifyMu.Unlock()
+		return nil, nil, ErrClosed
+	default:
+	}
+	if len(m.tipSubs) >= notificationSubscriberLimit {
+		m.notifyMu.Unlock()
+		return nil, nil, fmt.Errorf("tip watcher limit reached")
+	}
+	id := m.nextSub
+	m.nextSub++
+	ch := make(chan uint64, 1)
+	m.tipSubs[id] = ch
+	m.notifyMu.Unlock()
+	return ch, func() {
+		m.notifyMu.Lock()
+		delete(m.tipSubs, id)
+		m.notifyMu.Unlock()
+	}, nil
+}
+
+func (m *Materializer) notifyTipWatchers(tip uint64) {
+	m.notifyMu.Lock()
+	defer m.notifyMu.Unlock()
+	select {
+	case <-m.notifyStop:
+		return
+	default:
+	}
+	for _, ch := range m.tipSubs {
+		select {
+		case ch <- tip:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- tip:
+			default:
+			}
+		}
+	}
 }
 
 // NotificationDrops reports live at-most-once deliveries discarded before
@@ -2301,6 +2362,10 @@ func (m *Materializer) Close() error {
 	for id, sub := range m.subs {
 		close(sub.ch)
 		delete(m.subs, id)
+	}
+	for id, ch := range m.tipSubs {
+		close(ch)
+		delete(m.tipSubs, id)
 	}
 	m.notifyMu.Unlock()
 	err := m.closeConnections()

@@ -12,6 +12,7 @@ import (
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	"github.com/mrchypark/rhiza/internal/types"
+	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -403,6 +404,22 @@ func (s *Server) NotifySubscribe(topic string) (<-chan []byte, func(), error) {
 
 func (s *Server) NotificationDrops() uint64 {
 	return s.material.NotificationDrops()
+}
+
+// WatchTip returns a coalescing channel that emits the latest durable
+// materialized tip whenever local state advances via commit or restore.
+func (s *Server) WatchTip() (<-chan uint64, func(), error) {
+	if s.localFailure() != nil {
+		return nil, nil, ErrNotReady
+	}
+	ch, cancel, err := s.material.WatchTip()
+	if err != nil {
+		if errors.Is(err, materializer.ErrClosed) {
+			return nil, nil, ErrNotReady
+		}
+		return nil, nil, fmt.Errorf("%w: %v", ErrOverloaded, err)
+	}
+	return ch, cancel, nil
 }
 
 func (s *Server) handleNotifySubscribe(w http.ResponseWriter, r *http.Request) {
