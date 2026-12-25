@@ -1,11 +1,14 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPlannedNoPVCImageUpgradeTarget(t *testing.T) {
@@ -156,5 +159,260 @@ func TestEmbeddedEnvIgnoresAndVerifiesGenerationGuard(t *testing.T) {
 	}
 	if embeddedGenerationGuardEqual(liveGood, unGuarded) {
 		t.Fatal("expected unexpected GenerationGuardEnv to fail for unguarded profile")
+	}
+}
+
+func testLiveNoPVCDeploymentForSpec(t *testing.T, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, spec V1Alpha2ClusterSpec, depUID string) map[string]any {
+	t.Helper()
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, p, spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(spec.RuntimeProfileRef))
+	if err != nil {
+		t.Fatalf("V1Alpha2ManagedSQLPodSpec: %v", err)
+	}
+	if err := ApplyV1Alpha2PodTemplate(podSpec, spec.Workload.PodTemplate); err != nil {
+		t.Fatalf("ApplyV1Alpha2PodTemplate: %v", err)
+	}
+	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
+	if err != nil {
+		t.Fatalf("V1Alpha2GenesisDeploymentName: %v", err)
+	}
+	labels := map[string]string{guardClusterLabel: ref.UID, guardGenerationLabel: "0"}
+	tplMeta := map[string]any{"labels": labels}
+	if err := ApplyV1Alpha2PodTemplateMetadata(tplMeta, spec.Workload.PodTemplate); err != nil {
+		t.Fatalf("ApplyV1Alpha2PodTemplateMetadata: %v", err)
+	}
+	return map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":            depName,
+			"namespace":       ref.Namespace,
+			"uid":             depUID,
+			"resourceVersion": "1",
+			"generation":      1,
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": V1Alpha2APIVersion,
+				"kind":       "RhizaCluster",
+				"name":       ref.Name,
+				"uid":        ref.UID,
+				"controller": true,
+			}},
+		},
+		"spec": map[string]any{
+			"replicas": 3,
+			"template": map[string]any{
+				"metadata": tplMeta,
+				"spec":     podSpec,
+			},
+		},
+	}
+}
+
+func TestDetectNoPVCBlueGreenSidecarImageUpgrade(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.PeerPort = 9443
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile"
+
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	depUID := "dep-uid-1"
+	origSpec := V1Alpha2ClusterSpec{
+		LogicalID:           "sql",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{Containers: sidecarContainers(p.WriterImage)},
+			},
+		},
+	}
+	liveDep := testLiveNoPVCDeploymentForSpec(t, ref, p, origSpec, depUID)
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(liveDep)
+		return phase2Response(200, string(b)), nil
+	}).Kube
+	snap := V1Alpha2StatusSnapshot{
+		ref: ref,
+		authority: V1Alpha2AuthorityView{
+			Binding: V1Alpha2AuthorityBinding{DeploymentUID: depUID},
+		},
+	}
+
+	// Unchanged spec must not trigger blue-green.
+	changed, _, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, origSpec)
+	if err != nil || changed {
+		t.Fatalf("expected unchanged spec to return (false, nil), got (%v, %v)", changed, err)
+	}
+
+	// Digest-pinned sidecar upgrade with unchanged primary image triggers blue-green.
+	newSidecar := "example.com/sidecar@sha256:" + strings.Repeat("c", 64)
+	updatedSpec := origSpec
+	updatedContainers := sidecarContainers(p.WriterImage)
+	updatedContainers[1].Image = newSidecar
+	updatedSpec.Workload.PodTemplate.Spec.Containers = updatedContainers
+
+	changed, srcSpec, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, updatedSpec)
+	if err != nil || !changed {
+		t.Fatalf("expected digest-pinned sidecar upgrade to trigger blue-green, got (%v, %v)", changed, err)
+	}
+	if srcSpec.Workload.PodTemplate.Spec.Containers[1].Image != origSpec.Workload.PodTemplate.Spec.Containers[1].Image {
+		t.Fatalf("expected sourceSpec sidecar image %q, got %q", origSpec.Workload.PodTemplate.Spec.Containers[1].Image, srcSpec.Workload.PodTemplate.Spec.Containers[1].Image)
+	}
+	reqID := strings.Repeat("d", 64)
+	_, targetProfile, targetSpec, err := plannedNoPVCBlueGreenTarget(srcSpec, updatedSpec, p, reqID)
+	if err != nil {
+		t.Fatalf("plannedNoPVCBlueGreenTarget: %v", err)
+	}
+	if targetProfile.WriterImage != p.WriterImage || targetSpec.Workload.PodTemplate.Spec.Containers[1].Image != newSidecar {
+		t.Fatalf("unexpected target state: writer=%q sidecar=%q", targetProfile.WriterImage, targetSpec.Workload.PodTemplate.Spec.Containers[1].Image)
+	}
+	if noPVCBlueGreenDigest(origSpec.Workload.PodTemplate) == noPVCBlueGreenDigest(updatedSpec.Workload.PodTemplate) {
+		t.Fatal("expected distinct blue-green digest for sidecar image upgrade")
+	}
+
+	// Mutable sidecar tag must be rejected.
+	badSpec := origSpec
+	badContainers := sidecarContainers(p.WriterImage)
+	badContainers[1].Image = "example.com/sidecar:v2"
+	badSpec.Workload.PodTemplate.Spec.Containers = badContainers
+	if _, _, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, badSpec); err == nil {
+		t.Fatal("expected mutable tag sidecar upgrade to be rejected")
+	}
+}
+
+func TestDetectNoPVCBlueGreenNonImagePodTemplateUpdate(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.PeerPort = 9443
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile"
+
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	depUID := "dep-uid-2"
+	origSpec := V1Alpha2ClusterSpec{
+		LogicalID:           "sql",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{Containers: sidecarContainers(p.WriterImage)[:1]},
+			},
+		},
+	}
+	liveDep := testLiveNoPVCDeploymentForSpec(t, ref, p, origSpec, depUID)
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(liveDep)
+		return phase2Response(200, string(b)), nil
+	}).Kube
+	snap := V1Alpha2StatusSnapshot{
+		ref: ref,
+		authority: V1Alpha2AuthorityView{
+			Binding: V1Alpha2AuthorityBinding{DeploymentUID: depUID},
+		},
+	}
+
+	// Patch env + volumeMounts while keeping image unchanged (#597).
+	flagVal := "enabled"
+	updatedSpec := origSpec
+	updatedContainers := append([]V1Alpha2Container(nil), origSpec.Workload.PodTemplate.Spec.Containers...)
+	updatedContainers[0].Env = []V1Alpha2EnvVar{{Name: "CUSTOM_FLAG", Value: &flagVal}}
+	updatedContainers[0].VolumeMounts = []V1Alpha2VolumeMount{{Name: "extra-cfg", MountPath: "/etc/extra", ReadOnly: true}}
+	updatedSpec.Workload.PodTemplate.Spec.Containers = updatedContainers
+	updatedSpec.Workload.PodTemplate.Spec.Volumes = []json.RawMessage{json.RawMessage(`{"name":"extra-cfg","configMap":{"name":"app-cfg"}}`)}
+
+	changed, srcSpec, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, updatedSpec)
+	if err != nil || !changed {
+		t.Fatalf("expected non-image podTemplate update to trigger blue-green, got (%v, %v)", changed, err)
+	}
+	if len(srcSpec.Workload.PodTemplate.Spec.Containers[0].Env) != 0 || len(srcSpec.Workload.PodTemplate.Spec.Containers[0].VolumeMounts) != 0 {
+		t.Fatalf("expected sourceSpec to reflect live Deployment without new env/mounts, got env=%+v mounts=%+v",
+			srcSpec.Workload.PodTemplate.Spec.Containers[0].Env, srcSpec.Workload.PodTemplate.Spec.Containers[0].VolumeMounts)
+	}
+	reqID := strings.Repeat("e", 64)
+	_, targetProfile, targetSpec, err := plannedNoPVCBlueGreenTarget(srcSpec, updatedSpec, p, reqID)
+	if err != nil {
+		t.Fatalf("plannedNoPVCBlueGreenTarget: %v", err)
+	}
+	if targetProfile.WriterImage != p.WriterImage || len(targetSpec.Workload.PodTemplate.Spec.Containers[0].Env) != 1 || targetSpec.Workload.PodTemplate.Spec.Containers[0].Env[0].Name != "CUSTOM_FLAG" {
+		t.Fatalf("unexpected target state: %+v", targetSpec.Workload.PodTemplate.Spec.Containers[0])
+	}
+	if noPVCBlueGreenDigest(origSpec.Workload.PodTemplate) == noPVCBlueGreenDigest(updatedSpec.Workload.PodTemplate) {
+		t.Fatal("expected distinct blue-green digest for non-image podTemplate update")
+	}
+}
+
+func TestApplicationInitPendingBackoffAndImmediateConvergence(t *testing.T) {
+	origNow := appInitPendingNow
+	t.Cleanup(func() {
+		appInitPendingNow = origNow
+		clearAppInitPending("uid-pending-598")
+	})
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	appInitPendingNow = func() time.Time { return now }
+
+	currentRV := "10"
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		body := `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaClusterList","metadata":{"resourceVersion":"` + currentRV + `"},"items":[{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"demo","namespace":"default","uid":"uid-pending-598","resourceVersion":"` + currentRV + `"},"spec":{"logicalID":"demo","replicas":3,"genesisIntent":"Create","workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example/app@sha256:` + strings.Repeat("1", 64) + `"}]}}}}}]}`
+		return phase2Response(200, body), nil
+	}).Kube
+	kube.Namespace = "default"
+
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	calls := 0
+	returnPending := true
+	reconcile := func(_ context.Context, _ V1Alpha2ClusterRef) error {
+		calls++
+		if returnPending {
+			return ErrV1Alpha2ApplicationInitPending
+		}
+		return nil
+	}
+
+	// Scan 1: runs and logs non-error pending backoff (30s).
+	if err := initializeV1Alpha2ListWithContext(context.Background(), kube, reconcile); err != nil {
+		t.Fatalf("scan 1: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 reconcile call after scan 1, got %d", calls)
+	}
+	if strings.Contains(buf.String(), "missing application evidence") || !strings.Contains(buf.String(), "awaiting initial application evidence") {
+		t.Fatalf("unexpected log output: %q", buf.String())
+	}
+
+	// Scan 2 (10s later, same RV): skipped due to 30s backoff.
+	now = now.Add(10 * time.Second)
+	if err := initializeV1Alpha2ListWithContext(context.Background(), kube, reconcile); err != nil {
+		t.Fatalf("scan 2: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected reconcile to be skipped during backoff, got %d calls", calls)
+	}
+
+	// Scan 3 (31s total, same RV): runs again and doubles backoff to 1m.
+	now = now.Add(21 * time.Second)
+	if err := initializeV1Alpha2ListWithContext(context.Background(), kube, reconcile); err != nil {
+		t.Fatalf("scan 3: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 reconcile calls after backoff elapsed, got %d", calls)
+	}
+
+	// Scan 4 (5s later, RV changed to 11 because host consumed applicationInit): runs immediately!
+	now = now.Add(5 * time.Second)
+	currentRV = "11"
+	returnPending = false
+	if err := initializeV1Alpha2ListWithContext(context.Background(), kube, reconcile); err != nil {
+		t.Fatalf("scan 4: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected immediate reconcile when resourceVersion changed, got %d calls", calls)
 	}
 }

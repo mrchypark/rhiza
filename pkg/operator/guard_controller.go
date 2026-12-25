@@ -387,7 +387,10 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
-	upgrade := isNoPVCImageUpgrade(spec, p)
+	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	if err != nil {
+		return err
+	}
 	if !upgrade {
 		if err := validateGuardWorkload(spec, p); err != nil {
 			return err
@@ -424,13 +427,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 	}
 	if upgrade && !closedReplacement {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, sourceSpec, svc)
 	}
-	sourceSpec := spec
 	if upgrade && closedReplacement {
-		sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
-		sourceContainers[0].Image = p.WriterImage
-		sourceSpec.Workload.PodTemplate.Spec.Containers = sourceContainers
 		if err := validateGuardWorkload(sourceSpec, p); err != nil {
 			return err
 		}
