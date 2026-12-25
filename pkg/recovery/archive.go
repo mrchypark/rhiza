@@ -1361,11 +1361,14 @@ retry:
 				uploadWG.Wait()
 			}()
 			firstUpload := true
-			enqueueUpload := func(hash [32]byte, data []byte, generation uint64) error {
+			enqueueUpload := func(hash [32]byte, data []byte, generation uint64, release func()) error {
 				firstUpload = false
 				select {
 				case sem <- struct{}{}:
 				case <-uploadCtx.Done():
+					if release != nil {
+						release()
+					}
 					uploadWG.Wait()
 					uploadErrMu.Lock()
 					err := uploadErr
@@ -1378,6 +1381,9 @@ retry:
 				uploadWG.Add(1)
 				go func() {
 					defer func() {
+						if release != nil {
+							release()
+						}
 						<-sem
 						uploadWG.Done()
 					}()
@@ -1404,14 +1410,23 @@ retry:
 					}
 					return false, uploadCtx.Err()
 				}
-				extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
+				extent, data, releaseData, sourceTip, err := m.buildExtentPooled(core, from, through, previous, previousObject)
 				if casFirst && len(added) == 0 && (err != nil || extent.StartPrefix != prefix || sourceTip < through) {
+					if releaseData != nil {
+						releaseData()
+					}
 					return false, errInlineNeedsLoad
 				}
 				if err != nil {
+					if releaseData != nil {
+						releaseData()
+					}
 					return false, err
 				}
 				if extent.StartPrefix != prefix {
+					if releaseData != nil {
+						releaseData()
+					}
 					return false, fmt.Errorf("archive prefix mismatch before slot %d", from)
 				}
 				prefix = extent.EndPrefix
@@ -1419,9 +1434,16 @@ retry:
 				if len(head.Inline) != 0 {
 					merged, encoded, err := m.mergeInlineExtent(ctx, last, extent, head.Inline, len(data))
 					if err != nil {
+						if releaseData != nil {
+							releaseData()
+						}
 						return false, err
 					}
 					if encoded != nil {
+						if releaseData != nil {
+							releaseData()
+							releaseData = nil
+						}
 						extent, data = merged, encoded
 						mergedSpill = len(encoded) > inlineMergeTarget
 					} else {
@@ -1432,18 +1454,30 @@ retry:
 				if casFirst && head.InlineFormat && (spill || !inline) {
 					// Only reuse prepared bytes if the predecessor and lease still match.
 					if err := m.Load(ctx); err != nil {
+						if releaseData != nil {
+							releaseData()
+						}
 						return false, err
 					}
 					casFirst = false
 					if version, ok := m.HeadVersion(); !ok || version != *headCAS {
+						if releaseData != nil {
+							releaseData()
+						}
 						return true, nil
 					}
 					if err := checkInlineAdmission(ctx, head); err != nil {
+						if releaseData != nil {
+							releaseData()
+						}
 						return false, err
 					}
 				}
 				if spill {
-					if err := enqueueUpload(last.hash, head.Inline, nextGeneration); err != nil {
+					if err := enqueueUpload(last.hash, head.Inline, nextGeneration, nil); err != nil {
+						if releaseData != nil {
+							releaseData()
+						}
 						return false, err
 					}
 					last.inline, last.object = nil, nextGeneration
@@ -1452,15 +1486,24 @@ retry:
 				head.Inline = nil
 				if inline {
 					head.Inline = slices.Clone(data)
+					if releaseData != nil {
+						releaseData()
+						releaseData = nil
+					}
 					extent.inline = head.Inline
 				} else {
 					if extent.End == through && firstUpload {
 						firstUpload = false
-						if err := m.uploadExtent(ctx, extent.hash, data, nextGeneration); err != nil {
+						err := m.uploadExtent(ctx, extent.hash, data, nextGeneration)
+						if releaseData != nil {
+							releaseData()
+							releaseData = nil
+						}
+						if err != nil {
 							return false, err
 						}
 					} else {
-						if err := enqueueUpload(extent.hash, data, nextGeneration); err != nil {
+						if err := enqueueUpload(extent.hash, data, nextGeneration, releaseData); err != nil {
 							return false, err
 						}
 					}
@@ -1614,8 +1657,21 @@ func (m *Manager) uploadExtent(ctx context.Context, hash [32]byte, data []byte, 
 }
 
 func (m *Manager) buildExtent(core source, from, through quepaxa.Slot, previous [32]byte, previousObject uint64) (Extent, []byte, quepaxa.Slot, error) {
+	extent, data, release, tip, err := m.buildExtentPooled(core, from, through, previous, previousObject)
+	if err != nil {
+		return Extent{}, nil, tip, err
+	}
+	if release == nil {
+		return extent, data, tip, nil
+	}
+	out := append([]byte(nil), data...)
+	release()
+	return extent, out, tip, nil
+}
+
+func (m *Manager) buildExtentPooled(core source, from, through quepaxa.Slot, previous [32]byte, previousObject uint64) (Extent, []byte, func(), quepaxa.Slot, error) {
 	if from == 0 || through < from {
-		return Extent{}, nil, 0, fmt.Errorf("invalid archive slot range %d-%d", from, through)
+		return Extent{}, nil, nil, 0, fmt.Errorf("invalid archive slot range %d-%d", from, through)
 	}
 	itemLimit := maxExtentItems
 	if remaining := uint64(through) - uint64(from) + 1; remaining < uint64(itemLimit) {
@@ -1623,17 +1679,17 @@ func (m *Manager) buildExtent(core source, from, through quepaxa.Slot, previous 
 	}
 	decisions, tip, err := core.DecisionsFromBounded(from, itemLimit, maxExtentPayload)
 	if err != nil {
-		return Extent{}, nil, tip, err
+		return Extent{}, nil, nil, tip, err
 	}
 	if len(decisions) == 0 || decisions[0].Slot != from {
-		return Extent{}, nil, tip, fmt.Errorf("shared archive source omitted slot %d", from)
+		return Extent{}, nil, nil, tip, fmt.Errorf("shared archive source omitted slot %d", from)
 	}
 	var startPrefix [32]byte
 	if from > 1 {
 		var ok bool
 		startPrefix, ok = core.PrefixHash(from - 1)
 		if !ok {
-			return Extent{}, nil, tip, fmt.Errorf("archive start prefix %d is unavailable", from-1)
+			return Extent{}, nil, nil, tip, fmt.Errorf("archive start prefix %d is unavailable", from-1)
 		}
 	}
 	encodedBytes := extentHeaderSize + archiveCRCSize
@@ -1647,32 +1703,46 @@ func (m *Manager) buildExtent(core source, from, through quepaxa.Slot, previous 
 		selected++
 	}
 	if selected == 0 {
-		return Extent{}, nil, tip, fmt.Errorf("decision %d exceeds archive extent limit", decisions[0].Slot)
+		return Extent{}, nil, nil, tip, fmt.Errorf("decision %d exceeds archive extent limit", decisions[0].Slot)
 	}
 	clear(decisions[selected:])
 	decisions = decisions[:selected:selected]
 	end := decisions[len(decisions)-1].Slot
 	endPrefix, ok := core.PrefixHash(end)
 	if !ok {
-		return Extent{}, nil, tip, fmt.Errorf("archive end prefix %d is unavailable", end)
+		return Extent{}, nil, nil, tip, fmt.Errorf("archive end prefix %d is unavailable", end)
 	}
 	extent := Extent{ConfigID: m.configID, Start: from, End: end, StartPrefix: startPrefix, EndPrefix: endPrefix, PreviousHash: previous, PreviousObject: previousObject, Decisions: decisions}
-	data, err := encodeExtentWithValueValidator(extent, m.validateValue)
+	data, releaseRaw, err := encodeExtentPooledWithValueValidator(extent, m.validateValue)
 	if err != nil {
-		return Extent{}, nil, tip, err
+		return Extent{}, nil, nil, tip, err
 	}
 	if len(data) > maxExtentSize {
-		return Extent{}, nil, tip, fmt.Errorf("archive extent exceeds %d bytes", maxExtentSize)
+		if releaseRaw != nil {
+			releaseRaw()
+		}
+		return Extent{}, nil, nil, tip, fmt.Errorf("archive extent exceeds %d bytes", maxExtentSize)
 	}
+	release := releaseRaw
 	if m.compression.Load() {
-		data, err = compressArchiveExtent(data)
-		if err != nil {
-			return Extent{}, nil, tip, err
+		compressed, releaseComp, compErr := compressArchiveExtentPooled(data)
+		if compErr != nil {
+			if releaseRaw != nil {
+				releaseRaw()
+			}
+			return Extent{}, nil, nil, tip, compErr
+		}
+		if releaseComp != nil {
+			if releaseRaw != nil {
+				releaseRaw()
+			}
+			data = compressed
+			release = releaseComp
 		}
 	}
 	hash := sha256.Sum256(data)
 	extent.hash = hash
-	return extent, data, tip, nil
+	return extent, data, release, tip, nil
 }
 
 func extentEncodedSize(extent Extent, decisionsBytes, decisions int) (int, error) {
