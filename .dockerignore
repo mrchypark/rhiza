@@ -11,7 +11,8 @@
 /docs/
 /benchmarks/results/
 /.github/
-/examples/
+/examples/*
+!/examples/managed-embedded-app/
 /testdata/
 /sdk/rust/target
 /sdk/rust/native

@@ -28,7 +28,7 @@ for version in v0.16.1 v0.17.0; do
   test "$(go list -modfile="$tmp/$version.mod" -m -f '{{.Version}}' github.com/mrchypark/latticedb-go)" = "$version"
   test "$(go list -modfile="$tmp/$version.mod" -m -f '{{if .Replace}}replaced{{else}}original{{end}}' github.com/mrchypark/latticedb-go)" = original
   go list -modfile="$tmp/$version.mod" -m -json github.com/mrchypark/latticedb-go
-  go test -modfile="$tmp/$version.mod" -c -o "$tmp/$version.test" ./pkg/materializer
+  go test -tags rhiza_legacy_latticedb -modfile="$tmp/$version.mod" -c -o "$tmp/$version.test" ./pkg/materializer
 done
 run() {
   RHIZA_SDK_FORMAT_MODE=$2 RHIZA_SDK_FORMAT_DIR="$tmp/data" \

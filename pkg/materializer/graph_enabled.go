@@ -94,13 +94,21 @@ func (m *Materializer) bindManagedGraphIndexes(indexes []types.GraphNodeProperty
 	})
 }
 
+type compositePropertyIndexCreator interface {
+	CreateNodeCompositePropertyIndex(label, partitionProperty, rangeProperty string) error
+}
+
 func ensureGraphNodePropertyIndexes(graph *graphState, indexes []types.GraphNodePropertyIndex) error {
 	if graph == nil || graph.db == nil {
 		return fmt.Errorf("LatticeDB is not open")
 	}
 	for _, index := range indexes {
 		if index.RangeProperty != "" {
-			if err := graph.db.CreateNodeCompositePropertyIndex(index.Label, index.Property, index.RangeProperty); err != nil && !errors.Is(err, latticedb.ErrAlreadyExists) {
+			creator, ok := any(graph.db).(compositePropertyIndexCreator)
+			if !ok {
+				return fmt.Errorf("create local graph composite index %s.(%s,%s): unsupported by linked LatticeDB version", index.Label, index.Property, index.RangeProperty)
+			}
+			if err := creator.CreateNodeCompositePropertyIndex(index.Label, index.Property, index.RangeProperty); err != nil && !errors.Is(err, latticedb.ErrAlreadyExists) {
 				return fmt.Errorf("create local graph composite index %s.(%s,%s): %w", index.Label, index.Property, index.RangeProperty, err)
 			}
 			continue
@@ -1695,22 +1703,7 @@ func (m *Materializer) GraphShortestPath(ctx context.Context, request types.Grap
 	if len(ends) != 1 {
 		return types.GraphShortestPathResult{}, fmt.Errorf("end selector matched more than one node")
 	}
-	dir := latticedb.SearchGraphOutgoing
-	switch request.Direction {
-	case types.GraphShortestPathDirectionIncoming:
-		dir = latticedb.SearchGraphIncoming
-	case types.GraphShortestPathDirectionBoth:
-		dir = latticedb.SearchGraphBoth
-	}
-	opts := latticedb.ShortestPathOptions{
-		EdgeTypes: slices.Clone(request.EdgeTypes),
-		Direction: dir,
-		MaxHops:   request.MaxHops,
-		AllPaths:  request.AllPaths,
-		MaxWork:   uint64(MaxGraphQueryWork),
-		MaxBytes:  uint64(request.MaxBytes),
-	}
-	rawPaths, err := tx.ShortestPathContext(relay.ctx, starts[0], ends[0], opts)
+	rawPaths, err := shortestPathInTx(relay.ctx, tx, starts[0], ends[0], request)
 	if err != nil {
 		if errors.Is(err, latticedb.ErrResourceLimit) {
 			return types.GraphShortestPathResult{}, fmt.Errorf("%w: %w", ErrGraphResourceLimit, err)

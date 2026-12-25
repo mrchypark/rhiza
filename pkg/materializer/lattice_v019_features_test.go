@@ -1,3 +1,5 @@
+//go:build !rhiza_legacy_latticedb
+
 package materializer
 
 import (
