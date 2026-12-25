@@ -139,6 +139,9 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			}
 			entry["ports"] = ports
 		}
+		if i > 0 && c.ReadinessProbe != nil {
+			entry["readinessProbe"] = c.ReadinessProbe
+		}
 		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
@@ -807,7 +810,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 						}
 						continue
 					}
-					if isPrimary && key == "readinessProbe" && len(profiles) > 0 {
+					if key == "readinessProbe" && len(profiles) > 0 {
 						if !embeddedReadinessJSONEqual(raw, wantJSON) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}

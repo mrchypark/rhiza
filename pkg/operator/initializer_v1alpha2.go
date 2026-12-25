@@ -27,16 +27,17 @@ import (
 // may contain credentials: keep its JSON in a private file/Secret, never status
 // or logs. Only the reference main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
-	ApplicationProtocol string `json:",omitempty"`
-	InitImage           string
-	WriterImage         string     `json:",omitempty"`
-	Service             string     `json:",omitempty"`
-	Policy              AutoPolicy `json:",omitempty"`
-	PeerPort            int
-	EvidenceFormat      string
-	Storage             types.ExecutionConfig
-	ProfileSecretName   string
-	TmpSizeLimitMiB     int `json:",omitempty"`
+	ApplicationProtocol  string `json:",omitempty"`
+	InitImage            string
+	WriterImage          string     `json:",omitempty"`
+	Service              string     `json:",omitempty"`
+	Policy               AutoPolicy `json:",omitempty"`
+	PeerPort             int
+	EvidenceFormat       string
+	Storage              types.ExecutionConfig
+	ProfileSecretName    string
+	TmpSizeLimitMiB      int                  `json:",omitempty"`
+	CommittedPodTemplate *V1Alpha2PodTemplate `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.

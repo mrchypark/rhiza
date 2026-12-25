@@ -139,6 +139,12 @@ func resolveGuardSuccessorProfile(ctx context.Context, k *Kubernetes, ref V1Alph
 	expected := p
 	expected.WriterImage = effective.WriterImage
 	expected.ProfileSecretName = effective.ProfileSecretName
+	expected.CommittedPodTemplate = effective.CommittedPodTemplate
+	if effective.CommittedPodTemplate != nil {
+		if err := validateV1Alpha2PodTemplate(*effective.CommittedPodTemplate); err != nil {
+			return p, fmt.Errorf("guarded successor profile committed podTemplate invalid: %w", err)
+		}
+	}
 	if !pinnedGuardImage(effective.WriterImage) || !reflect.DeepEqual(effective, expected) {
 		return p, fmt.Errorf("guarded successor profile differs from operator base profile")
 	}

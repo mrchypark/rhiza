@@ -65,8 +65,8 @@ spec:
                   message: persistent voter configuration is immutable except for managed replicas and partitionReaders
                 - rule: '!has(self.persistentVolume) || (has(self.applicationProtocol) && has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) >= 1)'
                   message: persistent voters require at least one app container, recovery OFF and genesis with a runtime profile
-                - rule: 'has(self.persistentVolume) || self.workload.podTemplate.spec.containers.map(c, c.image) == oldSelf.workload.podTemplate.spec.containers.map(c, c.image) || self.workload.podTemplate.spec.containers.all(c, c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$") && !c.image.endsWith("@sha256:0000000000000000000000000000000000000000000000000000000000000000"))'
-                  message: container image upgrades on NoPVC clusters must be @sha256 digest-pinned
+                - rule: 'has(self.persistentVolume) || self.workload.podTemplate.spec.containers.size() <= 1 || self.workload.podTemplate.spec.containers.filter(c, c.name != self.workload.podTemplate.spec.containers[0].name).map(c, c.image) == oldSelf.workload.podTemplate.spec.containers.filter(o, o.name != oldSelf.workload.podTemplate.spec.containers[0].name).map(o, o.image) || self.workload.podTemplate.spec.containers.all(c, c.name == self.workload.podTemplate.spec.containers[0].name || (c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$") && !c.image.endsWith("@sha256:0000000000000000000000000000000000000000000000000000000000000000")))'
+                  message: sidecar container image upgrades on NoPVC clusters must be @sha256 digest-pinned
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
                 - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'

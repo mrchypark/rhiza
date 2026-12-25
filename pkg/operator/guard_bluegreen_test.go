@@ -436,9 +436,10 @@ func TestNoPVCBlueGreenNoFalsePositiveWithK8sDefaults(t *testing.T) {
 			PodTemplate: V1Alpha2PodTemplate{
 				Spec: V1Alpha2PodSpec{
 					Containers: []V1Alpha2Container{{
-						Name:  "app",
-						Image: p.WriterImage,
-						Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}, {Name: "peer-quic", ContainerPort: 9443, Protocol: "UDP"}},
+						Name:      "app",
+						Image:     p.WriterImage,
+						Resources: json.RawMessage(`{"requests":{"cpu":"1000m","memory":"1024Mi"},"limits":{"cpu":2,"memory":"2048Mi"}}`),
+						Ports:     []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}, {Name: "peer-quic", ContainerPort: 9443, Protocol: "UDP"}},
 						Env: []V1Alpha2EnvVar{
 							{Name: "MY_POD", ValueFrom: json.RawMessage(`{"fieldRef":{"fieldPath":"metadata.name"}}`)},
 						},
@@ -464,6 +465,10 @@ func TestNoPVCBlueGreenNoFalsePositiveWithK8sDefaults(t *testing.T) {
 		}
 	}
 	ctr0 := podSpec["containers"].([]map[string]any)[0]
+	ctr0["resources"] = map[string]any{
+		"requests": map[string]any{"cpu": "1", "memory": "1Gi"},
+		"limits":   map[string]any{"cpu": "2", "memory": "2Gi"},
+	}
 	for _, rawEnv := range ctr0["env"].([]any) {
 		em := rawEnv.(map[string]any)
 		if em["name"] == "MY_POD" {
@@ -561,6 +566,12 @@ func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
 		object:    map[string]json.RawMessage{"metadata": json.RawMessage(`{"generation":2}`)},
 	}
 
+	// Unchanged origSpec with sidecar readinessProbe must NOT trigger blue-green at generation=2.
+	changedOrig, _, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, origSpec)
+	if err != nil || changedOrig {
+		t.Fatalf("expected unchanged origSpec with sidecar readinessProbe to return (false, nil), got (%v, %v)", changedOrig, err)
+	}
+
 	// Update sidecar readinessProbe path -> must trigger blue-green and validate sourceSpec.
 	updatedSpec := origSpec
 	updatedContainers := append([]V1Alpha2Container(nil), origSpec.Workload.PodTemplate.Spec.Containers...)
@@ -584,5 +595,19 @@ func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
 	changed, _, err = detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snapGen1, updatedSpec)
 	if err != nil || changed {
 		t.Fatalf("expected generation=1 divergence to fail closed (not trigger blue-green), got (%v, %v)", changed, err)
+	}
+
+	// When CommittedPodTemplate is recorded on the immutable profile Secret,
+	// Deployment tampering without CR edit must NOT trigger blue-green.
+	pCommitted := p
+	committedCopy := origSpec.Workload.PodTemplate
+	pCommitted.CommittedPodTemplate = &committedCopy
+	changed, _, err = detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, pCommitted, snap, origSpec)
+	if err != nil || changed {
+		t.Fatalf("expected matching CommittedPodTemplate to return (false, nil), got (%v, %v)", changed, err)
+	}
+	changed, committedSrc, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, pCommitted, snap, updatedSpec)
+	if err != nil || !changed || committedSrc.Workload.PodTemplate.Spec.Containers[1].ReadinessProbe.HTTPGet.Path != "/healthz" {
+		t.Fatalf("expected CommittedPodTemplate sourceSpec on CR update, got changed=%v err=%v", changed, err)
 	}
 }

@@ -499,12 +499,71 @@ func containerResourcesEqual(live, want json.RawMessage) bool {
 			return true
 		}
 		defaultRes, _ := json.Marshal(V1Alpha2ManagedResources(false))
-		return sameJSON(live, defaultRes)
+		return semanticResourcesEqual(live, defaultRes)
 	}
 	if isEmpty(live) {
 		return false
 	}
-	return sameJSON(live, want)
+	return semanticResourcesEqual(live, want)
+}
+
+func semanticResourcesEqual(a, b json.RawMessage) bool {
+	if sameJSON(a, b) {
+		return true
+	}
+	parseMap := func(raw json.RawMessage) (map[string]map[string]string, bool) {
+		var outer map[string]map[string]any
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&outer); err != nil {
+			return nil, false
+		}
+		out := make(map[string]map[string]string, len(outer))
+		for section, entries := range outer {
+			if len(entries) == 0 {
+				continue
+			}
+			secMap := make(map[string]string, len(entries))
+			for k, v := range entries {
+				switch val := v.(type) {
+				case string:
+					secMap[k] = val
+				case json.Number:
+					secMap[k] = val.String()
+				default:
+					return nil, false
+				}
+			}
+			out[section] = secMap
+		}
+		return out, true
+	}
+	am, okA := parseMap(a)
+	bm, okB := parseMap(b)
+	if !okA || !okB || len(am) != len(bm) {
+		return false
+	}
+	for section, aEntries := range am {
+		bEntries, ok := bm[section]
+		if !ok || len(aEntries) != len(bEntries) {
+			return false
+		}
+		for k, av := range aEntries {
+			bv, ok := bEntries[k]
+			if !ok {
+				return false
+			}
+			if av == bv {
+				continue
+			}
+			aq, okAQ := managedQuantity(av)
+			bq, okBQ := managedQuantity(bv)
+			if !okAQ || !okBQ || aq.Cmp(bq) != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizedPortsEqual(live, want []V1Alpha2ContainerPort) bool {
