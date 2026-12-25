@@ -910,12 +910,15 @@ func normalizeEmbeddedEnvValueFrom(value any) {
 	if !ok {
 		return
 	}
-	field, ok := source["fieldRef"].(map[string]any)
-	if !ok {
-		return
+	if field, ok := source["fieldRef"].(map[string]any); ok {
+		if _, ok := field["apiVersion"]; !ok || field["apiVersion"] == "" {
+			field["apiVersion"] = "v1"
+		}
 	}
-	if _, ok := field["apiVersion"]; !ok || field["apiVersion"] == "" {
-		field["apiVersion"] = "v1"
+	if resField, ok := source["resourceFieldRef"].(map[string]any); ok {
+		if _, ok := resField["divisor"]; !ok || resField["divisor"] == "" || resField["divisor"] == "0" {
+			resField["divisor"] = "1"
+		}
 	}
 }
 

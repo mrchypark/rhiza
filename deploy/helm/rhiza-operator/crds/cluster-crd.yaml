@@ -54,6 +54,8 @@ spec:
               message: replicas cannot change before genesis
             - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.bootstrapPlan) && size(self.status.bootstrapPlan.members) == self.spec.replicas)'
               message: initial bootstrap roster must match replicas
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.transition) || oldSelf.status.authority.transition == null || self.spec.workload == oldSelf.spec.workload'
+              message: workload cannot change while a recovery transition is reserved
           properties:
             spec:
               type: object
@@ -63,8 +65,8 @@ spec:
                   message: persistent voter configuration is immutable except for managed replicas and partitionReaders
                 - rule: '!has(self.persistentVolume) || (has(self.applicationProtocol) && has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) >= 1)'
                   message: persistent voters require at least one app container, recovery OFF and genesis with a runtime profile
-                - rule: 'has(self.persistentVolume) || oldSelf.workload.podTemplate.spec.containers.all(o, o.name == oldSelf.workload.podTemplate.spec.containers[0].name || self.workload.podTemplate.spec.containers.exists(c, c.name == o.name && (c.image == o.image || c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$"))))'
-                  message: sidecar container image upgrades on NoPVC clusters must be @sha256 digest-pinned
+                - rule: 'has(self.persistentVolume) || self.workload.podTemplate.spec.containers.map(c, c.image) == oldSelf.workload.podTemplate.spec.containers.map(c, c.image) || self.workload.podTemplate.spec.containers.all(c, c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$") && !c.image.endsWith("@sha256:0000000000000000000000000000000000000000000000000000000000000000"))'
+                  message: container image upgrades on NoPVC clusters must be @sha256 digest-pinned
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
                 - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'

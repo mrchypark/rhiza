@@ -418,6 +418,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
+	deferBlueGreen := closedReplacement || s.replicaStep != nil
 	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
@@ -426,10 +427,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			return nil
 		}
 	}
-	if upgrade && !closedReplacement {
+	if upgrade && !deferBlueGreen {
 		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, sourceSpec, svc)
 	}
-	if upgrade && closedReplacement {
+	if upgrade && deferBlueGreen {
+		if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
+			return err
+		}
 		if err := validateGuardWorkload(sourceSpec, p); err != nil {
 			return err
 		}
@@ -480,7 +484,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		// Arming attests a specific Service and immutable application, not
 		// a desired count. The roster is revalidated on every probe.
 		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, sourceSpec.Workload})
-		if annotations[guardArmed] != stamp {
+		if annotations[guardArmed] != stamp && !(upgrade && deferBlueGreen && str(annotations[guardArmed]) != "") {
 			if source.repairPreemption != nil && annotations[guardSuspect] == nil {
 				return nil
 			}

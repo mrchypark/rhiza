@@ -416,3 +416,173 @@ func TestApplicationInitPendingBackoffAndImmediateConvergence(t *testing.T) {
 		t.Fatalf("expected immediate reconcile when resourceVersion changed, got %d calls", calls)
 	}
 }
+
+func TestNoPVCBlueGreenNoFalsePositiveWithK8sDefaults(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.PeerPort = 9443
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile"
+
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	depUID := "dep-uid-defaults"
+	origSpec := V1Alpha2ClusterSpec{
+		LogicalID:           "sql",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{
+					Containers: []V1Alpha2Container{{
+						Name:  "app",
+						Image: p.WriterImage,
+						Ports: []V1Alpha2ContainerPort{{Name: "http", ContainerPort: 8080}, {Name: "peer-quic", ContainerPort: 9443, Protocol: "UDP"}},
+						Env: []V1Alpha2EnvVar{
+							{Name: "MY_POD", ValueFrom: json.RawMessage(`{"fieldRef":{"fieldPath":"metadata.name"}}`)},
+						},
+						VolumeMounts: []V1Alpha2VolumeMount{{Name: "cfg", MountPath: "/etc/cfg", ReadOnly: true}},
+					}},
+					Volumes:     []json.RawMessage{json.RawMessage(`{"name":"cfg","configMap":{"name":"app-cfg"}}`)},
+					Tolerations: []json.RawMessage{json.RawMessage(`{"key":"dedicated","value":"rhiza","effect":"NoSchedule"}`)},
+				},
+			},
+		},
+	}
+
+	// Simulate Kubernetes API server materialized defaults on the live Deployment.
+	liveDep := testLiveNoPVCDeploymentForSpec(t, ref, p, origSpec, depUID)
+	podSpec := liveDep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	podSpec["terminationGracePeriodSeconds"] = int64(30)
+	podSpec["tolerations"] = []any{map[string]any{"key": "dedicated", "operator": "Equal", "value": "rhiza", "effect": "NoSchedule"}}
+	vols := podSpec["volumes"].([]any)
+	for _, v := range vols {
+		vm := v.(map[string]any)
+		if vm["name"] == "cfg" {
+			vm["configMap"].(map[string]any)["defaultMode"] = 420
+		}
+	}
+	ctr0 := podSpec["containers"].([]map[string]any)[0]
+	for _, rawEnv := range ctr0["env"].([]any) {
+		em := rawEnv.(map[string]any)
+		if em["name"] == "MY_POD" {
+			em["valueFrom"].(map[string]any)["fieldRef"].(map[string]any)["apiVersion"] = "v1"
+		}
+	}
+
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(liveDep)
+		return phase2Response(200, string(b)), nil
+	}).Kube
+	snap := V1Alpha2StatusSnapshot{
+		ref:       ref,
+		authority: V1Alpha2AuthorityView{Binding: V1Alpha2AuthorityBinding{DeploymentUID: depUID}},
+		object:    map[string]json.RawMessage{"metadata": json.RawMessage(`{"generation":2}`)},
+	}
+
+	changed, _, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, origSpec)
+	if err != nil || changed {
+		t.Fatalf("expected K8s API defaults to NOT trigger false-positive blue-green rollout, got (%v, %v)", changed, err)
+	}
+}
+
+func TestNoPVCBlueGreenDigestCanonicalization(t *testing.T) {
+	tpl1 := V1Alpha2PodTemplate{
+		Spec: V1Alpha2PodSpec{
+			Containers: []V1Alpha2Container{{
+				Name:      "app",
+				Image:     "example.com/app@sha256:" + strings.Repeat("1", 64),
+				Resources: json.RawMessage(`{"limits":{"cpu":"1","memory":"1Gi"},"requests":{"memory":"512Mi","cpu":"500m"}}`),
+			}},
+			Volumes: []json.RawMessage{json.RawMessage(`{"name":"cfg","configMap":{"name":"app-cfg"}}`)},
+		},
+	}
+	tpl2 := V1Alpha2PodTemplate{
+		Spec: V1Alpha2PodSpec{
+			Containers: []V1Alpha2Container{{
+				Name:      "app",
+				Image:     "example.com/app@sha256:" + strings.Repeat("1", 64),
+				Resources: json.RawMessage(`{ "requests": { "cpu": "500m", "memory": "512Mi" }, "limits": { "memory": "1Gi", "cpu": "1" } }`),
+			}},
+			Volumes: []json.RawMessage{json.RawMessage(`{ "configMap": { "name": "app-cfg" }, "name": "cfg" }`)},
+		},
+	}
+	if noPVCBlueGreenDigest(tpl1) != noPVCBlueGreenDigest(tpl2) {
+		t.Fatalf("expected canonicalized blue-green digest to match across JSON key orderings")
+	}
+}
+
+func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("a", 64)
+	p.Service = "rhiza-sql"
+	p.PeerPort = 9443
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	p.ProfileSecretName = "rhiza-profile"
+
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	depUID := "dep-uid-sidecar-edge"
+	podNameVal := "sidecar-val"
+	origSpec := V1Alpha2ClusterSpec{
+		LogicalID:           "sql",
+		ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef:   &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{
+					Containers: []V1Alpha2Container{
+						{
+							Name:  "app",
+							Image: p.WriterImage,
+							// peer-quic only (no http port) + omitted readinessProbe: valid at genesis.
+							Ports: []V1Alpha2ContainerPort{{Name: "peer-quic", ContainerPort: 9443, Protocol: "UDP"}},
+						},
+						{
+							Name:           "sidecar",
+							Image:          "example.com/sidecar@sha256:" + strings.Repeat("b", 64),
+							Env:            []V1Alpha2EnvVar{{Name: "POD_NAME", Value: &podNameVal}},
+							ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8081, Path: "/healthz"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	liveDep := testLiveNoPVCDeploymentForSpec(t, ref, p, origSpec, depUID)
+	kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		b, _ := json.Marshal(liveDep)
+		return phase2Response(200, string(b)), nil
+	}).Kube
+	snap := V1Alpha2StatusSnapshot{
+		ref:       ref,
+		authority: V1Alpha2AuthorityView{Binding: V1Alpha2AuthorityBinding{DeploymentUID: depUID}},
+		object:    map[string]json.RawMessage{"metadata": json.RawMessage(`{"generation":2}`)},
+	}
+
+	// Update sidecar readinessProbe path -> must trigger blue-green and validate sourceSpec.
+	updatedSpec := origSpec
+	updatedContainers := append([]V1Alpha2Container(nil), origSpec.Workload.PodTemplate.Spec.Containers...)
+	updatedContainers[1].ReadinessProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8081, Path: "/ready"}}
+	updatedSpec.Workload.PodTemplate.Spec.Containers = updatedContainers
+
+	changed, srcSpec, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snap, updatedSpec)
+	if err != nil || !changed {
+		t.Fatalf("expected sidecar readinessProbe change to trigger blue-green, got (%v, %v)", changed, err)
+	}
+	if len(srcSpec.Workload.PodTemplate.Spec.Containers[1].Env) != 1 || srcSpec.Workload.PodTemplate.Spec.Containers[1].Env[0].Name != "POD_NAME" {
+		t.Fatalf("expected sidecar POD_NAME env to be preserved in sourceSpec, got %+v", srcSpec.Workload.PodTemplate.Spec.Containers[1].Env)
+	}
+	if err := validateGuardWorkload(srcSpec, p); err != nil {
+		t.Fatalf("validateGuardWorkload(srcSpec) failed for peer-quic-only primary container: %v", err)
+	}
+
+	// At metadata.generation == 1 (CR never mutated), Deployment divergence must NOT trigger blue-green.
+	snapGen1 := snap
+	snapGen1.object = map[string]json.RawMessage{"metadata": json.RawMessage(`{"generation":1}`)}
+	changed, _, err = detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, p, snapGen1, updatedSpec)
+	if err != nil || changed {
+		t.Fatalf("expected generation=1 divergence to fail closed (not trigger blue-green), got (%v, %v)", changed, err)
+	}
+}

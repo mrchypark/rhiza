@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"slices"
-	"strings"
 
 	storage "github.com/mrchypark/rhiza/internal/objstore"
 )
@@ -24,125 +22,38 @@ func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) boo
 }
 
 func noPVCBlueGreenDigest(tpl V1Alpha2PodTemplate) string {
-	return hashJSON(tpl)
+	raw, err := json.Marshal(tpl)
+	if err != nil {
+		return hashJSON(tpl)
+	}
+	var canonical any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if err := d.Decode(&canonical); err != nil {
+		return hashJSON(tpl)
+	}
+	return hashJSON(canonical)
 }
 
-type noPVCDeploymentTemplate struct {
-	Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
-	Spec     struct {
-		Containers                    []V1Alpha2Container `json:"containers"`
-		Volumes                       []json.RawMessage   `json:"volumes,omitempty"`
-		NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
-		Tolerations                   []json.RawMessage   `json:"tolerations,omitempty"`
-		Affinity                      json.RawMessage     `json:"affinity,omitempty"`
-		PriorityClassName             string              `json:"priorityClassName,omitempty"`
-		TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
-	} `json:"spec"`
-}
-
-func noPVCPodTemplateChanged(live noPVCDeploymentTemplate, wantTpl V1Alpha2PodTemplate, p V1Alpha2RuntimeProfile) (bool, error) {
-	liveContainers := live.Spec.Containers
-	wantContainers := wantTpl.Spec.Containers
-	if len(liveContainers) != len(wantContainers) || len(wantContainers) == 0 {
-		return false, fmt.Errorf("NoPVC blue-green container set changed")
-	}
-	changed := false
-	for i, c := range liveContainers {
-		want := wantContainers[i]
-		if c.Name != want.Name {
-			return false, fmt.Errorf("NoPVC blue-green container identity changed")
-		}
-		if c.Image != want.Image {
-			if !pinnedGuardImage(want.Image) {
-				return false, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
-			}
-			changed = true
-		}
-		changed = changed ||
-			!containerResourcesEqual(c.Resources, want.Resources) ||
-			!normalizedPortsEqual(c.Ports, want.Ports) ||
-			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts) ||
-			!slices.Equal(c.Command, want.Command) ||
-			!slices.Equal(c.Args, want.Args) ||
-			!embeddedEnvEqual(c.Env, want.Env)
-		if i == 0 {
-			wantProbe := want.ReadinessProbe
-			if wantProbe == nil {
-				wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
-			}
-			changed = changed || !embeddedProbeEqual(c.ReadinessProbe, wantProbe)
-		}
-	}
-	if !changed {
-		changed = !podMetadataEqual(live.Metadata, wantTpl.Metadata) ||
-			!auxVolumesEqual(live.Spec.Volumes, wantTpl.Spec.Volumes) ||
-			!stringMapEqual(live.Spec.NodeSelector, wantTpl.Spec.NodeSelector) ||
-			!jsonSliceEqual(live.Spec.Tolerations, wantTpl.Spec.Tolerations) ||
-			!optionalJSONEqual(live.Spec.Affinity, wantTpl.Spec.Affinity) ||
-			live.Spec.PriorityClassName != wantTpl.Spec.PriorityClassName ||
-			effectiveGracePeriod(live.Spec.TerminationGracePeriodSeconds) != effectiveGracePeriod(wantTpl.Spec.TerminationGracePeriodSeconds)
-	}
-	return changed, nil
-}
-
-func stripOperatorInjectedEnv(env []V1Alpha2EnvVar) []V1Alpha2EnvVar {
-	var out []V1Alpha2EnvVar
-	for _, e := range env {
-		switch e.Name {
-		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", GenerationGuardEnv:
-			continue
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-func stripReservedVolumes(volumes []json.RawMessage) []json.RawMessage {
-	var out []json.RawMessage
-	for _, raw := range volumes {
-		var vol struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(raw, &vol) == nil && isReservedPodVolume(vol.Name) {
-			continue
-		}
-		out = append(out, raw)
-	}
-	return out
-}
-
-func noPVCSourceSpecFromDeployment(spec V1Alpha2ClusterSpec, live noPVCDeploymentTemplate, p V1Alpha2RuntimeProfile) V1Alpha2ClusterSpec {
+func noPVCSourceSpecFromDeployment(spec V1Alpha2ClusterSpec, live managedDeploymentTemplate, p V1Alpha2RuntimeProfile) V1Alpha2ClusterSpec {
 	sourceSpec := spec
+	labels, ann := userPodMetadata(live.Metadata)
 	var meta *V1Alpha2PodMetadata
-	if live.Metadata != nil {
-		labels := map[string]string{}
-		for k, v := range live.Metadata.Labels {
-			if !strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
-				labels[k] = v
-			}
-		}
-		ann := rolloutIndependentAnnotations(live.Metadata.Annotations)
-		if len(labels) > 0 || len(ann) > 0 {
-			meta = &V1Alpha2PodMetadata{}
-			if len(labels) > 0 {
-				meta.Labels = labels
-			}
-			if len(ann) > 0 {
-				meta.Annotations = ann
-			}
-		}
+	if len(labels) > 0 || len(ann) > 0 {
+		meta = &V1Alpha2PodMetadata{Labels: labels, Annotations: ann}
 	}
 	containers := make([]V1Alpha2Container, len(live.Spec.Containers))
 	for i, c := range live.Spec.Containers {
-		c.Env = stripOperatorInjectedEnv(c.Env)
 		c.VolumeMounts = auxVolumeMounts(c.VolumeMounts)
 		if containerResourcesEqual(c.Resources, nil) {
 			c.Resources = nil
 		}
 		if i == 0 {
-			// Always bind source primary image to the immutable profile Secret.
+			// Only container 0 receives operator-injected env vars and is bound
+			// to the immutable WriterImage in the runtime profile Secret.
+			c.Env = stripOperatorInjectedEnv(c.Env)
 			c.Image = p.WriterImage
-			if len(c.Ports) == 0 && embeddedProbeEqual(c.ReadinessProbe, &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(c), Path: "/readyz"}}) {
+			if embeddedProbeEqual(c.ReadinessProbe, &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(c), Path: "/readyz"}}) {
 				c.ReadinessProbe = nil
 			}
 		}
@@ -176,50 +87,42 @@ func detectNoPVCBlueGreenUpgrade(ctx context.Context, k *Kubernetes, ref V1Alpha
 	if primaryChanged && !pinnedGuardImage(spec.Workload.PodTemplate.Spec.Containers[0].Image) {
 		return false, spec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
 	}
-	fallbackSource := func() V1Alpha2ClusterSpec {
-		src := spec
-		containers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
-		containers[0].Image = p.WriterImage
-		src.Workload.PodTemplate.Spec.Containers = containers
-		return src
-	}
 	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
 	if err != nil {
-		if primaryChanged {
-			return true, fallbackSource(), nil
-		}
-		return false, spec, nil
+		return false, spec, err
 	}
 	var rawDep object
 	if err := k.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/deployments/"+depName, &rawDep); err != nil {
-		if primaryChanged {
-			return true, fallbackSource(), nil
-		}
-		return false, spec, nil
+		return false, spec, err
 	}
 	if !guardOwner(rawDep, "RhizaCluster", ref.UID) || str(nested(rawDep, "metadata", "uid")) != s.Authority().Binding.DeploymentUID {
-		if primaryChanged {
-			return true, fallbackSource(), nil
-		}
-		return false, spec, nil
+		return false, spec, fmt.Errorf("unverified writer deployment history")
 	}
 	var dep struct {
 		Spec struct {
-			Template noPVCDeploymentTemplate `json:"template"`
+			Template managedDeploymentTemplate `json:"template"`
 		} `json:"spec"`
 	}
-	if json.Unmarshal(mustMarshal(rawDep), &dep) != nil {
-		if primaryChanged {
-			return true, fallbackSource(), nil
-		}
-		return false, spec, nil
+	if err := json.Unmarshal(mustMarshal(rawDep), &dep); err != nil {
+		return false, spec, fmt.Errorf("invalid writer deployment template: %w", err)
 	}
-	changed, err := noPVCPodTemplateChanged(dep.Spec.Template, spec.Workload.PodTemplate, p)
+	changed, err := managedPodTemplateChanged(dep.Spec.Template, spec.Workload.PodTemplate, p, false, true)
 	if err != nil {
 		return false, spec, err
 	}
 	if !changed && !primaryChanged {
 		return false, spec, nil
+	}
+	// When metadata.generation == 1, the CR spec has never been mutated since
+	// creation; a Deployment template divergence without a CR update indicates
+	// Deployment tampering and must fail closed in verifySourceWriters.
+	if !primaryChanged && len(s.object["metadata"]) > 0 {
+		var meta struct {
+			Generation int64 `json:"generation"`
+		}
+		if json.Unmarshal(s.object["metadata"], &meta) == nil && meta.Generation == 1 {
+			return false, spec, nil
+		}
 	}
 	return true, noPVCSourceSpecFromDeployment(spec, dep.Spec.Template, p), nil
 }
@@ -265,6 +168,9 @@ func plannedNoPVCBlueGreenTarget(sourceSpec, spec V1Alpha2ClusterSpec, p V1Alpha
 	}
 	if len(requestID) < 40 {
 		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("invalid blue-green upgrade request id")
+	}
+	if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
+		return outSourceSpec, targetProfile, targetSpec, err
 	}
 	if err := validateGuardWorkload(sourceSpec, p); err != nil {
 		return outSourceSpec, targetProfile, targetSpec, err
@@ -353,6 +259,9 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return err
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
+	if err := validateV1Alpha2PodTemplate(sourceSpecRaw.Workload.PodTemplate); err != nil {
+		return err
+	}
 	if err := validateGuardWorkload(sourceSpecRaw, p); err != nil {
 		return err
 	}
