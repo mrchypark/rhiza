@@ -23,6 +23,12 @@ func TestClusteredAsyncServerEliminatesFsync2AndPipelinesBatches(t *testing.T) {
 		for _, srv := range asyncServers {
 			srv.SetDurabilityMode(types.ObjectStoreDurabilityAsync)
 		}
+		// Snapshot WAL sync counts before DDL so an in-flight DDL Record RPC
+		// arriving late on the third voter cannot cross the measurement window.
+		n1Before := asyncWALs["n1"].SyncCount()
+		n2Before := asyncWALs["n2"].SyncCount()
+		n3Before := asyncWALs["n3"].SyncCount()
+
 		if _, err := asyncServers["n1"].Execute(ctx, ExecuteRequest{
 			RequestID: "async-ddl",
 			SQL:       "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT)",
@@ -31,11 +37,8 @@ func TestClusteredAsyncServerEliminatesFsync2AndPipelinesBatches(t *testing.T) {
 		}
 
 		// Measure sequential steady-state SQL writes on proposer n1 and learners n2, n3.
-		n1Before := asyncWALs["n1"].SyncCount()
-		n2Before := asyncWALs["n2"].SyncCount()
-		n3Before := asyncWALs["n3"].SyncCount()
-
 		const nWrites = 5
+		const totalSlots = 1 + nWrites
 		for i := 1; i <= nWrites; i++ {
 			if _, err := asyncServers["n1"].Execute(ctx, ExecuteRequest{
 				RequestID: fmt.Sprintf("async-seq-%d", i),
@@ -51,11 +54,11 @@ func TestClusteredAsyncServerEliminatesFsync2AndPipelinesBatches(t *testing.T) {
 		n1Syncs := asyncWALs["n1"].SyncCount() - n1Before
 		n2Syncs := asyncWALs["n2"].SyncCount() - n2Before
 		n3Syncs := asyncWALs["n3"].SyncCount() - n3Before
-		if n1Syncs > nWrites {
-			t.Fatalf("proposer async WAL syncs=%d for %d slots, expected <= %d (fsync #2 should be eliminated)", n1Syncs, nWrites, nWrites)
+		if n1Syncs > totalSlots {
+			t.Fatalf("proposer async WAL syncs=%d for %d slots, expected <= %d (fsync #2 should be eliminated)", n1Syncs, totalSlots, totalSlots)
 		}
-		if n2Syncs > nWrites || n3Syncs > nWrites {
-			t.Fatalf("learner async WAL syncs n2=%d n3=%d for %d slots, expected <= %d (no fsync #2)", n2Syncs, n3Syncs, nWrites, nWrites)
+		if n2Syncs > totalSlots || n3Syncs > totalSlots {
+			t.Fatalf("learner async WAL syncs n2=%d n3=%d for %d slots, expected <= %d (no fsync #2)", n2Syncs, n3Syncs, totalSlots, totalSlots)
 		}
 
 		// Contrast with BeforeAck mode on the same cluster topology: EnsureDurableThrough adds fsync #2!
