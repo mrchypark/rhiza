@@ -387,7 +387,10 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
-	upgrade := isNoPVCImageUpgrade(spec, p)
+	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	if err != nil {
+		return err
+	}
 	if !upgrade {
 		if err := validateGuardWorkload(spec, p); err != nil {
 			return err
@@ -415,6 +418,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
+	deferBlueGreen := closedReplacement || s.replicaStep != nil
 	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
@@ -423,14 +427,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			return nil
 		}
 	}
-	if upgrade && !closedReplacement {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, svc)
+	if upgrade && !deferBlueGreen {
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, sourceSpec, svc)
 	}
-	sourceSpec := spec
-	if upgrade && closedReplacement {
-		sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
-		sourceContainers[0].Image = p.WriterImage
-		sourceSpec.Workload.PodTemplate.Spec.Containers = sourceContainers
+	if upgrade && deferBlueGreen {
+		if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
+			return err
+		}
 		if err := validateGuardWorkload(sourceSpec, p); err != nil {
 			return err
 		}
@@ -481,7 +484,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		// Arming attests a specific Service and immutable application, not
 		// a desired count. The roster is revalidated on every probe.
 		stamp := hashJSON([]any{intent.uid, source.Target.Assignment, source.Target.Bootstrap, sourceSpec.Workload})
-		if annotations[guardArmed] != stamp {
+		if annotations[guardArmed] != stamp && !(upgrade && deferBlueGreen && str(annotations[guardArmed]) != "") {
 			if source.repairPreemption != nil && annotations[guardSuspect] == nil {
 				return nil
 			}

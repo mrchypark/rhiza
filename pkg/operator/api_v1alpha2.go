@@ -222,10 +222,17 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	if v := c.Spec.ProvisionalRetentionSeconds; v != nil && (*v < 0 || *v > math.MaxInt64/int64(time.Second)) {
 		return fmt.Errorf("invalid provisionalRetentionSeconds")
 	}
-	if err := validateV1Alpha2PodMetadata(c.Spec.Workload.PodTemplate.Metadata); err != nil {
+	if err := validateV1Alpha2PodTemplate(c.Spec.Workload.PodTemplate); err != nil {
 		return err
 	}
-	podSpec := c.Spec.Workload.PodTemplate.Spec
+	return validatePartitionReaderStructural(c.Spec.PartitionReaders)
+}
+
+func validateV1Alpha2PodTemplate(tpl V1Alpha2PodTemplate) error {
+	if err := validateV1Alpha2PodMetadata(tpl.Metadata); err != nil {
+		return err
+	}
+	podSpec := tpl.Spec
 	if podSpec.TerminationGracePeriodSeconds != nil && *podSpec.TerminationGracePeriodSeconds < 30 {
 		return fmt.Errorf("terminationGracePeriodSeconds must be >= 30")
 	}
@@ -260,7 +267,7 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		}
 		seen[container.Name] = true
 	}
-	return validatePartitionReaderStructural(c.Spec.PartitionReaders)
+	return nil
 }
 
 func validateV1Alpha2PodMetadata(m *V1Alpha2PodMetadata) error {
@@ -507,6 +514,13 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			return fmt.Errorf("replicas cannot change before genesis")
 		}
 	}
+	if !reflect.DeepEqual(old.Spec.Workload, next.Spec.Workload) && len(old.Status) > 0 && !bytes.Equal(bytes.TrimSpace(old.Status), []byte("null")) {
+		if status, err := jsonObject(old.Status); err == nil {
+			if auth, err := jsonObject(status["authority"]); err == nil && hasV1Alpha2Transition(auth["transition"]) {
+				return fmt.Errorf("workload cannot change while a recovery transition is reserved")
+			}
+		}
+	}
 	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !validNoPVCImageUpdate(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
@@ -561,9 +575,6 @@ func validNoPVCImageUpdate(old, next V1Alpha2Workload) bool {
 		return false
 	}
 	for i := range a {
-		if i > 0 && a[i].Image != b[i].Image {
-			return false
-		}
 		if a[i].Image != b[i].Image && !pinnedGuardImage(b[i].Image) {
 			return false
 		}

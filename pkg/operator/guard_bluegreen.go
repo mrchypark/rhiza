@@ -21,6 +21,136 @@ func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) boo
 	return len(c) >= 1 && c[0].Image != p.WriterImage && pinnedGuardImage(c[0].Image)
 }
 
+func noPVCBlueGreenDigest(tpl V1Alpha2PodTemplate) string {
+	raw, err := json.Marshal(tpl)
+	if err != nil {
+		return hashJSON(tpl)
+	}
+	var canonical any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if err := d.Decode(&canonical); err != nil {
+		return hashJSON(tpl)
+	}
+	return hashJSON(canonical)
+}
+
+func noPVCSourceSpecFromDeployment(spec V1Alpha2ClusterSpec, live managedDeploymentTemplate, p V1Alpha2RuntimeProfile) V1Alpha2ClusterSpec {
+	sourceSpec := spec
+	labels, ann := userPodMetadata(live.Metadata)
+	var meta *V1Alpha2PodMetadata
+	if len(labels) > 0 || len(ann) > 0 {
+		meta = &V1Alpha2PodMetadata{Labels: labels, Annotations: ann}
+	}
+	containers := make([]V1Alpha2Container, len(live.Spec.Containers))
+	for i, c := range live.Spec.Containers {
+		c.VolumeMounts = auxVolumeMounts(c.VolumeMounts)
+		if containerResourcesEqual(c.Resources, nil) {
+			c.Resources = nil
+		}
+		if i == 0 {
+			// Only container 0 receives operator-injected env vars and is bound
+			// to the immutable WriterImage in the runtime profile Secret.
+			c.Env = stripOperatorInjectedEnv(c.Env)
+			c.Image = p.WriterImage
+			if embeddedProbeEqual(c.ReadinessProbe, &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(c), Path: "/readyz"}}) {
+				c.ReadinessProbe = nil
+			}
+		}
+		containers[i] = c
+	}
+	sourceSpec.Workload = V1Alpha2Workload{
+		PodTemplate: V1Alpha2PodTemplate{
+			Metadata: meta,
+			Spec: V1Alpha2PodSpec{
+				Containers:                    containers,
+				Volumes:                       stripReservedVolumes(live.Spec.Volumes),
+				NodeSelector:                  live.Spec.NodeSelector,
+				Tolerations:                   live.Spec.Tolerations,
+				Affinity:                      live.Spec.Affinity,
+				PriorityClassName:             live.Spec.PriorityClassName,
+				TerminationGracePeriodSeconds: live.Spec.TerminationGracePeriodSeconds,
+			},
+		},
+	}
+	return sourceSpec
+}
+
+// detectNoPVCBlueGreenUpgrade checks whether a NoPVC RhizaCluster has any
+// desired podTemplate change relative to its live source Deployment (primary
+// image, digest-pinned sidecar image, or mutable non-image podTemplate fields).
+func detectNoPVCBlueGreenUpgrade(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (bool, V1Alpha2ClusterSpec, error) {
+	if spec.ManagedPVC() || !p.HasGuardProfile() || len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
+		return false, spec, nil
+	}
+	primaryChanged := spec.Workload.PodTemplate.Spec.Containers[0].Image != p.WriterImage
+	if primaryChanged && !pinnedGuardImage(spec.Workload.PodTemplate.Spec.Containers[0].Image) {
+		return false, spec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
+	}
+	// When the immutable runtime profile Secret records the committed
+	// podTemplate for this generation, compare desired spec directly against
+	// that immutable source record instead of trusting the live Deployment.
+	if p.CommittedPodTemplate != nil {
+		if !primaryChanged && noPVCBlueGreenDigest(spec.Workload.PodTemplate) == noPVCBlueGreenDigest(*p.CommittedPodTemplate) {
+			return false, spec, nil
+		}
+		committedContainers := p.CommittedPodTemplate.Spec.Containers
+		wantContainers := spec.Workload.PodTemplate.Spec.Containers
+		if len(committedContainers) != len(wantContainers) {
+			return false, spec, fmt.Errorf("managed workload container set changed")
+		}
+		for i := range wantContainers {
+			if committedContainers[i].Name != wantContainers[i].Name {
+				return false, spec, fmt.Errorf("managed workload container identity changed")
+			}
+			if committedContainers[i].Image != wantContainers[i].Image && !pinnedGuardImage(wantContainers[i].Image) {
+				return false, spec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
+			}
+		}
+		committedSource := spec
+		committedSource.Workload.PodTemplate = *p.CommittedPodTemplate
+		return true, committedSource, nil
+	}
+	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
+	if err != nil {
+		return false, spec, err
+	}
+	var rawDep object
+	if err := k.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/deployments/"+depName, &rawDep); err != nil {
+		return false, spec, err
+	}
+	if !guardOwner(rawDep, "RhizaCluster", ref.UID) || str(nested(rawDep, "metadata", "uid")) != s.Authority().Binding.DeploymentUID {
+		return false, spec, fmt.Errorf("unverified writer deployment history")
+	}
+	var dep struct {
+		Spec struct {
+			Template managedDeploymentTemplate `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(mustMarshal(rawDep), &dep); err != nil {
+		return false, spec, fmt.Errorf("invalid writer deployment template: %w", err)
+	}
+	changed, err := managedPodTemplateChanged(dep.Spec.Template, spec.Workload.PodTemplate, p, false, true)
+	if err != nil {
+		return false, spec, err
+	}
+	if !changed && !primaryChanged {
+		return false, spec, nil
+	}
+	// When metadata.generation == 1, the CR spec has never been mutated since
+	// creation; a Deployment template divergence without a CR update indicates
+	// Deployment tampering and must fail closed in verifySourceWriters.
+	if !primaryChanged && len(s.object["metadata"]) > 0 {
+		var meta struct {
+			Generation int64 `json:"generation"`
+		}
+		if json.Unmarshal(s.object["metadata"], &meta) == nil && meta.Generation == 1 {
+			return false, spec, nil
+		}
+	}
+	return true, noPVCSourceSpecFromDeployment(spec, dep.Spec.Template, p), nil
+}
+
 // noPVCTargetSecretName derives the immutable target profile Secret name.
 // Callers must pass a requestID of at least 40 characters.
 func noPVCTargetSecretName(requestID string) string {
@@ -28,34 +158,59 @@ func noPVCTargetSecretName(requestID string) string {
 }
 
 func plannedNoPVCImageUpgradeTarget(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile, requestID string) (sourceSpec V1Alpha2ClusterSpec, targetProfile V1Alpha2RuntimeProfile, targetSpec V1Alpha2ClusterSpec, err error) {
-	if err := validateGuardProfile(p); err != nil {
-		return sourceSpec, targetProfile, targetSpec, err
-	}
 	c := spec.Workload.PodTemplate.Spec.Containers
-	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || len(c) == 0 {
+	if len(c) == 0 {
 		return sourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires at least one container and runtime profile")
 	}
-	wantImage := c[0].Image
-	if !pinnedGuardImage(wantImage) {
-		return sourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
-	}
-	if len(requestID) < 40 {
-		return sourceSpec, targetProfile, targetSpec, fmt.Errorf("invalid blue-green upgrade request id")
-	}
-
-	// Build source spec matching the currently running immutable profile image.
 	sourceSpec = spec
 	sourceContainers := append([]V1Alpha2Container(nil), c...)
 	sourceContainers[0].Image = p.WriterImage
 	sourceSpec.Workload.PodTemplate.Spec.Containers = sourceContainers
+	return plannedNoPVCBlueGreenTarget(sourceSpec, spec, p, requestID)
+}
+
+func plannedNoPVCBlueGreenTarget(sourceSpec, spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile, requestID string) (outSourceSpec V1Alpha2ClusterSpec, targetProfile V1Alpha2RuntimeProfile, targetSpec V1Alpha2ClusterSpec, err error) {
+	if err := validateGuardProfile(p); err != nil {
+		return outSourceSpec, targetProfile, targetSpec, err
+	}
+	c := spec.Workload.PodTemplate.Spec.Containers
+	srcC := sourceSpec.Workload.PodTemplate.Spec.Containers
+	if spec.PersistentVolume != nil || spec.RuntimeProfileRef == nil || len(c) == 0 || len(srcC) != len(c) {
+		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires at least one container and runtime profile")
+	}
+	wantImage := c[0].Image
+	if !pinnedGuardImage(wantImage) {
+		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
+	}
+	for i := range c {
+		if srcC[i].Name != c[i].Name {
+			return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green container identity changed")
+		}
+		if srcC[i].Image != c[i].Image && !pinnedGuardImage(c[i].Image) {
+			return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
+		}
+	}
+	if len(requestID) < 40 {
+		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("invalid blue-green upgrade request id")
+	}
+	if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
+		return outSourceSpec, targetProfile, targetSpec, err
+	}
 	if err := validateGuardWorkload(sourceSpec, p); err != nil {
-		return sourceSpec, targetProfile, targetSpec, err
+		return outSourceSpec, targetProfile, targetSpec, err
 	}
 
 	secretName := noPVCTargetSecretName(requestID)
 	targetProfile = p
 	targetProfile.WriterImage = wantImage
 	targetProfile.ProfileSecretName = secretName
+	// JSON round-trip canonicalizes non-nil empty slices/maps and raw JSON
+	// whitespace so reflect.DeepEqual against Secret readback always succeeds.
+	var committedTpl V1Alpha2PodTemplate
+	if rawTpl, err := json.Marshal(spec.Workload.PodTemplate); err != nil || json.Unmarshal(rawTpl, &committedTpl) != nil {
+		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("failed to canonicalize committed podTemplate")
+	}
+	targetProfile.CommittedPodTemplate = &committedTpl
 
 	targetSpec = spec
 	targetSpec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{
@@ -63,7 +218,7 @@ func plannedNoPVCImageUpgradeTarget(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeP
 		Key:  runtimeProfileKey(spec.RuntimeProfileRef),
 	}
 	if err := validateGuardWorkload(targetSpec, targetProfile); err != nil {
-		return sourceSpec, targetProfile, targetSpec, err
+		return outSourceSpec, targetProfile, targetSpec, err
 	}
 	return sourceSpec, targetProfile, targetSpec, nil
 }
@@ -105,10 +260,11 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 }
 
 // reconcileNoPVCBlueGreen performs an automated blue-green cutover when a
-// NoPVC RhizaCluster updates its container image to a new @sha256-pinned digest.
-// It reuses the existing verified generation-transition and Service-cutover path
-// with Automatic == nil so there is no failure-grace delay.
-func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, svc object) (resultErr error) {
+// NoPVC RhizaCluster updates its primary/sidecar container image (to a
+// @sha256-pinned digest) or any mutable podTemplate field (env, volumeMounts,
+// probes, resources, etc.). It reuses the existing verified generation-transition
+// and Service-cutover path with Automatic == nil so there is no failure-grace delay.
+func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec, sourceSpecRaw V1Alpha2ClusterSpec, svc object) (resultErr error) {
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
 		return fmt.Errorf("NoPVC blue-green upgrade requires at least one container")
@@ -134,10 +290,9 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return err
 	}
 	store := &V1Alpha2StatusStore{Kube: k}
-	sourceSpecRaw := spec
-	sourceContainers := append([]V1Alpha2Container(nil), spec.Workload.PodTemplate.Spec.Containers...)
-	sourceContainers[0].Image = p.WriterImage
-	sourceSpecRaw.Workload.PodTemplate.Spec.Containers = sourceContainers
+	if err := validateV1Alpha2PodTemplate(sourceSpecRaw.Workload.PodTemplate); err != nil {
+		return err
+	}
 	if err := validateGuardWorkload(sourceSpecRaw, p); err != nil {
 		return err
 	}
@@ -153,7 +308,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	intent := &guardIntent{
 		sourcePods:      sourcePods,
 		version:         p.GuardVersion(),
-		upgradeDigest:   spec.Workload.PodTemplate.Spec.Containers[0].Image,
+		upgradeDigest:   noPVCBlueGreenDigest(spec.Workload.PodTemplate),
 		guardChecks:     sourceWriters,
 		kube:            k,
 		path:            path,
@@ -167,7 +322,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	}
 	requestID := intent.requestID(ref)
 	name := guardTargetPrefix + requestID[:40]
-	_, targetProfile, targetSpec, err := plannedNoPVCImageUpgradeTarget(spec, p, requestID)
+	_, targetProfile, targetSpec, err := plannedNoPVCBlueGreenTarget(sourceSpecRaw, spec, p, requestID)
 	if err != nil {
 		return err
 	}

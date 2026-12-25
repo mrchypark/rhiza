@@ -340,7 +340,7 @@ func TestPrimaryContainerStatusIDReordered(t *testing.T) {
 	}
 }
 
-func TestValidNoPVCImageUpdateRejectsSidecarImageChange(t *testing.T) {
+func TestValidNoPVCImageUpdateSidecarDigestPinned(t *testing.T) {
 	oldImg := "example.com/app@sha256:" + strings.Repeat("1", 64)
 	newImg := "example.com/app@sha256:" + strings.Repeat("2", 64)
 	newSidecar := "example.com/sidecar@sha256:" + strings.Repeat("3", 64)
@@ -349,9 +349,19 @@ func TestValidNoPVCImageUpdateRejectsSidecarImageChange(t *testing.T) {
 	if !validNoPVCImageUpdate(oldW, nextPrimary) {
 		t.Fatalf("expected primary @sha256 image upgrade with unchanged sidecar to be allowed")
 	}
-	nextSidecar := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
-	nextSidecar.PodTemplate.Spec.Containers[1].Image = newSidecar
-	if validNoPVCImageUpdate(oldW, nextSidecar) {
-		t.Fatalf("expected sidecar image change on NoPVC cluster to be rejected")
+	nextSidecarPinned := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
+	nextSidecarPinned.PodTemplate.Spec.Containers[1].Image = newSidecar
+	if !validNoPVCImageUpdate(oldW, nextSidecarPinned) {
+		t.Fatalf("expected @sha256 digest-pinned sidecar image upgrade on NoPVC cluster to be allowed")
+	}
+	nextSidecarMutable := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
+	nextSidecarMutable.PodTemplate.Spec.Containers[1].Image = "example.com/sidecar:v2"
+	if validNoPVCImageUpdate(oldW, nextSidecarMutable) {
+		t.Fatalf("expected mutable tag sidecar image change on NoPVC cluster to be rejected")
+	}
+	nextSidecarZero := V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: sidecarContainers(oldImg)}}}
+	nextSidecarZero.PodTemplate.Spec.Containers[1].Image = "example.com/sidecar@sha256:" + strings.Repeat("0", 64)
+	if validNoPVCImageUpdate(oldW, nextSidecarZero) {
+		t.Fatalf("expected all-zero digest sidecar image change on NoPVC cluster to be rejected")
 	}
 }

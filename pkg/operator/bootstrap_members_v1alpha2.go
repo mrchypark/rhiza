@@ -139,6 +139,9 @@ func V1Alpha2ManagedPodSpec(image, crUID string, containers []V1Alpha2Container,
 			}
 			entry["ports"] = ports
 		}
+		if i > 0 && c.ReadinessProbe != nil {
+			entry["readinessProbe"] = c.ReadinessProbe
+		}
 		main = append(main, entry)
 	}
 	topology := V1Alpha2ManagedTopology(crUID)
@@ -807,7 +810,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 						}
 						continue
 					}
-					if isPrimary && key == "readinessProbe" && len(profiles) > 0 {
+					if key == "readinessProbe" && len(profiles) > 0 {
 						if !embeddedReadinessJSONEqual(raw, wantJSON) {
 							return nil, fmt.Errorf("invalid managed main contract")
 						}
@@ -910,12 +913,15 @@ func normalizeEmbeddedEnvValueFrom(value any) {
 	if !ok {
 		return
 	}
-	field, ok := source["fieldRef"].(map[string]any)
-	if !ok {
-		return
+	if field, ok := source["fieldRef"].(map[string]any); ok {
+		if _, ok := field["apiVersion"]; !ok || field["apiVersion"] == "" {
+			field["apiVersion"] = "v1"
+		}
 	}
-	if _, ok := field["apiVersion"]; !ok || field["apiVersion"] == "" {
-		field["apiVersion"] = "v1"
+	if resField, ok := source["resourceFieldRef"].(map[string]any); ok {
+		if _, ok := resField["divisor"]; !ok || resField["divisor"] == "" || resField["divisor"] == "0" {
+			resField["divisor"] = "1"
+		}
 	}
 }
 
