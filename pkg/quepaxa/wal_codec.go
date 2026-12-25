@@ -4,13 +4,23 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"sync"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/mrchypark/rhiza/pkg/quepaxa/walfb"
 )
 
+const maxPooledWALBuilderCap = 256 << 10
+
+var walFBBuilderPool = sync.Pool{
+	New: func() any {
+		return flatbuffers.NewBuilder(256)
+	},
+}
+
 func encodeRecorderEntry(slot Slot, state ISR, reconfiguration ...bool) []byte {
-	builder := flatbuffers.NewBuilder(256)
+	builder := walFBBuilderPool.Get().(*flatbuffers.Builder)
+	builder.Reset()
 	first := proposalToFlatBuffer(state.FirstCurrent).Pack(builder)
 	current := first
 	if !sameProposal(state.AggregateCurrent, state.FirstCurrent) {
@@ -38,6 +48,10 @@ func encodeRecorderEntry(slot Slot, state ISR, reconfiguration ...bool) []byte {
 	payload := make([]byte, len(magic)+len(builder.FinishedBytes()))
 	copy(payload, magic)
 	copy(payload[len(magic):], builder.FinishedBytes())
+	if cap(builder.Bytes) <= maxPooledWALBuilderCap {
+		builder.Reset()
+		walFBBuilderPool.Put(builder)
+	}
 	return payload
 }
 

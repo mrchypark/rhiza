@@ -28,6 +28,8 @@ type GraphQueryRequest struct {
 
 type GraphReachableRequest = types.GraphReachableRequest
 type GraphReachableResult = types.GraphReachableResult
+type GraphShortestPathRequest = types.GraphShortestPathRequest
+type GraphShortestPathResult = types.GraphShortestPathResult
 
 type GraphStreamReadRequest struct {
 	Stream        string `json:"stream,omitempty"`
@@ -100,7 +102,7 @@ func (s *Server) GraphExecute(ctx context.Context, command types.GraphCommand) (
 	if err != nil {
 		return GraphExecuteResponse{}, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return GraphExecuteResponse{}, err
 	}
@@ -117,6 +119,10 @@ func (s *Server) GraphExecute(ctx context.Context, command types.GraphCommand) (
 		return GraphExecuteResponse{}, err
 	}
 	defer unlock()
+	if b := s.graphBatcher; b != nil && !b.localMode {
+		b.participants.Add(1)
+		defer b.participants.Add(-1)
+	}
 	receipt, found, matches, err := s.graphRequestStatus(ctx, command)
 	if err != nil {
 		return GraphExecuteResponse{}, err
@@ -184,7 +190,7 @@ func (s *Server) graphExecuteManaged(ctx context.Context, command types.GraphCom
 	if err != nil {
 		return GraphExecuteResponse{}, managedGraphExecuteFailure("network_charge", err)
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return GraphExecuteResponse{}, managedGraphExecuteFailure("network_admission", err)
 	}
@@ -368,6 +374,66 @@ func (s *Server) graphReachable(ctx context.Context, request GraphReachableReque
 			return result, fmt.Errorf("%w: %w", ErrReadVersionMismatch, err)
 		default:
 			return GraphReachableResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
+	}
+	return finishRead(ctx, s, request.Consistency, result.AppliedSlot, result, nil)
+}
+
+func (s *Server) handleGraphShortestPath(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodPost, http.MethodGet)
+		return
+	}
+	var request GraphShortestPathRequest
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeHTTPError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	release, err := s.acquireRead(r.Context(), false)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	defer release()
+	result, err := s.graphShortestPath(r.Context(), request)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(result)
+}
+
+func (s *Server) GraphShortestPath(ctx context.Context, request GraphShortestPathRequest) (GraphShortestPathResult, error) {
+	release, err := s.acquireRead(ctx, false)
+	if err != nil {
+		return GraphShortestPathResult{}, err
+	}
+	defer release()
+	return s.graphShortestPath(ctx, request)
+}
+
+func (s *Server) graphShortestPath(ctx context.Context, request GraphShortestPathRequest) (GraphShortestPathResult, error) {
+	if err := materializer.ValidateGraphShortestPathRequest(request); err != nil {
+		return GraphShortestPathResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	ctx, err := s.startRead(ctx, request.Consistency)
+	if err != nil {
+		return GraphShortestPathResult{}, err
+	}
+	result, err := s.material.GraphShortestPath(ctx, request)
+	result.ConsensusTip = uint64(s.core.Tip())
+	if err != nil {
+		if ctx.Err() != nil {
+			return GraphShortestPathResult{}, ctx.Err()
+		}
+		switch {
+		case errors.Is(err, materializer.ErrGraphResourceLimit):
+			return GraphShortestPathResult{}, fmt.Errorf("%w: %w", ErrGraphResourceLimit, err)
+		case errors.Is(err, materializer.ErrReadVersionMismatch):
+			return result, fmt.Errorf("%w: %w", ErrReadVersionMismatch, err)
+		default:
+			return GraphShortestPathResult{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 	}
 	return finishRead(ctx, s, request.Consistency, result.AppliedSlot, result, nil)

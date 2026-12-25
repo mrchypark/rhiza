@@ -99,6 +99,12 @@ func ensureGraphNodePropertyIndexes(graph *graphState, indexes []types.GraphNode
 		return fmt.Errorf("LatticeDB is not open")
 	}
 	for _, index := range indexes {
+		if index.RangeProperty != "" {
+			if err := graph.db.CreateNodeCompositePropertyIndex(index.Label, index.Property, index.RangeProperty); err != nil && !errors.Is(err, latticedb.ErrAlreadyExists) {
+				return fmt.Errorf("create local graph composite index %s.(%s,%s): %w", index.Label, index.Property, index.RangeProperty, err)
+			}
+			continue
+		}
 		if err := graph.db.CreateNodePropertyIndex(index.Label, index.Property); err != nil && !errors.Is(err, latticedb.ErrAlreadyExists) {
 			return fmt.Errorf("create local graph index %s.%s: %w", index.Label, index.Property, err)
 		}
@@ -1570,6 +1576,192 @@ func (m *Materializer) GraphReachable(ctx context.Context, request types.GraphRe
 	return result, nil
 }
 
+func ValidateGraphShortestPathRequest(request types.GraphShortestPathRequest) error {
+	switch request.Direction {
+	case "", types.GraphShortestPathDirectionOutgoing, types.GraphShortestPathDirectionIncoming, types.GraphShortestPathDirectionBoth:
+	default:
+		return fmt.Errorf("invalid graph shortest path direction %q", request.Direction)
+	}
+	if request.StartLabel == "" || request.StartProperty == "" ||
+		request.EndLabel == "" || request.EndProperty == "" ||
+		request.ResultProperty == "" ||
+		request.MaxHops == 0 || uint32(request.MaxHops) > uint32(MaxGraphReachableDepth) ||
+		request.MaxBytes == 0 || request.MaxBytes > uint(MaxResultBytes) {
+		return fmt.Errorf("invalid graph shortest path request")
+	}
+	for _, et := range request.EdgeTypes {
+		if et == "" || !utf8.ValidString(et) {
+			return fmt.Errorf("invalid graph shortest path edge type")
+		}
+	}
+	if _, err := graphArg(request.StartValue); err != nil {
+		return err
+	}
+	if _, err := graphArg(request.EndValue); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveGraphSelector(ctx context.Context, tx *latticedb.Tx, managed bool, label, property string, rawValue, parsedValue any) ([]uint64, error) {
+	if managed {
+		if n, ok := rawValue.(json.Number); ok && !strings.ContainsAny(string(n), ".eE") {
+			if _, exact := parsedValue.(int64); !exact {
+				return nil, fmt.Errorf("graph selector integer exceeds int64")
+			}
+		}
+		return managedGraphStarts(ctx, tx, label, property, parsedValue, graphQueryOptions())
+	}
+	return tx.FindNodesByLabelProperty(label, property, parsedValue, 2)
+}
+
+// GraphShortestPath finds bounded shortest path(s) between two uniquely
+// identified nodes in one immutable LatticeDB read transaction using
+// bidirectional frontier-balanced BFS.
+func (m *Materializer) GraphShortestPath(ctx context.Context, request types.GraphShortestPathRequest) (_ types.GraphShortestPathResult, resultErr error) {
+	if err := ValidateGraphShortestPathRequest(request); err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	startValue, err := graphArg(request.StartValue)
+	if err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	endValue, err := graphArg(request.EndValue)
+	if err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	m.mu.RLock()
+	if err := m.graphReadableLocked(); err != nil {
+		m.mu.RUnlock()
+		return types.GraphShortestPathResult{}, err
+	}
+	m.mu.RUnlock()
+	relay, err := newSnapshotRelay(ctx)
+	if err != nil {
+		if stateErr := m.graphHealth(); stateErr != nil {
+			return types.GraphShortestPathResult{}, stateErr
+		}
+		return types.GraphShortestPathResult{}, err
+	}
+	defer relay.close()
+	m.mu.RLock()
+	if err := m.graphReadableLocked(); err != nil {
+		m.mu.RUnlock()
+		return types.GraphShortestPathResult{}, err
+	}
+	g := m.graph
+	tx, err := g.db.BeginRead()
+	if err != nil {
+		m.mu.RUnlock()
+		return types.GraphShortestPathResult{}, err
+	}
+	appliedSlot := m.tip
+	g.readPins.Add(1)
+	m.mu.RUnlock()
+	defer func() {
+		g.readPins.Done()
+		resultErr = relay.mapError(resultErr)
+		if errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
+			if stateErr := m.graphHealth(); stateErr != nil {
+				resultErr = stateErr
+			}
+		}
+	}()
+	defer tx.Rollback()
+	if request.RequireAppliedSlot != nil && *request.RequireAppliedSlot != appliedSlot {
+		return types.GraphShortestPathResult{AppliedSlot: appliedSlot}, fmt.Errorf("%w: required %d, got %d", ErrReadVersionMismatch, *request.RequireAppliedSlot, appliedSlot)
+	}
+	managed := graphProtocol(m.managedProtocol)
+	starts, err := resolveGraphSelector(relay.ctx, tx, managed, request.StartLabel, request.StartProperty, request.StartValue, startValue)
+	if err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	ends, err := resolveGraphSelector(relay.ctx, tx, managed, request.EndLabel, request.EndProperty, request.EndValue, endValue)
+	if err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	result := types.GraphShortestPathResult{
+		Paths:       []types.GraphShortestPath{},
+		StartFound:  len(starts) != 0,
+		EndFound:    len(ends) != 0,
+		AppliedSlot: appliedSlot,
+	}
+	if len(starts) == 0 || len(ends) == 0 {
+		return result, nil
+	}
+	if len(starts) != 1 {
+		return types.GraphShortestPathResult{}, fmt.Errorf("start selector matched more than one node")
+	}
+	if len(ends) != 1 {
+		return types.GraphShortestPathResult{}, fmt.Errorf("end selector matched more than one node")
+	}
+	dir := latticedb.SearchGraphOutgoing
+	switch request.Direction {
+	case types.GraphShortestPathDirectionIncoming:
+		dir = latticedb.SearchGraphIncoming
+	case types.GraphShortestPathDirectionBoth:
+		dir = latticedb.SearchGraphBoth
+	}
+	opts := latticedb.ShortestPathOptions{
+		EdgeTypes: slices.Clone(request.EdgeTypes),
+		Direction: dir,
+		MaxHops:   request.MaxHops,
+		AllPaths:  request.AllPaths,
+		MaxWork:   uint64(MaxGraphQueryWork),
+		MaxBytes:  uint64(request.MaxBytes),
+	}
+	rawPaths, err := tx.ShortestPathContext(relay.ctx, starts[0], ends[0], opts)
+	if err != nil {
+		if errors.Is(err, latticedb.ErrResourceLimit) {
+			return types.GraphShortestPathResult{}, fmt.Errorf("%w: %w", ErrGraphResourceLimit, err)
+		}
+		return types.GraphShortestPathResult{}, err
+	}
+	valueCache := make(map[uint64]any)
+	encodedBytes := 2 // JSON array brackets.
+	for _, raw := range rawPaths {
+		values := make([]any, 0, len(raw.NodeIDs))
+		for _, id := range raw.NodeIDs {
+			val, cached := valueCache[id]
+			if !cached {
+				node, err := tx.GetNode(id)
+				if err != nil {
+					return types.GraphShortestPathResult{}, err
+				}
+				if node == nil {
+					return types.GraphShortestPathResult{}, fmt.Errorf("shortest path node %d disappeared", id)
+				}
+				var ok bool
+				val, ok = node.Properties[request.ResultProperty]
+				if !ok {
+					return types.GraphShortestPathResult{}, fmt.Errorf("shortest path node %d is missing result property %q", id, request.ResultProperty)
+				}
+				if size, err := encodedJSONSize(val); err != nil {
+					return types.GraphShortestPathResult{}, err
+				} else if size > MaxCellBytes {
+					return types.GraphShortestPathResult{}, ErrGraphResourceLimit
+				}
+				valueCache[id] = val
+			}
+			values = append(values, val)
+		}
+		item := types.GraphShortestPath{Values: values, Hops: raw.Hops}
+		itemBytes, err := encodedJSONSize(item)
+		if err != nil {
+			return types.GraphShortestPathResult{}, err
+		}
+		if len(result.Paths) != 0 {
+			itemBytes++
+		}
+		encodedBytes += itemBytes
+		if encodedBytes > int(request.MaxBytes) {
+			return types.GraphShortestPathResult{}, ErrGraphResourceLimit
+		}
+		result.Paths = append(result.Paths, item)
+	}
+	return result, nil
+}
+
 func containsGraphLabel(labels []string, target string) bool { return slices.Contains(labels, target) }
 
 func matchesGraphProperties(properties map[string]any, filters map[string]any) bool {
@@ -1744,19 +1936,25 @@ func (m *Materializer) GraphRequestStatus(_ context.Context, command types.Graph
 	if err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
+	if m.commitUnknown {
+		return types.MutationReceipt{}, false, false, ErrGraphCommitUnknown
+	}
 	g := m.graph
-	if err := m.graphReadableLocked(); err != nil {
-		return types.MutationReceipt{}, false, false, err
+	if g == nil || g.db == nil {
+		return types.MutationReceipt{}, false, false, errGraphNotOpen
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	if err := m.graphReadableUnderReceiptLock(g); err != nil {
+		return types.MutationReceipt{}, false, false, err
+	}
 	request, found, err := g.request(command.RequestID)
 	if err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
-	if !found || m.tip > request.Receipt.RetryThroughSlot {
+	if !found || (m.applying.Load() && request.Receipt.Slot > m.tip) || m.tip > request.Receipt.RetryThroughSlot {
 		return types.MutationReceipt{}, false, true, nil
 	}
 	return request.Receipt, true, request.Fingerprint == fingerprint, nil
@@ -1781,6 +1979,29 @@ func (m *Materializer) graphHealth() error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.graphReadableLocked()
+}
+
+// graphReadableUnderReceiptLock checks graph state while m.receiptMu.RLock() and g.mu.RLock() are held.
+func (m *Materializer) graphReadableUnderReceiptLock(g *graphState) error {
+	if g.commitUnknown {
+		return ErrGraphCommitUnknown
+	}
+	if m.applying.Load() {
+		return nil
+	}
+	if g.pending != nil {
+		return fmt.Errorf("%w: slot %d", ErrGraphApplyPending, g.pending.Slot)
+	}
+	if g.tip > m.tip {
+		return fmt.Errorf("%w: graph materializer tip %d ahead of SQLite tip %d", ErrGraphApplyPending, g.tip, m.tip)
+	}
+	if g.tip < m.tip {
+		return fmt.Errorf("graph materializer tip %d does not match SQLite tip %d", g.tip, m.tip)
+	}
+	if graphProtocol(m.managedProtocol) && m.sqliteGraphHistory != g.history {
+		return fmt.Errorf("paired graph history mismatch")
+	}
+	return nil
 }
 
 // graphReadableLocked is called while m.mu is held. Graph state is protected

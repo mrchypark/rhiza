@@ -85,3 +85,115 @@ func TestSQLFingerprintIncludesStatementPreconditions(t *testing.T) {
 		t.Fatal("statement precondition did not change request fingerprint")
 	}
 }
+
+func TestEncodeSQLBatchItemWithFingerprintEquivalence(t *testing.T) {
+	rowsOne, retTwo := int64(1), int64(2)
+	colIdx := 0
+	longReqID := string(bytes.Repeat([]byte{'r'}, 200))
+	cases := []struct {
+		name string
+		cmd  SQLCommand
+	}{
+		{
+			name: "empty-request-id",
+			cmd:  SQLCommand{SQL: "INSERT INTO t VALUES (1, 'a')"},
+		},
+		{
+			name: "non-empty-request-id-with-params",
+			cmd: SQLCommand{
+				RequestID: "req-123",
+				SQL:       "INSERT INTO t VALUES (?, ?, ?, ?, ?)",
+				Args: []any{
+					int64(42),
+					3.14,
+					float64(0),
+					[]byte{0x00, 0xff, 0x10},
+					map[string]any{"k": []any{true, nil, map[string]any{"$rhiza_blob": "AQID"}}},
+				},
+				WantRows:   true,
+				RequireOne: true,
+			},
+		},
+		{
+			name: "long-request-id-multibyte-uvarint",
+			cmd: SQLCommand{
+				RequestID: longReqID,
+				SQL:       "DELETE FROM t WHERE id = ?",
+				Args:      []any{"abc"},
+			},
+		},
+		{
+			name: "statements-with-preconditions-and-output-refs",
+			cmd: SQLCommand{
+				RequestID: "tx-req",
+				Statements: []SQLStatement{
+					{
+						SQL:                  "INSERT INTO parent(name) VALUES (?) RETURNING id",
+						Args:                 []any{"alice"},
+						WantRows:             true,
+						ExpectedReturnedRows: &retTwo,
+					},
+					{
+						SQL:                  "INSERT INTO child(parent_id, payload) VALUES (?, ?)",
+						Args:                 []any{nil, []byte{1, 2, 3}},
+						ExpectedRowsAffected: &rowsOne,
+						OutputRefs: []SQLStatementOutputRef{
+							{ArgIndex: 0, StatementIndex: 0, ColumnName: "id", ColumnIndex: &colIdx},
+							{ArgIndex: 0, StatementIndex: 0, ColumnName: "fallback"},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "migration",
+			cmd: SQLCommand{
+				RequestID: "mig-1",
+				Statements: []SQLStatement{
+					{SQL: "CREATE TABLE t (id INTEGER PRIMARY KEY)"},
+				},
+				Migration: &SQLMigration{
+					Version:  1,
+					Name:     "init",
+					Checksum: "deadbeef",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantEncoded, err := EncodeSQLBatchItem(tc.cmd)
+			if err != nil {
+				t.Fatalf("EncodeSQLBatchItem: %v", err)
+			}
+			wantFP, err := SQLFingerprint(tc.cmd)
+			if err != nil {
+				t.Fatalf("SQLFingerprint: %v", err)
+			}
+			gotEncoded, gotFP, err := EncodeSQLBatchItemWithFingerprint(tc.cmd)
+			if err != nil {
+				t.Fatalf("EncodeSQLBatchItemWithFingerprint: %v", err)
+			}
+			if !bytes.Equal(gotEncoded, wantEncoded) {
+				t.Fatalf("encoded bytes mismatch:\n got=%x\nwant=%x", gotEncoded, wantEncoded)
+			}
+			if gotFP != wantFP {
+				t.Fatalf("fingerprint mismatch: got=%x want=%x", gotFP, wantFP)
+			}
+		})
+	}
+
+	t.Run("error-cases", func(t *testing.T) {
+		badCases := []SQLCommand{
+			{RequestID: "bad-type", Args: []any{make(chan int)}},
+			{RequestID: "bad-blob", Args: []any{map[string]any{"$rhiza_blob": "!!!"}}},
+			{RequestID: "too-many-stmts", Statements: make([]SQLStatement, commandSQLStatements+1)},
+		}
+		for _, bad := range badCases {
+			if _, _, err := EncodeSQLBatchItemWithFingerprint(bad); err == nil {
+				t.Fatalf("expected error for %q", bad.RequestID)
+			}
+		}
+	})
+}

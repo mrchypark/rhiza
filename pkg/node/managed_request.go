@@ -166,6 +166,7 @@ func retainedRequestKind(kind string) (types.MutationKind, error) {
 // RetainedRequest is a local observation. Absence is unknown/expired, not
 // evidence of no effect, and it neither acquires quorum nor submits a command.
 func (n *Node) RetainedRequest(ctx context.Context, kind, rawID string) (materializer.RequestOriginal, bool, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	k, err := retainedRequestKind(kind)
 	if err != nil {
 		return materializer.RequestOriginal{}, false, err
@@ -193,6 +194,7 @@ func (n *Node) RetainedRequest(ctx context.Context, kind, rawID string) (materia
 // ResolveRequest learns/replays an existing position and confirms its configured
 // durability. It never calls an application proposal or accepts caller payload.
 func (n *Node) ResolveRequest(ctx context.Context, kind, rawID string) (ManagedRequestResolution, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	unknown := func(cause error) (ManagedRequestResolution, error) {
 		return ManagedRequestResolution{}, &network.CommitUnknownError{RequestID: rawID, Cause: cause}
 	}

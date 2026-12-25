@@ -8,9 +8,12 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
-COPY . .
+COPY *.go ./
+COPY cmd ./cmd
+COPY internal ./internal
+COPY pkg ./pkg
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags s3,gcs,azure -trimpath -ldflags='-s -w' -o rhiza-operator ./cmd/rhiza-operator && \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags s3,gcs,azure -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o rhiza-operator ./cmd/rhiza-operator && \
     mkdir -p /out/usr/local/bin && \
     cp rhiza-operator /out/usr/local/bin/rhiza-operator && \
     ln -s rhiza-operator /out/usr/local/bin/rhiza-ha-init

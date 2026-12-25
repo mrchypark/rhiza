@@ -48,23 +48,27 @@ func OpenManagedSQLKVWithAppendOnlyOriginals(path string, readers int, window ..
 	return openWithProtocol(path, readers, sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol, window...)
 }
 
-func insertRequestOriginal(ctx context.Context, tx *sql.Tx, kind types.MutationKind, id string, slot uint64, index uint32, execution []byte) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO _rhiza_request_original(kind,request_id,commit_slot,batch_index,execution) VALUES(?,?,?,?,?)`, kind, id, slot, index, execution); err != nil {
+func insertRequestOriginal(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, kind types.MutationKind, id string, slot uint64, index uint32, execution []byte) error {
+	if _, err := execKV(ctx, tx, prepared, `INSERT INTO _rhiza_request_original(kind,request_id,commit_slot,batch_index,execution) VALUES(?,?,?,?,?)`, kind, id, slot, index, execution); err != nil {
 		return err
 	}
-	return adjustOriginalBytes(ctx, tx, int64(len(execution)))
+	return adjustOriginalBytes(ctx, tx, prepared, int64(len(execution)))
 }
 
-func adjustOriginalBytes(ctx context.Context, tx *sql.Tx, delta int64) error {
+func adjustOriginalBytes(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, delta int64) error {
+	row, err := queryKVRow(ctx, tx, prepared, `SELECT value FROM _rhiza_meta WHERE key='request_original_bytes'`)
+	if err != nil {
+		return err
+	}
 	var raw string
-	if err := tx.QueryRowContext(ctx, `SELECT value FROM _rhiza_meta WHERE key='request_original_bytes'`).Scan(&raw); err != nil {
+	if err := row.Scan(&raw); err != nil {
 		return err
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || n < 0 || (delta < 0 && n < -delta) || (delta > 0 && n > math.MaxInt64-delta) {
 		return fmt.Errorf("invalid retained original byte accounting")
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE _rhiza_meta SET value=? WHERE key='request_original_bytes'`, strconv.FormatInt(n+delta, 10))
+	_, err = execKV(ctx, tx, prepared, `UPDATE _rhiza_meta SET value=? WHERE key='request_original_bytes'`, strconv.FormatInt(n+delta, 10))
 	return err
 }
 
@@ -102,10 +106,7 @@ func scanRequestOriginal(scanner interface{ Scan(...any) error }, tip, window ui
 		if out.Receipt.Status == types.MutationRejected && (out.Receipt.RowsAffected != 0 || out.Receipt.LastInsertID != 0 || len(result) != 0 || (out.Receipt.ErrorCode != types.MutationErrorCodeExecutionFailed && out.Receipt.ErrorCode != types.MutationErrorCodePreconditionFailed && out.Receipt.ErrorCode != types.MutationErrorCodeResultRetentionFull)) {
 			return RequestOriginal{}, fmt.Errorf("invalid rejected SQL original")
 		}
-		canonical, err = types.EncodeSQLBatchItem(command)
-		if err == nil {
-			actual, err = types.SQLFingerprint(command)
-		}
+		canonical, actual, err = types.EncodeSQLBatchItemWithFingerprint(command)
 		out.SQL = &command
 		out.CanonicalOriginal = bytes.Clone(canonical)
 		if err == nil && len(result) != 0 {

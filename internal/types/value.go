@@ -213,6 +213,47 @@ type GraphReachableResult struct {
 	ConsensusTip uint64               `json:"consensus_tip"`
 }
 
+const (
+	GraphShortestPathDirectionOutgoing = "outgoing"
+	GraphShortestPathDirectionIncoming = "incoming"
+	GraphShortestPathDirectionBoth     = "both"
+)
+
+// GraphShortestPathRequest describes a bounded bidirectional BFS shortest-path
+// search between two uniquely identified nodes in one pinned read snapshot.
+type GraphShortestPathRequest struct {
+	StartLabel    string   `json:"start_label"`
+	StartProperty string   `json:"start_property"`
+	StartValue    any      `json:"start_value"`
+	EndLabel      string   `json:"end_label"`
+	EndProperty   string   `json:"end_property"`
+	EndValue      any      `json:"end_value"`
+	EdgeTypes     []string `json:"edge_types,omitempty"`
+	// Direction is "outgoing" when empty, "incoming", or "both".
+	Direction      string `json:"direction,omitempty"`
+	ResultProperty string `json:"result_property"`
+	MaxHops        uint8  `json:"max_hops"`
+	AllPaths       bool   `json:"all_paths,omitempty"`
+	// MaxBytes bounds the JSON encoding of Paths.
+	MaxBytes    uint   `json:"max_bytes"`
+	Consistency string `json:"consistency,omitempty"`
+	// RequireAppliedSlot requires an exact local materializer version.
+	RequireAppliedSlot *uint64 `json:"require_applied_slot,omitempty"`
+}
+
+type GraphShortestPath struct {
+	Values []any `json:"values"`
+	Hops   uint8 `json:"hops"`
+}
+
+type GraphShortestPathResult struct {
+	Paths        []GraphShortestPath `json:"paths"`
+	StartFound   bool                `json:"start_found"`
+	EndFound     bool                `json:"end_found"`
+	AppliedSlot  uint64              `json:"applied_slot"`
+	ConsensusTip uint64              `json:"consensus_tip"`
+}
+
 func BatchEncodedSize(magicBytes int, items [][]byte) int {
 	size := magicBytes + 2
 	for _, item := range items {
@@ -231,6 +272,17 @@ func FingerprintBatchItem(domain string, item []byte) [32]byte {
 	h.Write(item)
 	var fingerprint [32]byte
 	copy(fingerprint[:], h.Sum(nil))
+	return fingerprint
+}
+
+var sqlFingerprintPrefix = [12]byte{'r', 'h', 'i', 'z', 'a', '/', 's', 'q', 'l', 0, sqlItemTag, 0}
+
+func fingerprintSQLBody(body []byte) [32]byte {
+	h := sha256.New()
+	h.Write(sqlFingerprintPrefix[:])
+	h.Write(body)
+	var fingerprint [32]byte
+	h.Sum(fingerprint[:0])
 	return fingerprint
 }
 

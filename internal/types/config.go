@@ -29,9 +29,12 @@ const (
 )
 
 // GraphNodePropertyIndex is node-local derived state rebuilt when a materializer is replaced.
+// When RangeProperty is empty, Rhiza creates a single-property ordered index on (Label, Property).
+// When RangeProperty is non-empty, Rhiza creates a composite (Property, RangeProperty) index on Label.
 type GraphNodePropertyIndex struct {
-	Label    string `json:"label"`
-	Property string `json:"property"`
+	Label         string `json:"label"`
+	Property      string `json:"property"`
+	RangeProperty string `json:"range_property,omitempty"`
 }
 
 // ExecutionConfig holds runtime configuration.
@@ -124,4 +127,12 @@ type ExecutionConfig struct {
 	MaxGraphQueryWork             int           `json:"max_graph_query_work,omitempty"`
 	MaxGraphPropertyIndexes       int           `json:"max_graph_property_indexes,omitempty"`
 	ExperimentalQueryBatchTimeout time.Duration `json:"experimental_query_batch_timeout,omitempty"`
+	WALSyncInterval               time.Duration `json:"wal_sync_interval,omitempty"`
+	WALGroupCommitDelay           time.Duration `json:"wal_group_commit_delay,omitempty"`
+	WALAsyncPeriodicSync          bool          `json:"wal_async_periodic_sync,omitempty"`
+	GenerationGuardLeaseTTL       time.Duration `json:"generation_guard_lease_ttl,omitempty"`
+	AdmissionLeaseTTL             time.Duration `json:"admission_lease_ttl,omitempty"`
+	ObjStoreFlushMaxSlots         int           `json:"objstore_flush_max_slots,omitempty"`
+	ObjStoreFlushMaxBytes         int64         `json:"objstore_flush_max_bytes,omitempty"`
+	MaxUnflushedWALBytes          int64         `json:"max_unflushed_bytes,omitempty"`
 }

@@ -454,227 +454,238 @@ func TestNodeOpenCatchUpRepairsHeldLearnGapForConcurrentKVCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const clusterID = "learn-gap-lifecycle"
-	ids := []quepaxa.NodeID{"n1", "n2", "n3"}
-	tokens := map[quepaxa.NodeID]string{"n1": "gap-peer-n1", "n2": "gap-peer-n2", "n3": "gap-peer-n3"}
-	addresses := make(map[quepaxa.NodeID]string, len(ids))
-	for _, id := range ids {
-		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addresses[id] = conn.LocalAddr().String()
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	members := make([]quepaxa.Member, 0, len(ids))
-	for _, id := range ids {
-		member := peerMember(clusterID, id, tokens[id])
-		member.PeerURL = "quic://" + addresses[id]
-		members = append(members, member)
-	}
-
-	nodes := make([]*Node, 0, len(ids))
-	var releaseOnce sync.Once
-	var releaseLower chan struct{}
-	var restoreHook func()
-	releaseHeldLower := func() {
-		if releaseLower != nil {
-			releaseOnce.Do(func() { close(releaseLower) })
-		}
-	}
-	t.Cleanup(func() {
-		releaseHeldLower()
-		if restoreHook != nil {
-			restoreHook()
-		}
-		// Observe the certified state while all peers remain available, then
-		// exercise the same existing durability/checkpoint preparation path that
-		// Node.Shutdown uses before shutting nodes down sequentially.
-		for i, node := range nodes {
-			logNodeCheckpointObservation(t, ids[i], node, ctx)
-		}
-		prepareCtx, stopPrepare := context.WithTimeout(ctx, 10*time.Second)
-		for _, node := range nodes {
-			if node.checkpointer != nil {
-				node.checkpointer.Stop()
-			}
-		}
-		for i, node := range nodes {
-			if err := prepareNodeCheckpointBeforeShutdown(prepareCtx, node, t.TempDir()); err != nil {
-				t.Errorf("prepare node %s durability before sequential shutdown: %v", ids[i], err)
-			}
-		}
-		stopPrepare()
-		for i := len(nodes) - 1; i >= 0; i-- {
-			logNodeCheckpointObservation(t, ids[i], nodes[i], ctx)
-			if err := nodes[i].Shutdown(); err != nil {
-				t.Errorf("shutdown node %s: %v", ids[i], err)
-			}
-		}
-	})
-
-	prefix := fmt.Sprintf("rhiza-learn-gap/%d", time.Now().UnixNano())
-	for _, id := range ids {
-		config := &types.ExecutionConfig{
-			DataDir: t.TempDir(), ClusterID: clusterID, NodeID: types.NodeID(id),
-			PeerAddr: addresses[id], PeerToken: tokens[id], Members: members,
-			ObjStoreProvider: "s3", ObjStoreEndpoint: endpoint, ObjStoreBucket: bucket,
-			ObjStorePrefix: prefix, ObjStoreRegion: region, ObjStoreInsecure: true,
-			ObjStoreAccessKey: gateway.AccessKey, ObjStoreSecretKey: gateway.SecretKey,
-			ObjStoreSyncInterval: time.Hour, ObjStoreDurability: types.ObjectStoreDurabilityAsync,
-		}
-		node := New(config)
-		nodes = append(nodes, node)
-		if err := node.Open(ctx); err != nil {
-			t.Fatalf("open node %s: %v", id, err)
-		}
-	}
-	if err := waitForNodeReadiness(ctx, nodes); err != nil {
-		t.Fatal(err)
-	}
-
-	apis := make([]*network.Server, len(nodes))
-	for i, node := range nodes {
-		api, err := node.API()
-		if err != nil {
-			t.Fatalf("get API for %s: %v", ids[i], err)
-		}
-		apis[i] = api
-	}
-
-	const lowerTimeout = 300 * time.Millisecond
-	lowerSlot := nodes[0].core.Tip() + 1
-	releaseLower = make(chan struct{})
-	lowerReceived := make(chan string, 2)
-	var eventMu sync.Mutex
-	applyComplete := make(map[string]bool)
-	responseBeforeApply := make([]string, 0, 1)
-	var lowerHoldMu sync.Mutex
-	lowerHeld := make(map[string]bool, 2)
-	restoreHook = localtesthooks.Set(func(event string) {
-		key := foregroundLearnEventKey(event)
-		if strings.HasPrefix(event, "network:learned:phase=received:") {
-			if (key == fmt.Sprintf("n2:%d", lowerSlot) || key == fmt.Sprintf("n3:%d", lowerSlot)) && strings.Contains(event, ":sender=n1:") {
-				lowerHoldMu.Lock()
-				first := !lowerHeld[key]
-				lowerHeld[key] = true
-				lowerHoldMu.Unlock()
-				if first {
-					lowerReceived <- event
+	for _, durability := range []types.ObjectStoreDurability{types.ObjectStoreDurabilityBeforeAck, types.ObjectStoreDurabilityAsync} {
+		t.Run(string(durability), func(t *testing.T) {
+			const clusterID = "learn-gap-lifecycle"
+			ids := []quepaxa.NodeID{"n1", "n2", "n3"}
+			tokens := map[quepaxa.NodeID]string{"n1": "gap-peer-n1", "n2": "gap-peer-n2", "n3": "gap-peer-n3"}
+			addresses := make(map[quepaxa.NodeID]string, len(ids))
+			for _, id := range ids {
+				conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
 				}
-				<-releaseLower
+				addresses[id] = conn.LocalAddr().String()
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if strings.HasPrefix(event, "network:learned:phase=apply-complete:") || strings.HasPrefix(event, "network:learned:phase=response-written:") {
-			key := foregroundLearnEventKey(event)
-			eventMu.Lock()
-			defer eventMu.Unlock()
-			if strings.HasPrefix(event, "network:learned:phase=apply-complete:") {
-				applyComplete[key] = true
-			} else if !applyComplete[key] {
-				responseBeforeApply = append(responseBeforeApply, event)
+			members := make([]quepaxa.Member, 0, len(ids))
+			for _, id := range ids {
+				member := peerMember(clusterID, id, tokens[id])
+				member.PeerURL = "quic://" + addresses[id]
+				members = append(members, member)
 			}
-		}
-	})
 
-	lowerCtx, cancelLower := context.WithTimeout(ctx, lowerTimeout)
-	lowerResult := make(chan error, 1)
-	go func() {
-		_, err := apis[0].KVPut(lowerCtx, network.KVMutationRequest{
-			RequestID: "learn-gap-lower", Key: "learn-gap-lower", Value: []byte("lower-prefix"),
-		})
-		lowerResult <- err
-	}()
-	for range 2 {
-		select {
-		case <-lowerReceived:
-		case <-ctx.Done():
-			cancelLower()
-			t.Fatalf("did not hold both lower learned handlers: %v", ctx.Err())
-		}
-	}
-	var lowerErr error
-	select {
-	case lowerErr = <-lowerResult:
-	case <-ctx.Done():
-		cancelLower()
-		t.Fatalf("lower API call did not return: %v", ctx.Err())
-	}
-	if !errors.Is(lowerErr, network.ErrCommitUnknown) || !errors.Is(lowerErr, context.DeadlineExceeded) {
-		t.Fatalf("lower API error=%v, want retained CommitUnknown caused by the bounded deadline", lowerErr)
-	}
-	if !nodes[0].core.IsDecided(lowerSlot) {
-		t.Fatalf("leader did not certify lower slot %d after failed call: %v", lowerSlot, lowerErr)
-	}
-	cancelLower()
-	t.Logf("retained lower-call failure at slot %d: %v", lowerSlot, lowerErr)
-	if err := waitForNodeTip(ctx, nodes, lowerSlot); err != nil {
-		t.Fatalf("automatic Node catch-up did not install lower slot while learned handlers remained held: %v", err)
-	}
-	for i, api := range apis {
-		got, err := api.KVGet(ctx, network.KVGetRequest{Key: "learn-gap-lower", Consistency: "local"})
-		if err != nil || !got.Found || string(got.Value) != "lower-prefix" {
-			t.Fatalf("lower-prefix readback on %s: found=%t value=%q error=%v", ids[i], got.Found, got.Value, err)
-		}
-	}
-	// Releasing the held requests only after the catch-up and lower readback
-	// checks proves the background worker repaired the gap first. The canceled
-	// lower RPCs need not emit an apply or response event.
-	releaseHeldLower()
-
-	const concurrentCalls = 16
-	start := make(chan struct{})
-	type callResult struct {
-		index int
-		err   error
-	}
-	results := make(chan callResult, concurrentCalls)
-	for i := 0; i < concurrentCalls; i++ {
-		go func(index int) {
-			<-start
-			callCtx, stop := context.WithTimeout(ctx, 30*time.Second)
-			defer stop()
-			key := fmt.Sprintf("learn-gap-high-%02d", index)
-			_, err := apis[0].KVPut(callCtx, network.KVMutationRequest{
-				RequestID: key, Key: key, Value: []byte(fmt.Sprintf("payload-%02d", index)),
+			nodes := make([]*Node, 0, len(ids))
+			var releaseOnce sync.Once
+			var releaseLower chan struct{}
+			var restoreHook func()
+			releaseHeldLower := func() {
+				if releaseLower != nil {
+					releaseOnce.Do(func() { close(releaseLower) })
+				}
+			}
+			t.Cleanup(func() {
+				releaseHeldLower()
+				if restoreHook != nil {
+					restoreHook()
+				}
+				// Observe the certified state while all peers remain available, then
+				// exercise the same existing durability/checkpoint preparation path that
+				// Node.Shutdown uses before shutting nodes down sequentially.
+				for i, node := range nodes {
+					logNodeCheckpointObservation(t, ids[i], node, ctx)
+				}
+				prepareCtx, stopPrepare := context.WithTimeout(ctx, 10*time.Second)
+				for _, node := range nodes {
+					if node.checkpointer != nil {
+						node.checkpointer.Stop()
+					}
+				}
+				for i, node := range nodes {
+					if err := prepareNodeCheckpointBeforeShutdown(prepareCtx, node, t.TempDir()); err != nil {
+						t.Errorf("prepare node %s durability before sequential shutdown: %v", ids[i], err)
+					}
+				}
+				stopPrepare()
+				for i := len(nodes) - 1; i >= 0; i-- {
+					logNodeCheckpointObservation(t, ids[i], nodes[i], ctx)
+					if err := nodes[i].Shutdown(); err != nil {
+						t.Errorf("shutdown node %s: %v", ids[i], err)
+					}
+				}
 			})
-			results <- callResult{index: index, err: err}
-		}(i)
-	}
-	close(start)
-	for range concurrentCalls {
-		select {
-		case result := <-results:
-			if result.err != nil {
-				t.Errorf("concurrent API call %d: %v", result.index, result.err)
-			}
-		case <-ctx.Done():
-			t.Fatalf("only collected concurrent API results before timeout: %v", ctx.Err())
-		}
-	}
 
-	if err := waitForNodeTip(ctx, nodes, nodes[0].core.Tip()); err != nil {
-		t.Fatal(err)
-	}
-	for call := 0; call < concurrentCalls; call++ {
-		key := fmt.Sprintf("learn-gap-high-%02d", call)
-		want := fmt.Sprintf("payload-%02d", call)
-		for i, api := range apis {
-			got, err := api.KVGet(ctx, network.KVGetRequest{Key: key, Consistency: "local"})
-			if err != nil || !got.Found || string(got.Value) != want {
-				t.Fatalf("read back %s on %s: found=%t value=%q want=%q error=%v", key, ids[i], got.Found, got.Value, want, err)
+			prefix := fmt.Sprintf("rhiza-learn-gap-%s/%d", durability, time.Now().UnixNano())
+			for _, id := range ids {
+				config := &types.ExecutionConfig{
+					DataDir: t.TempDir(), ClusterID: clusterID, NodeID: types.NodeID(id),
+					PeerAddr: addresses[id], PeerToken: tokens[id], Members: members,
+					ObjStoreProvider: "s3", ObjStoreEndpoint: endpoint, ObjStoreBucket: bucket,
+					ObjStorePrefix: prefix, ObjStoreRegion: region, ObjStoreInsecure: true,
+					ObjStoreAccessKey: gateway.AccessKey, ObjStoreSecretKey: gateway.SecretKey,
+					ObjStoreSyncInterval: time.Hour, ObjStoreDurability: durability,
+				}
+				node := New(config)
+				nodes = append(nodes, node)
+				if err := node.Open(ctx); err != nil {
+					t.Fatalf("open node %s: %v", id, err)
+				}
 			}
-		}
+			if err := waitForNodeReadiness(ctx, nodes); err != nil {
+				t.Fatal(err)
+			}
+
+			apis := make([]*network.Server, len(nodes))
+			for i, node := range nodes {
+				api, err := node.API()
+				if err != nil {
+					t.Fatalf("get API for %s: %v", ids[i], err)
+				}
+				apis[i] = api
+			}
+
+			const lowerTimeout = 300 * time.Millisecond
+			lowerSlot := nodes[0].core.Tip() + 1
+			releaseLower = make(chan struct{})
+			lowerReceived := make(chan string, 2)
+			var eventMu sync.Mutex
+			applyComplete := make(map[string]bool)
+			responseBeforeApply := make([]string, 0, 1)
+			var lowerHoldMu sync.Mutex
+			lowerHeld := make(map[string]bool, 2)
+			restoreHook = localtesthooks.Set(func(event string) {
+				key := foregroundLearnEventKey(event)
+				if strings.HasPrefix(event, "network:learned:phase=received:") {
+					if (key == fmt.Sprintf("n2:%d", lowerSlot) || key == fmt.Sprintf("n3:%d", lowerSlot)) && strings.Contains(event, ":sender=n1:") {
+						lowerHoldMu.Lock()
+						first := !lowerHeld[key]
+						lowerHeld[key] = true
+						lowerHoldMu.Unlock()
+						if first {
+							lowerReceived <- event
+						}
+						<-releaseLower
+					}
+				}
+				if strings.HasPrefix(event, "network:learned:phase=apply-complete:") || strings.HasPrefix(event, "network:learned:phase=response-written:") {
+					key := foregroundLearnEventKey(event)
+					eventMu.Lock()
+					defer eventMu.Unlock()
+					if strings.HasPrefix(event, "network:learned:phase=apply-complete:") {
+						applyComplete[key] = true
+					} else if !applyComplete[key] {
+						responseBeforeApply = append(responseBeforeApply, event)
+					}
+				}
+			})
+
+			lowerCtx, cancelLower := context.WithTimeout(ctx, lowerTimeout)
+			lowerResult := make(chan error, 1)
+			go func() {
+				_, err := apis[0].KVPut(lowerCtx, network.KVMutationRequest{
+					RequestID: "learn-gap-lower", Key: "learn-gap-lower", Value: []byte("lower-prefix"),
+				})
+				lowerResult <- err
+			}()
+			for range 2 {
+				select {
+				case <-lowerReceived:
+				case <-ctx.Done():
+					cancelLower()
+					t.Fatalf("did not hold both lower learned handlers: %v", ctx.Err())
+				}
+			}
+			var lowerErr error
+			select {
+			case lowerErr = <-lowerResult:
+			case <-ctx.Done():
+				cancelLower()
+				t.Fatalf("lower API call did not return: %v", ctx.Err())
+			}
+			if !errors.Is(lowerErr, network.ErrCommitUnknown) || !errors.Is(lowerErr, context.DeadlineExceeded) {
+				t.Fatalf("lower API error=%v, want retained CommitUnknown caused by the bounded deadline", lowerErr)
+			}
+			if !nodes[0].core.IsDecided(lowerSlot) {
+				t.Fatalf("leader did not certify lower slot %d after failed call: %v", lowerSlot, lowerErr)
+			}
+			cancelLower()
+			t.Logf("retained lower-call failure at slot %d: %v", lowerSlot, lowerErr)
+			if err := waitForNodeTip(ctx, nodes, lowerSlot); err != nil {
+				t.Fatalf("automatic Node catch-up did not install lower slot while learned handlers remained held: %v", err)
+			}
+			for i, api := range apis {
+				got, err := api.KVGet(ctx, network.KVGetRequest{Key: "learn-gap-lower", Consistency: "local"})
+				if err != nil || !got.Found || string(got.Value) != "lower-prefix" {
+					t.Fatalf("lower-prefix readback on %s: found=%t value=%q error=%v", ids[i], got.Found, got.Value, err)
+				}
+			}
+			// Releasing the held requests only after the catch-up and lower readback
+			// checks proves the background worker repaired the gap first. The canceled
+			// lower RPCs need not emit an apply or response event.
+			releaseHeldLower()
+
+			const concurrentCalls = 16
+			start := make(chan struct{})
+			type callResult struct {
+				index int
+				err   error
+			}
+			results := make(chan callResult, concurrentCalls)
+			for i := 0; i < concurrentCalls; i++ {
+				go func(index int) {
+					<-start
+					callCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+					defer stop()
+					key := fmt.Sprintf("learn-gap-high-%02d", index)
+					_, err := apis[0].KVPut(callCtx, network.KVMutationRequest{
+						RequestID: key, Key: key, Value: []byte(fmt.Sprintf("payload-%02d", index)),
+					})
+					results <- callResult{index: index, err: err}
+				}(i)
+			}
+			close(start)
+			for range concurrentCalls {
+				select {
+				case result := <-results:
+					if result.err != nil {
+						t.Errorf("concurrent API call %d: %v", result.index, result.err)
+					}
+				case <-ctx.Done():
+					t.Fatalf("only collected concurrent API results before timeout: %v", ctx.Err())
+				}
+			}
+
+			if err := waitForNodeTip(ctx, nodes, nodes[0].core.Tip()); err != nil {
+				t.Fatal(err)
+			}
+			for call := 0; call < concurrentCalls; call++ {
+				key := fmt.Sprintf("learn-gap-high-%02d", call)
+				want := fmt.Sprintf("payload-%02d", call)
+				for i, api := range apis {
+					got, err := api.KVGet(ctx, network.KVGetRequest{Key: key, Consistency: "local"})
+					if err != nil || !got.Found || string(got.Value) != want {
+						t.Fatalf("read back %s on %s: found=%t value=%q want=%q error=%v", key, ids[i], got.Found, got.Value, want, err)
+					}
+				}
+			}
+			eventMu.Lock()
+			violations := append([]string(nil), responseBeforeApply...)
+			syncApplyCount := len(applyComplete)
+			eventMu.Unlock()
+			if durability == types.ObjectStoreDurabilityBeforeAck {
+				if len(violations) != 0 {
+					t.Fatalf("peer response was written before apply completed: %s", violations[0])
+				}
+			} else {
+				if syncApplyCount != 0 || len(violations) == 0 {
+					t.Fatalf("async learned apply unexpectedly blocked response: syncApply=%d responseBeforeApply=%d", syncApplyCount, len(violations))
+				}
+			}
+			t.Logf("durability=%s: all %d concurrent API calls completed; all peers read back every value; held lower handlers released after catch-up", durability, concurrentCalls)
+		})
 	}
-	eventMu.Lock()
-	violations := append([]string(nil), responseBeforeApply...)
-	eventMu.Unlock()
-	if len(violations) != 0 {
-		t.Fatalf("peer response was written before apply completed: %s", violations[0])
-	}
-	t.Logf("all %d concurrent API calls completed; all peers read back every value; held lower handlers released after catch-up", concurrentCalls)
 }
 
 // prepareNodeCheckpointBeforeShutdown invokes the existing archive and

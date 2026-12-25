@@ -116,17 +116,23 @@ func sqliteGraphHistory(ctx context.Context, reader interface {
 	return out, nil
 }
 
-func foldSQLiteGraphHistory(ctx context.Context, tx *sql.Tx, slot uint64, decision [32]byte) error {
-	previous, err := sqliteGraphHistory(ctx, tx)
-	if err != nil {
-		return err
+func foldSQLiteGraphHistory(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, previous GraphHistory, slot uint64, decision [32]byte) (GraphHistory, error) {
+	if previous == (GraphHistory{}) {
+		var err error
+		previous, err = sqliteGraphHistory(ctx, tx)
+		if err != nil {
+			return GraphHistory{}, err
+		}
 	}
 	next, err := foldGraphHistory(previous, slot, decision)
 	if err != nil {
-		return err
+		return GraphHistory{}, err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE _rhiza_meta SET value=CASE key WHEN 'last_graph_slot' THEN ? ELSE ? END WHERE key IN ('last_graph_slot','graph_history_hash')`, strconv.FormatUint(next.LastGraphSlot, 10), hex.EncodeToString(next.Hash[:]))
-	return err
+	_, err = execKV(ctx, tx, prepared, `UPDATE _rhiza_meta SET value=CASE key WHEN 'last_graph_slot' THEN ? ELSE ? END WHERE key IN ('last_graph_slot','graph_history_hash')`, strconv.FormatUint(next.LastGraphSlot, 10), hex.EncodeToString(next.Hash[:]))
+	if err != nil {
+		return GraphHistory{}, err
+	}
+	return next, nil
 }
 
 // ManagedGraphHistory requires a clean paired projection. Startup must first

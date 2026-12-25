@@ -90,7 +90,13 @@ type Server struct {
 	mutationMu               sync.Mutex
 	mutationAdmission        mutationAdmission
 	durability               func(context.Context, quepaxa.Slot) error
+	durabilityMode           types.ObjectStoreDurability
+	syncLearnedApply         atomic.Bool
+	asyncApplyCh             chan struct{}
+	asyncApplyTarget         atomic.Uint64
+	asyncApplyWG             sync.WaitGroup
 	generationCheck          func(context.Context, quepaxa.Slot) error
+	archiveBacklogCheck      func(context.Context) error
 	proposeMu                sync.Mutex
 	admissionChanged         chan struct{}
 	admissionEpoch           uint64
@@ -106,6 +112,8 @@ type Server struct {
 	quiescing                bool
 	localCheckpointQuiescing bool
 	localMode                bool
+	localCommitMu            sync.Mutex
+	localInDurability        atomic.Int32
 	lifecycleFailure         error
 	lifecycleFailureAtomic   atomic.Pointer[error]
 	localFailureHandler      func(error)
@@ -327,6 +335,7 @@ type proposalCall struct {
 	deadline         time.Time
 	hasDeadline      bool
 	retentionControl bool
+	tookLocalCap     bool
 	leases           []*mutationLease
 }
 
@@ -397,6 +406,7 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 		localCap:         make(chan struct{}, localLimit),
 		localMode:        localMode,
 		syncLimit:        make(chan struct{}, 2),
+		asyncApplyCh:     make(chan struct{}, 1),
 	}
 	for i := range s.requestLocks {
 		s.requestLocks[i] = make(chan struct{}, 1)
@@ -424,6 +434,11 @@ func newServerForProfile(core *quepaxa.Core, material *materializer.Materializer
 	s.sqlBatcher.localMode = localMode
 	s.graphBatcher.localMode = localMode
 	s.kvBatcher.localMode = localMode
+	if !localMode {
+		s.SetDurabilityMode(types.ObjectStoreDurabilityAsync)
+	}
+	s.asyncApplyWG.Add(1)
+	go s.runAsyncApply()
 	s.routes()
 	return s, nil
 }
@@ -560,6 +575,7 @@ func (s *Server) Close() {
 		s.kvBatcher.Close()
 		s.proposalWG.Wait()
 		s.logicalWG.Wait()
+		s.asyncApplyWG.Wait()
 		s.handlerWG.Wait()
 	})
 }
@@ -649,10 +665,73 @@ func (s *Server) SetDurabilityBarrier(barrier func(context.Context, quepaxa.Slot
 	s.durability = barrier
 }
 
+// SetDurabilityMode configures async vs before-ack batcher and learner apply modes
+// before the server is exposed.
+func (s *Server) SetDurabilityMode(mode types.ObjectStoreDurability) {
+	s.durabilityMode = mode
+	s.setBatchersAsyncPipeline(!s.localMode && mode == types.ObjectStoreDurabilityAsync)
+}
+
+func (s *Server) setBatchersAsyncPipeline(enable bool) {
+	if enable {
+		s.sqlBatcher.enableAsyncPipeline()
+		s.kvBatcher.enableAsyncPipeline()
+		s.graphBatcher.enableAsyncPipeline()
+		return
+	}
+	s.sqlBatcher.disableAsyncPipeline()
+	s.kvBatcher.disableAsyncPipeline()
+	s.graphBatcher.disableAsyncPipeline()
+}
+
+// SetSyncLearnedApply forces OperationLearned to apply decisions synchronously
+// before acknowledging, preserving synchronous remote learner semantics.
+func (s *Server) SetSyncLearnedApply(sync bool) {
+	s.syncLearnedApply.Store(sync)
+}
+
+func (s *Server) isAsyncLearnedApply() bool {
+	return !s.localMode && s.durabilityMode != types.ObjectStoreDurabilityBeforeAck && !s.syncLearnedApply.Load()
+}
+
+// SetArchiveBacklogCheck installs an optional pre-admission soft backpressure
+// hook invoked before foreground mutation admission in async mode.
+func (s *Server) SetArchiveBacklogCheck(check func(context.Context) error) {
+	s.proposeMu.Lock()
+	s.archiveBacklogCheck = check
+	s.proposeMu.Unlock()
+}
+
+func (s *Server) checkArchiveBacklog(ctx context.Context) error {
+	dur := RequestDurabilityFromContext(ctx)
+	if dur == types.ObjectStoreDurabilityBeforeAck || (dur == "" && s.durabilityMode == types.ObjectStoreDurabilityBeforeAck) {
+		return nil
+	}
+	s.proposeMu.Lock()
+	check := s.archiveBacklogCheck
+	s.proposeMu.Unlock()
+	if check == nil {
+		return nil
+	}
+	return check(ctx)
+}
+
+func (s *Server) admitForegroundMutation(ctx context.Context, charge int) (*mutationLease, error) {
+	if charge > maxMutationCharge {
+		return nil, ErrInvalidRequest
+	}
+	if err := s.checkArchiveBacklog(ctx); err != nil {
+		return nil, err
+	}
+	return s.admitMutation(charge)
+}
+
 // EnableBeforeAckBatchOverlap is only for HA archive barriers. Install it
 // before publishing the server, never for guarded Async or Local.
 func (s *Server) EnableBeforeAckBatchOverlap() {
 	if !s.localMode && s.durability != nil {
+		s.durabilityMode = types.ObjectStoreDurabilityBeforeAck
+		s.setBatchersAsyncPipeline(false)
 		s.sqlBatcher.enablePublicationHint()
 		s.kvBatcher.enablePublicationHint()
 		s.graphBatcher.enablePublicationHint()
@@ -730,6 +809,9 @@ func (s *Server) waitReceiptDurable(ctx context.Context, receipt types.MutationR
 		}
 		return commitUnknown(quepaxa.Slot(receipt.Slot), requestID, err)
 	}
+	if RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync {
+		return commitUnknown(quepaxa.Slot(receipt.Slot), requestID, s.waitDurable(ctx, quepaxa.Slot(receipt.Slot)))
+	}
 	if err := s.beginLocalLifecycle(); err != nil {
 		return err
 	}
@@ -764,6 +846,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/graph/execute", s.handleGraphExecute)
 	s.mux.HandleFunc("/graph/query", s.handleGraphQuery)
 	s.mux.HandleFunc("/graph/reachable", s.handleGraphReachable)
+	s.mux.HandleFunc("/graph/shortest-path", s.handleGraphShortestPath)
 	s.mux.HandleFunc("/graph/changes", s.handleGraphChanges)
 	s.mux.HandleFunc("/graph/streams/read", s.handleGraphStreamRead)
 	s.mux.HandleFunc("/graph/streams/offset", s.handleGraphStreamOffset)
@@ -1009,11 +1092,12 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 			s.proposeMu.Unlock()
 			return 0, proposalAdmissionOverload{}
 		}
+		skipLocalCap := s.localMode && RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync
 		blocked := ""
 		switch {
 		case len(value) > maxInflightEncodedByte-s.localB || len(value) > maxProposalEncodedByte-s.operationB:
 			blocked = "network:proposal-admission:byte-budget-rejected"
-		default:
+		case !skipLocalCap:
 			select {
 			case s.localCap <- struct{}{}:
 				select {
@@ -1024,6 +1108,12 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 				}
 			default:
 				blocked = "network:proposal-admission:local-cap-rejected"
+			}
+		default:
+			select {
+			case s.operationCap <- struct{}{}:
+			default:
+				blocked = "network:proposal-admission:operation-cap-rejected"
 			}
 		}
 		if blocked != "" {
@@ -1059,29 +1149,37 @@ func (s *Server) proposeWithAdmission(ctx context.Context, value []byte, lease *
 		// valid. Rollback is under proposeMu, without waking our own waiter.
 		if err := ctx.Err(); err != nil {
 			<-s.operationCap
-			<-s.localCap
+			if !skipLocalCap {
+				<-s.localCap
+			}
 			s.proposeMu.Unlock()
 			return 0, err
 		}
 		if epoch != s.admissionEpoch || s.closing || s.quiescing || s.lifecycleFailure != nil {
 			<-s.operationCap
-			<-s.localCap
+			if !skipLocalCap {
+				<-s.localCap
+			}
 			s.proposeMu.Unlock()
 			return 0, ErrNotReady
 		}
 		if admissionBudget > 0 && !time.Now().Before(admissionDeadline) {
 			<-s.operationCap
-			<-s.localCap
+			if !skipLocalCap {
+				<-s.localCap
+			}
 			s.proposeMu.Unlock()
 			return 0, proposalAdmissionOverload{}
 		}
-		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl, durability: RequestDurabilityFromContext(ctx)}
+		call := &proposalCall{done: make(chan struct{}), retentionControl: retentionControl, tookLocalCap: !skipLocalCap, durability: RequestDurabilityFromContext(ctx)}
 		if batch, ok := ctx.(publishingBatchContext); ok {
 			call.publication = batch.hint
 		}
 		if !s.retainProposalLease(call, lease) {
 			<-s.operationCap
-			<-s.localCap
+			if !skipLocalCap {
+				<-s.localCap
+			}
 			s.proposeMu.Unlock()
 			return 0, ErrInvalidRequest
 		}
@@ -1195,21 +1293,21 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 	var coreStarted, prewriteDenied bool
 	call.slot, call.err, coreStarted, prewriteDenied = s.runProposalWithHint(ctx, value, call.retentionControl, call.publication)
 	if s.localMode && prewriteDenied {
-		s.releaseProposalAttempt()
+		s.releaseProposalAttemptCap(call.tookLocalCap)
 		s.proposeMu.Lock()
 		handler := s.localReclaimHandler
 		s.proposeMu.Unlock()
 		if handler != nil && ctx.Err() == nil {
 			maintenanceErr := handler(ctx)
 			if maintenanceErr == nil {
-				if err := s.beginLocalRetry(ctx); err != nil {
+				if err := s.beginLocalRetry(ctx, call.tookLocalCap); err != nil {
 					call.err = err
 				} else {
 					call.slot, call.err, coreStarted, prewriteDenied = s.runProposalAttempt(ctx, value, call.retentionControl)
 					if coreStarted && call.err != nil && !prewriteDenied {
 						s.FailLocalLifecycle(call.err)
 					}
-					s.releaseProposalAttempt()
+					s.releaseProposalAttemptCap(call.tookLocalCap)
 				}
 			} else if !errors.Is(maintenanceErr, ErrLocalMaintenanceRefused) && !errors.Is(maintenanceErr, ErrNotReady) {
 				s.FailLocalLifecycle(maintenanceErr)
@@ -1228,7 +1326,7 @@ func (s *Server) runProposal(hash [32]byte, call *proposalCall, value []byte) {
 		if s.localMode && coreStarted && call.err != nil && !prewriteDenied {
 			s.FailLocalLifecycle(call.err)
 		}
-		s.releaseProposalAttempt()
+		s.releaseProposalAttemptCap(call.tookLocalCap)
 	}
 	if s.localMode && coreStarted && call.err != nil && !prewriteDenied && !errors.Is(call.err, ErrLocalMaintenanceRefused) {
 		failure := s.localFailure()
@@ -1280,16 +1378,30 @@ func (s *Server) runProposalWithHint(ctx context.Context, value []byte, retentio
 		if err := s.validateReplicatedMutation(value); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrInvalidRequest, err), false, false
 		}
+		s.localCommitMu.Lock()
 	}
 	slot, err := s.proposeOnce(ctx, value)
 	if err != nil {
+		if s.localMode {
+			s.localCommitMu.Unlock()
+		}
 		if retention {
 			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "core-error", Slot: uint64(slot), Err: err})
 		}
 		return slot, err, true, s.localMode && quepaxa.IsLocalAdmissionDenial(err)
 	}
-	if err = s.applyDecisions(ctx, slot); err == nil {
+	err = s.applyDecisions(ctx, slot)
+	if s.localMode {
+		s.localCommitMu.Unlock()
+	}
+	if err == nil {
+		if s.localMode {
+			s.localInDurability.Add(1)
+		}
 		err = s.waitBatchDurable(ctx, slot, hint)
+		if s.localMode {
+			s.localInDurability.Add(-1)
+		}
 		if retention && err != nil {
 			localtesthooks.ObserveRetention(localtesthooks.RetentionObservation{Stage: "durability-error", Slot: uint64(slot), Err: err})
 		}
@@ -1300,32 +1412,44 @@ func (s *Server) runProposalWithHint(ctx context.Context, value []byte, retentio
 }
 
 func (s *Server) releaseProposalAttempt() {
+	s.releaseProposalAttemptCap(true)
+}
+
+func (s *Server) releaseProposalAttemptCap(tookLocalCap bool) {
 	s.proposeMu.Lock()
 	<-s.operationCap
-	<-s.localCap
+	if tookLocalCap {
+		<-s.localCap
+	}
 	s.signalAdmissionLocked(false)
 	s.proposeMu.Unlock()
 	s.proposalWG.Done()
 }
 
-func (s *Server) beginLocalRetry(ctx context.Context) error {
-	select {
-	case s.localCap <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.proposalCtx.Done():
-		return ErrNotReady
+func (s *Server) beginLocalRetry(ctx context.Context, tookLocalCap bool) error {
+	if tookLocalCap {
+		select {
+		case s.localCap <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.proposalCtx.Done():
+			return ErrNotReady
+		}
 	}
 	select {
 	case s.operationCap <- struct{}{}:
 	case <-ctx.Done():
-		<-s.localCap
+		if tookLocalCap {
+			<-s.localCap
+		}
 		s.proposeMu.Lock()
 		s.signalAdmissionLocked(false)
 		s.proposeMu.Unlock()
 		return ctx.Err()
 	case <-s.proposalCtx.Done():
-		<-s.localCap
+		if tookLocalCap {
+			<-s.localCap
+		}
 		s.proposeMu.Lock()
 		s.signalAdmissionLocked(false)
 		s.proposeMu.Unlock()
@@ -1335,7 +1459,9 @@ func (s *Server) beginLocalRetry(ctx context.Context) error {
 	if s.closing || s.quiescing || s.lifecycleFailure != nil {
 		s.proposeMu.Unlock()
 		<-s.operationCap
-		<-s.localCap
+		if tookLocalCap {
+			<-s.localCap
+		}
 		s.proposeMu.Lock()
 		s.signalAdmissionLocked(false)
 		s.proposeMu.Unlock()
@@ -1384,7 +1510,34 @@ func (s *Server) beginLocalLifecycle() error {
 	return nil
 }
 
+func (s *Server) beginLocalReadApply() (tookLocalCap bool, err error) {
+	s.proposeMu.Lock()
+	defer s.proposeMu.Unlock()
+	if s.closing || s.quiescing || s.lifecycleFailure != nil {
+		return false, ErrNotReady
+	}
+	select {
+	case s.localCap <- struct{}{}:
+		tookLocalCap = true
+	default:
+	}
+	select {
+	case s.operationCap <- struct{}{}:
+	default:
+		if tookLocalCap {
+			<-s.localCap
+		}
+		return false, ErrOverloaded
+	}
+	s.proposalWG.Add(1)
+	return tookLocalCap, nil
+}
+
 func (s *Server) finishLocalLifecycle(err error) {
+	s.finishLocalLifecycleCap(err, true)
+}
+
+func (s *Server) finishLocalLifecycleCap(err error, tookLocalCap bool) {
 	s.proposeMu.Lock()
 	if err != nil && s.lifecycleFailure == nil {
 		s.lifecycleFailure = err
@@ -1394,7 +1547,9 @@ func (s *Server) finishLocalLifecycle(err error) {
 		}
 	}
 	<-s.operationCap
-	<-s.localCap
+	if tookLocalCap {
+		<-s.localCap
+	}
 	s.signalAdmissionLocked(err != nil)
 	s.proposeMu.Unlock()
 	s.proposalWG.Done()
@@ -1848,8 +2003,18 @@ func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error
 		// HA certified hints need WAL persistence before application. Local
 		// owns its durability pipeline and cannot accept external hints.
 		if !s.core.LocalMode() {
-			if err := s.core.EnsureDurableThrough(ctx, last.Slot); err != nil {
-				return err
+			needDurable := RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck ||
+				s.durabilityMode == types.ObjectStoreDurabilityBeforeAck ||
+				s.syncLearnedApply.Load() ||
+				decisionsContainControl(decisions)
+			if needDurable {
+				if err := s.core.EnsureDurableThrough(ctx, last.Slot); err != nil {
+					return err
+				}
+			} else {
+				if err := s.core.EnsureLoggedThrough(ctx, last.Slot); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.material.ApplyBatch(ctx, decisions); err != nil {
@@ -1857,6 +2022,94 @@ func (s *Server) applyDecisions(ctx context.Context, through quepaxa.Slot) error
 		}
 		if last.Slot == through {
 			return nil
+		}
+	}
+}
+
+func decisionsContainControl(decisions []quepaxa.DecidedValue) bool {
+	for _, d := range decisions {
+		if control, err := quepaxa.DecodeReconfiguration(d.Value); err == nil && control {
+			return true
+		}
+		if _, checkpoint, err := quepaxa.DecodeCheckpointSeal(d.Value); err == nil && checkpoint {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) triggerAsyncApply(slot quepaxa.Slot) {
+	if s == nil || s.asyncApplyCh == nil || s.material == nil {
+		return
+	}
+	target := uint64(slot)
+	for {
+		cur := s.asyncApplyTarget.Load()
+		if target <= cur {
+			break
+		}
+		if s.asyncApplyTarget.CompareAndSwap(cur, target) {
+			break
+		}
+	}
+	select {
+	case s.asyncApplyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) runAsyncApply() {
+	defer s.asyncApplyWG.Done()
+	backoff := 5 * time.Millisecond
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-s.proposalCtx.Done():
+			return
+		case <-s.asyncApplyCh:
+		}
+		for {
+			if s.proposalCtx.Err() != nil {
+				return
+			}
+			target := quepaxa.Slot(s.asyncApplyTarget.Load())
+			if target == 0 || quepaxa.Slot(s.material.Tip()) >= target {
+				backoff = 5 * time.Millisecond
+				break
+			}
+			err := s.applyDecisions(s.proposalCtx, target)
+			if err == nil {
+				backoff = 5 * time.Millisecond
+				continue
+			}
+			if s.proposalCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, quepaxa.ErrCompacted) {
+				backoff = 5 * time.Millisecond
+				break
+			}
+			if retryTimer == nil {
+				retryTimer = time.NewTimer(backoff)
+			} else {
+				retryTimer.Reset(backoff)
+			}
+			select {
+			case <-s.proposalCtx.Done():
+				retryTimer.Stop()
+				return
+			case <-s.asyncApplyCh:
+				retryTimer.Stop()
+			case <-retryTimer.C:
+			}
+			if backoff < 100*time.Millisecond {
+				backoff = min(backoff*2, 100*time.Millisecond)
+			}
 		}
 	}
 }

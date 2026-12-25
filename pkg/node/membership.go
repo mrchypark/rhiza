@@ -57,6 +57,7 @@ func (n *Node) changeMembership(ctx context.Context, request network.MembershipC
 
 	n.membershipMu.Lock()
 	defer n.membershipMu.Unlock()
+	n.invalidateAdmissionLease()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -340,6 +341,7 @@ func (n *Node) membershipOperationKey(request network.MembershipChange) string {
 func (n *Node) abortMembership(ctx context.Context, request network.MembershipChange) error {
 	n.membershipMu.Lock()
 	defer n.membershipMu.Unlock()
+	n.invalidateAdmissionLease()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -393,7 +395,9 @@ func (n *Node) persistMembership(ctx context.Context) error {
 		return err
 	}
 	if n.archive != nil {
-		return n.archive.SyncThrough(ctx, n.core, through)
+		err := n.archive.SyncThrough(ctx, n.core, through)
+		n.noteArchiveTip(n.archive.Tip())
+		return err
 	}
 	return nil
 }

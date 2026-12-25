@@ -28,7 +28,7 @@ func TestManagedGraphIndexBinding(t *testing.T) {
 	if bind([]GraphNodePropertyIndex{}...) != base {
 		t.Fatal("empty list changed unindexed identity")
 	}
-	a, b := GraphNodePropertyIndex{"Item", "id"}, GraphNodePropertyIndex{"Item", "name"}
+	a, b := GraphNodePropertyIndex{Label: "Item", Property: "id"}, GraphNodePropertyIndex{Label: "Item", Property: "name"}
 	indexed := bind(a, b)
 	for _, other := range []binding{base, bind(a), bind(b, a), bind(a, b, a)} {
 		if indexed.source == other.source || indexed.member == other.member {

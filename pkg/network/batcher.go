@@ -48,6 +48,7 @@ type batchItem struct {
 }
 
 type batchJob struct {
+	lane  batchLane
 	items []*batchItem
 	value []byte
 }
@@ -72,6 +73,13 @@ func (h *publicationHint) enter() {
 	}
 }
 
+type batchLane uint8
+
+const (
+	laneSync batchLane = iota
+	laneAsync
+)
+
 type mutationBatcher[T any] struct {
 	propose        func(context.Context, []byte) (quepaxa.Slot, error)
 	apply          func(context.Context, quepaxa.Slot) error
@@ -83,7 +91,9 @@ type mutationBatcher[T any] struct {
 	valueLimit     int
 	batchLimit     int
 	localMode      bool // Set before publication; read only after receiving the first item.
+	asyncPipeline  atomic.Bool
 	input          chan *batchItem
+	asyncInput     chan *batchItem
 	jobs           chan batchJob
 	inflight       chan struct{}
 	completed      chan struct{}
@@ -96,9 +106,22 @@ type mutationBatcher[T any] struct {
 	queuedN        int
 	queuedByte     int
 	inflightB      int
+	inflightAsync  int
 	lastCompletion time.Time    // protected by budgetMu
 	participants   atomic.Int64 // SQL callers, including those still checking receipts
 	publication    *publicationHint
+}
+
+func (b *mutationBatcher[T]) enableAsyncPipeline() {
+	if b != nil {
+		b.asyncPipeline.Store(true)
+	}
+}
+
+func (b *mutationBatcher[T]) disableAsyncPipeline() {
+	if b != nil {
+		b.asyncPipeline.Store(false)
+	}
 }
 
 func (b *mutationBatcher[T]) enablePublicationHint() {
@@ -135,7 +158,8 @@ func newMutationBatcherWithLimits[T any](propose func(context.Context, []byte) (
 		propose: propose, apply: apply, encodeItem: encodeItem, assemble: assemble, requestID: requestID,
 		baseSize:   envelopeBytes,
 		valueLimit: valueLimit, batchLimit: batchLimit,
-		input: make(chan *batchItem, maxQueuedRequests), jobs: make(chan batchJob), inflight: make(chan struct{}, maxInflightBatches),
+		input: make(chan *batchItem, maxQueuedRequests), asyncInput: make(chan *batchItem, maxQueuedRequests),
+		jobs: make(chan batchJob), inflight: make(chan struct{}, maxInflightBatches),
 		completed: make(chan struct{}, 1),
 		ctx:       ctx, cancel: cancel,
 	}
@@ -249,8 +273,12 @@ func (b *mutationBatcher[T]) enqueue(item *batchItem) error {
 		b.budgetMu.Unlock()
 		return ErrNotReady
 	}
+	target := b.input
+	if b.asyncInput != nil && (item.durability == types.ObjectStoreDurabilityAsync || (item.durability == "" && b.asyncPipeline.Load())) {
+		target = b.asyncInput
+	}
 	select {
-	case b.input <- item:
+	case target <- item:
 		b.queuedN++
 		b.queuedByte += item.reserved
 		b.budgetMu.Unlock()
@@ -275,17 +303,25 @@ func (b *mutationBatcher[T]) releaseQueue(size int) {
 func (b *mutationBatcher[T]) run() {
 	defer b.wg.Done()
 	defer close(b.jobs)
-	var carry *batchItem
+	var carrySync, carryAsync *batchItem
+	lastLane := laneAsync
 	var ewmaRate float64
 	var lastArrival time.Time
 	var timer *time.Timer
 	var burstArrival time.Time
 	for {
-		first, ok := b.next(carry)
-		carry = nil
+		var first *batchItem
+		var lane batchLane
+		var ok bool
+		first, lane, carrySync, carryAsync, ok = b.next(carrySync, carryAsync, lastLane)
 		if !ok {
 			b.rejectQueued(ErrNotReady)
 			return
+		}
+		lastLane = lane
+		laneInput := b.input
+		if lane == laneAsync {
+			laneInput = b.asyncInput
 		}
 		if localtesthooks.Enabled {
 			localtesthooks.Hit("network:mutation-batcher:first-received")
@@ -295,7 +331,7 @@ func (b *mutationBatcher[T]) run() {
 		encodedSize := b.baseSize + len(first.encoded)
 		// A completed batch can wake many callers just before the queue refills.
 		// Measure idle time from completion, not dispatch (which may be slow).
-		coalesce, completion := b.collectionDemand(first.enqueued, !burstArrival.IsZero())
+		coalesce, completion := b.collectionDemand(lane, first.enqueued, !burstArrival.IsZero())
 		// A stalled worker is not evidence of continuing arrivals.
 		recentBurst := first.enqueued.Sub(burstArrival) < idleRateReset
 		ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, first.enqueued, len(first.encoded))
@@ -304,7 +340,7 @@ func (b *mutationBatcher[T]) run() {
 		for !first.singleton && len(items) < b.commandBatchLimit() && encodedSize < targetBatchBytes {
 			var next *batchItem
 			select {
-			case next = <-b.input:
+			case next = <-laneInput:
 			default:
 				if !coalesce && len(items) == 1 {
 					break collect
@@ -327,11 +363,13 @@ func (b *mutationBatcher[T]) run() {
 					wait = maxOldestQueueAge - age
 					// Allow just one substantial follow-up batch to overlap
 					// a remote barrier. Never release capacity or ACK early.
-					if h := b.publication; h != nil && len(b.inflight) == 1 && hasActive(items, 4) {
-						if h.waiting.Load() > 0 {
-							wait = adaptiveWait(ewmaRate, encodedSize, age)
-						} else {
-							publishing = h.wake
+					if lane == laneSync {
+						if h := b.publication; h != nil && len(b.inflight) == 1 && hasActive(items, 4) {
+							if h.waiting.Load() > 0 {
+								wait = adaptiveWait(ewmaRate, encodedSize, age)
+							} else {
+								publishing = h.wake
+							}
 						}
 					}
 				}
@@ -344,7 +382,7 @@ func (b *mutationBatcher[T]) run() {
 					timer.Reset(wait)
 				}
 				select {
-				case next = <-b.input:
+				case next = <-laneInput:
 					timer.Stop()
 				case <-wake:
 					timer.Stop()
@@ -358,6 +396,12 @@ func (b *mutationBatcher[T]) run() {
 				case <-b.ctx.Done():
 					timer.Stop()
 					b.fail(items, ErrNotReady)
+					if carrySync != nil {
+						carrySync.finish(batchResult{err: ErrNotReady})
+					}
+					if carryAsync != nil {
+						carryAsync.finish(batchResult{err: ErrNotReady})
+					}
 					b.rejectQueued(ErrNotReady)
 					return
 				}
@@ -365,7 +409,11 @@ func (b *mutationBatcher[T]) run() {
 			b.releaseQueue(next.reserved)
 			if next.singleton || encodedSize+1+len(next.encoded) > b.encodedValueLimit() {
 				// Observe the carry only as the first item of its own batch.
-				carry = next
+				if lane == laneAsync {
+					carryAsync = next
+				} else {
+					carrySync = next
+				}
 				break collect
 			}
 			ewmaRate, lastArrival = observeArrivalRate(ewmaRate, lastArrival, next.enqueued, len(next.encoded))
@@ -373,16 +421,24 @@ func (b *mutationBatcher[T]) run() {
 			encoded = append(encoded, next.encoded)
 			encodedSize += 1 + len(next.encoded)
 		}
-		burstArrival = b.dispatch(items, encoded)
+		burstArrival = b.dispatchLane(lane, items, encoded)
 	}
 }
 
-func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst bool) (bool, <-chan struct{}) {
+func (b *mutationBatcher[T]) collectionDemand(lane batchLane, enqueued time.Time, previousBurst bool) (bool, <-chan struct{}) {
 	if b.localMode {
 		return true, nil
 	}
 	b.budgetMu.Lock()
 	defer b.budgetMu.Unlock()
+	if lane == laneAsync {
+		// Async lane never waits on b.completed or stalls behind an in-flight
+		// BeforeAck batch; coalesce only over adaptiveWait (25us..250us).
+		if b.inflightAsync > 0 {
+			return true, nil
+		}
+		return b.participants.Load() > 1 || (previousBurst && enqueued.Sub(b.lastCompletion) < idleRateReset), nil
+	}
 	// A completion since enqueue already counts, even if other workers remain.
 	if enqueued.Before(b.lastCompletion) {
 		return true, nil
@@ -402,16 +458,68 @@ func (b *mutationBatcher[T]) collectionDemand(enqueued time.Time, previousBurst 
 	return true, b.completed
 }
 
-func (b *mutationBatcher[T]) next(carry *batchItem) (*batchItem, bool) {
-	if carry != nil {
-		return carry, true
+func (b *mutationBatcher[T]) next(carrySync, carryAsync *batchItem, lastLane batchLane) (*batchItem, batchLane, *batchItem, *batchItem, bool) {
+	if b.ctx.Err() != nil {
+		if carrySync != nil {
+			carrySync.finish(batchResult{err: ErrNotReady})
+		}
+		if carryAsync != nil {
+			carryAsync.finish(batchResult{err: ErrNotReady})
+		}
+		return nil, laneSync, nil, nil, false
+	}
+	trySync := func() (*batchItem, bool) {
+		if carrySync != nil {
+			item := carrySync
+			carrySync = nil
+			return item, true
+		}
+		select {
+		case item := <-b.input:
+			b.releaseQueue(item.reserved)
+			return item, true
+		default:
+			return nil, false
+		}
+	}
+	tryAsync := func() (*batchItem, bool) {
+		if carryAsync != nil {
+			item := carryAsync
+			carryAsync = nil
+			return item, true
+		}
+		select {
+		case item := <-b.asyncInput:
+			b.releaseQueue(item.reserved)
+			return item, true
+		default:
+			return nil, false
+		}
+	}
+	if lastLane == laneAsync {
+		if item, ok := trySync(); ok {
+			return item, laneSync, carrySync, carryAsync, true
+		}
+		if item, ok := tryAsync(); ok {
+			return item, laneAsync, carrySync, carryAsync, true
+		}
+	} else {
+		if item, ok := tryAsync(); ok {
+			return item, laneAsync, carrySync, carryAsync, true
+		}
+		if item, ok := trySync(); ok {
+			return item, laneSync, carrySync, carryAsync, true
+		}
 	}
 	select {
 	case <-b.ctx.Done():
-		return nil, false
+		return nil, laneSync, carrySync, carryAsync, false
 	case item := <-b.input:
 		b.releaseQueue(item.reserved)
-		return item, true
+		return item, laneSync, carrySync, carryAsync, true
+	case item := <-b.asyncInput:
+		b.releaseQueue(item.reserved)
+		return item, laneAsync, carrySync, carryAsync, true
 	}
 }
 
@@ -468,6 +576,10 @@ func hasActive(items []*batchItem, need int) bool {
 }
 
 func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) (burstArrival time.Time) {
+	return b.dispatchLane(laneSync, items, encoded)
+}
+
+func (b *mutationBatcher[T]) dispatchLane(lane batchLane, items []*batchItem, encoded [][]byte) (burstArrival time.Time) {
 	active := items[:0]
 	activeEncoded := encoded[:0]
 	for i, item := range items {
@@ -500,14 +612,17 @@ func (b *mutationBatcher[T]) dispatch(items []*batchItem, encoded [][]byte) (bur
 		return
 	}
 	b.inflightB += len(value)
+	if lane == laneAsync {
+		b.inflightAsync++
+	}
 	b.budgetMu.Unlock()
 	select {
-	case b.jobs <- batchJob{items: active, value: value}:
+	case b.jobs <- batchJob{lane: lane, items: active, value: value}:
 		if len(active) > 1 {
 			return active[len(active)-1].enqueued
 		}
 	case <-b.ctx.Done():
-		b.releaseInflight(len(value))
+		b.releaseInflight(lane, len(value))
 		b.fail(active, ErrNotReady)
 	}
 	return
@@ -517,13 +632,16 @@ func (b *mutationBatcher[T]) worker() {
 	defer b.wg.Done()
 	for job := range b.jobs {
 		b.execute(job.items, job.value)
-		b.releaseInflight(len(job.value))
+		b.releaseInflight(job.lane, len(job.value))
 	}
 }
 
-func (b *mutationBatcher[T]) releaseInflight(size int) {
+func (b *mutationBatcher[T]) releaseInflight(lane batchLane, size int) {
 	b.budgetMu.Lock()
 	b.inflightB -= size
+	if lane == laneAsync {
+		b.inflightAsync--
+	}
 	b.lastCompletion = time.Now()
 	select {
 	case b.completed <- struct{}{}:
@@ -596,6 +714,9 @@ func (b *mutationBatcher[T]) rejectQueued(err error) {
 	for {
 		select {
 		case item := <-b.input:
+			b.releaseQueue(item.reserved)
+			item.finish(batchResult{err: err})
+		case item := <-b.asyncInput:
 			b.releaseQueue(item.reserved)
 			item.finish(batchResult{err: err})
 		default:

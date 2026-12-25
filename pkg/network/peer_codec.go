@@ -5,6 +5,7 @@ package network
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/mrchypark/rhiza/pkg/network/peerfb"
@@ -12,20 +13,75 @@ import (
 )
 
 const (
-	peerWireMagic uint32 = 0x52485a42
-	maxPeerFrame         = 1 << 20
+	peerWireMagic         uint32 = 0x52485a42
+	maxPeerFrame                 = 1 << 20
+	maxPooledFBBuilderCap        = 256 << 10
+	maxPooledReadFrameCap        = 64 << 10
 )
+
+var fbBuilderPool = sync.Pool{
+	New: func() any {
+		return flatbuffers.NewBuilder(512)
+	},
+}
+
+var frameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4<<10)
+		return &b
+	},
+}
+
+func borrowFBBuilder(size int) (*flatbuffers.Builder, func()) {
+	if size > maxPooledFBBuilderCap {
+		return flatbuffers.NewBuilder(size), func() {}
+	}
+	builder := fbBuilderPool.Get().(*flatbuffers.Builder)
+	if cap(builder.Bytes) < size {
+		builder = flatbuffers.NewBuilder(size)
+	} else {
+		builder.Reset()
+	}
+	return builder, func() {
+		if cap(builder.Bytes) <= maxPooledFBBuilderCap {
+			builder.Reset()
+			fbBuilderPool.Put(builder)
+		}
+	}
+}
+
+func requestFrameSizeHint(request *peerfb.RequestT) int {
+	n := len(request.Value)
+	if request.Record != nil && request.Record.Proposal != nil && len(request.Record.Proposal.Value) > n {
+		n = len(request.Record.Proposal.Value)
+	}
+	if request.Decision != nil && request.Decision.Proposal != nil && len(request.Decision.Proposal.Value) > n {
+		n = len(request.Decision.Proposal.Value)
+	}
+	if n >= 1024 && n <= maxPeerFrame-1024 {
+		return (n + 1024 + 7) &^ 7
+	}
+	return 512
+}
 
 func encodePeerRequest(request *peerfb.RequestT) []byte {
 	return encodePeerRequestFrame(request)[4:]
 }
 
 func encodePeerRequestFrame(request *peerfb.RequestT) []byte {
-	return packPeerRequestFrame(request, 512)
+	return packPeerRequestFrame(request, requestFrameSizeHint(request))
+}
+
+// encodeLearnedHashRefFrame omits Proposal.Value (and summary values) so
+// recorders that already persisted the proposal during OperationRecord can
+// hydrate locally from Core.HydrateLocalValue.
+func (t *Transport) encodeLearnedHashRefFrame(decision quepaxa.Decision) []byte {
+	decision.Proposal.Value = nil
+	return t.encodeLearnedFrame(decision)
 }
 
 // encodeLearnedFrame borrows the proposal only for synchronous packing.
-// Fan-out goroutines receive only the builder-owned frame.
+// Fan-out goroutines receive an independent, immutable frame copy.
 func (t *Transport) encodeLearnedFrame(decision quepaxa.Decision) []byte {
 	request := t.request(peerfb.OperationLearned)
 	payload := decision.Proposal.Value
@@ -44,15 +100,38 @@ func (t *Transport) encodeLearnedFrame(decision quepaxa.Decision) []byte {
 }
 
 func packPeerRequestFrame(request *peerfb.RequestT, size int) []byte {
-	builder := flatbuffers.NewBuilder(size)
+	builder, release := borrowFBBuilder(size)
+	defer release()
 	request.Magic = peerWireMagic
 	offset := request.Pack(builder)
 	peerfb.FinishRequestBuffer(builder, offset)
-	return peerFrame(builder)
+	payload := builder.FinishedBytes()
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
+	copy(frame[4:], payload)
+	return frame
 }
 
-// FlatBuffers builds backwards. Each message owns its builder, so the unused
-// bytes before the payload can carry the big-endian QUIC length prefix.
+func packPeerRequestFrameWith(request *peerfb.RequestT, size int, fn func([]byte) error) error {
+	builder, release := borrowFBBuilder(size)
+	defer release()
+	request.Magic = peerWireMagic
+	offset := request.Pack(builder)
+	peerfb.FinishRequestBuffer(builder, offset)
+	return fn(peerFrame(builder))
+}
+
+func packPeerResponseFrameWith(response *peerfb.ResponseT, size int, fn func([]byte) error) error {
+	builder, release := borrowFBBuilder(size)
+	defer release()
+	response.Magic = peerWireMagic
+	offset := response.Pack(builder)
+	peerfb.FinishResponseBuffer(builder, offset)
+	return fn(peerFrame(builder))
+}
+
+// FlatBuffers builds backwards. When the unused prefix before FinishedBytes is
+// at least 4 bytes, it carries the big-endian QUIC length prefix in place.
 func peerFrame(builder *flatbuffers.Builder) []byte {
 	payload := builder.FinishedBytes()
 	var frame []byte
@@ -94,11 +173,16 @@ func encodePeerResponse(response *peerfb.ResponseT) []byte {
 }
 
 func encodePeerResponseFrame(response *peerfb.ResponseT) []byte {
-	builder := flatbuffers.NewBuilder(512)
+	builder, release := borrowFBBuilder(512)
+	defer release()
 	response.Magic = peerWireMagic
 	offset := response.Pack(builder)
 	peerfb.FinishResponseBuffer(builder, offset)
-	return peerFrame(builder)
+	payload := builder.FinishedBytes()
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
+	copy(frame[4:], payload)
+	return frame
 }
 
 func decodePeerResponse(data []byte) (response *peerfb.ResponseT, err error) {

@@ -274,14 +274,18 @@ func (m *Manager) loadHead(ctx context.Context, verified map[extentObject]Extent
 
 func (m *Manager) loadHeadWithHint(ctx context.Context, verified map[extentObject]Extent, fixed bool, decided quepaxa.Slot) error {
 	m.mu.Lock()
-	oldHead, oldCAS := m.head, m.headCAS
+	oldHead, oldCAS, oldChainChecked := m.head, m.headCAS, m.chainChecked
 	m.mu.Unlock()
 	if m.inline.Load() && oldCAS != nil && !oldHead.InlineFormat {
 		return fmt.Errorf("inline archive requires an inline head")
 	}
 	name := m.key("archive/head.bin")
+	knownCAS := oldCAS
+	if !fixed && oldCAS != nil && !oldChainChecked && oldHead.Tip > oldHead.Base {
+		knownCAS = nil
+	}
 	getFirst := !fixed && oldCAS != nil && decided > oldHead.Tip
-	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, oldCAS, oldHead.Tip == 0, maxInlineHeadSize, !fixed, getFirst)
+	attributes, headData, unchanged, err := m.readObjectSnapshot(ctx, name, knownCAS, oldHead.Tip == 0, maxInlineHeadSize, !fixed, getFirst)
 	if err != nil {
 		if fixed {
 			return fmt.Errorf("read required archive head: %w", err)
@@ -1212,8 +1216,14 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		m.transitionMu.Lock()
 		defer m.transitionMu.Unlock()
 		// A conditional HEAD write itself checks the previous version,
-		// including maintenance. Never speculate an external object PUT.
-		if hasCAS && m.inline.Load() {
+		// including maintenance on inline archives and append-only non-inline
+		// archives. Never bypass PUBLISH_LOCK on non-append-only non-inline
+		// archives where Cleanup/TrimThrough may race.
+		m.mu.Lock()
+		canCASFirst := m.cas && m.chainChecked && (m.inline.Load() || m.appendOnly) &&
+			m.headCAS != nil && m.headCAS.Value != "" && !m.head.Sealed
+		m.mu.Unlock()
+		if canCASFirst {
 			if err := publish(ctx, true); err != errInlineNeedsLoad {
 				return err
 			}
@@ -1289,7 +1299,9 @@ func (m *Manager) syncNowAttemptLocked(ctx context.Context, core source, through
 retry:
 	for attempt := 0; attempt < maxPublishRetries; attempt++ {
 		m.mu.Lock()
-		if casFirst && (!m.chainChecked || !m.head.InlineFormat || m.headCAS == nil || m.headCAS.Value == "" ||
+		inlinePolicy := m.inline.Load()
+		if casFirst && (!m.chainChecked || m.head.InlineFormat != inlinePolicy || (!m.head.InlineFormat && !m.appendOnly) ||
+			m.head.Generation == 0 || m.headCAS == nil || m.headCAS.Value == "" ||
 			m.tip >= through || m.head.Sealed || checkInlineAdmission(ctx, m.head) != nil) {
 			m.mu.Unlock()
 			return errInlineNeedsLoad
@@ -1341,7 +1353,7 @@ retry:
 		from := tip + 1
 		for from <= through {
 			extent, data, sourceTip, err := m.buildExtent(core, from, through, previous, previousObject)
-			if casFirst && (err != nil || extent.StartPrefix != prefix || sourceTip < through) {
+			if casFirst && len(added) == 0 && (err != nil || extent.StartPrefix != prefix || sourceTip < through) {
 				return errInlineNeedsLoad
 			}
 			if err != nil {
@@ -1365,7 +1377,7 @@ retry:
 				}
 			}
 			inline := head.InlineFormat && !mergedSpill && extent.End == through && len(data) <= maxInlineExtentSize
-			if casFirst && (spill || !inline) {
+			if casFirst && head.InlineFormat && (spill || !inline) {
 				// Only reuse prepared bytes if the predecessor and lease still match.
 				if err := m.Load(ctx); err != nil {
 					return err
@@ -1417,7 +1429,7 @@ retry:
 		if uploaded, err := m.publishHeadVersioned(ctx, head, headCAS); err == nil {
 			return m.installPublishedHead(ctx, head, headCAS, publishedExtents{
 				prefix: refs, suffix: added, candidates: cacheTail[:cacheTailCount],
-				chainChecked: head.InlineFormat && checked,
+				chainChecked: checked,
 			}, uploaded)
 		} else if !m.cas {
 			return err

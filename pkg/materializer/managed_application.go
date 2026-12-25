@@ -259,9 +259,9 @@ func (m *Materializer) KVRequestStatusByIntentHash(ctx context.Context, requestI
 // KVRequestStatusFingerprint observes a receipt, fingerprint and logical retry
 // window under one apply guard. It does not certify history or prove durability.
 func (m *Materializer) KVRequestStatusFingerprint(ctx context.Context, requestID string, fingerprint [32]byte) (types.MutationReceipt, bool, bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.sqlReceiptReadLocked(); err != nil {
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
+	if err := m.sqlReceiptReadUnderReceiptLock(); err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
 	if len(m.readers) == 0 || m.readers[0] == nil {

@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
 	objectstore "github.com/mrchypark/rhiza/internal/objstore"
@@ -354,6 +355,138 @@ func (n *Node) replayManagedAdmission(ctx context.Context, target, verifiedBarri
 	}
 	// Keep replay's disk recovery check even when already applied.
 	return n.replayLocalDecisionsThrough(ctx, target)
+}
+
+type admissionLeaseSnapshot struct {
+	untilUnixNano int64
+	configID      uint
+	tip           quepaxa.Slot
+}
+
+func (n *Node) admissionLeaseTTL() time.Duration {
+	if n == nil || n.config == nil {
+		return 0
+	}
+	ttl := n.config.AdmissionLeaseTTL
+	if ttl < 0 {
+		return 0
+	}
+	if ttl == 0 && n.opened.Load() {
+		return types.DefaultExecutionTuning().AdmissionLeaseTTL
+	}
+	return ttl
+}
+
+func (n *Node) invalidateAdmissionLease() {
+	if n != nil {
+		n.admissionLease.Store(nil)
+	}
+}
+
+func (n *Node) refreshAdmissionLease(ttl time.Duration, configID uint, tip quepaxa.Slot) {
+	if n == nil || ttl <= 0 {
+		return
+	}
+	n.admissionLease.Store(&admissionLeaseSnapshot{
+		untilUnixNano: time.Now().Add(ttl).UnixNano(),
+		configID:      configID,
+		tip:           tip,
+	})
+}
+
+func (n *Node) canUseAdmissionLease(ctx context.Context) bool {
+	if n == nil || n.config == nil || n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
+		return false
+	}
+	if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck {
+		return false
+	}
+	ttl := n.admissionLeaseTTL()
+	if ttl <= 0 {
+		return false
+	}
+	snap := n.admissionLease.Load()
+	if snap == nil || time.Now().UnixNano() >= snap.untilUnixNano {
+		return false
+	}
+	if !n.managedInitiallyAdmitted.Load() || !n.managedApplicationStartDone.Load() ||
+		n.core == nil || n.material == nil || n.wal == nil {
+		return false
+	}
+	if !n.core.CanParticipateReadIndex() {
+		n.invalidateAdmissionLease()
+		return false
+	}
+	if n.materializationPolicy() == sqlpolicy.ManagedGraphRequestMaterializationPolicy && !n.managedGraphInitialRootComplete() {
+		return false
+	}
+	if n.core.ConfigID() != snap.configID {
+		n.invalidateAdmissionLease()
+		return false
+	}
+	if n.core.Tip() < snap.tip || n.core.RecorderTip() != n.core.Tip() || n.material.Tip() < uint64(snap.tip) {
+		return false
+	}
+	n.replayMu.Lock()
+	diskErr := n.diskRecoveryErr
+	n.replayMu.Unlock()
+	if diskErr != nil {
+		n.invalidateAdmissionLease()
+		return false
+	}
+	state, err := n.checkInternalApplicationRuntime(ctx)
+	if err != nil {
+		n.invalidateAdmissionLease()
+		return false
+	}
+	if state.AppliedTip > state.CertifiedTip || state.CertifiedTip < uint64(snap.tip) || state.AppliedTip < uint64(snap.tip) {
+		return false
+	}
+	if !n.core.CanParticipateReadIndex() || n.core.ConfigID() != snap.configID {
+		n.invalidateAdmissionLease()
+		return false
+	}
+	return n.core.RecorderTip() == n.core.Tip()
+}
+
+func (n *Node) admitInternalApplicationForWrite(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	beforeAck := network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck
+	if !beforeAck && n.canUseAdmissionLease(ctx) {
+		return nil
+	}
+	return n.admissionChecks.wait(ctx, n.lifetime, &n.wg, beforeAck, func(batchCtx context.Context, requireLive bool) error {
+		if !requireLive && n.canUseAdmissionLease(batchCtx) {
+			return nil
+		}
+		n.invalidateAdmissionLease()
+		if err := batchCtx.Err(); err != nil {
+			return err
+		}
+		if err := n.admitInternalApplication(batchCtx); err != nil {
+			n.invalidateAdmissionLease()
+			return err
+		}
+		if err := batchCtx.Err(); err != nil {
+			n.invalidateAdmissionLease()
+			return err
+		}
+		if ttl := n.admissionLeaseTTL(); ttl > 0 && n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+			n.managedInitiallyAdmitted.Load() && n.managedApplicationStartDone.Load() &&
+			n.core != nil && n.material != nil && n.core.CanParticipateReadIndex() {
+			tip := n.core.Tip()
+			if n.core.RecorderTip() == tip && n.material.Tip() >= uint64(tip) {
+				n.refreshAdmissionLease(ttl, n.core.ConfigID(), tip)
+			}
+		}
+		if err := batchCtx.Err(); err != nil {
+			n.invalidateAdmissionLease()
+			return err
+		}
+		return nil
+	})
 }
 
 func (n *Node) admitInternalApplication(ctx context.Context) error {

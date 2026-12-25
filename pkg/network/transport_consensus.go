@@ -34,7 +34,10 @@ func (t *Transport) FetchDecisions(ctx context.Context, source quepaxa.NodeID, f
 	}
 	req := t.request(peerfb.OperationSync)
 	req.From, req.Limit = uint64(from), uint32(limit)
-	response, err := t.call(ctx, source, req)
+	response, release, err := t.callWithRelease(ctx, source, req)
+	if release != nil {
+		defer release()
+	}
 	if err != nil {
 		return DecisionsResponse{}, err
 	}
@@ -91,7 +94,10 @@ func (t *Transport) SendRecord(ctx context.Context, to quepaxa.NodeID, request q
 	if request.ReconfigurationID != (quepaxa.ValueHash{}) {
 		req.Hash = append([]byte(nil), request.ReconfigurationID[:]...)
 	}
-	response, err := t.callQuorum(ctx, to, req)
+	response, release, err := t.callQuorumWithRelease(ctx, to, req)
+	if release != nil {
+		defer release()
+	}
 	if err != nil {
 		return quepaxa.Summary{}, err
 	}
@@ -150,11 +156,45 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 		}
 	}
 	results := make(chan error, len(t.members)-1)
-	// All learners in this configuration receive the same immutable frame.
-	// Only the stream, authenticated connection and acknowledgment are per peer.
-	encoded := t.encodeLearnedFrame(decision)
+	// Control/empty-payload decisions always send the full frame. Ordinary
+	// decisions send hash-only frames to peers that already recorded the
+	// proposal during OperationRecord, falling back lazily to the full frame
+	// only if the peer's local hydration cache missed.
+	isControl := len(decision.Proposal.Value) == 0
+	if !isControl {
+		if reconfig, err := quepaxa.DecodeReconfiguration(decision.Proposal.Value); err != nil {
+			return err
+		} else if reconfig {
+			isControl = true
+		} else if _, checkpoint, err := quepaxa.DecodeCheckpointSeal(decision.Proposal.Value); err != nil {
+			return err
+		} else if checkpoint {
+			isControl = true
+		}
+	}
+	var hashRefFrame []byte
+	if !isControl {
+		hashRefFrame = t.encodeLearnedHashRefFrame(decision)
+	}
+	var fullOnce sync.Once
+	var fullFrame []byte
+	getFullFrame := func() []byte {
+		fullOnce.Do(func() {
+			fullFrame = t.encodeLearnedFrame(decision)
+		})
+		return fullFrame
+	}
 	send := func(id quepaxa.NodeID) error {
-		_, err := t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return encoded })
+		if isControl || !decisionHasRecorder(decision, id) {
+			frame := getFullFrame()
+			_, err := t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return frame })
+			return err
+		}
+		_, err := t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return hashRefFrame })
+		if errors.Is(err, errPeerValueMissing) {
+			frame := getFullFrame()
+			_, err = t.callRPC(callCtx, id, peerfb.OperationLearned, func() []byte { return frame })
+		}
 		return err
 	}
 	pending := 0

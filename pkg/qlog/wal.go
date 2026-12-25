@@ -3,6 +3,7 @@ package qlog
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -44,9 +45,11 @@ type WAL struct {
 	compactMu             sync.Mutex
 	generation            uint64
 	appendSeq             uint64
+	syncedSeq             atomic.Uint64
 	maxSize               int64
 	maxBytes              int64
 	totalBytes            int64
+	appendBytes           atomic.Int64
 	compactionReserved    int64
 	compactionPrefixBytes int64
 	identity              []byte
@@ -110,6 +113,37 @@ func (w *WAL) Bytes() int64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.bytesLocked()
+}
+
+// AppendBytes returns the monotonic cumulative bytes appended to this WAL
+// handle (initialized to totalBytes on Open and unaffected by compaction).
+func (w *WAL) AppendBytes() int64 {
+	return w.appendBytes.Load()
+}
+
+// AppendSeq returns the latest monotonic append sequence number.
+func (w *WAL) AppendSeq() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.appendSeq
+}
+
+// SyncedSeq returns the highest monotonic append sequence number known to have
+// completed a durable file sync.
+func (w *WAL) SyncedSeq() uint64 {
+	return w.syncedSeq.Load()
+}
+
+func (w *WAL) advanceSyncedSeq(seq uint64) {
+	for {
+		cur := w.syncedSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if w.syncedSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
 }
 
 // ReadOnly reports whether this handle was opened for inspection only.
@@ -186,6 +220,7 @@ func open(dir string, deferCleanup bool) (*WAL, error) {
 		w.closeSegments()
 		return nil, fmt.Errorf("load segments: %w", err)
 	}
+	w.appendBytes.Store(w.totalBytes)
 
 	return w, nil
 }
@@ -234,6 +269,7 @@ func OpenReadOnly(dir string) (*WAL, error) {
 		w.closeSegments()
 		return nil, fmt.Errorf("inspect WAL: %w", err)
 	}
+	w.appendBytes.Store(w.totalBytes)
 	return w, nil
 }
 
@@ -574,6 +610,7 @@ func (w *WAL) createSegment(index uint32) error {
 			return err
 		}
 		w.dirty = false
+		w.advanceSyncedSeq(w.appendSeq)
 	}
 	path := filepath.Join(w.dir, fmt.Sprintf("seg_%03d.log", index))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -734,33 +771,73 @@ func (w *WAL) Append(entry Entry) error {
 
 // AppendAt appends an entry to the WAL and returns its physical location.
 func (w *WAL) AppendAt(entry Entry) (EntryLocation, error) {
+	totalLen := entryHeaderSize + len(entry.Payload)
+	if int64(totalLen) > 1<<31-1 {
+		return EntryLocation{}, fmt.Errorf("WAL entry length %d exceeds EntryLocation range", totalLen)
+	}
+	var data []byte
+	var bp *[]byte
+	if totalLen <= maxPooledEntryCap {
+		bp = entryEncodePool.Get().(*[]byte)
+		data = entry.EncodeInto((*bp)[:0])
+		*bp = data[:0]
+	} else {
+		data = entry.EncodeInto(nil)
+	}
+	loc, _, err := w.appendPreencodedAtWithSeq(data)
+	if bp != nil && cap(*bp) <= maxPooledEntryCap {
+		entryEncodePool.Put(bp)
+	}
+	return loc, err
+}
+
+// AppendPreencodedAt appends an already-encoded entry slice to the WAL and
+// returns its physical location.
+func (w *WAL) AppendPreencodedAt(data []byte) (EntryLocation, error) {
+	loc, _, err := w.appendPreencodedAtWithSeq(data)
+	return loc, err
+}
+
+// AppendPreencodedAtWithSeq appends an already-encoded entry slice to the WAL
+// and returns its physical location along with the monotonic append sequence.
+func (w *WAL) AppendPreencodedAtWithSeq(data []byte) (EntryLocation, uint64, error) {
+	return w.appendPreencodedAtWithSeq(data)
+}
+
+func (w *WAL) appendPreencodedAtWithSeq(data []byte) (EntryLocation, uint64, error) {
+	if len(data) < entryHeaderSize {
+		return EntryLocation{}, 0, fmt.Errorf("invalid preencoded WAL entry length %d", len(data))
+	}
+	if int64(len(data)) > 1<<31-1 {
+		return EntryLocation{}, 0, fmt.Errorf("WAL entry length %d exceeds EntryLocation range", len(data))
+	}
+	payloadLen, ok := entryPayloadLength(binary.LittleEndian.Uint32(data[41:45]))
+	if !ok || int64(entryHeaderSize)+int64(payloadLen) != int64(len(data)) {
+		return EntryLocation{}, 0, fmt.Errorf("invalid preencoded WAL entry header")
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.readOnly {
-		return EntryLocation{}, fmt.Errorf("WAL inspection is read-only")
+		return EntryLocation{}, 0, fmt.Errorf("WAL inspection is read-only")
 	}
 	if w.fatal != nil {
-		return EntryLocation{}, w.fatal
-	}
-
-	data := entry.Encode()
-	if int64(len(data)) > 1<<31-1 {
-		return EntryLocation{}, fmt.Errorf("WAL entry length %d exceeds EntryLocation range", len(data))
+		return EntryLocation{}, 0, w.fatal
 	}
 	if w.maxBytes > 0 && int64(len(data)) > w.maxBytes-w.admissionBytesLocked() {
-		return EntryLocation{}, fmt.Errorf("%w: used=%d append=%d max=%d", ErrCapacity, w.admissionBytesLocked(), len(data), w.maxBytes)
+		return EntryLocation{}, 0, fmt.Errorf("%w: used=%d append=%d max=%d", ErrCapacity, w.admissionBytesLocked(), len(data), w.maxBytes)
 	}
 
 	// Roll over if needed
 	if w.current != nil && w.current.offset+int64(len(data)) > w.maxSize {
 		if err := w.createSegment(w.current.index + 1); err != nil {
-			return EntryLocation{}, err
+			return EntryLocation{}, 0, err
 		}
 	}
 
 	if w.current == nil {
 		if err := w.createSegment(1); err != nil {
-			return EntryLocation{}, err
+			return EntryLocation{}, 0, err
 		}
 	}
 
@@ -776,18 +853,20 @@ func (w *WAL) AppendAt(entry Entry) (EntryLocation, error) {
 		// The physical tail is uncertain, even when a full count accompanies an
 		// error. Only reopening may validate it; a shorter retry must not overwrite it.
 		w.fatal = fmt.Errorf("WAL append at %d is uncertain: %w", w.current.offset, err)
-		return EntryLocation{}, w.fatal
+		return EntryLocation{}, 0, w.fatal
 	}
 	w.current.offset += int64(n)
 	w.totalBytes += int64(n)
+	w.appendBytes.Add(int64(n))
 	w.appendSeq++
+	seq := w.appendSeq
 	w.dirty = true
 
 	return EntryLocation{
 		Segment: w.current.index,
 		Offset:  offset,
 		Length:  int32(len(data)),
-	}, nil
+	}, seq, nil
 }
 
 // Sync flushes the current segment. Older segments are immutable and synced
@@ -808,7 +887,9 @@ func (w *WAL) Sync() error {
 		return err
 	}
 	if w.current == nil || !w.dirty {
+		seq := w.appendSeq
 		w.mu.Unlock()
+		w.advanceSyncedSeq(seq)
 		return nil
 	}
 	seg := w.current
@@ -824,6 +905,7 @@ func (w *WAL) Sync() error {
 		return err
 	}
 	w.syncCount.Add(1)
+	w.advanceSyncedSeq(seq)
 
 	w.mu.Lock()
 	if w.current == seg && w.appendSeq == seq {
@@ -928,7 +1010,7 @@ func (w *WAL) EstimateCompactedBytes(base Entry, retainedValues map[[32]byte][]b
 	w.mu.RUnlock()
 	var size uint64
 	err := visitCompactedEntries(base, retainedValues, prefix, func(entry Entry) error {
-		encoded := uint64(len(entry.Encode()))
+		encoded := uint64(entryHeaderSize) + uint64(len(entry.Payload))
 		if size > ^uint64(0)-encoded {
 			return fmt.Errorf("compacted WAL size overflow")
 		}
@@ -1125,6 +1207,7 @@ func (w *WAL) RestoreSegment(index uint32, data []byte) error {
 	seg := &Segment{file: f, index: index, offset: int64(len(data))}
 	w.segments = append(w.segments, seg)
 	w.totalBytes += int64(len(data))
+	w.appendBytes.Add(int64(len(data)))
 	w.current = seg
 	previousGeneration := w.generation
 	if err := w.publishManifestLocked(w.segments); err != nil {
@@ -1134,6 +1217,7 @@ func (w *WAL) RestoreSegment(index uint32, data []byte) error {
 		w.segments = w.segments[:len(w.segments)-1]
 		w.current = w.segments[len(w.segments)-1]
 		w.totalBytes -= int64(len(data))
+		w.appendBytes.Add(-int64(len(data)))
 		_ = f.Close()
 		_ = os.Remove(path)
 		return err
@@ -1160,7 +1244,11 @@ func (w *WAL) replaceEmptySegment(seg *Segment, data []byte) error {
 		f.Close()
 		return err
 	}
-	w.totalBytes += int64(len(data)) - seg.offset
+	delta := int64(len(data)) - seg.offset
+	w.totalBytes += delta
+	if delta > 0 {
+		w.appendBytes.Add(delta)
+	}
 	seg.file = f
 	seg.offset = int64(len(data))
 	return nil
@@ -1323,8 +1411,10 @@ func (c *Compaction) Build() (resultErr error) {
 		}
 	}()
 	offset := int64(0)
+	var scratch []byte
 	writeEntry := func(entry Entry) error {
-		data := entry.Encode()
+		scratch = entry.EncodeInto(scratch[:0])
+		data := scratch
 		if c.reservedBytes > 0 && int64(len(data)) > c.reservedBytes-offset {
 			return fmt.Errorf("%w: compacted WAL exceeds reserved bytes", ErrCapacity)
 		}

@@ -51,6 +51,7 @@ func (n *Node) InspectManagedGraph(ctx context.Context, fresh, localRead bool) (
 // The outer borrow owns every pointer access, the actual long poll and its
 // response checks. Nested admission checks cannot shorten this lifetime.
 func (n *Node) beginManagedGraphRead(ctx context.Context, consistency string) (context.Context, func(), error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	_, scoped, release, err := n.borrowInternalApplication(ctx)
 	if err != nil {
 		return ctx, nil, err
@@ -148,11 +149,15 @@ func (n *Node) ExecuteManagedGraph(ctx context.Context, original types.GraphComm
 	if !isManagedGraphApplicationProtocol(n.managedStartup.Identity.ApplicationProtocol) || n.server == nil {
 		return network.GraphExecuteResponse{}, managedGraphExecuteFailure("node_protocol", network.ErrNotReady)
 	}
-	if err := n.admitInternalApplication(ctx); err != nil {
+	if err := n.admitInternalApplicationForWrite(ctx); err != nil {
 		return network.GraphExecuteResponse{}, managedGraphExecuteFailure("node_admission", err)
 	}
 	if err := n.recordManagedApplicationStart(ctx); err != nil {
 		return network.GraphExecuteResponse{}, managedGraphExecuteFailure("node_application_start", err)
+	}
+	if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+		network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+		ctx = withManagedWriteGenerationLease(ctx)
 	}
 	return n.server.GraphExecute(ctx, original)
 }
@@ -182,6 +187,16 @@ func (n *Node) GraphReachableManaged(ctx context.Context, request types.GraphRea
 	}
 	defer release()
 	result, err := n.server.GraphReachable(ctx, request)
+	return result, n.finishManagedGraphRead(ctx, err)
+}
+
+func (n *Node) GraphShortestPathManaged(ctx context.Context, request types.GraphShortestPathRequest) (types.GraphShortestPathResult, error) {
+	ctx, release, err := n.beginManagedGraphRead(ctx, request.Consistency)
+	if err != nil {
+		return types.GraphShortestPathResult{}, err
+	}
+	defer release()
+	result, err := n.server.GraphShortestPath(ctx, request)
 	return result, n.finishManagedGraphRead(ctx, err)
 }
 

@@ -150,6 +150,14 @@ type Core struct {
 	recentStagedOrder   []ValueHash
 	recovering          bool
 	commits             *groupCommit
+	walGroupCommitDelay time.Duration
+	walAsyncPeriodicSync bool
+	pendingValueSeq     map[ValueHash]uint64
+	pendingDecisionSeq  map[Slot]uint64
+	decisionSeq         map[Slot]uint64
+	slotAppendBytes     map[Slot]int64
+	floorAppendBytes    int64
+	tipAdvanceHook      func(Slot)
 	listeners           []chan SlotValue
 	now                 func() time.Time
 	epochStart          map[uint64]time.Time
@@ -191,8 +199,10 @@ func newCore(nodeID NodeID, config *Cluster, wal *qlog.WAL, transport Transport)
 		decided: make(map[Slot]DecidedValue), durable: make(map[Slot]bool), logged: make(map[Slot]bool), byHash: make(map[ValueHash]Slot), values: make(map[ValueHash][]byte), valueDurable: make(map[ValueHash]bool), prefixes: make(map[Slot][32]byte), preparedCheckpoints: make(map[Slot][32]byte), pendingPrepares: make(map[Slot]pendingCheckpointPrepare), sealedRoots: make(map[[32]byte]SealedCheckpoint), recorders: make(map[Slot]ISR),
 		maxRetainedBytes: DefaultMaxRetainedDecisionBytes, maxRetainedSlots: DefaultMaxRetainedDecisionSlots, decisionLocs: make(map[Slot]qlog.EntryLocation), coldBase: 1,
 		coldLeaderSchedules: make(map[Slot][]NodeID), pinnedValues: make(map[ValueHash]int), recentStaged: make(map[ValueHash]struct{}),
-		now: time.Now, epochStart: make(map[uint64]time.Time), timings: make(map[NodeID]leaderTiming), commits: newGroupCommit(wal.Sync),
+		pendingValueSeq: make(map[ValueHash]uint64), pendingDecisionSeq: make(map[Slot]uint64), decisionSeq: make(map[Slot]uint64), slotAppendBytes: make(map[Slot]int64),
+		now: time.Now, epochStart: make(map[uint64]time.Time), timings: make(map[NodeID]leaderTiming),
 	}
+	core.commits = newGroupCommit(core.syncWALAndPromote)
 	core.configHistory = []configEpoch{{start: 1, cluster: cloneCluster(*config)}}
 	core.retiredIDs = make(map[NodeID]struct{})
 	return core
@@ -699,6 +709,28 @@ func (c *Core) stageValue(hash ValueHash, value []byte) error {
 	if len(value) == 0 || c.checkValue(value) != nil || sha256.Sum256(value) != hash {
 		return fmt.Errorf("invalid QuePaxa value")
 	}
+	c.mu.RLock()
+	existing, ok := c.values[hash]
+	compacting := c.compactionValues != nil
+	retained := false
+	if compacting {
+		_, retained = c.compactionValues[[32]byte(hash)]
+	}
+	c.mu.RUnlock()
+	if ok {
+		if !bytes.Equal(existing, value) {
+			return fmt.Errorf("QuePaxa value hash collision")
+		}
+		if !compacting || retained {
+			c.mu.Lock()
+			c.rememberRecentStagedLocked(hash)
+			c.mu.Unlock()
+			return nil
+		}
+	}
+	preencoded, release := qlog.EncodeEntryPooled(qlog.Entry{Hash: hash, Type: qlog.EntryProposal, Payload: value})
+	defer release()
+	valueCopy := append([]byte(nil), value...)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.diskWAL != nil && c.values[hash] == nil {
@@ -706,30 +738,40 @@ func (c *Core) stageValue(hash ValueHash, value []byte) error {
 			return err
 		}
 	}
-	return c.stageValueLocked(hash, value)
+	return c.stageValuePreencodedLocked(hash, valueCopy, preencoded)
 }
 
 func (c *Core) stageValueLocked(hash ValueHash, value []byte) error {
+	preencoded, release := qlog.EncodeEntryPooled(qlog.Entry{Hash: hash, Type: qlog.EntryProposal, Payload: value})
+	defer release()
+	return c.stageValuePreencodedLocked(hash, append([]byte(nil), value...), preencoded)
+}
+
+func (c *Core) stageValuePreencodedLocked(hash ValueHash, valueCopy, preencoded []byte) error {
 	c.rememberRecentStagedLocked(hash)
 	if existing, ok := c.values[hash]; ok {
-		if !bytes.Equal(existing, value) {
+		if !bytes.Equal(existing, valueCopy) {
 			return fmt.Errorf("QuePaxa value hash collision")
 		}
 		if c.compactionValues != nil {
 			key := [32]byte(hash)
 			if _, retained := c.compactionValues[key]; !retained {
-				if err := c.wal.Append(qlog.Entry{Hash: hash, Type: qlog.EntryProposal, Payload: append([]byte(nil), value...)}); err != nil {
+				_, seq, err := c.wal.AppendPreencodedAtWithSeq(preencoded)
+				if err != nil {
 					return err
 				}
+				c.recordPendingValueSeqLocked(hash, seq)
 				c.compactionValues[key] = struct{}{}
 			}
 		}
 		return nil
 	}
-	if err := c.wal.Append(qlog.Entry{Hash: hash, Type: qlog.EntryProposal, Payload: append([]byte(nil), value...)}); err != nil {
+	_, seq, err := c.wal.AppendPreencodedAtWithSeq(preencoded)
+	if err != nil {
 		return err
 	}
-	c.values[hash] = append([]byte(nil), value...)
+	c.recordPendingValueSeqLocked(hash, seq)
+	c.values[hash] = valueCopy
 	if c.compactionValues != nil {
 		c.compactionValues[[32]byte(hash)] = struct{}{}
 	}
@@ -749,16 +791,17 @@ func (c *Core) storeValue(hash ValueHash, value []byte) error {
 		return err
 	}
 	c.mu.RLock()
-	durable := c.valueDurable[hash]
+	durable := c.isValueDurableLocked(hash)
 	c.mu.RUnlock()
 	if durable {
 		return nil
 	}
-	if err := c.syncWrite(context.Background()); err != nil {
+	if err := c.syncWriteDurable(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
 	c.valueDurable[hash] = true
+	delete(c.pendingValueSeq, hash)
 	c.mu.Unlock()
 	return nil
 }
@@ -767,8 +810,58 @@ func (c *Core) Value(hash ValueHash) ([]byte, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	value, ok := c.values[hash]
-	ok = ok && c.valueDurable[hash]
+	ok = ok && c.isValueDurableLocked(hash)
 	return append([]byte(nil), value...), ok
+}
+
+// HydrateLocalValue returns a copy of a locally staged or decided value
+// matching hash without fetching from remote peers.
+func (c *Core) HydrateLocalValue(hash ValueHash) ([]byte, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if value, ok := c.values[hash]; ok && len(value) > 0 {
+		return bytes.Clone(value), true
+	}
+	if slot, ok := c.byHash[hash]; ok {
+		if decided, found, err := c.loadDecidedLocked(slot); err == nil && found && decided.Hash == hash && len(decided.Value) > 0 {
+			return bytes.Clone(decided.Value), true
+		}
+	}
+	return nil, false
+}
+
+func (c *Core) isValueDurableLocked(hash ValueHash) bool {
+	if c.valueDurable[hash] {
+		return true
+	}
+	if seq, pending := c.pendingValueSeq[hash]; pending && c.wal != nil && seq <= c.wal.SyncedSeq() {
+		return true
+	}
+	return false
+}
+
+func (c *Core) recordPendingValueSeqLocked(hash ValueHash, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	if c.pendingValueSeq == nil {
+		c.pendingValueSeq = make(map[ValueHash]uint64)
+	}
+	if seq > c.pendingValueSeq[hash] {
+		c.pendingValueSeq[hash] = seq
+	}
+}
+
+func (c *Core) recordPendingDecisionSeqLocked(slot Slot, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	if c.pendingDecisionSeq == nil {
+		c.pendingDecisionSeq = make(map[Slot]uint64)
+	}
+	if seq > c.pendingDecisionSeq[slot] {
+		c.pendingDecisionSeq[slot] = seq
+	}
 }
 
 func (c *Core) stagedValue(hash ValueHash) ([]byte, bool) {
@@ -2164,11 +2257,58 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 			managedCandidate = &candidate
 		}
 	}
+	var stagePreencoded []byte
+	var stageCopy []byte
+	if c.diskWAL != nil && len(request.Proposal.Value) != 0 {
+		var stageRelease func()
+		stagePreencoded, stageRelease = qlog.EncodeEntryPooled(qlog.Entry{
+			Hash:    request.Proposal.Hash,
+			Type:    qlog.EntryProposal,
+			Payload: request.Proposal.Value,
+		})
+		defer stageRelease()
+		stageCopy = append([]byte(nil), request.Proposal.Value...)
+	}
 	lock := &c.recordLocks[uint64(request.Slot)%uint64(len(c.recordLocks))]
 	lock.Lock()
 	defer lock.Unlock()
 	if c.recordBeforeAppend != nil {
 		c.recordBeforeAppend()
+	}
+	var preReceiptReady bool
+	var preState ISR
+	var preNext ISR
+	var preSummary Summary
+	var prePayload []byte
+	var preReceiptData []byte
+	var preReceiptRelease func()
+	defer func() {
+		if preReceiptRelease != nil {
+			preReceiptRelease()
+		}
+	}()
+	c.mu.RLock()
+	if !c.isDecidedLocked(request.Slot) {
+		preState = c.recorders[request.Slot]
+		reconfigEnabled := c.reconfigEnabled
+		c.mu.RUnlock()
+		proposalNoVal := request.Proposal
+		proposalNoVal.Value = nil
+		preNext, preSummary = preState.Record(request.Step, proposalNoVal)
+		preSummary.RecorderID = c.nodeID
+		if reconfigEnabled {
+			preSummary.ReconfigurationID = request.ReconfigurationID
+		}
+		prePayload = encodeRecorderEntry(request.Slot, preNext, reconfigEnabled)
+		preReceiptData, preReceiptRelease = qlog.EncodeEntryPooled(qlog.Entry{
+			Slot:    uint64(request.Slot),
+			Hash:    request.Proposal.Hash,
+			Type:    qlog.EntryReceipt,
+			Payload: prePayload,
+		})
+		preReceiptReady = true
+	} else {
+		c.mu.RUnlock()
 	}
 	for {
 		c.mu.Lock()
@@ -2296,7 +2436,7 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 					return Summary{}, err
 				}
 			}
-			if err := c.stageValueLocked(request.Proposal.Hash, request.Proposal.Value); err != nil {
+			if err := c.stageValuePreencodedLocked(request.Proposal.Hash, stageCopy, stagePreencoded); err != nil {
 				c.mu.Unlock()
 				return Summary{}, err
 			}
@@ -2328,113 +2468,262 @@ func (c *Core) record(ctx context.Context, request RecordRequest) (Summary, erro
 		checkpointValidated = true
 		localtesthooks.Hit("core:after-checkpoint-record-validation")
 	}
-	decided, ok, loadErr := c.loadDecidedLocked(request.Slot)
-	if loadErr != nil {
-		c.mu.Unlock()
-		return Summary{}, loadErr
-	}
-	if ok {
-		needsSync := !c.isDurableLocked(request.Slot)
-		if !c.isDurableLocked(request.Slot) {
-			if !c.isLoggedLocked(request.Slot) {
-				if err := c.appendDecision(decided); err != nil {
-					c.mu.Unlock()
-					return Summary{}, err
-				}
-				c.markDecisionLoggedLocked(request.Slot)
-			}
-		}
-		decision, err := decodeDecision(decided.Certificate)
-		if err != nil {
+	for {
+		decided, ok, loadErr := c.loadDecidedLocked(request.Slot)
+		if loadErr != nil {
 			c.mu.Unlock()
-			return Summary{}, err
+			return Summary{}, loadErr
 		}
-		decision.Proposal.Value = append([]byte(nil), decided.Value...)
-		step := decision.Step
-		if request.Step > step {
-			step = request.Step
-		}
-		summary := Summary{
-			RecorderID: c.nodeID, Step: step, FirstCurrent: cloneProposal(&decision.Proposal),
-			AggregatePrior: cloneProposal(&decision.Proposal),
-		}
-		if c.reconfigEnabled {
-			summary.ReconfigurationID = request.ReconfigurationID
-		}
-		c.mu.Unlock()
-		if needsSync {
-			if control, ok, _ := decodeReconfiguration(decided.Value); ok && control.Terminal {
-				if err := c.ensureDurableLocked(request.Slot); err != nil {
+		if ok {
+			needsSync := !c.isDurableLocked(request.Slot)
+			if needsSync && !c.isLoggedLocked(request.Slot) {
+				c.mu.Unlock()
+				entry, err := validatedDecisionEntry(decided)
+				if err != nil {
 					return Summary{}, err
 				}
-				return summary, nil
+				preencoded, release := qlog.EncodeEntryPooled(entry)
+				c.mu.Lock()
+				if err := c.compactedErrorLocked(request.Slot); err != nil {
+					c.mu.Unlock()
+					release()
+					return Summary{}, err
+				}
+				if !c.isDurableLocked(request.Slot) && !c.isLoggedLocked(request.Slot) {
+					if err := c.appendDecisionPreencodedLocked(decided, entry, preencoded); err != nil {
+						c.mu.Unlock()
+						release()
+						return Summary{}, err
+					}
+					c.markDecisionLoggedLocked(request.Slot)
+				}
+				release()
+				needsSync = !c.isDurableLocked(request.Slot)
 			}
-			if err := c.syncWrite(ctx); err != nil {
+			decision, err := decodeDecision(decided.Certificate)
+			if err != nil {
+				c.mu.Unlock()
 				return Summary{}, err
 			}
-			c.mu.Lock()
-			if request.Slot > c.durableThrough {
-				c.durable[request.Slot] = true
+			decision.Proposal.Value = append([]byte(nil), decided.Value...)
+			step := decision.Step
+			if request.Step > step {
+				step = request.Step
 			}
-			c.valueDurable[decided.Hash] = true
-			c.advanceDurableThroughLocked()
-			c.evictColdDecisionsLocked()
+			summary := Summary{
+				RecorderID: c.nodeID, Step: step, FirstCurrent: cloneProposal(&decision.Proposal),
+				AggregatePrior: cloneProposal(&decision.Proposal),
+			}
+			if c.reconfigEnabled {
+				summary.ReconfigurationID = request.ReconfigurationID
+			}
+			seq := c.decisionSeq[request.Slot]
 			c.mu.Unlock()
+			if needsSync {
+				if control, ok, _ := decodeReconfiguration(decided.Value); ok && control.Terminal {
+					if err := c.ensureDurableLocked(request.Slot); err != nil {
+						return Summary{}, err
+					}
+					return summary, nil
+				}
+				synced, err := c.syncRecordWrite(ctx, isControlValue(decided.Value))
+				if err != nil {
+					return Summary{}, err
+				}
+				c.mu.Lock()
+				if synced || (seq != 0 && c.wal != nil && c.wal.SyncedSeq() >= seq) {
+					if request.Slot > c.durableThrough {
+						c.durable[request.Slot] = true
+					}
+					c.valueDurable[decided.Hash] = true
+					delete(c.pendingDecisionSeq, request.Slot)
+					delete(c.pendingValueSeq, decided.Hash)
+					c.advanceDurableThroughLocked()
+					c.evictColdDecisionsLocked()
+				} else {
+					if seq == 0 && c.wal != nil {
+						seq = c.wal.AppendSeq()
+					}
+					c.recordPendingDecisionSeqLocked(request.Slot, seq)
+					c.recordPendingValueSeqLocked(decided.Hash, seq)
+				}
+				c.mu.Unlock()
+			}
+			return summary, nil
 		}
-		return summary, nil
-	}
-	state := c.recorders[request.Slot]
-	known := sameProposal(state.FirstCurrent, &request.Proposal) ||
-		sameProposal(state.AggregateCurrent, &request.Proposal) ||
-		sameProposal(state.AggregatePrior, &request.Proposal)
-	if value, ok := c.values[request.Proposal.Hash]; !ok && !known {
-		c.mu.Unlock()
-		return Summary{}, fmt.Errorf("proposal value is unavailable")
-	} else if ok && len(request.Proposal.Value) != 0 && !bytes.Equal(request.Proposal.Value, value) {
-		c.mu.Unlock()
-		return Summary{}, fmt.Errorf("proposal hash mismatch")
-	}
-	request.Proposal.Value = nil
-	epoch := c.leaderEpochKeyLocked(request.Slot)
-	if _, ok := c.epochStart[epoch]; !ok {
-		c.epochStart[epoch] = c.now()
-	}
-	next, summary := state.Record(request.Step, request.Proposal)
-	summary.RecorderID = c.nodeID
-	if c.reconfigEnabled {
-		summary.ReconfigurationID = request.ReconfigurationID
-	}
-	payload := encodeRecorderEntry(request.Slot, next, c.reconfigEnabled)
-	var reserve diskSlotReserve
-	if c.diskWAL != nil {
-		reserve = c.diskWAL.reserve(request.Slot, c.diskISRSizeLocked(next), int64(len(payload))+c.diskWAL.header)
-		if err := c.diskWAL.check(c.wal, request.Slot, reserve.bytes()+int64(len(payload))+c.diskWAL.header); err != nil {
+		state := c.recorders[request.Slot]
+		known := sameProposal(state.FirstCurrent, &request.Proposal) ||
+			sameProposal(state.AggregateCurrent, &request.Proposal) ||
+			sameProposal(state.AggregatePrior, &request.Proposal)
+		recordVal := request.Proposal.Value
+		if value, ok := c.values[request.Proposal.Hash]; !ok && !known {
 			c.mu.Unlock()
+			return Summary{}, fmt.Errorf("proposal value is unavailable")
+		} else if ok && len(request.Proposal.Value) != 0 && !bytes.Equal(request.Proposal.Value, value) {
+			c.mu.Unlock()
+			return Summary{}, fmt.Errorf("proposal hash mismatch")
+		} else if len(recordVal) == 0 && ok {
+			recordVal = value
+		}
+		isControl := len(recordVal) == 0 || isControlValue(recordVal)
+		epoch := c.leaderEpochKeyLocked(request.Slot)
+		if _, ok := c.epochStart[epoch]; !ok {
+			c.epochStart[epoch] = c.now()
+		}
+		var (
+			next           ISR
+			summary        Summary
+			payload        []byte
+			receiptData    []byte
+			receiptRelease func()
+		)
+		if preReceiptReady && isrEqual(state, preState) {
+			next = preNext
+			summary = preSummary
+			payload = prePayload
+			receiptData = preReceiptData
+		} else {
+			proposalNoVal := request.Proposal
+			proposalNoVal.Value = nil
+			next, summary = state.Record(request.Step, proposalNoVal)
+			summary.RecorderID = c.nodeID
+			if c.reconfigEnabled {
+				summary.ReconfigurationID = request.ReconfigurationID
+			}
+			payload = encodeRecorderEntry(request.Slot, next, c.reconfigEnabled)
+			receiptData, receiptRelease = qlog.EncodeEntryPooled(qlog.Entry{
+				Slot:    uint64(request.Slot),
+				Hash:    request.Proposal.Hash,
+				Type:    qlog.EntryReceipt,
+				Payload: payload,
+			})
+		}
+		var reserve diskSlotReserve
+		if c.diskWAL != nil {
+			reserve = c.diskWAL.reserve(request.Slot, c.diskISRSizeLocked(next), int64(len(payload))+c.diskWAL.header)
+			if err := c.diskWAL.check(c.wal, request.Slot, reserve.bytes()+int64(len(payload))+c.diskWAL.header); err != nil {
+				c.mu.Unlock()
+				if receiptRelease != nil {
+					receiptRelease()
+				}
+				return Summary{}, err
+			}
+		}
+		_, seq, err := c.wal.AppendPreencodedAtWithSeq(receiptData)
+		if err != nil {
+			c.mu.Unlock()
+			if receiptRelease != nil {
+				receiptRelease()
+			}
 			return Summary{}, err
 		}
-	}
-	if err := c.wal.Append(qlog.Entry{Slot: uint64(request.Slot), Hash: request.Proposal.Hash, Type: qlog.EntryReceipt, Payload: payload}); err != nil {
+		if c.diskWAL != nil {
+			c.diskWAL.pending[request.Slot] = reserve
+		}
+		c.recorders[request.Slot] = next
 		c.mu.Unlock()
-		return Summary{}, err
+		if receiptRelease != nil {
+			receiptRelease()
+		} else if preReceiptRelease != nil {
+			preReceiptRelease()
+			preReceiptRelease = nil
+		}
+
+		synced, err := c.syncRecordWrite(ctx, isControl)
+		if err != nil {
+			return Summary{}, err
+		}
+		c.mu.Lock()
+		if synced || (c.wal != nil && c.wal.SyncedSeq() >= seq) {
+			c.valueDurable[request.Proposal.Hash] = true
+			delete(c.pendingValueSeq, request.Proposal.Hash)
+		} else {
+			c.recordPendingValueSeqLocked(request.Proposal.Hash, seq)
+		}
+		c.mu.Unlock()
+		return summary, nil
 	}
-	if c.diskWAL != nil {
-		c.diskWAL.pending[request.Slot] = reserve
-	}
-	c.recorders[request.Slot] = next
-	c.mu.Unlock()
-	if err := c.syncWrite(ctx); err != nil {
-		return Summary{}, err
-	}
-	c.mu.Lock()
-	c.valueDurable[request.Proposal.Hash] = true
-	c.mu.Unlock()
-	return summary, nil
 }
 
 // syncWrite lets clustered writes share the pending WAL barrier without
 // waiting for another request. Explicit Local keeps its batching policy.
 func (c *Core) syncWrite(ctx context.Context) error {
+	return c.syncWriteDurable(ctx)
+}
+
+func (c *Core) syncWriteDurable(ctx context.Context) error {
 	return c.commits.syncBatch(ctx, !c.localMode)
+}
+
+func (c *Core) syncRecordWrite(ctx context.Context, isControl bool) (bool, error) {
+	if isControl || c.localMode {
+		err := c.commits.syncBatch(ctx, !c.localMode)
+		return err == nil, err
+	}
+	if c.walAsyncPeriodicSync {
+		return false, nil
+	}
+	if c.walGroupCommitDelay > 0 {
+		err := c.commits.syncBatch(ctx, false)
+		return err == nil, err
+	}
+	err := c.commits.syncBatch(ctx, true)
+	return err == nil, err
+}
+
+func (c *Core) syncWALAndPromote() error {
+	if c.wal == nil {
+		return nil
+	}
+	if err := c.wal.Sync(); err != nil {
+		return err
+	}
+	c.promoteSyncedThrough(c.wal.SyncedSeq())
+	return nil
+}
+
+func (c *Core) promoteSyncedThrough(syncedSeq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pendingValueSeq) == 0 && len(c.pendingDecisionSeq) == 0 {
+		return
+	}
+	for hash, seq := range c.pendingValueSeq {
+		if seq <= syncedSeq {
+			if _, ok := c.values[hash]; ok {
+				c.valueDurable[hash] = true
+			}
+			delete(c.pendingValueSeq, hash)
+		}
+	}
+	promotedDecision := false
+	for slot, seq := range c.pendingDecisionSeq {
+		if seq <= syncedSeq {
+			if slot > c.floor && slot > c.durableThrough && c.isDecidedLocked(slot) && c.isLoggedLocked(slot) {
+				c.durable[slot] = true
+				if h, ok := c.decisionHashLocked(slot); ok {
+					c.valueDurable[h] = true
+				}
+				promotedDecision = true
+			}
+			delete(c.pendingDecisionSeq, slot)
+		}
+	}
+	if promotedDecision {
+		c.advanceDurableThroughLocked()
+		c.evictColdDecisionsLocked()
+	}
+}
+
+func isControlValue(value []byte) bool {
+	return bytes.HasPrefix(value, reconfigurationMagic) || bytes.HasPrefix(value, checkpointSealMagic)
+}
+
+func isrEqual(a, b ISR) bool {
+	return a.Step == b.Step &&
+		sameProposal(a.FirstCurrent, b.FirstCurrent) &&
+		sameProposal(a.AggregateCurrent, b.AggregateCurrent) &&
+		sameProposal(a.AggregatePrior, b.AggregatePrior)
 }
 
 func (c *Core) SetCheckpointValidator(validator func(context.Context, CheckpointSeal) error) {
@@ -2915,6 +3204,34 @@ func (c *Core) finishPendingCheckpointPrepare(ctx context.Context, seal Checkpoi
 	return nil
 }
 
+// EnsureLoggedThrough appends EntryDecide markers through `through` to the
+// local WAL without calling fsync or marking slots durable.
+func (c *Core) EnsureLoggedThrough(ctx context.Context, through Slot) error {
+	if c.localMode {
+		if err := c.acquireLocalExecution(ctx); err != nil {
+			return err
+		}
+		defer c.releaseLocalExecution()
+		if err := c.localValidateDecisionPrefixOwned(through); err != nil {
+			return err
+		}
+		missing, err := c.localMissingDecisionBytesOwned(0, through)
+		if err != nil {
+			return err
+		}
+		if missing != 0 {
+			if err := c.localCapacityAdmissionOwned("ensure_logged_through", "checkpoint_required", missing, c.localCost.maxCheckpointCostBytes); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := c.appendUndurablePrefix(ctx, through)
+	return err
+}
+
 func (c *Core) appendUndurablePrefix(ctx context.Context, through Slot) ([]SlotValue, error) {
 	c.mu.RLock()
 	floor := max(c.floor, c.durableThrough)
@@ -2929,11 +3246,24 @@ func (c *Core) appendUndurablePrefix(ctx context.Context, through Slot) ([]SlotV
 		}
 		lock := &c.recordLocks[uint64(slot)%uint64(len(c.recordLocks))]
 		lock.Lock()
-		c.mu.Lock()
+		c.mu.RLock()
 		if slot <= c.floor {
 			// Compaction may have covered this slot since the scan began.
 			slot = min(c.floor, through)
-			c.mu.Unlock()
+			c.mu.RUnlock()
+			lock.Unlock()
+			if slot == through {
+				break
+			}
+			continue
+		}
+		if c.isLoggedLocked(slot) {
+			if !c.isDurableLocked(slot) {
+				if hash, ok := c.decisionHashLocked(slot); ok {
+					pending = append(pending, SlotValue{Slot: slot, Hash: hash})
+				}
+			}
+			c.mu.RUnlock()
 			lock.Unlock()
 			if slot == through {
 				break
@@ -2941,19 +3271,36 @@ func (c *Core) appendUndurablePrefix(ctx context.Context, through Slot) ([]SlotV
 			continue
 		}
 		decided, ok, err := c.loadDecidedLocked(slot)
+		c.mu.RUnlock()
 		if err != nil {
-			c.mu.Unlock()
 			lock.Unlock()
 			return nil, err
 		}
 		if !ok {
-			c.mu.Unlock()
 			lock.Unlock()
 			return nil, fmt.Errorf("slot %d is not decided", slot)
 		}
+		entry, err := validatedDecisionEntry(decided)
+		if err != nil {
+			lock.Unlock()
+			return nil, err
+		}
+		preencoded, release := qlog.EncodeEntryPooled(entry)
+		c.mu.Lock()
+		if slot <= c.floor {
+			slot = min(c.floor, through)
+			c.mu.Unlock()
+			release()
+			lock.Unlock()
+			if slot == through {
+				break
+			}
+			continue
+		}
 		if !c.isLoggedLocked(slot) {
-			if err := c.appendDecision(decided); err != nil {
+			if err := c.appendDecisionPreencodedLocked(decided, entry, preencoded); err != nil {
 				c.mu.Unlock()
+				release()
 				lock.Unlock()
 				return nil, err
 			}
@@ -2963,6 +3310,7 @@ func (c *Core) appendUndurablePrefix(ctx context.Context, through Slot) ([]SlotV
 			pending = append(pending, SlotValue{Slot: slot, Hash: decided.Hash})
 		}
 		c.mu.Unlock()
+		release()
 		lock.Unlock()
 		if slot == through {
 			break
@@ -3089,7 +3437,7 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 			return err
 		}
 	} else {
-		if err := c.syncWrite(ctx); err != nil {
+		if err := c.syncWriteDurable(ctx); err != nil {
 			return err
 		}
 	}
@@ -3101,6 +3449,8 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 				c.durable[value.Slot] = true
 			}
 			c.valueDurable[value.Hash] = true
+			delete(c.pendingDecisionSeq, value.Slot)
+			delete(c.pendingValueSeq, value.Hash)
 		}
 	}
 	// A base change owns its own frontier reset. Never extend an old scan's
@@ -3123,74 +3473,160 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 }
 
 func (c *Core) ensureDurableLocked(slot Slot) error {
-	c.mu.Lock()
 	if slot == 0 {
-		c.mu.Unlock()
 		return fmt.Errorf("invalid QuePaxa slot")
 	}
-	if slot <= c.floor {
-		c.mu.Unlock()
-		return nil
+	type preencodedDecision struct {
+		slot    Slot
+		value   DecidedValue
+		entry   qlog.Entry
+		data    []byte
+		release func()
 	}
-	decided, ok, err := c.loadDecidedLocked(slot)
-	if err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	if !ok {
-		c.mu.Unlock()
-		return fmt.Errorf("slot %d is not decided", slot)
-	}
-	if c.isDurableLocked(slot) {
-		c.mu.Unlock()
-		return nil
-	}
-	first := slot
-	if control, ok, err := decodeReconfiguration(decided.Value); err != nil {
-		c.mu.Unlock()
-		return err
-	} else if ok && control.Terminal {
-		if c.tip < slot {
-			c.mu.Unlock()
-			return fmt.Errorf("terminal prefix is incomplete")
+	var first Slot
+	for {
+		c.mu.RLock()
+		if slot <= c.floor {
+			c.mu.RUnlock()
+			return nil
 		}
-		// A new epoch must remain reconstructible after a crash, even if earlier
-		// ordinary decisions were learned without local decision markers.
-		// A verified recovery base already contains the certified membership
-		// history below floor, so only the retained suffix needs decision WAL
-		// markers before a new terminal becomes durable.
-		first = c.floor + 1
-	}
-	for index := first; index <= slot; index++ {
-		if c.isLoggedLocked(index) {
-			continue
-		}
-		value, ok, err := c.loadDecidedLocked(index)
+		decided, ok, err := c.loadDecidedLocked(slot)
 		if err != nil {
-			c.mu.Unlock()
+			c.mu.RUnlock()
 			return err
 		}
 		if !ok {
-			c.mu.Unlock()
-			return fmt.Errorf("slot %d is not decided", index)
+			c.mu.RUnlock()
+			return fmt.Errorf("slot %d is not decided", slot)
 		}
-		if err := c.appendDecision(value); err != nil {
-			c.mu.Unlock()
+		if c.isDurableLocked(slot) {
+			c.mu.RUnlock()
+			return nil
+		}
+		first = slot
+		if control, ok, err := decodeReconfiguration(decided.Value); err != nil {
+			c.mu.RUnlock()
 			return err
+		} else if ok && control.Terminal {
+			if c.tip < slot {
+				c.mu.RUnlock()
+				return fmt.Errorf("terminal prefix is incomplete")
+			}
+			// A new epoch must remain reconstructible after a crash, even if earlier
+			// ordinary decisions were learned without local decision markers.
+			// A verified recovery base already contains the certified membership
+			// history below floor, so only the retained suffix needs decision WAL
+			// markers before a new terminal becomes durable.
+			first = c.floor + 1
 		}
-		c.markDecisionLoggedLocked(index)
+		var toEncode []DecidedValue
+		for index := first; index <= slot; index++ {
+			if c.isLoggedLocked(index) {
+				continue
+			}
+			value, ok, err := c.loadDecidedLocked(index)
+			if err != nil {
+				c.mu.RUnlock()
+				return err
+			}
+			if !ok {
+				c.mu.RUnlock()
+				return fmt.Errorf("slot %d is not decided", index)
+			}
+			toEncode = append(toEncode, value)
+		}
+		c.mu.RUnlock()
+
+		if len(toEncode) == 0 {
+			c.mu.Lock()
+			if slot <= c.floor || c.isDurableLocked(slot) {
+				c.mu.Unlock()
+				return nil
+			}
+			needRetry := false
+			for index := max(first, c.floor+1); index <= slot; index++ {
+				if !c.isLoggedLocked(index) {
+					needRetry = true
+					break
+				}
+			}
+			if !needRetry {
+				c.mu.Unlock()
+				break
+			}
+			c.mu.Unlock()
+			continue
+		}
+
+		encoded := make([]preencodedDecision, 0, len(toEncode))
+		releaseAll := func() {
+			for i := range encoded {
+				if encoded[i].release != nil {
+					encoded[i].release()
+				}
+			}
+		}
+		for _, value := range toEncode {
+			entry, err := validatedDecisionEntry(value)
+			if err != nil {
+				releaseAll()
+				return err
+			}
+			data, release := qlog.EncodeEntryPooled(entry)
+			encoded = append(encoded, preencodedDecision{
+				slot:    value.Slot,
+				value:   value,
+				entry:   entry,
+				data:    data,
+				release: release,
+			})
+		}
+
+		c.mu.Lock()
+		if slot <= c.floor || c.isDurableLocked(slot) {
+			c.mu.Unlock()
+			releaseAll()
+			return nil
+		}
+		encodedIdx := 0
+		needRetry := false
+		for index := max(first, c.floor+1); index <= slot; index++ {
+			if c.isLoggedLocked(index) {
+				continue
+			}
+			for encodedIdx < len(encoded) && encoded[encodedIdx].slot < index {
+				encodedIdx++
+			}
+			if encodedIdx >= len(encoded) || encoded[encodedIdx].slot != index {
+				needRetry = true
+				break
+			}
+			item := encoded[encodedIdx]
+			if err := c.appendDecisionPreencodedLocked(item.value, item.entry, item.data); err != nil {
+				c.mu.Unlock()
+				releaseAll()
+				return err
+			}
+			c.markDecisionLoggedLocked(index)
+		}
+		c.mu.Unlock()
+		releaseAll()
+		if !needRetry {
+			break
+		}
 	}
-	c.mu.Unlock()
-	if err := c.syncWrite(context.Background()); err != nil {
+	if err := c.syncWriteDurable(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
-	for index := first; index <= slot; index++ {
+	for index := max(first, c.floor+1); index <= slot; index++ {
 		if index > c.durableThrough {
 			c.durable[index] = true
 		}
+		delete(c.pendingDecisionSeq, index)
 		if hash, ok := c.decisionHashLocked(index); ok {
 			c.valueDurable[hash] = true
+			delete(c.pendingValueSeq, hash)
 		}
 	}
 	c.advanceDurableThroughLocked()
@@ -3255,27 +3691,38 @@ func (c *Core) completeDecisionInto(ctx context.Context, slot Slot, syncLocal bo
 			return err
 		}
 	} else {
-		c.mu.Lock()
+		c.mu.RLock()
 		value, ok, loadErr := c.loadDecidedLocked(slot)
+		logged := ok && c.isLoggedLocked(slot)
+		c.mu.RUnlock()
 		if loadErr != nil {
-			c.mu.Unlock()
 			lock.Unlock()
 			return loadErr
 		}
 		if !ok {
-			c.mu.Unlock()
 			lock.Unlock()
 			return fmt.Errorf("slot %d is not decided", slot)
 		}
-		if !c.isLoggedLocked(slot) {
-			if err := c.appendDecision(value); err != nil {
-				c.mu.Unlock()
+		if !logged {
+			entry, err := validatedDecisionEntry(value)
+			if err != nil {
 				lock.Unlock()
 				return err
 			}
-			c.markDecisionLoggedLocked(slot)
+			preencoded, release := qlog.EncodeEntryPooled(entry)
+			c.mu.Lock()
+			if slot > c.floor && !c.isLoggedLocked(slot) {
+				if err := c.appendDecisionPreencodedLocked(value, entry, preencoded); err != nil {
+					c.mu.Unlock()
+					release()
+					lock.Unlock()
+					return err
+				}
+				c.markDecisionLoggedLocked(slot)
+			}
+			c.mu.Unlock()
+			release()
 		}
-		c.mu.Unlock()
 	}
 	c.mu.RLock()
 	value, ok, loadErr := c.loadDecidedLocked(slot)
@@ -3340,6 +3787,7 @@ func (c *Core) acceptDecision(decision Decision) error {
 		return err
 	}
 	c.mu.Lock()
+	beforeTip := c.tip
 	if decision.Slot <= c.floor {
 		c.mu.Unlock()
 		return nil
@@ -3353,11 +3801,18 @@ func (c *Core) acceptDecision(decision Decision) error {
 			return fmt.Errorf("slot %d already decided with another value", decision.Slot)
 		}
 		if c.reconfigEnabled && decision.Slot == c.tip+1 {
-			err := c.advanceReconfigurationTipLocked()
-			c.mu.Unlock()
-			return err
+			if err := c.advanceReconfigurationTipLocked(); err != nil {
+				c.mu.Unlock()
+				return err
+			}
 		}
+		newTip := c.tip
+		hook := c.tipAdvanceHook
+		recovering := c.recovering
 		c.mu.Unlock()
+		if hook != nil && newTip > beforeTip && !recovering {
+			hook(newTip)
+		}
 		return nil
 	}
 	value := DecidedValue{Slot: decision.Slot, Hash: decision.Proposal.Hash, Value: append([]byte(nil), decision.Proposal.Value...), Certificate: certificate}
@@ -3368,6 +3823,9 @@ func (c *Core) acceptDecision(decision Decision) error {
 	c.putDecidedLocked(decision.Slot, value)
 	c.durable[decision.Slot] = false
 	c.logged[decision.Slot] = false
+	if c.wal != nil {
+		c.recordSlotAppendBytesLocked(decision.Slot, c.wal.AppendBytes())
+	}
 	if c.localMode {
 		c.localUnloggedCount++
 	}
@@ -3381,9 +3839,15 @@ func (c *Core) acceptDecision(decision Decision) error {
 	} else {
 		c.advanceTipLocked()
 	}
+	newTip := c.tip
+	hook := c.tipAdvanceHook
+	recovering := c.recovering
 	listeners := append([]chan SlotValue(nil), c.listeners...)
 	c.mu.Unlock()
 
+	if hook != nil && newTip > beforeTip && !recovering {
+		hook(newTip)
+	}
 	for _, listener := range listeners {
 		select {
 		case listener <- SlotValue{Slot: decision.Slot, Hash: decision.Proposal.Hash}:
@@ -3452,12 +3916,18 @@ func (c *Core) appendDecision(value DecidedValue) error {
 	if err != nil {
 		return err
 	}
+	preencoded, release := qlog.EncodeEntryPooled(entry)
+	defer release()
+	return c.appendDecisionPreencodedLocked(value, entry, preencoded)
+}
+
+func (c *Core) appendDecisionPreencodedLocked(value DecidedValue, entry qlog.Entry, preencoded []byte) error {
 	if c.diskWAL != nil {
 		if err := c.diskWAL.check(c.wal, value.Slot, int64(len(entry.Payload))+c.diskWAL.header); err != nil {
 			return err
 		}
 	}
-	loc, err := c.wal.AppendAt(entry)
+	loc, seq, err := c.wal.AppendPreencodedAtWithSeq(preencoded)
 	if err != nil {
 		return err
 	}
@@ -3468,7 +3938,79 @@ func (c *Core) appendDecision(value DecidedValue) error {
 		c.decisionLocs = make(map[Slot]qlog.EntryLocation)
 	}
 	c.decisionLocs[value.Slot] = loc
+	if c.decisionSeq == nil {
+		c.decisionSeq = make(map[Slot]uint64)
+	}
+	c.decisionSeq[value.Slot] = seq
+	c.recordSlotAppendBytesLocked(value.Slot, c.wal.AppendBytes())
 	return nil
+}
+
+func (c *Core) recordSlotAppendBytesLocked(slot Slot, appendBytes int64) {
+	if slot == 0 {
+		return
+	}
+	if c.slotAppendBytes == nil {
+		c.slotAppendBytes = make(map[Slot]int64)
+	}
+	if appendBytes > c.slotAppendBytes[slot] {
+		c.slotAppendBytes[slot] = appendBytes
+	}
+}
+
+// SetTipAdvanceHook registers a callback invoked outside Core.mu whenever
+// Core.Tip advances outside recovery. Passing nil clears any existing hook.
+func (c *Core) SetTipAdvanceHook(hook func(Slot)) {
+	c.mu.Lock()
+	c.tipAdvanceHook = hook
+	c.mu.Unlock()
+}
+
+// UnarchivedBytes returns the WAL bytes appended after archivedTip, clamped to
+// [0, wal.Bytes()]. It returns 0 immediately when archivedTip >= Core.Tip(),
+// and prunes tracked entries <= min(floor, archivedTip).
+func (c *Core) UnarchivedBytes(archivedTip Slot) int64 {
+	if c.wal == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pruneThrough := min(c.floor, archivedTip)
+	if pruneThrough > 0 {
+		for slot := range c.slotAppendBytes {
+			if slot <= pruneThrough {
+				delete(c.slotAppendBytes, slot)
+			}
+		}
+	}
+	if archivedTip >= c.tip {
+		return 0
+	}
+	currentAppendBytes := c.wal.AppendBytes()
+	walBytes := c.wal.Bytes()
+	var baseBytes int64
+	if archivedTip <= c.floor {
+		baseBytes = c.floorAppendBytes
+	} else if b, ok := c.slotAppendBytes[archivedTip]; ok {
+		baseBytes = b
+	} else {
+		baseBytes = c.floorAppendBytes
+		var bestSlot Slot
+		for slot, b := range c.slotAppendBytes {
+			if slot <= archivedTip && slot > bestSlot {
+				bestSlot = slot
+				baseBytes = b
+			}
+		}
+	}
+	unarchived := currentAppendBytes - baseBytes
+	if unarchived <= 0 {
+		return 0
+	}
+	if unarchived > walBytes {
+		return walBytes
+	}
+	return unarchived
 }
 
 // markDecisionLoggedLocked updates the small Local debt indicator while the
@@ -3946,7 +4488,7 @@ func (c *Core) AcceptCertifiedValueForAck(value DecidedValue) error {
 			recorded := sameProposal(state.FirstCurrent, &decision.Proposal) ||
 				sameProposal(state.AggregateCurrent, &decision.Proposal) ||
 				sameProposal(state.AggregatePrior, &decision.Proposal)
-			durable := c.valueDurable[value.Hash]
+			durable := c.isValueDurableLocked(value.Hash)
 			c.mu.RUnlock()
 			if recorded && durable {
 				return c.AcceptCertifiedHints([]DecidedValue{value})
@@ -4021,7 +4563,7 @@ func (c *Core) acceptCertifiedValues(values []DecidedValue, durable bool) error 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.syncWrite(context.Background()); err != nil {
+	if err := c.syncWriteDurable(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -4029,8 +4571,10 @@ func (c *Core) acceptCertifiedValues(values []DecidedValue, durable bool) error 
 		if slot > c.durableThrough {
 			c.durable[slot] = true
 		}
+		delete(c.pendingDecisionSeq, slot)
 		if hash, ok := c.decisionHashLocked(slot); ok {
 			c.valueDurable[hash] = true
+			delete(c.pendingValueSeq, hash)
 		}
 	}
 	c.advanceDurableThroughLocked()
@@ -4085,7 +4629,7 @@ func (c *Core) acceptReconfigurationValues(values []DecidedValue, durable bool) 
 	if !durable || len(slots) == 0 {
 		return nil
 	}
-	if err := c.syncWrite(context.Background()); err != nil {
+	if err := c.syncWriteDurable(context.Background()); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -4093,8 +4637,10 @@ func (c *Core) acceptReconfigurationValues(values []DecidedValue, durable bool) 
 		if slot > c.durableThrough {
 			c.durable[slot] = true
 		}
+		delete(c.pendingDecisionSeq, slot)
 		if hash, ok := c.decisionHashLocked(slot); ok {
 			c.valueDurable[hash] = true
+			delete(c.pendingValueSeq, hash)
 		}
 	}
 	c.advanceDurableThroughLocked()
@@ -4425,7 +4971,9 @@ func (c *Core) recover() error {
 	}()
 	var prepared []CheckpointSeal
 	var previousManagedMarker *CheckpointSeal
+	var runningBytes int64
 	if err := c.wal.ScanWithLocation(func(entry qlog.Entry, loc qlog.EntryLocation) error {
+		runningBytes += int64(loc.Length)
 		switch entry.Type {
 		case qlog.EntryCheckpoint:
 			base, decodeErr := decodeConsensusBase(entry.Payload)
@@ -4449,6 +4997,7 @@ func (c *Core) recover() error {
 			}
 			c.mu.Lock()
 			c.installBaseLocked(base)
+			c.floorAppendBytes = runningBytes
 			c.mu.Unlock()
 		case qlog.EntryCheckpointVerified:
 			seal, checkpoint, decodeErr := DecodeCheckpointSeal(entry.Payload)
@@ -4544,6 +5093,9 @@ func (c *Core) recover() error {
 			}
 			c.durable[decision.Slot] = true
 			c.logged[decision.Slot] = true
+			if decision.Slot > c.floor {
+				c.recordSlotAppendBytesLocked(decision.Slot, runningBytes)
+			}
 			c.updateHashIndexLocked(decision.Proposal.Hash, decision.Slot)
 			delete(c.recorders, decision.Slot)
 			c.mu.Unlock()
@@ -4725,7 +5277,7 @@ func (c *Core) StartPeriodicSync(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				err := c.wal.Sync()
+				err := c.syncWALAndPromote()
 				c.healthMu.Lock()
 				c.periodicErr = err
 				c.healthMu.Unlock()

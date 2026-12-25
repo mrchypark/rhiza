@@ -806,16 +806,21 @@ func (m *Materializer) reopen() error {
 // source must be a distinct temporary materializer exclusively owned by caller.
 func (m *Materializer) adopt(source *Materializer) {
 	source.stopSQLiteCheckpoints()
+	m.receiptMu.Lock()
 	oldTip := m.tip
 	m.db, m.writer, m.readers, m.graph = source.db, source.writer, source.readers, source.graph
 	m.kvRead, source.kvRead = source.kvRead, nil
 	m.tip, m.stateTip, m.tipHash = source.tip, source.stateTip, source.tipHash
 	m.recentSQLReceipts = source.recentSQLReceipts
+	m.recentSQLResultBytes = source.recentSQLResultBytes
 	m.sqlReceipts = source.sqlReceipts
+	m.oldestReceiptSlot = source.oldestReceiptSlot
+	m.sqliteGraphHistory = source.sqliteGraphHistory
+	m.receiptMu.Unlock()
 	m.sqlReceiptRetention = source.sqlReceiptRetention
 	m.sqlRetentionPlan = sqlRetentionBarrierPlan{}
-	if m.tip > oldTip {
-		m.notifyTipWatchers(m.tip, nil)
+	if source.tip > oldTip {
+		m.notifyTipWatchers(source.tip, nil)
 	}
 	m.graphNodePropertyIndexes = slices.Clone(source.graphNodePropertyIndexes)
 	source.db, source.writer, source.readers, source.graph = nil, nil, nil, nil

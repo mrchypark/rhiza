@@ -188,14 +188,23 @@ func (m *Materializer) loadSQLReceiptRetention() error {
 		return fmt.Errorf("SQL receipt retention counters do not match stored receipts")
 	}
 	m.sqlReceiptRetention = usage
+	var minSlot sql.NullInt64
+	if err := m.writer.QueryRow(`SELECT MIN(commit_slot) FROM _rhiza_idempotency`).Scan(&minSlot); err != nil {
+		return fmt.Errorf("load oldest receipt slot: %w", err)
+	}
+	if minSlot.Valid && minSlot.Int64 > 0 {
+		m.oldestReceiptSlot = uint64(minSlot.Int64)
+	} else {
+		m.oldestReceiptSlot = 0
+	}
 	return nil
 }
 
-func (m *Materializer) persistSQLReceiptRetention(ctx context.Context, tx *sql.Tx) error {
+func (m *Materializer) persistSQLReceiptRetention(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt) error {
 	if !m.sqlReceiptRetention.valid(m.idempotencyWindow) {
 		return fmt.Errorf("SQL receipt retention counters exceed policy bounds")
 	}
-	result, err := tx.ExecContext(ctx, "UPDATE _rhiza_meta SET value = CASE key "+
+	result, err := execKV(ctx, tx, prepared, "UPDATE _rhiza_meta SET value = CASE key "+
 		"WHEN 'sql_receipt_result_bytes' THEN ? WHEN 'sql_receipt_count' THEN ? END "+
 		"WHERE key IN ('sql_receipt_result_bytes', 'sql_receipt_count')",
 		strconv.FormatUint(m.sqlReceiptRetention.resultBytes, 10),

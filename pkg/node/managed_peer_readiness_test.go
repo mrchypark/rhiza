@@ -184,8 +184,15 @@ func TestManagedQUICLearnAcceptsCertificateWhileClientCatchUpPending(t *testing.
 	if !targetChecker.learnedWhileNotReady.Load() {
 		t.Fatal("target did not validate live authority while client readiness was false")
 	}
-	if target.core.Tip() < slot || target.material.Tip() < uint64(slot) {
-		t.Fatalf("target did not learn/apply certified slot %d: core=%d material=%d", slot, target.core.Tip(), target.material.Tip())
+	if target.core.Tip() < slot {
+		t.Fatalf("target did not learn certified slot %d: core=%d material=%d", slot, target.core.Tip(), target.material.Tip())
+	}
+	for target.material.Tip() < uint64(slot) {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("target did not apply certified slot %d: core=%d material=%d err=%v", slot, target.core.Tip(), target.material.Tip(), ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	if target.Ready() {
 		t.Fatal("managed peer learning opened client/SQL readiness")

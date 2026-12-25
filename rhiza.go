@@ -65,6 +65,9 @@ type GraphStreamTrimRequest = network.GraphStreamTrimRequest
 type GraphReachableRequest = types.GraphReachableRequest
 type GraphReachableNode = types.GraphReachableNode
 type GraphReachableResult = types.GraphReachableResult
+type GraphShortestPathRequest = types.GraphShortestPathRequest
+type GraphShortestPath = types.GraphShortestPath
+type GraphShortestPathResult = types.GraphShortestPathResult
 type GraphNodePropertyIndex = types.GraphNodePropertyIndex
 type RequestStatusRequest = network.RequestStatusRequest
 type RequestStatusResponse = network.RequestStatusResponse
@@ -87,7 +90,8 @@ type ObjectStoreDurability = types.ObjectStoreDurability
 // without waiting for foreground object-store publication on HA clusters.
 // Because the QLog is strictly ordered, the next before-ack write (or background
 // archive flush) durably archives the entire preceding async prefix atomically.
-// On Local before-ack nodes, the synchronous local backup barrier still runs.
+// On Local before-ack nodes, WithAsyncWrite skips the synchronous local backup
+// barrier while retaining local WAL durability.
 func WithAsyncWrite(ctx context.Context) context.Context {
 	return network.WithAsyncWrite(ctx)
 }
@@ -182,6 +186,15 @@ type Config struct {
 	// total, zero MaxLongPollReads disables waiting stream reads.
 	MaxConcurrentReads int
 	MaxLongPollReads   int
+	// Runtime tuning (optional; zero values use safe operational defaults).
+	WALSyncInterval         time.Duration `json:",omitempty"`
+	WALGroupCommitDelay     time.Duration `json:",omitempty"`
+	WALAsyncPeriodicSync    bool          `json:",omitempty"`
+	GenerationGuardLeaseTTL time.Duration `json:",omitempty"`
+	AdmissionLeaseTTL       time.Duration `json:",omitempty"`
+	ObjStoreFlushMaxSlots   int           `json:",omitempty"`
+	ObjStoreFlushMaxBytes   int64         `json:",omitempty"`
+	MaxUnflushedWALBytes    int64         `json:",omitempty"`
 	// LocalGraphNodePropertyIndexes are node-local derived indexes. Rhiza
 	// reconciles them at open and after checkpoint restore; they are not replicated.
 	LocalGraphNodePropertyIndexes []GraphNodePropertyIndex
@@ -224,8 +237,11 @@ const (
 	MaxReplicatedMutationBytes = quepaxa.MaxReplicatedValueBytes
 	// MaxHTTPBodyBytes is the optional HTTP adapter's larger JSON envelope limit.
 	MaxHTTPBodyBytes                = network.MaxRequestBodyBytes
-	GraphReachableDirectionOutgoing = types.GraphReachableDirectionOutgoing
-	GraphReachableDirectionIncoming = types.GraphReachableDirectionIncoming
+	GraphReachableDirectionOutgoing    = types.GraphReachableDirectionOutgoing
+	GraphReachableDirectionIncoming    = types.GraphReachableDirectionIncoming
+	GraphShortestPathDirectionOutgoing = types.GraphShortestPathDirectionOutgoing
+	GraphShortestPathDirectionIncoming = types.GraphShortestPathDirectionIncoming
+	GraphShortestPathDirectionBoth     = types.GraphShortestPathDirectionBoth
 )
 
 var (
@@ -343,6 +359,11 @@ func executionConfig(config Config) (*types.ExecutionConfig, error) {
 		ObjStoreGCInterval:         config.ObjStoreGCInterval, ObjStoreGCGracePeriod: config.ObjStoreGCGracePeriod,
 		CheckpointInterval: config.CheckpointInterval, CheckpointTailBytes: config.CheckpointTailBytes, CheckpointRetainCount: config.CheckpointRetainCount, MaxWALBytes: config.MaxWALBytes,
 		MaxConcurrentReads: config.MaxConcurrentReads, MaxLongPollReads: config.MaxLongPollReads,
+		WALSyncInterval: config.WALSyncInterval, WALGroupCommitDelay: config.WALGroupCommitDelay,
+		WALAsyncPeriodicSync:    config.WALAsyncPeriodicSync,
+		GenerationGuardLeaseTTL: config.GenerationGuardLeaseTTL, AdmissionLeaseTTL: config.AdmissionLeaseTTL,
+		ObjStoreFlushMaxSlots: config.ObjStoreFlushMaxSlots, ObjStoreFlushMaxBytes: config.ObjStoreFlushMaxBytes,
+		MaxUnflushedWALBytes:          config.MaxUnflushedWALBytes,
 		LocalGraphNodePropertyIndexes: slices.Clone(config.LocalGraphNodePropertyIndexes),
 	}, nil
 }
@@ -367,6 +388,14 @@ func ValidateExecuteRequest(req ExecuteRequest) error { return network.ValidateE
 // ValidateGraphReachableRequest checks limits and value types without reading data.
 func ValidateGraphReachableRequest(req GraphReachableRequest) error {
 	if err := materializer.ValidateGraphReachableRequest(req); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	return nil
+}
+
+// ValidateGraphShortestPathRequest checks limits and value types without reading data.
+func ValidateGraphShortestPathRequest(req GraphShortestPathRequest) error {
+	if err := materializer.ValidateGraphShortestPathRequest(req); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 	return nil
@@ -595,6 +624,12 @@ func (db *DB) GraphQuery(ctx context.Context, req GraphQueryRequest) (GraphResul
 // distance, then node ID.
 func (db *DB) GraphReachable(ctx context.Context, req GraphReachableRequest) (GraphReachableResult, error) {
 	return db.api.GraphReachable(ctx, req)
+}
+
+// GraphShortestPath performs a bounded bidirectional BFS shortest-path search
+// on one immutable local graph snapshot.
+func (db *DB) GraphShortestPath(ctx context.Context, req GraphShortestPathRequest) (GraphShortestPathResult, error) {
+	return db.api.GraphShortestPath(ctx, req)
 }
 
 // GraphChanges reads the node-local LatticeDB semantic graph changefeed.

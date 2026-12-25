@@ -45,6 +45,14 @@ func DefaultExecutionTuning() ExecutionConfig {
 		MaxGraphQueryWork:             10_000_000,
 		MaxGraphPropertyIndexes:       64,
 		ExperimentalQueryBatchTimeout: 2 * time.Second,
+		WALSyncInterval:               time.Second,
+		WALGroupCommitDelay:           0,
+		WALAsyncPeriodicSync:          false,
+		GenerationGuardLeaseTTL:       250 * time.Millisecond,
+		AdmissionLeaseTTL:             250 * time.Millisecond,
+		ObjStoreFlushMaxSlots:         512,
+		ObjStoreFlushMaxBytes:         4 << 20,
+		MaxUnflushedWALBytes:          0,
 	}
 }
 
@@ -160,6 +168,21 @@ func (c ExecutionConfig) TuningOrDefault() ExecutionConfig {
 	if c.ExperimentalQueryBatchTimeout == 0 {
 		c.ExperimentalQueryBatchTimeout = d.ExperimentalQueryBatchTimeout
 	}
+	if c.WALSyncInterval == 0 {
+		c.WALSyncInterval = d.WALSyncInterval
+	}
+	if c.GenerationGuardLeaseTTL == 0 {
+		c.GenerationGuardLeaseTTL = d.GenerationGuardLeaseTTL
+	}
+	if c.AdmissionLeaseTTL == 0 {
+		c.AdmissionLeaseTTL = d.AdmissionLeaseTTL
+	}
+	if c.ObjStoreFlushMaxSlots == 0 {
+		c.ObjStoreFlushMaxSlots = d.ObjStoreFlushMaxSlots
+	}
+	if c.ObjStoreFlushMaxBytes == 0 {
+		c.ObjStoreFlushMaxBytes = d.ObjStoreFlushMaxBytes
+	}
 	return c
 }
 
@@ -190,6 +213,7 @@ func (c ExecutionConfig) ValidateTuning() error {
 		{"fork_lease_duration", c.ForkLeaseDuration, 10 * time.Second, 2 * time.Hour},
 		{"frozen_recovery_timeout", c.FrozenRecoveryTimeout, 10 * time.Millisecond, time.Minute},
 		{"experimental_query_batch_timeout", c.ExperimentalQueryBatchTimeout, 10 * time.Millisecond, 5 * time.Minute},
+		{"wal_sync_interval", c.WALSyncInterval, 10 * time.Millisecond, time.Minute},
 	}
 	for _, d := range durations {
 		if d.val == 0 {
@@ -242,6 +266,24 @@ func (c ExecutionConfig) ValidateTuning() error {
 		if item.val < item.min || item.val > item.max {
 			return fmt.Errorf("%s %d out of range [%d, %d]", item.name, item.val, item.min, item.max)
 		}
+	}
+	if c.WALGroupCommitDelay < 0 || c.WALGroupCommitDelay > 10*time.Millisecond {
+		return fmt.Errorf("wal_group_commit_delay %s out of range [0, 10ms]", c.WALGroupCommitDelay)
+	}
+	if c.GenerationGuardLeaseTTL > 0 && (c.GenerationGuardLeaseTTL < 10*time.Millisecond || c.GenerationGuardLeaseTTL > 30*time.Second) {
+		return fmt.Errorf("generation_guard_lease_ttl %s out of range [10ms, 30s]", c.GenerationGuardLeaseTTL)
+	}
+	if c.AdmissionLeaseTTL > 0 && (c.AdmissionLeaseTTL < 10*time.Millisecond || c.AdmissionLeaseTTL > 30*time.Second) {
+		return fmt.Errorf("admission_lease_ttl %s out of range [10ms, 30s]", c.AdmissionLeaseTTL)
+	}
+	if c.ObjStoreFlushMaxSlots > 65536 {
+		return fmt.Errorf("objstore_flush_max_slots %d out of range [1, 65536]", c.ObjStoreFlushMaxSlots)
+	}
+	if c.ObjStoreFlushMaxBytes > 0 && (c.ObjStoreFlushMaxBytes < 64<<10 || c.ObjStoreFlushMaxBytes > 64<<20) {
+		return fmt.Errorf("objstore_flush_max_bytes %d out of range [64KiB, 64MiB]", c.ObjStoreFlushMaxBytes)
+	}
+	if c.MaxUnflushedWALBytes < 0 || (c.MaxUnflushedWALBytes > 0 && c.MaxUnflushedWALBytes < 64<<10) {
+		return fmt.Errorf("max_unflushed_bytes %d must be 0 or at least 64KiB", c.MaxUnflushedWALBytes)
 	}
 	return nil
 }

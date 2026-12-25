@@ -152,6 +152,7 @@ func TestActualRecordedProposalLearnsCertificateBeforeSQLReadiness(t *testing.T)
 	t.Cleanup(func() { _ = material.Close() })
 	server := NewServer(core, material, "cluster", false, nil, func() bool { return core.RecorderTip() <= core.Tip() })
 	t.Cleanup(server.Close)
+	server.SetSyncLearnedApply(true)
 	server.SetLearnReady(func() bool { return true })
 	peer, err := StartPeerServer(ctx, "127.0.0.1:0", server, cluster.Members, "a-token", "admin")
 	if err != nil {

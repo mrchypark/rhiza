@@ -29,12 +29,20 @@ func (c *syncGateContext) Done() <-chan struct{} {
 }
 
 func TestSyncDiagnosticSuccessfulConnectionThenReadFailure(t *testing.T) {
-	for _, reused := range []bool{false, true} {
-		t.Run(fmt.Sprint("reused=", reused), func(t *testing.T) { testSuccessfulConnectionThenReadFailure(t, reused) })
+	for _, tc := range []struct {
+		name      string
+		reused    bool
+		slowReuse bool
+	}{
+		{name: "reused=false", reused: false},
+		{name: "reused=true/fast", reused: true},
+		{name: "reused=true/slow", reused: true, slowReuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSuccessfulConnectionThenReadFailure(t, tc.reused, tc.slowReuse) })
 	}
 }
 
-func testSuccessfulConnectionThenReadFailure(t *testing.T, reused bool) {
+func testSuccessfulConnectionThenReadFailure(t *testing.T, reused, slowReuse bool) {
 	member := testMember("cluster", "b", "b-token")
 	cert, err := peerCertificate("cluster", "b", "b-token")
 	if err != nil {
@@ -53,15 +61,18 @@ func testSuccessfulConnectionThenReadFailure(t *testing.T, reused bool) {
 			return
 		}
 		defer conn.CloseWithError(0, "cleanup")
-		stream, err := conn.AcceptStream(ctx)
-		if err != nil {
-			return
+		for {
+			stream, err := conn.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			go func(st *quic.Stream) {
+				if _, err := readPeerFrame(st); err != nil {
+					return
+				}
+				st.CancelWrite(77)
+			}(stream)
 		}
-		if _, err = readPeerFrame(stream); err != nil {
-			return
-		}
-		stream.CancelWrite(77)
-		<-ctx.Done()
 	}()
 	t.Cleanup(func() { cancel(); _ = listener.Close(); <-done })
 	member.PeerURL = "quic://" + listener.Addr().String()
@@ -73,9 +84,15 @@ func testSuccessfulConnectionThenReadFailure(t *testing.T, reused bool) {
 			t.Fatal(err)
 		}
 		transport.release("b", conn)
+		if slowReuse {
+			transport.peers["b"].fast.Store(nil)
+		}
 	}
 	gate := transport.peers["b"].gate
-	gate <- struct{}{}
+	useGate := !reused || slowReuse
+	if useGate {
+		gate <- struct{}{}
+	}
 	observed := &syncGateContext{Context: ctx, entered: make(chan struct{})}
 	result := make(chan error, 1)
 	go func() {
@@ -87,7 +104,9 @@ func testSuccessfulConnectionThenReadFailure(t *testing.T, reused bool) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	<-gate
+	if useGate {
+		<-gate
+	}
 	select {
 	case err = <-result:
 		var record interface{ RPCDiagnostic() PeerRPCDiagnostic }
@@ -96,8 +115,15 @@ func testSuccessfulConnectionThenReadFailure(t *testing.T, reused bool) {
 			t.Fatalf("real response failure lost: %v", err)
 		}
 		d := record.RPCDiagnostic()
-		if d.Phase != "response-read" || d.GateWait <= 0 || !d.ConnectionKnown || !d.GateWaitKnown || !d.MutexWaitKnown || !d.RequestKnown || !d.TotalKnown {
+		if d.Phase != "response-read" || !d.ConnectionKnown || !d.RequestKnown || !d.TotalKnown {
 			t.Fatalf("successful connection observations discarded: %+v", d)
+		}
+		if useGate {
+			if d.GateWait <= 0 || !d.GateWaitKnown || !d.MutexWaitKnown {
+				t.Fatalf("expected slow-path gate/mutex observations: %+v", d)
+			}
+		} else if d.GateWaitKnown || d.MutexWaitKnown || d.GateWait != 0 || d.MutexWait != 0 {
+			t.Fatalf("fast-path reuse acquired gate/mutex unexpectedly: %+v", d)
 		}
 		if d.DialMeasured == reused || (reused && (d.DialElapsed != 0 || d.DialDeadlineKnown)) || (!reused && (d.DialElapsed <= 0 || !d.DialDeadlineKnown)) {
 			t.Fatalf("reused/no-dial confused with measured zero: %+v", d)

@@ -155,7 +155,7 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 	if err != nil {
 		return KVMutationResponse{}, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return KVMutationResponse{}, err
 	}
@@ -176,6 +176,10 @@ func (s *Server) kvMutate(ctx context.Context, operation string, req KVMutationR
 		return KVMutationResponse{}, err
 	}
 	defer unlock()
+	if b := s.kvBatcher; b != nil && !b.localMode {
+		b.participants.Add(1)
+		defer b.participants.Add(-1)
+	}
 	// Admission owns the intent. Execution timestamps assigned below are not
 	// part of either fingerprint; only the receipt must be observed again.
 	var fingerprint [32]byte
@@ -273,7 +277,8 @@ func (s *Server) readBarrier(ctx context.Context, consistency string) error {
 			if uint64(index) <= s.material.Tip() {
 				return nil
 			}
-			if err := s.beginLocalLifecycle(); err != nil {
+			tookLocalCap, err := s.beginLocalReadApply()
+			if err != nil {
 				return err
 			}
 			done := make(chan error, 1)
@@ -281,7 +286,7 @@ func (s *Server) readBarrier(ctx context.Context, consistency string) error {
 				applyCtx, cancel := context.WithTimeout(s.proposalCtx, 30*time.Second)
 				err := s.applyDecisions(applyCtx, index)
 				cancel()
-				s.finishLocalLifecycle(err)
+				s.finishLocalLifecycleCap(err, tookLocalCap)
 				done <- err
 			}()
 			select {
@@ -330,7 +335,7 @@ func (s *Server) NotifyPublish(ctx context.Context, req types.NotifyCommand) (ty
 	if err != nil {
 		return types.MutationReceipt{}, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return types.MutationReceipt{}, err
 	}

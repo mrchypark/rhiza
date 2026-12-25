@@ -303,7 +303,7 @@ func TestQUICFlatBuffersRecordRoundTrip(t *testing.T) {
 	}
 	first := transport.peers[member.ID].conn
 	transport.peers[member.ID].mu.Lock()
-	transport.peers[member.ID].active[first]++ // Simulate another in-flight stream.
+	transport.peers[member.ID].handle.refs.Add(1) // Simulate another in-flight stream.
 	transport.peers[member.ID].mu.Unlock()
 	canceledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()

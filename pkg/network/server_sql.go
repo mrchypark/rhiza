@@ -71,6 +71,17 @@ func encodeSQLCommand(command types.SQLCommand) ([]byte, error) {
 	return encoded, nil
 }
 
+func encodeSQLCommandWithFingerprint(command types.SQLCommand) ([]byte, [32]byte, error) {
+	encoded, fingerprint, err := types.EncodeSQLBatchItemWithFingerprint(command)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("%w: encode SQL command: %v", ErrInvalidRequest, err)
+	}
+	if types.SQLBatchEncodedSize([][]byte{encoded}) > quepaxa.MaxReplicatedValueBytes {
+		return nil, [32]byte{}, fmt.Errorf("%w: encoded command exceeds %d bytes", ErrInvalidRequest, quepaxa.MaxReplicatedValueBytes)
+	}
+	return encoded, fingerprint, nil
+}
+
 func (s *Server) handleExecute(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeMethodNotAllowed(w, http.MethodPost)
@@ -159,7 +170,7 @@ func (s *Server) execute(ctx context.Context, req ExecuteRequest, oneStatement b
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
@@ -174,11 +185,7 @@ func (s *Server) execute(ctx context.Context, req ExecuteRequest, oneStatement b
 	if err := validateSQLCommand(command); err != nil {
 		return ExecuteResponse{}, err
 	}
-	fingerprint, err := types.SQLFingerprint(command)
-	if err != nil {
-		return ExecuteResponse{}, err
-	}
-	encoded, err := encodeSQLCommand(command)
+	encoded, fingerprint, err := encodeSQLCommandWithFingerprint(command)
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
@@ -201,7 +208,7 @@ func (s *Server) Migrate(ctx context.Context, req MigrationRequest) (ExecuteResp
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
@@ -237,7 +244,7 @@ func (s *Server) AdmitMigration(ctx context.Context, version int64, name string,
 	if err != nil {
 		return nil, err
 	}
-	lease, err := s.admitMutation(charge)
+	lease, err := s.admitForegroundMutation(ctx, charge)
 	if err != nil {
 		return nil, err
 	}
@@ -273,11 +280,7 @@ func (s *Server) MigrateAdmitted(ctx context.Context, req MigrationRequest, admi
 	if err := validateSQLCommand(command); err != nil {
 		return ExecuteResponse{}, err
 	}
-	fingerprint, err := types.SQLFingerprint(command)
-	if err != nil {
-		return ExecuteResponse{}, err
-	}
-	encoded, err := encodeSQLCommand(command)
+	encoded, fingerprint, err := encodeSQLCommandWithFingerprint(command)
 	if err != nil {
 		return ExecuteResponse{}, err
 	}
@@ -319,7 +322,7 @@ func (s *Server) executeSQLCommand(ctx context.Context, command types.SQLCommand
 	if localtesthooks.Enabled {
 		localtesthooks.Hit("network:sql-postsubmit:before-receipt")
 	}
-	receipt, sqlResult, found, matches, err = s.material.SQLRequestResultFingerprint(ctx, command.RequestID, fingerprint, wantRows)
+	receipt, sqlResult, found, matches, err = s.material.AppliedSQLReceipt(command.RequestID, uint64(submitSlot), fingerprint, wantRows)
 	if err == nil && postSubmitMissingForTest(ctx, "sql", command.RequestID) {
 		found = false
 	}

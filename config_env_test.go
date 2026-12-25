@@ -155,6 +155,80 @@ func TestConfigFromEnvParsesOperatorEnvironment(t *testing.T) {
 	}
 }
 
+func TestConfigFromEnvAsyncTuning(t *testing.T) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WALSyncInterval != time.Second ||
+		cfg.WALGroupCommitDelay != 0 ||
+		cfg.WALAsyncPeriodicSync ||
+		cfg.GenerationGuardLeaseTTL != 250*time.Millisecond ||
+		cfg.AdmissionLeaseTTL != 250*time.Millisecond ||
+		cfg.ObjStoreFlushMaxSlots != 512 ||
+		cfg.ObjStoreFlushMaxBytes != 4<<20 ||
+		cfg.MaxUnflushedWALBytes != 0 {
+		t.Fatalf("unexpected async tuning defaults: %+v", cfg)
+	}
+
+	for key, value := range map[string]string{
+		"RHIZA_WAL_SYNC_INTERVAL":          "250ms",
+		"RHIZA_WAL_GROUP_COMMIT_DELAY":     "2ms",
+		"RHIZA_WAL_ASYNC_PERIODIC_SYNC":    "true",
+		"RHIZA_GENERATION_GUARD_LEASE_TTL": "500ms",
+		"RHIZA_ADMISSION_LEASE_TTL":        "400ms",
+		"RHIZA_OBJSTORE_FLUSH_MAX_SLOTS":   "1024",
+		"RHIZA_OBJSTORE_FLUSH_MAX_BYTES":   "8388608",
+		"RHIZA_MAX_UNFLUSHED_WAL_BYTES":    "16777216",
+	} {
+		t.Setenv(key, value)
+	}
+	cfg, err = ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = t.TempDir()
+	execCfg, err := executionConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execCfg.WALSyncInterval != 250*time.Millisecond ||
+		execCfg.WALGroupCommitDelay != 2*time.Millisecond ||
+		!execCfg.WALAsyncPeriodicSync ||
+		execCfg.GenerationGuardLeaseTTL != 500*time.Millisecond ||
+		execCfg.AdmissionLeaseTTL != 400*time.Millisecond ||
+		execCfg.ObjStoreFlushMaxSlots != 1024 ||
+		execCfg.ObjStoreFlushMaxBytes != 8<<20 ||
+		execCfg.MaxUnflushedWALBytes != 16<<20 {
+		t.Fatalf("unexpected parsed execution config: %+v", execCfg)
+	}
+	if err := execCfg.ValidateTuning(); err != nil {
+		t.Fatalf("parsed execution config failed ValidateTuning: %v", err)
+	}
+
+	// Negative values disable leases and flush triggers.
+	for key, value := range map[string]string{
+		"RHIZA_GENERATION_GUARD_LEASE_TTL": "-1ms",
+		"RHIZA_ADMISSION_LEASE_TTL":        "-1ms",
+		"RHIZA_OBJSTORE_FLUSH_MAX_SLOTS":   "-1",
+		"RHIZA_OBJSTORE_FLUSH_MAX_BYTES":   "-1",
+	} {
+		t.Setenv(key, value)
+	}
+	cfg, err = ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = t.TempDir()
+	execCfg, err = executionConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := execCfg.ValidateTuning(); err != nil {
+		t.Fatalf("negative disable values failed ValidateTuning: %v", err)
+	}
+}
+
 func TestConfigFromEnvRejectsInvalidInput(t *testing.T) {
 	for _, test := range []struct{ key, value string }{
 		{"RHIZA_LOCAL", "invalid"},
@@ -165,6 +239,19 @@ func TestConfigFromEnvRejectsInvalidInput(t *testing.T) {
 		{"RHIZA_MAX_LONG_POLL_READS", "1"},
 		{"RHIZA_OBJSTORE_INSECURE", "treu"},
 		{"RHIZA_OBJSTORE_BATCH_DELAY", "0s"},
+		{"RHIZA_WAL_SYNC_INTERVAL", "5ms"},
+		{"RHIZA_WAL_SYNC_INTERVAL", "2m"},
+		{"RHIZA_WAL_GROUP_COMMIT_DELAY", "-1ms"},
+		{"RHIZA_WAL_GROUP_COMMIT_DELAY", "20ms"},
+		{"RHIZA_WAL_ASYNC_PERIODIC_SYNC", "maybe"},
+		{"RHIZA_GENERATION_GUARD_LEASE_TTL", "5ms"},
+		{"RHIZA_GENERATION_GUARD_LEASE_TTL", "31s"},
+		{"RHIZA_ADMISSION_LEASE_TTL", "5ms"},
+		{"RHIZA_ADMISSION_LEASE_TTL", "31s"},
+		{"RHIZA_OBJSTORE_FLUSH_MAX_SLOTS", "65537"},
+		{"RHIZA_OBJSTORE_FLUSH_MAX_BYTES", "1024"},
+		{"RHIZA_MAX_UNFLUSHED_WAL_BYTES", "-1"},
+		{"RHIZA_MAX_UNFLUSHED_WAL_BYTES", "1024"},
 	} {
 		t.Run(test.key, func(t *testing.T) {
 			t.Setenv(test.key, test.value)

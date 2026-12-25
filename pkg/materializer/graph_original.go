@@ -206,22 +206,31 @@ func (m *Materializer) GraphRequestStatusFingerprint(ctx context.Context, id str
 	if id == "" || len(id) > types.MaxRequestIDBytes {
 		return types.MutationReceipt{}, false, false, fmt.Errorf("invalid graph request identity")
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.graphReadableLocked(); err != nil {
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
+	if m.commitUnknown {
+		return types.MutationReceipt{}, false, false, ErrGraphCommitUnknown
+	}
+	g := m.graph
+	if g == nil || g.db == nil {
+		return types.MutationReceipt{}, false, false, errGraphNotOpen
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if err := m.graphReadableUnderReceiptLock(g); err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
-	g := m.graph
-	g.mu.RLock()
-	defer g.mu.RUnlock()
 	request, found, err := g.request(id)
 	if err != nil {
 		return types.MutationReceipt{}, false, false, err
 	}
 	if !found {
+		return types.MutationReceipt{}, false, true, nil
+	}
+	if m.applying.Load() && request.Receipt.Slot > m.tip {
 		return types.MutationReceipt{}, false, true, nil
 	}
 	if request.Receipt.Slot == 0 || request.Receipt.Slot > m.tip || request.Receipt.Slot > math.MaxUint64-m.idempotencyWindow+1 {
