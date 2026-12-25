@@ -278,7 +278,11 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	// (v2 -> v1) both match their recorded requestID.
 	isBlueGreenHop := p.ProfileSecretName == noPVCTargetSecretName(id) && p.ProfileSecretName != sourceSecret
 	if isBlueGreenHop {
-		upgradeDigest = noPVCBlueGreenDigest(targetSpec.Workload.PodTemplate)
+		if p.CommittedPodTemplate != nil {
+			upgradeDigest = noPVCBlueGreenDigest(*p.CommittedPodTemplate)
+		} else {
+			upgradeDigest = noPVCBlueGreenDigest(targetSpec.Workload.PodTemplate)
+		}
 	}
 	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest}
 	matchedRequestID := intent.requestID(parent) == id

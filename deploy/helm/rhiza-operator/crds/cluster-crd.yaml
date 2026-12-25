@@ -54,7 +54,7 @@ spec:
               message: replicas cannot change before genesis
             - rule: '!has(self.status) || !has(self.status.genesis) || (has(oldSelf.status) && has(oldSelf.status.genesis)) || (has(self.status.bootstrapPlan) && size(self.status.bootstrapPlan.members) == self.spec.replicas)'
               message: initial bootstrap roster must match replicas
-            - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.transition) || oldSelf.status.authority.transition == null || self.spec.workload == oldSelf.spec.workload'
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.transition) || self.spec.workload == oldSelf.spec.workload'
               message: workload cannot change while a recovery transition is reserved
           properties:
             spec:

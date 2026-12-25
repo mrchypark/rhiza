@@ -547,7 +547,7 @@ func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
 						{
 							Name:           "sidecar",
 							Image:          "example.com/sidecar@sha256:" + strings.Repeat("b", 64),
-							Env:            []V1Alpha2EnvVar{{Name: "POD_NAME", Value: &podNameVal}},
+							Env:            []V1Alpha2EnvVar{{Name: "SIDECAR_OPT", Value: &podNameVal}},
 							ReadinessProbe: &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: 8081, Path: "/healthz"}},
 						},
 					},
@@ -582,8 +582,8 @@ func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("expected sidecar readinessProbe change to trigger blue-green, got (%v, %v)", changed, err)
 	}
-	if len(srcSpec.Workload.PodTemplate.Spec.Containers[1].Env) != 1 || srcSpec.Workload.PodTemplate.Spec.Containers[1].Env[0].Name != "POD_NAME" {
-		t.Fatalf("expected sidecar POD_NAME env to be preserved in sourceSpec, got %+v", srcSpec.Workload.PodTemplate.Spec.Containers[1].Env)
+	if len(srcSpec.Workload.PodTemplate.Spec.Containers[1].Env) != 1 || srcSpec.Workload.PodTemplate.Spec.Containers[1].Env[0].Name != "SIDECAR_OPT" {
+		t.Fatalf("expected sidecar SIDECAR_OPT env to be preserved in sourceSpec, got %+v", srcSpec.Workload.PodTemplate.Spec.Containers[1].Env)
 	}
 	if err := validateGuardWorkload(srcSpec, p); err != nil {
 		t.Fatalf("validateGuardWorkload(srcSpec) failed for peer-quic-only primary container: %v", err)
@@ -609,5 +609,31 @@ func TestNoPVCBlueGreenSidecarEnvProbeAndPeerQuicOnly(t *testing.T) {
 	changed, committedSrc, err := detectNoPVCBlueGreenUpgrade(context.Background(), kube, ref, pCommitted, snap, updatedSpec)
 	if err != nil || !changed || committedSrc.Workload.PodTemplate.Spec.Containers[1].ReadinessProbe.HTTPGet.Path != "/healthz" {
 		t.Fatalf("expected CommittedPodTemplate sourceSpec on CR update, got changed=%v err=%v", changed, err)
+	}
+
+	// Empty slices/maps in spec.Workload.PodTemplate must round-trip cleanly
+	// through ensureNoPVCTargetProfileSecret without reflect.DeepEqual mismatch.
+	emptySliceSpec := origSpec
+	emptySliceSpec.Workload.PodTemplate.Metadata = &V1Alpha2PodMetadata{Labels: map[string]string{}}
+	emptySliceContainers := append([]V1Alpha2Container(nil), origSpec.Workload.PodTemplate.Spec.Containers...)
+	emptySliceContainers[0].Env = []V1Alpha2EnvVar{}
+	emptySliceContainers[0].VolumeMounts = []V1Alpha2VolumeMount{}
+	emptySliceSpec.Workload.PodTemplate.Spec.Containers = emptySliceContainers
+	_, targetProfile, _, err := plannedNoPVCBlueGreenTarget(origSpec, emptySliceSpec, p, strings.Repeat("f", 64))
+	if err != nil {
+		t.Fatalf("plannedNoPVCBlueGreenTarget with empty slices/maps: %v", err)
+	}
+	var storedSecret map[string]any
+	secretKube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&storedSecret)
+			storedSecret["metadata"].(map[string]any)["uid"] = "sec-uid"
+			return phase2Response(201, "{}"), nil
+		}
+		b, _ := json.Marshal(storedSecret)
+		return phase2Response(200, string(b)), nil
+	}).Kube
+	if err := ensureNoPVCTargetProfileSecret(context.Background(), secretKube, ref, V1Alpha2ManagedRuntimeProfileKey, targetProfile); err != nil {
+		t.Fatalf("ensureNoPVCTargetProfileSecret failed on empty slices/maps: %v", err)
 	}
 }

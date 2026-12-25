@@ -204,7 +204,12 @@ func plannedNoPVCBlueGreenTarget(sourceSpec, spec V1Alpha2ClusterSpec, p V1Alpha
 	targetProfile = p
 	targetProfile.WriterImage = wantImage
 	targetProfile.ProfileSecretName = secretName
-	committedTpl := spec.Workload.PodTemplate
+	// JSON round-trip canonicalizes non-nil empty slices/maps and raw JSON
+	// whitespace so reflect.DeepEqual against Secret readback always succeeds.
+	var committedTpl V1Alpha2PodTemplate
+	if rawTpl, err := json.Marshal(spec.Workload.PodTemplate); err != nil || json.Unmarshal(rawTpl, &committedTpl) != nil {
+		return outSourceSpec, targetProfile, targetSpec, fmt.Errorf("failed to canonicalize committed podTemplate")
+	}
 	targetProfile.CommittedPodTemplate = &committedTpl
 
 	targetSpec = spec
