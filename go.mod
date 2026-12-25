@@ -13,7 +13,7 @@ require (
 	github.com/google/flatbuffers v26.12.11+incompatible
 	github.com/klauspost/compress v1.21.0
 	github.com/minio/minio-go/v7 v7.4.1
-	github.com/mrchypark/latticedb-go v0.18.0
+	github.com/mrchypark/latticedb-go v0.19.0
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/quic-go/quic-go v0.67.0
 	github.com/thanos-io/objstore v0.0.0-20261217161244-1bfee7d095b3

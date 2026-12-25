@@ -568,9 +568,9 @@ func TestManagedApplicationKVExactReceipt(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	if m.mu.TryLock() {
-		m.mu.Unlock()
-		t.Fatal("observer did not retain apply guard during receipt read")
+	if m.receiptMu.TryLock() {
+		m.receiptMu.Unlock()
+		t.Fatal("observer did not retain receipt guard during receipt read")
 	}
 	applyDone := make(chan error, 1)
 	go func() { applyDone <- m.Apply(ctx, 1026, value) }()

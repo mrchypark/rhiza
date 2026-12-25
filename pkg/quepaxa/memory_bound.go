@@ -59,8 +59,14 @@ func (c *Core) isDurableLocked(slot Slot) bool {
 	if slot <= c.floor {
 		return false
 	}
-	if d, exists := c.durable[slot]; exists {
-		return d
+	if d, exists := c.durable[slot]; exists && d {
+		return true
+	}
+	if seq, pending := c.pendingDecisionSeq[slot]; pending && c.wal != nil && seq <= c.wal.SyncedSeq() {
+		return true
+	}
+	if _, exists := c.durable[slot]; exists {
+		return false
 	}
 	return slot <= c.evictedThrough
 }
@@ -363,6 +369,8 @@ func (c *Core) evictColdDecisionsLocked() {
 		}
 		delete(c.durable, s)
 		delete(c.logged, s)
+		delete(c.pendingDecisionSeq, s)
+		delete(c.decisionSeq, s)
 		if indexed, exists := c.byHash[d.Hash]; exists && indexed == s {
 			delete(c.byHash, d.Hash)
 		}
@@ -405,6 +413,7 @@ func (c *Core) pruneDeadValuesLocked(candidateDead map[ValueHash]struct{}) {
 		for hash := range candidateDead {
 			delete(c.values, hash)
 			delete(c.valueDurable, hash)
+			delete(c.pendingValueSeq, hash)
 		}
 		return
 	}
@@ -429,6 +438,7 @@ func (c *Core) pruneDeadValuesLocked(candidateDead map[ValueHash]struct{}) {
 		if _, ok := live[hash]; !ok {
 			delete(c.values, hash)
 			delete(c.valueDurable, hash)
+			delete(c.pendingValueSeq, hash)
 		}
 	}
 	if len(c.values) > sweepThreshold {
@@ -436,6 +446,7 @@ func (c *Core) pruneDeadValuesLocked(candidateDead map[ValueHash]struct{}) {
 			if _, ok := live[hash]; !ok {
 				delete(c.values, hash)
 				delete(c.valueDurable, hash)
+				delete(c.pendingValueSeq, hash)
 			}
 		}
 	}

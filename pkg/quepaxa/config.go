@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mrchypark/rhiza/pkg/qlog"
 )
@@ -58,6 +59,12 @@ type Config struct {
 	// CompactThrough does not run. Zero selects DefaultMaxRetainedDecisionSlots;
 	// a negative value disables slot-count eviction.
 	MaxRetainedDecisionSlots int
+	// WALGroupCommitDelay enables group-commit coalescing on ordinary non-control
+	// Record calls when positive. Zero keeps immediate flush (!LocalMode).
+	WALGroupCommitDelay time.Duration
+	// WALAsyncPeriodicSync opts non-BeforeAck Cores into skipping immediate
+	// fsync on ordinary non-control Record calls until periodic WAL.Sync runs.
+	WALAsyncPeriodicSync bool
 }
 
 // New validates and creates a QuePaxa core.
@@ -91,6 +98,9 @@ func newCoreFromConfig(config Config, observer, learner, localReadOnlyInspection
 	}
 	if config.WAL == nil {
 		return nil, fmt.Errorf("%w: WAL is required", ErrInvalidConfig)
+	}
+	if config.WALGroupCommitDelay < 0 {
+		return nil, fmt.Errorf("%w: WAL group commit delay must be non-negative", ErrInvalidConfig)
 	}
 	if config.ProtectDiskWAL && (config.LocalMode || observer || learner || config.EnableReconfiguration || config.ManagedAppendOnly != nil || config.WAL.Capacity().Limit <= 0) {
 		return nil, fmt.Errorf("%w: disk WAL protection requires fixed voters and a finite WAL limit", ErrInvalidConfig)
@@ -201,6 +211,11 @@ func newCoreFromConfig(config Config, observer, learner, localReadOnlyInspection
 	if config.MaxRetainedDecisionSlots != 0 {
 		core.maxRetainedSlots = config.MaxRetainedDecisionSlots
 	}
+	if config.WALGroupCommitDelay > 0 && !config.LocalMode && !observer {
+		core.walGroupCommitDelay = config.WALGroupCommitDelay
+		core.commits.delay = config.WALGroupCommitDelay
+	}
+	core.walAsyncPeriodicSync = config.WALAsyncPeriodicSync && !config.LocalMode && !observer
 	core.configHistory = []configEpoch{{start: 1, cluster: cloneCluster(cluster)}}
 	core.retiredIDs = make(map[NodeID]struct{})
 	if err := core.recover(); err != nil {

@@ -56,6 +56,9 @@ func graphLearnedRequest(t *testing.T, ctx context.Context, p *foregroundAPIPeer
 
 func TestQUICLearnedGraphCustomConnContext(t *testing.T) {
 	p := newForegroundAPIPeers(t, t.TempDir())
+	for _, srv := range p.servers {
+		srv.SetSyncLearnedApply(true)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -100,6 +103,9 @@ func TestQUICLearnedGraphCustomConnContext(t *testing.T) {
 
 func TestQUICLearnedGraphRemoteCancellation(t *testing.T) {
 	p := newForegroundAPIPeers(t, t.TempDir())
+	for _, srv := range p.servers {
+		srv.SetSyncLearnedApply(true)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cert, err := peerCertificate("foreground-api", "n2", "foreground-voter-n2")
@@ -174,6 +180,9 @@ func TestQUICLearnedGraphRemoteCancellation(t *testing.T) {
 
 func TestQUICLearnedGraphOrderedGroup(t *testing.T) {
 	p := newForegroundAPIPeers(t, t.TempDir())
+	for _, srv := range p.servers {
+		srv.SetSyncLearnedApply(true)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	commands := []types.GraphCommand{

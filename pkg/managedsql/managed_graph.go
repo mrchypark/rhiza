@@ -123,6 +123,12 @@ func (h *Host) GraphReachable(ctx context.Context, request types.GraphReachableR
 	})
 }
 
+func (h *Host) GraphShortestPath(ctx context.Context, request types.GraphShortestPathRequest) (types.GraphShortestPathResult, error) {
+	return callGraphRead(h, ctx, request.Consistency, func(opCtx context.Context, n *node.Node) (types.GraphShortestPathResult, error) {
+		return n.GraphShortestPathManaged(opCtx, request)
+	})
+}
+
 func (h *Host) GraphChanges(ctx context.Context, request network.GraphStreamReadRequest) (network.GraphStreamReadResponse, error) {
 	return callGraphRead(h, ctx, request.Consistency, func(opCtx context.Context, n *node.Node) (network.GraphStreamReadResponse, error) {
 		return n.GraphChangesManaged(opCtx, request)

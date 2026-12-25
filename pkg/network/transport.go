@@ -69,11 +69,28 @@ type peerConfigurationLagError struct{}
 func (peerConfigurationLagError) Error() string          { return "peer configuration lags certified request" }
 func (peerConfigurationLagError) ConfigurationLag() bool { return true }
 
+type activePeerConn struct {
+	conn      *quic.Conn
+	refs      atomic.Int64
+	retired   atomic.Bool
+	closeOnce sync.Once
+}
+
+func (h *activePeerConn) close(reason string) {
+	h.closeOnce.Do(func() {
+		if h.conn != nil {
+			_ = h.conn.CloseWithError(0, reason)
+		}
+	})
+}
+
 type peerConnection struct {
-	mu     sync.Mutex
-	gate   chan struct{}
-	conn   *quic.Conn
-	active map[*quic.Conn]int
+	mu       sync.Mutex
+	gate     chan struct{}
+	fast     atomic.Pointer[activePeerConn]
+	conn     *quic.Conn
+	handle   *activePeerConn
+	draining map[*activePeerConn]struct{}
 }
 
 type clusterResolver interface {
@@ -360,7 +377,7 @@ func newTransportWithProfile(clusterID types.ClusterID, localID quepaxa.NodeID, 
 	}
 	peers := make(map[quepaxa.NodeID]*peerConnection, len(config.Members))
 	for _, member := range config.Members {
-		peers[member.ID] = &peerConnection{gate: make(chan struct{}, 1), active: make(map[*quic.Conn]int)}
+		peers[member.ID] = &peerConnection{gate: make(chan struct{}, 1)}
 	}
 	return &Transport{
 		expectedPolicy: expected, managedProfile: profileCopy,
@@ -589,8 +606,36 @@ func (t *Transport) connection(ctx context.Context, to quepaxa.NodeID) (conn *qu
 }
 
 func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID) (conn *quic.Conn, diagnostic PeerRPCDiagnostic, err error) {
-	started, phase := time.Now(), "connection-gate"
+	conn, _, diagnostic, err = t.connectionDiagnosticHandle(ctx, to)
+	return conn, diagnostic, err
+}
+
+func (t *Transport) connectionDiagnosticHandle(ctx context.Context, to quepaxa.NodeID) (conn *quic.Conn, handle *activePeerConn, diagnostic PeerRPCDiagnostic, err error) {
+	started := time.Now()
 	diagnostic.ConnectionKnown = true
+	member, ok := t.members[to]
+	if !ok {
+		diagnostic.ConnectionElapsed = time.Since(started)
+		diagnostic.Phase, diagnostic.Elapsed = "connection-gate", diagnostic.ConnectionElapsed
+		return nil, nil, diagnostic, &peerRPCError{diagnostic: diagnostic, cause: fmt.Errorf("unknown node: %s", to)}
+	}
+	peer := t.peers[to]
+	if !t.retired.Load() {
+		if h := peer.fast.Load(); h != nil && !h.retired.Load() && h.conn.Context().Err() == nil {
+			h.refs.Add(1)
+			if !h.retired.Load() && !t.retired.Load() {
+				t.connectionsReused.Add(1)
+				t.connectionRequests.Add(1)
+				diagnostic.ConnectionElapsed = time.Since(started)
+				return h.conn, h, diagnostic, nil
+			}
+			if h.refs.Add(-1) == 0 && (h.retired.Load() || t.retired.Load()) {
+				h.close("retired")
+			}
+		}
+	}
+
+	phase := "connection-gate"
 	defer func() {
 		diagnostic.ConnectionElapsed = time.Since(started)
 		if err != nil {
@@ -598,18 +643,13 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 			err = &peerRPCError{diagnostic: diagnostic, cause: err}
 		}
 	}()
-	member, ok := t.members[to]
-	if !ok {
-		return nil, diagnostic, fmt.Errorf("unknown node: %s", to)
-	}
-	peer := t.peers[to]
 	diagnostic.GateWaitKnown = true
 	select {
 	case peer.gate <- struct{}{}:
 		defer func() { <-peer.gate }()
 	case <-ctx.Done():
 		diagnostic.GateWait = time.Since(started)
-		return nil, diagnostic, ctx.Err()
+		return nil, nil, diagnostic, ctx.Err()
 	}
 	diagnostic.GateWait = time.Since(started)
 	mutexStarted := time.Now()
@@ -618,21 +658,43 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 	diagnostic.MutexWaitKnown = true
 	if t.retired.Load() {
 		peer.mu.Unlock()
-		return nil, diagnostic, errTransportClosed
+		return nil, nil, diagnostic, errTransportClosed
 	}
 	defer peer.mu.Unlock()
-	if peer.conn == nil || peer.conn.Context().Err() != nil {
+	for d := range peer.draining {
+		if d.refs.Load() == 0 {
+			d.close("reconnect")
+			delete(peer.draining, d)
+		}
+	}
+	reused := true
+	if peer.conn == nil || peer.conn.Context().Err() != nil || peer.handle == nil || peer.handle.retired.Load() {
+		reused = false
+		if old := peer.handle; old != nil {
+			peer.fast.Store(nil)
+			peer.conn = nil
+			peer.handle = nil
+			old.retired.Store(true)
+			if old.refs.Load() == 0 {
+				old.close("reconnect")
+			} else {
+				if peer.draining == nil {
+					peer.draining = make(map[*activePeerConn]struct{})
+				}
+				peer.draining[old] = struct{}{}
+			}
+		}
 		phase = "peer-identity"
 		addr, err := memberQUICAddr(member)
 		if err != nil {
-			return nil, diagnostic, err
+			return nil, nil, diagnostic, err
 		}
 		tlsConfig := t.tls.Clone()
 		tlsConfig.ServerName = string(to)
 		expectedKey := t.peerKeys[to]
 		if len(expectedKey) == 0 {
 			if member.PublicKey == (quepaxa.PublicKey{}) {
-				return nil, diagnostic, fmt.Errorf("peer public key is required for %s", to)
+				return nil, nil, diagnostic, fmt.Errorf("peer public key is required for %s", to)
 			}
 			expectedKey = ed25519.PublicKey(member.PublicKey[:])
 		}
@@ -641,7 +703,7 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 		if t.peerToken != "" {
 			certificate, err := peerCertificate(t.clusterID, t.localID, t.peerToken)
 			if err != nil {
-				return nil, diagnostic, err
+				return nil, nil, diagnostic, err
 			}
 			tlsConfig.Certificates = []tls.Certificate{certificate}
 		}
@@ -666,26 +728,35 @@ func (t *Transport) connectionDiagnostic(ctx context.Context, to quepaxa.NodeID)
 		diagnostic.DialElapsed = time.Since(dialStarted)
 		if err != nil {
 			peer.conn = nil
-			return nil, diagnostic, err
+			return nil, nil, diagnostic, err
 		}
+		peer.handle = &activePeerConn{conn: peer.conn}
 		t.observeCreatedConnection(peer.conn)
-	} else {
-		t.connectionsReused.Add(1)
 	}
 	phase = "handshake"
 	select {
 	case <-ctx.Done():
-		return nil, diagnostic, ctx.Err()
+		return nil, nil, diagnostic, ctx.Err()
 	case <-peer.conn.HandshakeComplete():
 	}
-	conn = peer.conn
-	peer.active[conn]++
+	if reused {
+		t.connectionsReused.Add(1)
+	}
+	h := peer.handle
+	h.refs.Add(1)
+	peer.fast.Store(h)
 	t.connectionRequests.Add(1)
-	return conn, diagnostic, nil
+	return h.conn, h, diagnostic, nil
 }
 
 func (t *Transport) call(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, error) {
 	return t.callWithTimeout(ctx, to, request, peerRPCTimeout)
+}
+
+func (t *Transport) callWithRelease(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, peerRPCTimeout)
+	defer cancel()
+	return t.callContextWithRelease(ctx, to, request)
 }
 
 func (t *Transport) callWithTimeout(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT, timeout time.Duration) (*peerfb.ResponseT, error) {
@@ -700,23 +771,57 @@ func (t *Transport) callQuorum(ctx context.Context, to quepaxa.NodeID, request *
 	return t.callContext(ctx, to, request)
 }
 
+func (t *Transport) callQuorumWithRelease(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, func(), error) {
+	return t.callContextWithRelease(ctx, to, request)
+}
+
 // callContext always waits for the TLS handshake. Voting authorization is
 // bound to the certificate the peer presents during the handshake, so a
 // request must never be accepted (or sent) as replayable early data.
 func (t *Transport) callContext(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, error) {
-	return t.callRPC(ctx, to, request.Operation, func() []byte {
-		return encodePeerRequestFrame(request)
+	resp, release, err := t.callContextWithRelease(ctx, to, request)
+	if release != nil && (resp == nil || err != nil || responseHasNoAliasedBytes(resp)) {
+		release()
+		release = nil
+	}
+	return resp, err
+}
+
+func (t *Transport) callContextWithRelease(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, func(), error) {
+	size := requestFrameSizeHint(request)
+	return t.callRPCWithWriter(ctx, to, request.Operation, func(w io.Writer) error {
+		return packPeerRequestFrameWith(request, size, func(frame []byte) error {
+			return writeFramedPeerMessage(w, frame)
+		})
 	})
 }
 
-func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation peerfb.Operation, frame func() []byte) (response *peerfb.ResponseT, err error) {
+func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation peerfb.Operation, frame func() []byte) (*peerfb.ResponseT, error) {
+	resp, release, err := t.callRPCWithWriter(ctx, to, operation, func(w io.Writer) error {
+		return writeFramedPeerMessage(w, frame())
+	})
+	if release != nil && (resp == nil || err != nil || responseHasNoAliasedBytes(resp)) {
+		release()
+	}
+	return resp, err
+}
+
+func responseHasNoAliasedBytes(r *peerfb.ResponseT) bool {
+	return r.Summary == nil && r.Decided == nil && len(r.Decisions) == 0 && len(r.Value) == 0
+}
+
+func (t *Transport) callRPCWithWriter(ctx context.Context, to quepaxa.NodeID, operation peerfb.Operation, writeFrame func(io.Writer) error) (response *peerfb.ResponseT, releaseRead func(), err error) {
 	started := time.Now()
-	conn, observation, err := t.connectionDiagnostic(ctx, to)
+	conn, handle, observation, err := t.connectionDiagnosticHandle(ctx, to)
 	var closedReuse bool
 	var transportFailure bool
 	defer func() {
 		if err == nil {
 			return
+		}
+		if releaseRead != nil {
+			releaseRead()
+			releaseRead = nil
 		}
 		diagnostic := observation
 		diagnostic.Operation = operation.String()
@@ -742,59 +847,71 @@ func (t *Transport) callRPC(ctx context.Context, to quepaxa.NodeID, operation pe
 	}()
 	if err != nil {
 		transportFailure = true
-		return nil, err
+		return nil, nil, err
 	}
 	requestStarted := time.Now()
 	if localtesthooks.Enabled && operation == peerfb.OperationReadIndex {
 		localtesthooks.Hit(fmt.Sprintf("network:read-tip:peer=%s:before-open", to))
 	}
-	response, err = t.callConnection(ctx, conn, operation, frame)
+	response, releaseRead, err = t.callConnectionWithWriter(ctx, conn, operation, writeFrame)
 	observation.RequestElapsed, observation.RequestKnown = time.Since(requestStarted), true
 	if err != nil && response == nil && ctx.Err() == nil {
 		transportFailure = true
 		// Check before invalidation/release: our own close must not qualify.
 		closedReuse = operation == peerfb.OperationReadIndex && !observation.DialMeasured && conn.Context().Err() != nil
-		t.invalidate(to, conn)
+		t.invalidateHandle(to, handle)
 	}
 	if localtesthooks.Enabled {
 		localtesthooks.Hit(fmt.Sprintf("network:peer-call:peer=%s:phase=before-release", to))
 	}
-	t.release(to, conn)
+	t.releaseHandle(to, handle)
 	if localtesthooks.Enabled {
 		localtesthooks.Hit(fmt.Sprintf("network:peer-call:peer=%s:phase=after-release", to))
 	}
 	if response != nil {
 		switch response.ErrorCode {
 		case peerErrorQuorum:
-			return nil, quepaxa.ErrQuorumUnavailable
+			return nil, nil, quepaxa.ErrQuorumUnavailable
 		case peerErrorCompacted:
-			return nil, quepaxa.ErrCompacted
+			return nil, nil, quepaxa.ErrCompacted
 		case peerErrorRetryable:
 			if err == nil {
 				err = errors.New("peer retryable response omitted error")
 			}
 			retryable := &peerRetryableResponseError{cause: err}
 			if operation == peerfb.OperationReadIndex {
-				return nil, &readTipRetryableError{cause: retryable}
+				return nil, nil, &readTipRetryableError{cause: retryable}
 			}
-			return nil, retryable
+			return nil, nil, retryable
 		case peerErrorConfigurationLag:
 			if operation == peerfb.OperationReadIndex {
-				return nil, peerConfigurationLagError{}
+				return nil, nil, peerConfigurationLagError{}
 			}
-			return nil, fmt.Errorf("%w: %v", errPeerRejected, err)
+			return nil, nil, fmt.Errorf("%w: %v", errPeerRejected, err)
+		case peerErrorValueMissing:
+			return nil, nil, errPeerValueMissing
 		}
 	}
 	if err != nil {
 		if response != nil {
-			return nil, fmt.Errorf("%w: %v", errPeerRejected, err)
+			return nil, nil, fmt.Errorf("%w: %v", errPeerRejected, err)
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return response, nil
+	return response, releaseRead, nil
 }
 
-func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, operation peerfb.Operation, frame func() []byte) (response *peerfb.ResponseT, err error) {
+func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, operation peerfb.Operation, frame func() []byte) (*peerfb.ResponseT, error) {
+	resp, release, err := t.callConnectionWithWriter(ctx, conn, operation, func(w io.Writer) error {
+		return writeFramedPeerMessage(w, frame())
+	})
+	if release != nil && (resp == nil || err != nil || responseHasNoAliasedBytes(resp)) {
+		release()
+	}
+	return resp, err
+}
+
+func (t *Transport) callConnectionWithWriter(ctx context.Context, conn *quic.Conn, operation peerfb.Operation, writeFrame func(io.Writer) error) (response *peerfb.ResponseT, releaseRead func(), err error) {
 	started, phase := time.Now(), "stream-open"
 	defer func() {
 		err = peerRPCPhaseError(phase, started, err)
@@ -805,41 +922,52 @@ func (t *Transport) callConnection(ctx context.Context, conn *quic.Conn, operati
 	}()
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer stream.CancelRead(0)
-	stop := context.AfterFunc(ctx, func() {
-		stream.CancelRead(1)
-		stream.CancelWrite(1)
-	})
-	defer func() {
-		stop()
-		if ctx.Err() != nil {
-			response, err = nil, ctx.Err()
-		}
-	}()
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			stream.CancelRead(1)
+			stream.CancelWrite(1)
+		})
+		defer func() {
+			stop()
+			if ctx.Err() != nil {
+				if releaseRead != nil {
+					releaseRead()
+					releaseRead = nil
+				}
+				response, err = nil, ctx.Err()
+			}
+		}()
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(deadline)
 	}
 	phase = "request-write"
-	if err := writeFramedPeerMessage(stream, frame()); err != nil {
+	if err := writeFrame(stream); err != nil {
 		stream.CancelWrite(1)
-		return nil, err
+		return nil, nil, err
 	}
 	phase = "request-close"
 	if err := stream.Close(); err != nil {
 		var streamErr *quic.StreamError
 		if !errors.As(context.Cause(stream.Context()), &streamErr) || !streamErr.Remote || streamErr.ErrorCode != 0 {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	phase = "response-read"
-	data, err := readPeerFrame(stream)
+	data, releaseRead, err := readPeerFramePooled(stream)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	phase = "response-decode"
-	return decodePeerResponse(data)
+	response, err = decodePeerResponse(data)
+	if err != nil && response == nil && releaseRead != nil {
+		releaseRead()
+		releaseRead = nil
+	}
+	return response, releaseRead, err
 }
 
 // PrepareCheckpoint waits for a durable verified quorum before the small seal
@@ -1042,36 +1170,88 @@ func (t *Transport) PreVerifyCheckpoint(ctx context.Context, value []byte) {
 	}
 }
 
+func (t *Transport) findHandle(peer *peerConnection, conn *quic.Conn) *activePeerConn {
+	if peer.handle != nil && peer.handle.conn == conn {
+		return peer.handle
+	}
+	for d := range peer.draining {
+		if d.conn == conn {
+			return d
+		}
+	}
+	return nil
+}
+
 func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {
 	peer := t.peers[to]
 	peer.mu.Lock()
-	if peer.conn == conn {
+	h := t.findHandle(peer, conn)
+	if peer.handle == h && h != nil {
+		peer.fast.Store(nil)
 		peer.conn = nil
+		peer.handle = nil
+		if h.refs.Load() > 0 {
+			if peer.draining == nil {
+				peer.draining = make(map[*activePeerConn]struct{})
+			}
+			peer.draining[h] = struct{}{}
+		}
 	}
-	idle := peer.active[conn] == 0
 	peer.mu.Unlock()
-	if idle {
+	if h != nil {
+		h.retired.Store(true)
+		if h.refs.Load() == 0 {
+			h.close("reconnect")
+		}
+	} else if conn != nil {
 		_ = conn.CloseWithError(0, "reconnect")
 	}
 }
 
-func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
-	t.connectionRequests.Add(-1)
+func (t *Transport) invalidateHandle(to quepaxa.NodeID, h *activePeerConn) {
+	if h == nil {
+		return
+	}
 	peer := t.peers[to]
 	peer.mu.Lock()
-	peer.active[conn]--
-	remaining := peer.active[conn]
-	if remaining == 0 {
-		delete(peer.active, conn)
-	}
-	stale := peer.conn != conn
-	retired := t.retired.Load()
-	if remaining == 0 && retired && peer.conn == conn {
+	if peer.handle == h {
+		peer.fast.Store(nil)
 		peer.conn = nil
+		peer.handle = nil
+		if h.refs.Load() > 0 {
+			if peer.draining == nil {
+				peer.draining = make(map[*activePeerConn]struct{})
+			}
+			peer.draining[h] = struct{}{}
+		}
 	}
 	peer.mu.Unlock()
-	if remaining == 0 && (stale || retired) {
-		_ = conn.CloseWithError(0, "reconnect")
+	h.retired.Store(true)
+	if h.refs.Load() == 0 {
+		h.close("reconnect")
+	}
+}
+
+func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
+	peer := t.peers[to]
+	peer.mu.Lock()
+	h := t.findHandle(peer, conn)
+	peer.mu.Unlock()
+	if h != nil {
+		t.releaseHandle(to, h)
+		return
+	}
+	t.connectionRequests.Add(-1)
+}
+
+func (t *Transport) releaseHandle(to quepaxa.NodeID, h *activePeerConn) {
+	t.connectionRequests.Add(-1)
+	if h == nil {
+		return
+	}
+	rem := h.refs.Add(-1)
+	if rem == 0 && (h.retired.Load() || t.retired.Load()) {
+		h.close("reconnect")
 	}
 }
 
@@ -1094,17 +1274,32 @@ func (t *Transport) retire() {
 		peer.retire()
 	}
 
-	var idle []*quic.Conn
+	var retireHandles []*activePeerConn
 	for _, peer := range t.peers {
 		peer.mu.Lock()
-		if len(peer.active) == 0 && peer.conn != nil {
-			idle = append(idle, peer.conn)
+		if peer.handle != nil {
+			h := peer.handle
+			peer.fast.Store(nil)
 			peer.conn = nil
+			peer.handle = nil
+			if h.refs.Load() > 0 {
+				if peer.draining == nil {
+					peer.draining = make(map[*activePeerConn]struct{})
+				}
+				peer.draining[h] = struct{}{}
+			}
+			retireHandles = append(retireHandles, h)
+		}
+		for d := range peer.draining {
+			retireHandles = append(retireHandles, d)
 		}
 		peer.mu.Unlock()
 	}
-	for _, conn := range idle {
-		_ = conn.CloseWithError(0, "configuration retired")
+	for _, h := range retireHandles {
+		h.retired.Store(true)
+		if h.refs.Load() == 0 {
+			h.close("configuration retired")
+		}
 	}
 }
 
@@ -1222,7 +1417,10 @@ func (t *Transport) FetchValue(ctx context.Context, from quepaxa.NodeID, hash qu
 	}
 	request := t.request(peerfb.OperationFetchValue)
 	request.Hash = append([]byte(nil), hash[:]...)
-	response, err := t.call(ctx, from, request)
+	response, release, err := t.callWithRelease(ctx, from, request)
+	if release != nil {
+		defer release()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1299,6 +1497,7 @@ func matchesWALIdentity(actual string, expected []byte) bool {
 }
 
 func (t *Transport) Close() error {
+	t.retired.Store(true)
 	t.dynamicMu.Lock()
 	t.closed = true
 	peers := make([]*Transport, 0, len(t.dynamic))
@@ -1313,14 +1512,21 @@ func (t *Transport) Close() error {
 	}
 	for _, peer := range t.peers {
 		peer.mu.Lock()
+		if peer.handle != nil {
+			peer.handle.retired.Store(true)
+			peer.handle.close("shutdown")
+			peer.handle = nil
+		}
+		peer.fast.Store(nil)
 		if peer.conn != nil {
 			_ = peer.conn.CloseWithError(0, "shutdown")
 			peer.conn = nil
 		}
-		for conn := range peer.active {
-			_ = conn.CloseWithError(0, "shutdown")
+		for d := range peer.draining {
+			d.retired.Store(true)
+			d.close("shutdown")
 		}
-		clear(peer.active)
+		clear(peer.draining)
 		peer.mu.Unlock()
 	}
 	return nil
@@ -1355,6 +1561,42 @@ func readPeerFrame(r io.Reader) ([]byte, error) {
 	data := make([]byte, size)
 	_, err := io.ReadFull(r, data)
 	return data, err
+}
+
+func readPeerFramePooled(r io.Reader) ([]byte, func(), error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, nil, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > maxPeerFrame {
+		return nil, nil, fmt.Errorf("invalid peer frame size %d", size)
+	}
+	if size <= maxPooledReadFrameCap {
+		bufPtr := frameBufPool.Get().(*[]byte)
+		if cap(*bufPtr) < int(size) {
+			capSize := int(size)
+			if capSize < 4<<10 {
+				capSize = 4 << 10
+			}
+			*bufPtr = make([]byte, capSize)
+		}
+		data := (*bufPtr)[:size]
+		_, err := io.ReadFull(r, data)
+		release := func() {
+			if cap(*bufPtr) <= maxPooledReadFrameCap {
+				frameBufPool.Put(bufPtr)
+			}
+		}
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		return data, release, nil
+	}
+	data := make([]byte, size)
+	_, err := io.ReadFull(r, data)
+	return data, nil, err
 }
 
 var _ quepaxa.Transport = (*Transport)(nil)

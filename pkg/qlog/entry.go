@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sync"
 )
 
 var entryCRCTable = crc32.MakeTable(crc32.Castagnoli)
@@ -16,7 +17,15 @@ const (
 	entryFormatMask      uint32 = 3 << 30
 	entryLengthMarker    uint32 = 2 << 30
 	entryLengthMask      uint32 = (1 << 30) - 1
+	maxPooledEntryCap           = 256 << 10
 )
+
+var entryEncodePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 512)
+		return &buf
+	},
+}
 
 func entryPayloadLength(encoded uint32) (uint32, bool) {
 	return encoded & entryLengthMask, encoded&entryFormatMask == entryLengthMarker
@@ -43,33 +52,52 @@ type Entry struct {
 
 // Encode serializes an entry to bytes with CRC32 checksum.
 func (e Entry) Encode() []byte {
+	return e.EncodeInto(nil)
+}
+
+// EncodeInto serializes an entry into dst (reusing dst's backing array when
+// capacity suffices) with CRC32 checksums and returns the resulting slice.
+func (e Entry) EncodeInto(dst []byte) []byte {
 	payloadLen := len(e.Payload)
+	totalLen := entryHeaderSize + payloadLen
+	var buf []byte
+	if cap(dst) >= totalLen {
+		buf = dst[:totalLen]
+	} else {
+		buf = make([]byte, totalLen)
+	}
 	// Layout: Slot(8) + Hash(32) + Type(1) + PayloadLen(4) + RecordCRC(4) + HeaderCRC(4) + Payload
-	buf := make([]byte, 0, entryHeaderSize+payloadLen)
-
-	// Slot
-	buf = binary.LittleEndian.AppendUint64(buf, e.Slot)
-
-	// Hash
-	buf = append(buf, e.Hash[:]...)
-
-	// Type
-	buf = append(buf, byte(e.Type))
-
-	// Payload length
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(payloadLen)|entryLengthMarker)
-
-	// The marker rejects bytes written by any other WAL layout.
-	buf = binary.LittleEndian.AppendUint32(buf, 0)
-	buf = binary.LittleEndian.AppendUint32(buf, 0)
-
-	// Payload
-	buf = append(buf, e.Payload...)
+	binary.LittleEndian.PutUint64(buf[0:8], e.Slot)
+	copy(buf[8:40], e.Hash[:])
+	buf[40] = byte(e.Type)
+	binary.LittleEndian.PutUint32(buf[41:45], uint32(payloadLen)|entryLengthMarker)
+	copy(buf[entryHeaderSize:], e.Payload)
 	crc := crc32.Update(crc32.Checksum(buf[:entryRecordCRCOffset], entryCRCTable), entryCRCTable, buf[entryHeaderSize:])
 	binary.LittleEndian.PutUint32(buf[entryRecordCRCOffset:entryHeaderCRCOffset], crc)
 	binary.LittleEndian.PutUint32(buf[entryHeaderCRCOffset:entryHeaderSize], crc32.Checksum(buf[:entryHeaderCRCOffset], entryCRCTable))
-
 	return buf
+}
+
+// EncodeEntryPooled serializes entry into a pooled buffer when within the pool
+// size ceiling and returns the encoded bytes alongside a release callback.
+func EncodeEntryPooled(entry Entry) ([]byte, func()) {
+	totalLen := entryHeaderSize + len(entry.Payload)
+	if totalLen > maxPooledEntryCap {
+		return entry.EncodeInto(nil), func() {}
+	}
+	bp := entryEncodePool.Get().(*[]byte)
+	buf := entry.EncodeInto((*bp)[:0])
+	*bp = buf[:0]
+	var released bool
+	return buf, func() {
+		if released {
+			return
+		}
+		released = true
+		if cap(*bp) <= maxPooledEntryCap {
+			entryEncodePool.Put(bp)
+		}
+	}
 }
 
 // DecodeEntry deserializes an entry from bytes.

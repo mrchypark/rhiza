@@ -35,9 +35,13 @@ const (
 	peerErrorCompacted        = 2
 	peerErrorRetryable        = 3
 	peerErrorConfigurationLag = 4
+	peerErrorValueMissing     = 5
 )
 
-var errPeerConfigurationLag = errors.New("peer configuration lags certified request")
+var (
+	errPeerConfigurationLag = errors.New("peer configuration lags certified request")
+	errPeerValueMissing     = errors.New("peer proposal value missing")
+)
 
 // PeerServer owns the private QUIC listener. Public HTTP remains a separate adapter.
 type PeerServer struct {
@@ -308,7 +312,10 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 	learned := false
 	opName := "unknown"
 	handleElapsed := time.Duration(0)
-	data, err := readPeerFrame(stream)
+	data, releaseRead, err := readPeerFramePooled(stream)
+	if releaseRead != nil {
+		defer releaseRead()
+	}
 	s.diagnosticPhase("request-read", err)
 	var certificateKey ed25519.PublicKey
 	if err == nil {
@@ -373,9 +380,13 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			response.ErrorCode = peerErrorRetryable
 		case errors.Is(err, errPeerConfigurationLag):
 			response.ErrorCode = peerErrorConfigurationLag
+		case errors.Is(err, errPeerValueMissing):
+			response.ErrorCode = peerErrorValueMissing
 		}
 	}
-	writeErr := writeFramedPeerMessage(stream, encodePeerResponseFrame(response))
+	writeErr := packPeerResponseFrameWith(response, 512, func(frame []byte) error {
+		return writeFramedPeerMessage(stream, frame)
+	})
 	s.diagnosticPhase("response-write", writeErr)
 	if writeErr != nil {
 		if handleElapsed >= 5*time.Second || !isRemotePeerStreamCancel(writeErr) {
@@ -521,18 +532,25 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 		if err != nil {
 			return nil, err
 		}
+		if len(decision.Proposal.Value) == 0 {
+			val, ok := s.server.core.HydrateLocalValue(decision.Proposal.Hash)
+			if !ok {
+				return nil, errPeerValueMissing
+			}
+			decision.Proposal.Value = val
+		}
 		if len(decision.Proposal.Value) != 0 {
 			if err := s.server.validateExecutionPolicy(decision.Proposal.Value); err != nil {
 				return nil, err
 			}
 		}
-		control, controlErr := quepaxa.DecodeReconfiguration(decision.Proposal.Value)
-		if control && localtesthooks.Enabled {
+		reconfig, controlErr := quepaxa.DecodeReconfiguration(decision.Proposal.Value)
+		if reconfig && localtesthooks.Enabled {
 			localtesthooks.Hit(fmt.Sprintf("network:learned-control:phase=received:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))
 		}
 		if controlErr != nil {
 			return nil, controlErr
-		} else if control && decision.Slot > 1 {
+		} else if reconfig && decision.Slot > 1 {
 			if localtesthooks.Enabled {
 				localtesthooks.Hit(fmt.Sprintf("network:learned-control:phase=catchup-start:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))
 			}
@@ -559,6 +577,32 @@ func (s *PeerServer) handle(ctx context.Context, certificateKey ed25519.PublicKe
 			if localtesthooks.Enabled {
 				localtesthooks.Hit(fmt.Sprintf("network:learned-control:phase=catchup-complete:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))
 			}
+		}
+		_, checkpoint, checkpointErr := quepaxa.DecodeCheckpointSeal(decision.Proposal.Value)
+		if checkpointErr != nil {
+			return nil, checkpointErr
+		}
+		control := reconfig || checkpoint
+		if !control && s.server.isAsyncLearnedApply() {
+			if localtesthooks.Enabled {
+				localtesthooks.Hit(fmt.Sprintf("network:learned:phase=accept-start:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))
+			}
+			if err := s.server.core.AcceptDecisionHint(decision); err != nil {
+				if localtesthooks.Enabled {
+					localtesthooks.Hit(fmt.Sprintf("network:learned:phase=accept-failed:node=%s:sender=%s:slot=%d:error=%q", s.server.core.NodeID(), request.SenderId, decision.Slot, err.Error()))
+				}
+				return nil, err
+			}
+			if localtesthooks.Enabled {
+				localtesthooks.Hit(fmt.Sprintf("network:learned:phase=accept-complete:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))
+			}
+			if s.server.core.Tip() < decision.Slot {
+				if err := s.server.core.WaitTip(ctx, decision.Slot); err != nil {
+					return nil, err
+				}
+			}
+			s.server.triggerAsyncApply(decision.Slot)
+			return &peerfb.ResponseT{}, nil
 		}
 		if localtesthooks.Enabled {
 			localtesthooks.Hit(fmt.Sprintf("network:learned:phase=accept-start:node=%s:sender=%s:slot=%d", s.server.core.NodeID(), request.SenderId, decision.Slot))

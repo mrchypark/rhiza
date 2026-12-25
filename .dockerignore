@@ -1,7 +1,18 @@
 .git
 /rhiza
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.test
+**/*.test
+.DS_Store
 
+/docs/
+/benchmarks/results/
+/.github/
+/examples/*
+!/examples/managed-embedded-app/
+/testdata/
 /sdk/rust/target
 /sdk/rust/native

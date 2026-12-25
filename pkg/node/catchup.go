@@ -78,7 +78,9 @@ func (n *Node) syncArchiveRoundWithHint(ctx context.Context, cut, hint quepaxa.S
 	if !beforeAck && cut == 0 {
 		cut = n.core.Tip()
 	}
-	return n.archive.SyncThrough(ctx, n.core, cut)
+	err := n.archive.SyncThrough(ctx, n.core, cut)
+	n.noteArchiveTip(n.archive.Tip())
+	return err
 }
 
 func (n *Node) catchUpArchive(ctx context.Context) error {
@@ -96,6 +98,7 @@ func (n *Node) catchUpArchiveWithHint(ctx context.Context, hint quepaxa.Slot) er
 	if err := n.archive.LoadForCatchUp(ctx, hint); err != nil {
 		return err
 	}
+	n.noteArchiveTip(n.archive.Tip())
 	if seal, _, ok := n.archive.RecoveryBase(); ok && archiveRecoveryRequired(n.core.Tip(), seal.Index) {
 		// The archive has trimmed the local next slot. Waiting for a peer to
 		// report ErrCompacted only turns this into a periodic retry loop.

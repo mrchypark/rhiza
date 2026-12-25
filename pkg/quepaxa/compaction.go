@@ -34,12 +34,20 @@ func (c *Core) RestoreCheckpointBase(ctx context.Context, seal CheckpointSeal, c
 	if err != nil {
 		return err
 	}
+	var advancedTip Slot
+	var tipHook func(Slot)
+	defer func() {
+		if tipHook != nil && advancedTip != 0 {
+			tipHook(advancedTip)
+		}
+	}()
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
 	c.lockCompactionBarrier()
 	defer c.unlockCompactionBarrier()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	beforeTip := c.tip
 	if c.tip >= seal.Index {
 		return fmt.Errorf("checkpoint recovery base no longer advances the certified tip")
 	}
@@ -60,6 +68,10 @@ func (c *Core) RestoreCheckpointBase(ctx context.Context, seal CheckpointSeal, c
 	c.installVerifiedBaseLocked(base, verified)
 	c.pruneSlotAllocatorLocked()
 	c.preparedCheckpoints[seal.Index] = seal.RootHash
+	if c.tip > beforeTip {
+		advancedTip = c.tip
+		tipHook = c.tipAdvanceHook
+	}
 	return nil
 }
 
@@ -76,12 +88,20 @@ func (c *Core) InstallFencedGenerationBase(ctx context.Context, fenced FencedGen
 	if fenced.ConfigID == 0 || fenced.Index == 0 || fenced.Index == ^Slot(0) || fenced.PrefixHash == ([32]byte{}) || fenced.RootHash == ([32]byte{}) || fenced.AnchorHash == ([32]byte{}) {
 		return fmt.Errorf("invalid fenced generation base")
 	}
+	var advancedTip Slot
+	var tipHook func(Slot)
+	defer func() {
+		if tipHook != nil && advancedTip != 0 {
+			tipHook(advancedTip)
+		}
+	}()
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
 	c.lockCompactionBarrier()
 	defer c.unlockCompactionBarrier()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	beforeTip := c.tip
 	if fenced.ConfigID != c.config.ConfigID {
 		return fmt.Errorf("fenced generation base config does not match target bootstrap configuration")
 	}
@@ -133,6 +153,10 @@ func (c *Core) InstallFencedGenerationBase(ctx context.Context, fenced FencedGen
 	c.installBaseLocked(base)
 	c.advanceTipLocked()
 	c.pruneSlotAllocatorLocked()
+	if c.tip > beforeTip {
+		advancedTip = c.tip
+		tipHook = c.tipAdvanceHook
+	}
 	return nil
 }
 
@@ -749,6 +773,46 @@ func (c *Core) RecoverySealDecision() (DecidedValue, bool) {
 func (c *Core) installBaseLocked(base consensusBase) {
 	before := c.tip
 	c.floor = base.ClosedThrough
+	if c.wal != nil {
+		currentAppendBytes := c.wal.AppendBytes()
+		if floorBytes, ok := c.slotAppendBytes[base.ClosedThrough]; ok {
+			if floorBytes > c.floorAppendBytes {
+				c.floorAppendBytes = floorBytes
+			}
+		} else {
+			var bestSlot Slot
+			var bestBytes int64
+			for slot, b := range c.slotAppendBytes {
+				if slot <= base.ClosedThrough && slot > bestSlot {
+					bestSlot = slot
+					bestBytes = b
+				}
+			}
+			if bestSlot != 0 && bestBytes > c.floorAppendBytes {
+				c.floorAppendBytes = bestBytes
+			} else if bestSlot == 0 && base.ClosedThrough >= c.tip {
+				c.floorAppendBytes = currentAppendBytes
+			}
+		}
+		if c.floorAppendBytes > currentAppendBytes {
+			c.floorAppendBytes = currentAppendBytes
+		}
+	}
+	for slot := range c.slotAppendBytes {
+		if slot <= base.ClosedThrough {
+			delete(c.slotAppendBytes, slot)
+		}
+	}
+	for slot := range c.pendingDecisionSeq {
+		if slot <= base.ClosedThrough {
+			delete(c.pendingDecisionSeq, slot)
+		}
+	}
+	for slot := range c.decisionSeq {
+		if slot <= base.ClosedThrough {
+			delete(c.decisionSeq, slot)
+		}
+	}
 	if c.diskWAL != nil {
 		// A peer checkpoint may subsume unfinished local recorder votes.
 		// Their slots can no longer consume space on the rewritten WAL.
@@ -837,6 +901,7 @@ func (c *Core) installBaseLocked(base consensusBase) {
 		if _, ok := used[hash]; !ok {
 			delete(c.values, hash)
 			delete(c.valueDurable, hash)
+			delete(c.pendingValueSeq, hash)
 		}
 	}
 	if c.tip != before {

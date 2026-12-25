@@ -725,11 +725,15 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 		if err := network.ValidateExecuteRequest(req); err != nil {
 			return network.ExecuteResponse{}, err
 		}
-		if err := n.admitInternalApplication(ctx); err != nil {
+		if err := n.admitInternalApplicationForWrite(ctx); err != nil {
 			return network.ExecuteResponse{}, err
 		}
 		if err := n.recordManagedApplicationStart(ctx); err != nil {
 			return network.ExecuteResponse{}, err
+		}
+		if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+			network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+			ctx = withManagedWriteGenerationLease(ctx)
 		}
 		return n.server.Execute(ctx, req)
 	}
@@ -750,7 +754,49 @@ func (n *Node) ExecuteManagedSQL(ctx context.Context, req network.ExecuteRequest
 	if err := n.recordManagedApplicationStart(ctx); err != nil {
 		return network.ExecuteResponse{}, err
 	}
+	if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+		network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+		ctx = withManagedWriteGenerationLease(ctx)
+	}
 	return n.server.Execute(ctx, req)
+}
+
+type managedWriteGenerationLeaseKey struct{}
+
+func withManagedWriteGenerationLease(ctx context.Context) context.Context {
+	return context.WithValue(ctx, managedWriteGenerationLeaseKey{}, true)
+}
+
+func withoutManagedWriteGenerationLease(ctx context.Context) context.Context {
+	return context.WithValue(ctx, managedWriteGenerationLeaseKey{}, false)
+}
+
+func managedWriteGenerationLeaseFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(managedWriteGenerationLeaseKey{}).(bool)
+	return v
+}
+
+func (n *Node) generationGuardLeaseTTL() time.Duration {
+	if n == nil || n.config == nil {
+		return 0
+	}
+	ttl := n.config.GenerationGuardLeaseTTL
+	if ttl < 0 {
+		return 0
+	}
+	if ttl == 0 && n.opened.Load() {
+		return types.DefaultExecutionTuning().GenerationGuardLeaseTTL
+	}
+	return ttl
+}
+
+func (n *Node) invalidateGenerationLease() {
+	if n != nil {
+		n.generationLeaseUntil.Store(0)
+	}
 }
 
 // A retained receipt or an already-synced slot says nothing about whether a
@@ -796,7 +842,10 @@ func (n *Node) ensureGuardedAsyncWAL(ctx context.Context, through quepaxa.Slot) 
 	if n.core == nil || n.archive == nil || through == 0 || through > n.core.Tip() {
 		return network.ErrDurabilityUnavailable
 	}
-	return n.core.EnsureDurableThrough(ctx, through)
+	if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck {
+		return n.core.EnsureDurableThrough(ctx, through)
+	}
+	return n.core.EnsureLoggedThrough(ctx, through)
 }
 
 func (n *Node) ensureGuardedAsyncDurability(ctx context.Context, through quepaxa.Slot) error {
@@ -810,7 +859,9 @@ func (n *Node) ensureGuardedAsyncDurability(ctx context.Context, through quepaxa
 		if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.managedStartup.Identity.Fresh &&
 			!n.managedStartup.existingRegisteredWAL {
 			if n.managedApplicationStartDone.Load() {
-				return n.archive.SyncThrough(ctx, n.core, through)
+				syncErr := n.archive.SyncThrough(ctx, n.core, through)
+				n.noteArchiveTip(n.archive.Tip())
+				return syncErr
 			}
 			// The first checkpoint may own a certified barrier before any
 			// migration. Do not authorize application writes at this boundary.
@@ -843,12 +894,23 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 	if n.archive == nil {
 		return network.ErrDurabilityUnavailable
 	}
+	req := network.RequestDurabilityFromContext(ctx)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
 		// Status and retained-original lookups do not run the ACK barrier.
 		// They must not bootstrap a missing HEAD or expose an undurable slot.
 		if through != 0 {
 			if err := n.ensureGuardedAsyncWAL(ctx, through); err != nil {
 				return fmt.Errorf("%w: guarded Async WAL: %w", network.ErrDurabilityUnavailable, err)
+			}
+		}
+		if checks != nil && through != 0 && req != types.ObjectStoreDurabilityBeforeAck &&
+			managedWriteGenerationLeaseFromContext(ctx) &&
+			n.managedArchiveHeadObserved.Load() {
+			if n.generationSealed.Load() {
+				return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, recovery.ErrArchiveSealed)
+			}
+			if ttl := n.generationGuardLeaseTTL(); ttl > 0 && time.Now().UnixNano() < n.generationLeaseUntil.Load() {
+				return nil
 			}
 		}
 	}
@@ -860,11 +922,18 @@ func (n *Node) verifyGeneration(ctx context.Context, through quepaxa.Slot, check
 		tip, err = checks.wait(ctx, n.lifetime, &n.wg, n.archive.CheckUnsealedTip)
 	}
 	if err != nil {
+		n.invalidateGenerationLease()
+		if errors.Is(err, recovery.ErrArchiveSealed) {
+			n.generationSealed.Store(true)
+		}
 		return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, err)
 	}
 	n.managedArchiveHeadObserved.Store(true)
+	n.noteArchiveTip(tip)
+	if ttl := n.generationGuardLeaseTTL(); ttl > 0 && !n.generationSealed.Load() {
+		n.generationLeaseUntil.Store(time.Now().Add(ttl).UnixNano())
+	}
 	// BeforeAck coverage is per response, even when the live read was shared.
-	req := network.RequestDurabilityFromContext(ctx)
 	requireCoverage := req == types.ObjectStoreDurabilityBeforeAck ||
 		(n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync && req != types.ObjectStoreDurabilityAsync)
 	if requireCoverage && through > tip {
@@ -892,6 +961,7 @@ func (n *Node) syncInitialGuardedBarriers(ctx context.Context, through quepaxa.S
 	if err := n.archive.SyncThrough(ctx, n.core, through); err != nil {
 		return err
 	}
+	n.noteArchiveTip(n.archive.Tip())
 	return n.checkManagedGeneration(ctx, through)
 }
 
@@ -986,17 +1056,30 @@ func waitForInitialArchiveHeadWith(ctx context.Context, missing error, interval 
 
 func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slot quepaxa.Slot) error {
 	err := n.archive.SyncThrough(ctx, core, slot)
-	if !errors.Is(err, recovery.ErrArchiveHeadMissing) || !n.canWaitForInitialArchiveHeadBeforeAck() {
-		return err
+	if errors.Is(err, recovery.ErrArchiveHeadMissing) && n.canWaitForInitialArchiveHeadBeforeAck() {
+		if waitErr := n.waitForInitialArchiveHeadUsing(ctx, err, n.canWaitForInitialArchiveHeadBeforeAck); waitErr != nil {
+			return waitErr
+		}
+		err = n.archive.SyncThrough(ctx, core, slot)
 	}
-	if err := n.waitForInitialArchiveHeadUsing(ctx, err, n.canWaitForInitialArchiveHeadBeforeAck); err != nil {
-		return err
+	if errors.Is(err, recovery.ErrArchiveSealed) {
+		n.invalidateGenerationLease()
+		n.generationSealed.Store(true)
 	}
-	return n.archive.SyncThrough(ctx, core, slot)
+	n.noteArchiveTip(n.archive.Tip())
+	return err
 }
 
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 	if n.managedApplicationStartDone.Load() && !n.canWaitForPeerInitialArchiveHead() {
+		if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+			network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck &&
+			n.managedArchiveHeadObserved.Load() {
+			if n.generationSealed.Load() {
+				return fmt.Errorf("%w: verify managed archive generation: %w", network.ErrDurabilityUnavailable, recovery.ErrArchiveSealed)
+			}
+			return nil
+		}
 		// Steady state: coalesce concurrent writers' pre-proposal generation
 		// guard checks through responseChecks instead of issuing one
 		// uncoalesced S3/GCS HEAD per write.
@@ -1056,6 +1139,7 @@ func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 }
 
 func (n *Node) ResolveManagedSQL(ctx context.Context, req network.ExecuteRequest) (network.ResolveExecuteResult, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if errors.Is(err, errInternalApplicationExpired) {
@@ -1119,6 +1203,7 @@ func (n *Node) ResolveManagedSQL(ctx context.Context, req network.ExecuteRequest
 }
 
 func (n *Node) QueryManagedSQL(ctx context.Context, req network.QueryRequest) (network.QueryResponse, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		ctx = context.WithValue(ctx, managedSQLQueryDiagnosticKey{}, true)
 		_, scoped, release, err := n.borrowInternalApplication(ctx)

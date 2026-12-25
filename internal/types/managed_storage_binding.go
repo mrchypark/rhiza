@@ -26,6 +26,9 @@ func ValidateManagedGraphIndexes(protocol string, indexes []GraphNodePropertyInd
 		if index.Label == "" || index.Property == "" || !utf8.ValidString(index.Label) || !utf8.ValidString(index.Property) {
 			return fmt.Errorf("managed Graph index needs a non-empty UTF-8 label and property")
 		}
+		if index.RangeProperty != "" && (!utf8.ValidString(index.RangeProperty) || index.RangeProperty == index.Property) {
+			return fmt.Errorf("managed Graph composite index needs a distinct valid UTF-8 range property")
+		}
 	}
 	return nil
 }

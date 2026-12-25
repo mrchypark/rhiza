@@ -11,6 +11,7 @@ import (
 // managed SQL query. Admission can issue additional ReadIndex calls before
 // the server's one batch barrier; no fixed total count is promised.
 func (n *Node) ExperimentalQueryManagedSQLBatch(ctx context.Context, queries []network.ExperimentalBatchQuery) (network.ExperimentalQueryBatchResponse, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {

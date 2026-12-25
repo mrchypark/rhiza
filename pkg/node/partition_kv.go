@@ -8,6 +8,7 @@ import (
 
 // ManagedKVPartition admits a single strong snapshot on a managed voter.
 func (n *Node) ManagedKVPartition(ctx context.Context, partition string) (network.QueryResponse, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if !n.internalApplicationProfile() {
 		return network.QueryResponse{}, network.ErrInvalidRequest
 	}

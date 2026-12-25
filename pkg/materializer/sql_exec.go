@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/types"
-	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
 func ValidateSQLCommand(command types.SQLCommand) error {
@@ -352,15 +351,7 @@ func executeSQLCommand(ctx context.Context, conn *sql.Conn, tx *sql.Tx, prepared
 			}
 			// The writer's ncruces v0.39.0 prepared ExecContext resets the
 			// connection row ID before stepping. QueryContext does not.
-			if statement.WantRows {
-				if err := conn.Raw(func(driverConn any) error {
-					driverConn.(sqlite3driver.Conn).Raw().SetLastInsertRowID(0)
-					return nil
-				}); err != nil {
-					return types.SQLStatementResult{}, err
-				}
-			}
-			finishRowID, err = watchRowID(ctx, conn, tx, changedTables)
+			finishRowID, err = watchRowIDWithReset(ctx, conn, tx, changedTables, statement.WantRows)
 			if err != nil {
 				return out, err
 			}
@@ -551,10 +542,11 @@ func (m *Materializer) flushPendingSQLReceipts(ctx context.Context, tx *sql.Tx, 
 	for i := start; i < len(m.pendingSQLReceipts); i++ {
 		pending := &m.pendingSQLReceipts[i]
 		if originalsPolicy(m.materializationPolicy) {
-			if err := insertRequestOriginal(ctx, tx, types.MutationSQL, pending.requestID, pending.record.receipt.Slot, pending.batchIndex, pending.executionItem); err != nil {
+			if err := insertRequestOriginal(ctx, tx, prepared, types.MutationSQL, pending.requestID, pending.record.receipt.Slot, pending.batchIndex, pending.executionItem); err != nil {
 				return err
 			}
 		}
+		m.noteInsertedReceiptSlot(pending.record.receipt.Slot)
 		pending.encodedResult = nil
 		pending.persisted = true
 	}
@@ -693,10 +685,13 @@ func (m *Materializer) SQLRequestStatus(ctx context.Context, command types.SQLCo
 // SQLRequestResultFingerprint returns the retained receipt and row results for
 // an idempotent SQL mutation.
 func (m *Materializer) SQLRequestResultFingerprint(ctx context.Context, requestID string, fingerprint [32]byte, wantRows bool) (types.MutationReceipt, types.SQLCommandResult, bool, bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.sqlReceiptReadLocked(); err != nil {
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
+	if err := m.sqlReceiptReadUnderReceiptLock(); err != nil {
 		return types.MutationReceipt{}, types.SQLCommandResult{}, false, false, err
+	}
+	if len(m.readers) == 0 || m.readers[0] == nil {
+		return types.MutationReceipt{}, types.SQLCommandResult{}, false, false, sql.ErrConnDone
 	}
 	record, cached := m.recentSQLReceipts[requestID]
 	tip := m.tip
@@ -705,15 +700,11 @@ func (m *Materializer) SQLRequestResultFingerprint(ctx context.Context, requestI
 		if tip > record.receipt.RetryThroughSlot {
 			return types.MutationReceipt{}, types.SQLCommandResult{}, false, true, nil
 		}
-		if !wantRows {
-			return record.receipt, types.SQLCommandResult{}, true, record.fingerprint == fingerprint, nil
+		if !wantRows || record.hasSQLResult {
+			return record.receipt, record.sqlResult, true, record.fingerprint == fingerprint, nil
 		}
-	}
-	if !mightContain {
+	} else if !mightContain {
 		return types.MutationReceipt{}, types.SQLCommandResult{}, false, true, nil
-	}
-	if len(m.readers) == 0 || m.readers[0] == nil {
-		return types.MutationReceipt{}, types.SQLCommandResult{}, false, false, sql.ErrConnDone
 	}
 	record, err := scanReceipt(m.readers[0].QueryRowContext(ctx, receiptQuery(), types.MutationSQL, requestID), m.idempotencyWindow)
 	if err == sql.ErrNoRows {
@@ -726,6 +717,33 @@ func (m *Materializer) SQLRequestResultFingerprint(ctx context.Context, requestI
 		return types.MutationReceipt{}, types.SQLCommandResult{}, false, true, nil
 	}
 	return record.receipt, record.sqlResult, true, record.fingerprint == fingerprint, nil
+}
+
+// AppliedSQLReceipt returns a recently applied SQL receipt from the in-memory
+// receipt cache under receiptMu.RLock without waiting on m.mu, falling back to
+// SQLRequestResultFingerprint on a cache miss.
+func (m *Materializer) AppliedSQLReceipt(requestID string, slot uint64, fingerprint [32]byte, wantRows bool) (types.MutationReceipt, types.SQLCommandResult, bool, bool, error) {
+	m.receiptMu.RLock()
+	if err := m.sqlReceiptReadUnderReceiptLock(); err != nil {
+		m.receiptMu.RUnlock()
+		return types.MutationReceipt{}, types.SQLCommandResult{}, false, false, err
+	}
+	if len(m.readers) == 0 || m.readers[0] == nil {
+		m.receiptMu.RUnlock()
+		return types.MutationReceipt{}, types.SQLCommandResult{}, false, false, sql.ErrConnDone
+	}
+	record, cached := m.recentSQLReceipts[requestID]
+	tip := m.tip
+	m.receiptMu.RUnlock()
+	if cached {
+		if tip > record.receipt.RetryThroughSlot {
+			return types.MutationReceipt{}, types.SQLCommandResult{}, false, true, nil
+		}
+		if !wantRows || record.hasSQLResult {
+			return record.receipt, record.sqlResult, true, record.fingerprint == fingerprint, nil
+		}
+	}
+	return m.SQLRequestResultFingerprint(context.Background(), requestID, fingerprint, wantRows)
 }
 
 // SQLRequestStatusFingerprint returns the retained receipt for a precomputed fingerprint.

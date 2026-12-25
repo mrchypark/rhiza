@@ -44,7 +44,8 @@ const (
 	notificationSubscriberLimit = 64
 	notificationQueueDepth      = 1
 	notificationDispatchDepth   = 64
-	recentSQLReceiptLimit       = 4096
+	recentSQLReceiptLimit        = 4096
+	maxRecentSQLResultCacheBytes = 64 << 20
 	// ponytail: fixed-size epochs bound memory; saturation only adds SQLite fallbacks.
 	sqlReceiptBloomBytes = 4 << 20
 )
@@ -83,10 +84,15 @@ type Materializer struct {
 	writer                   *sql.DB
 	readers                  []*sql.DB
 	kvRead                   *kvReadStatement
+	applyMu                  sync.Mutex
 	mu                       sync.RWMutex
+	receiptMu                sync.RWMutex
+	applying                 atomic.Bool
 	tip                      uint64
 	stateTip                 uint64
 	tipHash                  [32]byte
+	oldestReceiptSlot        uint64
+	sqliteGraphHistory       GraphHistory
 	dbPath                   string
 	readersN                 int
 	idempotencyWindow        uint64
@@ -97,6 +103,7 @@ type Materializer struct {
 	sqlRetentionPlan         sqlRetentionBarrierPlan
 	afterApplyCommitError    func() error
 	recentSQLReceipts        map[string]storedReceipt
+	recentSQLResultBytes     int
 	pendingSQLReceipts       []pendingSQLReceipt
 	pendingSQLResultBytes    int
 	sqlReceipts              sqlReceiptBloom
@@ -285,6 +292,11 @@ func ValidateLocalGraphNodePropertyIndexes(indexes []types.GraphNodePropertyInde
 		if !utf8.ValidString(index.Label) || !utf8.ValidString(index.Property) {
 			return nil, fmt.Errorf("graph index label and property must be valid UTF-8")
 		}
+		if index.RangeProperty != "" {
+			if !utf8.ValidString(index.RangeProperty) || index.RangeProperty == index.Property {
+				return nil, fmt.Errorf("graph composite index requires a distinct valid UTF-8 range property")
+			}
+		}
 		if _, ok := seen[index]; ok {
 			continue
 		}
@@ -455,6 +467,12 @@ func openMaterializerPolicy(dbPath string, readerCount int, protocol string, ide
 				m.Close()
 				return nil, err
 			}
+			history, err := sqliteGraphHistory(context.Background(), m.writer)
+			if err != nil {
+				m.Close()
+				return nil, err
+			}
+			m.sqliteGraphHistory = history
 		}
 	}
 	m.walCheckpointWG.Add(1)
@@ -488,9 +506,7 @@ func openSQLite(dsn string, writer bool) (*sql.DB, error) {
 			// functions themselves also rejects those scalar-function evaluations
 			// the authorizer cannot observe. Name-based restrictions also cover
 			// fixed-input date/time defaults, not just clock-dependent arguments.
-			if err := denySQLFunctions(conn); err != nil {
-				return err
-			}
+			return denySQLFunctions(conn)
 		}
 		return setSQLAuthorizer(conn, writer, readOnly, false)
 	}
@@ -709,9 +725,11 @@ func validateMigrationTable(db *sql.DB) error {
 }
 
 type storedReceipt struct {
-	fingerprint [32]byte
-	receipt     types.MutationReceipt
-	sqlResult   types.SQLCommandResult
+	fingerprint  [32]byte
+	receipt      types.MutationReceipt
+	sqlResult    types.SQLCommandResult
+	hasSQLResult bool
+	resultBytes  int
 }
 
 type sqlReceiptBloomEpoch struct {
@@ -823,6 +841,34 @@ func receiptQuery() string {
 	return `SELECT fingerprint, commit_slot, status, error_code, rows_affected, last_insert_id, applied, sql_result FROM _rhiza_idempotency WHERE kind = ? AND request_id = ?`
 }
 
+// sqlReceiptReadUnderReceiptLock checks uncertainty state while m.receiptMu is held.
+func (m *Materializer) sqlReceiptReadUnderReceiptLock() error {
+	if graphProtocol(m.managedProtocol) {
+		if m.commitUnknown {
+			return ErrGraphCommitUnknown
+		}
+		g := m.graph
+		if g == nil || g.db == nil {
+			return errGraphNotOpen
+		}
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		return m.graphReadableUnderReceiptLock(g)
+	}
+	if m.commitUnknown {
+		return ErrGraphCommitUnknown
+	}
+	if m.graph == nil {
+		return nil
+	}
+	m.graph.mu.RLock()
+	defer m.graph.mu.RUnlock()
+	if m.graph.commitUnknown {
+		return ErrGraphCommitUnknown
+	}
+	return nil
+}
+
 // sqlReceiptReadLocked checks the uncertainty state while m.mu is held.
 func (m *Materializer) sqlReceiptReadLocked() error {
 	if graphProtocol(m.managedProtocol) {
@@ -847,9 +893,9 @@ func (m *Materializer) MutationReceipt(ctx context.Context, kind types.MutationK
 		return m.GraphMutationReceipt(ctx, requestID)
 	}
 	if kind == types.MutationSQL || m.managedProtocol != "" && kind != types.MutationGraph {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		if err := m.sqlReceiptReadLocked(); err != nil {
+		m.receiptMu.RLock()
+		defer m.receiptMu.RUnlock()
+		if err := m.sqlReceiptReadUnderReceiptLock(); err != nil {
 			return types.MutationReceipt{}, false, err
 		}
 		if len(m.readers) == 0 || m.readers[0] == nil {
@@ -886,9 +932,9 @@ func (m *Materializer) MutationReceipt(ctx context.Context, kind types.MutationK
 
 func (m *Materializer) requestMatches(ctx context.Context, kind types.MutationKind, requestID string, fingerprint [32]byte) (bool, bool, error) {
 	if kind == types.MutationSQL || m.managedProtocol != "" && kind != types.MutationGraph {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-		if err := m.sqlReceiptReadLocked(); err != nil {
+		m.receiptMu.RLock()
+		defer m.receiptMu.RUnlock()
+		if err := m.sqlReceiptReadUnderReceiptLock(); err != nil {
 			return false, false, err
 		}
 		if len(m.readers) == 0 || m.readers[0] == nil {
@@ -1217,13 +1263,26 @@ func insertReceiptsIfAbsent(ctx context.Context, tx *sql.Tx, prepared map[string
 	return rows == int64(len(receipts)), err
 }
 
-func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, tip uint64) error {
+func (m *Materializer) noteInsertedReceiptSlot(slot uint64) {
+	if slot != 0 && (m.oldestReceiptSlot == 0 || slot < m.oldestReceiptSlot) {
+		m.oldestReceiptSlot = slot
+	}
+}
+
+func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, tip uint64) error {
 	if tip <= m.idempotencyWindow {
 		return nil
 	}
 	floor := tip - m.idempotencyWindow + 1
+	if m.oldestReceiptSlot == 0 || floor <= m.oldestReceiptSlot {
+		return nil
+	}
+	row, err := queryKVRow(ctx, tx, prepared, `SELECT COALESCE(SUM(length(sql_result)), 0), COUNT(*) FROM _rhiza_idempotency WHERE kind = ? AND commit_slot < ?`, types.MutationSQL, floor)
+	if err != nil {
+		return fmt.Errorf("count expired SQL receipts: %w", err)
+	}
 	var resultBytes, receipts int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(sql_result)), 0), COUNT(*) FROM _rhiza_idempotency WHERE kind = ? AND commit_slot < ?`, types.MutationSQL, floor).Scan(&resultBytes, &receipts); err != nil {
+	if err := row.Scan(&resultBytes, &receipts); err != nil {
 		return fmt.Errorf("count expired SQL receipts: %w", err)
 	}
 	if resultBytes < 0 || receipts < 0 {
@@ -1233,19 +1292,34 @@ func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, tip uint64
 		return err
 	}
 	if originalsPolicy(m.materializationPolicy) {
+		origRow, err := queryKVRow(ctx, tx, prepared, `SELECT COALESCE(SUM(length(execution)),0) FROM _rhiza_request_original WHERE commit_slot < ?`, floor)
+		if err != nil {
+			return err
+		}
 		var expiredBytes int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(length(execution)),0) FROM _rhiza_request_original WHERE commit_slot < ?`, floor).Scan(&expiredBytes); err != nil {
+		if err := origRow.Scan(&expiredBytes); err != nil {
 			return err
 		}
-		if err := adjustOriginalBytes(ctx, tx, -expiredBytes); err != nil {
+		if err := adjustOriginalBytes(ctx, tx, prepared, -expiredBytes); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM _rhiza_request_original WHERE commit_slot < ?`, floor); err != nil {
+		if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_request_original WHERE commit_slot < ?`, floor); err != nil {
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM _rhiza_idempotency WHERE commit_slot < ?`, floor)
-	return err
+	if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_idempotency WHERE commit_slot < ?`, floor); err != nil {
+		return err
+	}
+	minRow, err := queryKVRow(ctx, tx, prepared, `SELECT COALESCE(MIN(commit_slot), 0) FROM _rhiza_idempotency`)
+	if err != nil {
+		return err
+	}
+	var minSlot uint64
+	if err := minRow.Scan(&minSlot); err != nil {
+		return err
+	}
+	m.oldestReceiptSlot = minSlot
+	return nil
 }
 
 type pendingNotification struct {
@@ -1288,6 +1362,8 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	if len(decisions) == 0 {
 		return nil
 	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.writer == nil {
@@ -1319,6 +1395,8 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	if err != nil {
 		return fmt.Errorf("begin apply batch: %w", err)
 	}
+	m.applying.Store(true)
+	defer m.applying.Store(false)
 	var changedTables map[string]struct{}
 	if m.tableWatchers.Load() > 0 {
 		changedTables = make(map[string]struct{})
@@ -1343,6 +1421,12 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	}
 	oldTip, oldStateTip, oldHash := m.tip, m.stateTip, m.tipHash
 	oldRetention := m.sqlReceiptRetention
+	oldOldestReceiptSlot := m.oldestReceiptSlot
+	batchTip, batchStateTip, batchTipHash := oldTip, oldStateTip, oldHash
+	batchMutatesState := false
+	lastApplicationSlot := uint64(0)
+	batchGraphHistory := m.sqliteGraphHistory
+	batchGraphHistoryDirty := false
 	commitAttempted := false
 	commitFailed := false
 	var rollbackWitness *rollbackWitnessConn
@@ -1364,8 +1448,11 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 			rollbackErr = nil
 		}
 		retire := commitFailed || rollbackErr != nil || statementCloseErr != nil
-		if rollbackWitness != nil && rollbackWitness.takeRetire() {
+		if rollbackWitness != nil && (rollbackWitness.takeRetire() || rollbackWitness.statementCloseFailed()) {
 			retire = true
+		}
+		if applyErr != nil && rollbackWitness != nil && !retire {
+			_ = rollbackWitness.invalidateStmtCache()
 		}
 		if retire {
 			// The transaction is finished; database/sql owns final physical close.
@@ -1376,9 +1463,12 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 		}
 		if applyErr != nil {
 			m.sqlReceiptRetention = oldRetention
+			m.oldestReceiptSlot = oldOldestReceiptSlot
 			if !commitAttempted {
 				if rollbackErr != nil {
+					m.receiptMu.Lock()
 					m.commitUnknown = true
+					m.receiptMu.Unlock()
 					if m.graph != nil {
 						m.graph.mu.Lock()
 						m.graph.poisonCommitOutcome()
@@ -1393,7 +1483,9 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 				}
 			}
 		} else if rollbackErr != nil {
+			m.receiptMu.Lock()
 			m.commitUnknown = true
+			m.receiptMu.Unlock()
 			if m.graph != nil {
 				m.graph.mu.Lock()
 				m.graph.poisonCommitOutcome()
@@ -1428,39 +1520,69 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 		m.pendingSQLReceipts = m.pendingSQLReceipts[:0]
 		m.pendingSQLResultBytes = 0
 	}()
+	singleSlotBatch := len(decisions) == 1
 	for _, decision := range decisions {
 		slot := uint64(decision.Slot)
 		hash := sha256.Sum256(decision.Value)
-		if slot <= m.tip {
-			if slot == m.tip && hash != m.tipHash {
-				m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
+		if slot <= batchTip {
+			if slot == batchTip && hash != batchTipHash {
 				return fmt.Errorf("applied slot %d hash conflict", slot)
 			}
 			continue
 		}
-		if slot != m.tip+1 {
-			m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
-			return fmt.Errorf("apply slot gap: have %d, got %d", m.tip, slot)
+		if slot != batchTip+1 {
+			return fmt.Errorf("apply slot gap: have %d, got %d", batchTip, slot)
 		}
-		// oldTip is the last SQLite-durable tip; m.tip advances before this batch commits.
-		if err := m.applyValueLocked(ctx, conn, tx, statements, slot, decision.Value, hash, oldTip, &pending, decodedSQL); err != nil {
-			m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
+		// oldTip is the last SQLite-durable tip; batchTip advances before this batch commits.
+		mutatesState, isApplication, graphUpdated, err := m.applyValueLocked(ctx, conn, &tx, statements, &statementCloseErr, slot, decision.Value, hash, oldTip, batchTip, singleSlotBatch, changedTables, &pending, decodedSQL, &batchGraphHistory)
+		if err != nil {
 			return err
 		}
-		m.tip, m.tipHash = slot, hash
+		batchTip, batchTipHash = slot, hash
+		if mutatesState {
+			batchStateTip = slot
+			batchMutatesState = true
+		}
+		if isApplication {
+			lastApplicationSlot = slot
+		}
+		if graphUpdated {
+			batchGraphHistoryDirty = true
+		}
 	}
-	if err := m.flushPendingSQLReceipts(ctx, tx, nil); err != nil {
-		m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
+	if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
 		return err
 	}
-	if err := m.persistSQLReceiptRetention(ctx, tx); err != nil {
-		m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
+	if m.managedProtocol != "" {
+		if lastApplicationSlot != 0 {
+			if err := m.pruneReceipts(ctx, tx, statements, lastApplicationSlot); err != nil {
+				return err
+			}
+		}
+	} else if batchTip > oldTip {
+		if err := m.pruneReceipts(ctx, tx, statements, batchTip); err != nil {
+			return fmt.Errorf("prune idempotency receipts: %w", err)
+		}
+	}
+	if batchTip > oldTip {
+		slotValue := strconv.FormatUint(batchTip, 10)
+		hashValue := hex.EncodeToString(batchTipHash[:])
+		if batchMutatesState {
+			stateValue := strconv.FormatUint(batchStateTip, 10)
+			if _, err := execPrepared(ctx, tx, statements, `INSERT INTO _rhiza_meta(key, value) VALUES ('applied_slot', ?), ('applied_hash', ?), ('state_slot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, slotValue, hashValue, stateValue); err != nil {
+				return fmt.Errorf("persist applied state: %w", err)
+			}
+		} else if _, err := execPrepared(ctx, tx, statements, `INSERT INTO _rhiza_meta(key, value) VALUES ('applied_slot', ?), ('applied_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, slotValue, hashValue); err != nil {
+			return fmt.Errorf("persist applied position: %w", err)
+		}
+	}
+	if err := m.persistSQLReceiptRetention(ctx, tx, statements); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
 		return err
 	}
+	m.receiptMu.Lock()
 	commitAttempted = true
 	commitErr := tx.Commit()
 	if commitErr == nil && m.afterApplyCommitError != nil {
@@ -1470,13 +1592,17 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	if commitErr != nil {
 		commitFailed = true
 		m.commitUnknown = true
-		m.tip, m.stateTip, m.tipHash = oldTip, oldStateTip, oldHash
+		m.receiptMu.Unlock()
 		if m.graph != nil {
 			m.graph.mu.Lock()
 			m.graph.poisonCommitOutcome()
 			m.graph.mu.Unlock()
 		}
 		return fmt.Errorf("%w: SQLite commit apply batch: %w", ErrGraphCommitUnknown, commitErr)
+	}
+	m.tip, m.stateTip, m.tipHash = batchTip, batchStateTip, batchTipHash
+	if batchGraphHistoryDirty {
+		m.sqliteGraphHistory = batchGraphHistory
 	}
 	for _, pending := range m.pendingSQLReceipts {
 		m.sqlReceipts.add(pending.requestID, pending.record.receipt.Slot)
@@ -1487,15 +1613,31 @@ func (m *Materializer) ApplyBatch(ctx context.Context, decisions []quepaxa.Decid
 	}
 	if len(m.recentSQLReceipts)+len(pendingReceipts) > recentSQLReceiptLimit {
 		clear(m.recentSQLReceipts)
+		m.recentSQLResultBytes = 0
 	}
 	for _, pending := range pendingReceipts {
-		m.recentSQLReceipts[pending.requestID] = pending.record
+		rec := pending.record
+		if prev, existed := m.recentSQLReceipts[pending.requestID]; existed {
+			m.recentSQLResultBytes -= prev.resultBytes
+		}
+		if rec.hasSQLResult && rec.resultBytes > 0 {
+			if rec.resultBytes > MaxResultBytes || m.recentSQLResultBytes+rec.resultBytes > maxRecentSQLResultCacheBytes {
+				rec.sqlResult = types.SQLCommandResult{}
+				rec.hasSQLResult = false
+				rec.resultBytes = 0
+			} else {
+				m.recentSQLResultBytes += rec.resultBytes
+			}
+		}
+		m.recentSQLReceipts[pending.requestID] = rec
 	}
+	m.applying.Store(false)
+	m.receiptMu.Unlock()
 	for _, notification := range pending {
 		m.enqueueNotification(notification)
 	}
-	if m.tip > oldTip {
-		m.notifyTipWatchers(m.tip, changedTables)
+	if batchTip > oldTip {
+		m.notifyTipWatchers(batchTip, changedTables)
 	}
 	return nil
 }
@@ -1567,13 +1709,48 @@ func (m *Materializer) enqueueNotification(notification pendingNotification) {
 	}
 }
 
-func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx *sql.Tx, statements map[string]*sql.Stmt, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough uint64, pending *[]pendingNotification, commands []types.SQLCommand) error {
+func canOmitSavepoint(singleSlotBatch bool, commands []types.SQLCommand) bool {
+	if !singleSlotBatch || len(commands) != 1 {
+		return false
+	}
+	command := commands[0]
+	if command.WantRows || command.RequireOne || command.Migration != nil {
+		return false
+	}
+	var stmtSQL string
+	switch len(command.Statements) {
+	case 0:
+		stmtSQL = command.SQL
+	case 1:
+		stmt := command.Statements[0]
+		if stmt.WantRows || stmt.ExpectedRowsAffected != nil || stmt.ExpectedReturnedRows != nil {
+			return false
+		}
+		stmtSQL = stmt.SQL
+	default:
+		return false
+	}
+	if strings.ContainsAny(stmtSQL, ";\x00") {
+		return false
+	}
+	switch firstSQLKeyword(stmtSQL) {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, txPtr **sql.Tx, statements map[string]*sql.Stmt, statementCloseErr *error, slot uint64, value []byte, hash [32]byte, confirmedGraphThrough, batchTip uint64, singleSlotBatch bool, changedTables map[string]struct{}, pending *[]pendingNotification, commands []types.SQLCommand, graphHistory *GraphHistory) (mutatesStateOut, isApplicationOut, graphUpdatedOut bool, errOut error) {
+	tx := *txPtr
+	application := false
 	if m.managedProtocol != "" {
-		application, err := managedApplicationValue(value)
+		var err error
+		application, err = managedApplicationValue(value)
 		if graphProtocol(m.managedProtocol) {
 			_, isGraph, decodeErr := types.DecodeManagedGraphExecution(value)
 			if decodeErr != nil {
-				return decodeErr
+				return false, false, false, decodeErr
 			}
 			if isGraph {
 				application = true
@@ -1581,20 +1758,8 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 			}
 		}
 		if err != nil {
-			return err
+			return false, false, false, err
 		}
-		if application {
-			// Earlier values in this same batch must be visible to pruning and its
-			// accounting before their retained window can expire.
-			if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
-				return err
-			}
-			if err := m.pruneReceipts(ctx, tx, slot); err != nil {
-				return err
-			}
-		}
-	} else if err := m.pruneReceipts(ctx, tx, slot); err != nil {
-		return fmt.Errorf("prune idempotency receipts: %w", err)
 	}
 	graphCommands, graph, err := types.DecodeGraphBatch(value)
 	if graphProtocol(m.managedProtocol) {
@@ -1606,64 +1771,68 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("decode graph batch: %w", err)
+		return false, false, false, fmt.Errorf("decode graph batch: %w", err)
 	}
+	graphUpdated := false
 	if m.managedProtocol == "" || graphProtocol(m.managedProtocol) {
 		if err := m.applyGraph(ctx, slot, value, graphCommands, graph, confirmedGraphThrough); err != nil {
-			return err
+			return false, false, false, err
 		}
 		if graph && graphProtocol(m.managedProtocol) {
 			if localtesthooks.Enabled {
 				localtesthooks.Hit("materializer:graph:after-native-before-sqlite")
 			}
-			if err := foldSQLiteGraphHistory(ctx, tx, slot, hash); err != nil {
-				return err
+			nextHistory, err := foldSQLiteGraphHistory(ctx, tx, statements, *graphHistory, slot, hash)
+			if err != nil {
+				return false, false, false, err
 			}
+			*graphHistory = nextHistory
+			graphUpdated = true
 		}
 	}
 
 	notifyCommand, notify, err := types.DecodeNotifyCommand(value)
 	if err != nil {
-		return fmt.Errorf("decode notification: %w", err)
+		return false, false, false, fmt.Errorf("decode notification: %w", err)
 	}
 	kvCommand, kv, err := types.DecodeKVCommand(value)
 	if m.managedProtocol != "" {
 		kvCommand, kv, err = types.DecodeManagedKVCommand(value)
 	}
 	if err != nil {
-		return fmt.Errorf("decode KV command: %w", err)
+		return false, false, false, fmt.Errorf("decode KV command: %w", err)
 	}
 	kvCommands, kvBatch, err := types.DecodeKVBatch(value)
 	if m.managedProtocol != "" {
 		kvCommands, kvBatch, err = types.DecodeManagedKVBatch(value)
 	}
 	if err != nil {
-		return fmt.Errorf("decode KV batch: %w", err)
+		return false, false, false, fmt.Errorf("decode KV batch: %w", err)
 	}
 	batched := commands != nil
 	if !batched {
 		commands, batched, err = types.DecodeSQLBatch(value)
 		if err != nil {
-			return fmt.Errorf("decode SQL batch: %w", err)
+			return false, false, false, fmt.Errorf("decode SQL batch: %w", err)
 		}
 	}
 	if barrier, err := types.DecodeReadBarrier(value); err != nil {
-		return fmt.Errorf("decode read barrier: %w", err)
+		return false, false, false, fmt.Errorf("decode read barrier: %w", err)
 	} else if barrier {
 		commands = nil
 		batched = true
 	} else if _, schedule, err := types.DecodeLeaderSchedule(value); err != nil {
-		return fmt.Errorf("decode leader schedule: %w", err)
+		return false, false, false, fmt.Errorf("decode leader schedule: %w", err)
 	} else if schedule {
 		commands = nil
 		batched = true
 	} else if _, checkpoint, err := types.DecodeCheckpointSeal(value); err != nil {
-		return fmt.Errorf("decode checkpoint seal: %w", err)
+		return false, false, false, fmt.Errorf("decode checkpoint seal: %w", err)
 	} else if checkpoint {
 		commands = nil
 		batched = true
 	} else if reconfiguration, err := types.DecodeReconfiguration(value); err != nil {
-		return fmt.Errorf("decode reconfiguration: %w", err)
+		return false, false, false, fmt.Errorf("decode reconfiguration: %w", err)
 	} else if reconfiguration {
 		commands = nil
 		batched = true
@@ -1675,28 +1844,38 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 	publish := false
 	if notify {
 		if notifyCommand.RequestID == "" || len(notifyCommand.RequestID) > types.MaxRequestIDBytes || notifyCommand.Topic == "" || len(notifyCommand.Topic) > 256 || len(notifyCommand.Payload) > 1<<20 {
-			return fmt.Errorf("invalid notification")
+			return false, false, false, fmt.Errorf("invalid notification")
 		}
 		fingerprint, err := types.NotifyFingerprint(notifyCommand)
 		if err != nil {
-			return err
+			return false, false, false, err
 		}
-		_, found, err := m.receiptInTx(ctx, tx, types.MutationNotify, notifyCommand.RequestID)
+		existing, found, err := m.receiptInTx(ctx, tx, types.MutationNotify, notifyCommand.RequestID)
 		if err != nil {
-			return err
+			return false, false, false, err
+		}
+		if found && slot > existing.receipt.RetryThroughSlot {
+			if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
+				return false, false, false, err
+			}
+			if err := m.pruneReceipts(ctx, tx, statements, slot); err != nil {
+				return false, false, false, err
+			}
+			found = false
 		}
 		if !found {
 			receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted, Applied: true}
 			if err := insertReceipt(ctx, tx, types.MutationNotify, notifyCommand.RequestID, fingerprint, receipt); err != nil {
-				return err
+				return false, false, false, err
 			}
+			m.noteInsertedReceiptSlot(slot)
 			publish = true
 		}
 		commands = nil
 		batched = true
 	} else if kv {
 		if err := m.applyKV(ctx, tx, nil, slot, kvCommand, 0); err != nil {
-			return err
+			return false, false, false, err
 		}
 		commands = nil
 		batched = true
@@ -1717,22 +1896,30 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 		}
 		for index, command := range kvCommands {
 			if err := m.applyKVWithExpiry(ctx, tx, kvStatements, slot, command, uint32(index), expiry); err != nil {
-				return err
+				return false, false, false, err
 			}
 		}
 		commands = nil
 		batched = true
 	} else if !batched {
-		return sqlpolicy.ErrIncompatible
+		return false, false, false, sqlpolicy.ErrIncompatible
 	}
+	omitSavepoint := canOmitSavepoint(singleSlotBatch, commands)
 	pendingStart := len(m.pendingSQLReceipts)
 	for commandIndex, command := range commands {
+		midSlotPruned := false
 		if err := ValidateSQLCommand(command); err != nil {
-			return fmt.Errorf("validate SQL request %q: %w", command.RequestID, err)
+			return false, false, false, fmt.Errorf("validate SQL request %q: %w", command.RequestID, err)
 		}
-		fingerprint, err := types.SQLFingerprint(command)
+		var fingerprint [32]byte
+		var executionItem []byte
+		if originalsPolicy(m.materializationPolicy) {
+			executionItem, fingerprint, err = types.EncodeSQLBatchItemWithFingerprint(command)
+		} else {
+			fingerprint, err = types.SQLFingerprint(command)
+		}
 		if err != nil {
-			return fmt.Errorf("encode SQL request %q: %w", command.RequestID, err)
+			return false, false, false, fmt.Errorf("encode SQL request %q: %w", command.RequestID, err)
 		}
 		if command.RequestID != "" {
 			duplicate := false
@@ -1745,12 +1932,22 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 			if duplicate {
 				continue
 			}
-			mightExist := m.sqlReceipts.mightContain(command.RequestID, m.tip)
+			mightExist := m.sqlReceipts.mightContain(command.RequestID, batchTip)
 			pendingEarlier := false
 			for _, pending := range m.pendingSQLReceipts[:pendingStart] {
 				if pending.requestID == command.RequestID {
-					mightExist = true
-					pendingEarlier = true
+					if slot <= pending.record.receipt.RetryThroughSlot {
+						pendingEarlier = true
+						break
+					}
+					if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
+						return false, false, false, err
+					}
+					if err := m.pruneReceipts(ctx, tx, statements, slot); err != nil {
+						return false, false, false, err
+					}
+					midSlotPruned = true
+					mightExist = false
 					break
 				}
 			}
@@ -1758,28 +1955,101 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				continue
 			}
 			if mightExist {
-				if _, found, err := m.receiptInTx(ctx, tx, types.MutationSQL, command.RequestID); err != nil {
-					return err
+				if existing, found, err := m.receiptInTx(ctx, tx, types.MutationSQL, command.RequestID); err != nil {
+					return false, false, false, err
 				} else if found {
-					continue
+					if slot <= existing.receipt.RetryThroughSlot {
+						continue
+					}
+					if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
+						return false, false, false, err
+					}
+					if err := m.pruneReceipts(ctx, tx, statements, slot); err != nil {
+						return false, false, false, err
+					}
+					midSlotPruned = true
 				}
 			}
 		}
-		if _, err := execPrepared(ctx, tx, statements, "SAVEPOINT rhiza_command"); err != nil {
-			return err
+		wantsRows := command.WantRows
+		for _, stmt := range command.Statements {
+			wantsRows = wantsRows || stmt.WantRows
+		}
+		if command.RequestID != "" {
+			if !m.sqlReceiptRetention.admits(0, m.idempotencyWindow) {
+				if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
+					return false, false, false, err
+				}
+				if err := m.pruneReceipts(ctx, tx, statements, slot); err != nil {
+					return false, false, false, err
+				}
+				midSlotPruned = true
+				if !m.sqlReceiptRetention.admits(0, m.idempotencyWindow) {
+					return false, false, false, fmt.Errorf("SQL receipt envelope counter exceeds policy bounds")
+				}
+			}
+			if wantsRows && !m.sqlReceiptRetention.admits(uint64(maxMutationResultBytes()), m.idempotencyWindow) {
+				if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
+					return false, false, false, err
+				}
+				if err := m.pruneReceipts(ctx, tx, statements, slot); err != nil {
+					return false, false, false, err
+				}
+				midSlotPruned = true
+			}
+		}
+		savepointUsed := !omitSavepoint || midSlotPruned
+		if savepointUsed {
+			if _, err := execPrepared(ctx, tx, statements, "SAVEPOINT rhiza_command"); err != nil {
+				return false, false, false, err
+			}
 		}
 		var encodedResult []byte
 		result, executeErr := executeSQLCommand(ctx, conn, tx, statements, command, &encodedResult, m.activeChangedTables)
 		if errors.Is(executeErr, errSQLPolicyState) {
-			return executeErr
+			return false, false, false, executeErr
 		}
 		receipt := types.MutationReceipt{Slot: slot, Status: types.MutationCommitted}
 		if executeErr != nil {
 			if command.RequestID == "" {
-				return executeErr
+				return false, false, false, executeErr
 			}
-			if _, err := execPrepared(ctx, tx, statements, "ROLLBACK TO rhiza_command"); err != nil {
-				return err
+			if savepointUsed {
+				if _, err := execPrepared(ctx, tx, statements, "ROLLBACK TO rhiza_command"); err != nil {
+					return false, false, false, err
+				}
+			} else {
+				var autoRolledBack bool
+				if rawErr := conn.Raw(func(raw any) error {
+					autoRolledBack = raw.(sqlite3driver.Conn).Raw().GetAutocommit()
+					return nil
+				}); rawErr != nil {
+					return false, false, false, errors.Join(executeErr, rawErr)
+				}
+				if autoRolledBack {
+					return false, false, false, errors.Join(sqlite3.ABORT_ROLLBACK, executeErr)
+				}
+				for k, statement := range statements {
+					if err := statement.Close(); err != nil {
+						*statementCloseErr = errors.Join(*statementCloseErr, fmt.Errorf("close prepared statement: %w", err))
+					}
+					delete(statements, k)
+				}
+				if *statementCloseErr != nil {
+					return false, false, false, errors.Join(executeErr, *statementCloseErr)
+				}
+				if rbErr := tx.Rollback(); rbErr != nil {
+					return false, false, false, errors.Join(executeErr, rbErr)
+				}
+				if changedTables != nil {
+					clear(changedTables)
+				}
+				newTx, beginErr := conn.BeginTx(context.WithoutCancel(ctx), nil)
+				if beginErr != nil {
+					return false, false, false, errors.Join(executeErr, beginErr)
+				}
+				*txPtr = newTx
+				tx = newTx
 			}
 			result = types.SQLCommandResult{}
 			receipt.Status = types.MutationRejected
@@ -1809,11 +2079,35 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				encodedResult = nil
 			}
 			if !m.sqlReceiptRetention.admits(0, m.idempotencyWindow) {
-				return fmt.Errorf("SQL receipt envelope counter exceeds policy bounds")
+				return false, false, false, fmt.Errorf("SQL receipt envelope counter exceeds policy bounds")
 			}
 			if !m.sqlReceiptRetention.admits(uint64(len(encodedResult)), m.idempotencyWindow) {
-				if _, err := execPrepared(ctx, tx, statements, "ROLLBACK TO rhiza_command"); err != nil {
-					return err
+				if savepointUsed {
+					if _, err := execPrepared(ctx, tx, statements, "ROLLBACK TO rhiza_command"); err != nil {
+						return false, false, false, err
+					}
+				} else {
+					for k, statement := range statements {
+						if err := statement.Close(); err != nil {
+							*statementCloseErr = errors.Join(*statementCloseErr, fmt.Errorf("close prepared statement: %w", err))
+						}
+						delete(statements, k)
+					}
+					if *statementCloseErr != nil {
+						return false, false, false, *statementCloseErr
+					}
+					if rbErr := tx.Rollback(); rbErr != nil {
+						return false, false, false, rbErr
+					}
+					if changedTables != nil {
+						clear(changedTables)
+					}
+					newTx, beginErr := conn.BeginTx(context.WithoutCancel(ctx), nil)
+					if beginErr != nil {
+						return false, false, false, beginErr
+					}
+					*txPtr = newTx
+					tx = newTx
 				}
 				result = types.SQLCommandResult{}
 				storedResult = types.SQLCommandResult{}
@@ -1828,40 +2122,64 @@ func (m *Materializer) applyValueLocked(ctx context.Context, conn *sql.Conn, tx 
 				copy(compact, encodedResult)
 				encodedResult = compact
 			}
-			pendingReceipt := pendingSQLReceipt{requestID: command.RequestID, record: storedReceipt{fingerprint: fingerprint, receipt: receipt}, encodedResult: encodedResult}
+			hasSQLResult := len(encodedResult) > 0 || receipt.Status == types.MutationRejected
+			var cachedSQLResult types.SQLCommandResult
+			if len(encodedResult) > 0 {
+				cachedSQLResult = normalizeCachedSQLResult(storedResult)
+			}
+			pendingReceipt := pendingSQLReceipt{
+				requestID: command.RequestID,
+				record: storedReceipt{
+					fingerprint:  fingerprint,
+					receipt:      receipt,
+					sqlResult:    cachedSQLResult,
+					hasSQLResult: hasSQLResult,
+					resultBytes:  resultCharge,
+				},
+				encodedResult: encodedResult,
+			}
 			if originalsPolicy(m.materializationPolicy) {
-				pendingReceipt.executionItem, err = types.EncodeSQLBatchItem(command)
-				if err != nil {
-					return err
-				}
+				pendingReceipt.executionItem = executionItem
 				pendingReceipt.batchIndex = uint32(commandIndex)
 			}
 			m.pendingSQLReceipts = append(m.pendingSQLReceipts, pendingReceipt)
 			m.pendingSQLResultBytes += resultCharge
 			if m.pendingSQLResultBytes >= MaxMutationResultBytes {
 				if err := m.flushPendingSQLReceipts(ctx, tx, statements); err != nil {
-					return err
+					return false, false, false, err
 				}
 			}
 		}
-		if _, err := execPrepared(ctx, tx, statements, "RELEASE rhiza_command"); err != nil {
-			return err
+		if savepointUsed {
+			if _, err := execPrepared(ctx, tx, statements, "RELEASE rhiza_command"); err != nil {
+				return false, false, false, err
+			}
 		}
-	}
-	slotValue := strconv.FormatUint(slot, 10)
-	hashValue := hex.EncodeToString(hash[:])
-	if mutatesState {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO _rhiza_meta(key, value) VALUES ('applied_slot', ?), ('applied_hash', ?), ('state_slot', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, slotValue, hashValue, slotValue); err != nil {
-			return fmt.Errorf("persist applied state: %w", err)
-		}
-		m.stateTip = slot
-	} else if _, err := tx.ExecContext(ctx, `INSERT INTO _rhiza_meta(key, value) VALUES ('applied_slot', ?), ('applied_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, slotValue, hashValue); err != nil {
-		return fmt.Errorf("persist applied position: %w", err)
 	}
 	if publish {
 		*pending = append(*pending, pendingNotification{topic: notifyCommand.Topic, payload: notifyCommand.Payload})
 	}
-	return nil
+	return mutatesState, application, graphUpdated, nil
+}
+
+func normalizeCachedSQLResult(result types.SQLCommandResult) types.SQLCommandResult {
+	if len(result.Statements) == 0 {
+		return result
+	}
+	out := types.SQLCommandResult{
+		Statements: make([]types.SQLStatementResult, len(result.Statements)),
+		Error:      result.Error,
+	}
+	for i, stmt := range result.Statements {
+		if stmt.Columns == nil {
+			stmt.Columns = []string{}
+		}
+		if stmt.Rows == nil {
+			stmt.Rows = [][]any{}
+		}
+		out.Statements[i] = stmt
+	}
+	return out
 }
 
 func (m *Materializer) publishNotification(topic string, payload []byte) {
@@ -2122,11 +2440,35 @@ func (m *Materializer) applyKVWithExpiry(ctx context.Context, tx *sql.Tx, prepar
 		if err != nil {
 			return err
 		}
-		_, err = scanReceipt(row, m.idempotencyWindow)
-		if err != sql.ErrNoRows {
+		existing, err := scanReceipt(row, m.idempotencyWindow)
+		if err == nil && slot > existing.receipt.RetryThroughSlot {
+			if err := m.flushPendingSQLReceipts(ctx, tx, prepared); err != nil {
+				return err
+			}
+			if err := m.pruneReceipts(ctx, tx, prepared, slot); err != nil {
+				return err
+			}
+			if command.Operation == "put" {
+				result, err := writeReceipt(insertMutationReceipt + " ON CONFLICT(kind, request_id) DO NOTHING")
+				if err != nil {
+					return err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if n != 1 {
+					return fmt.Errorf("KV PUT conflict after pruning expired receipt")
+				}
+				claimed = true
+			} else {
+				err = sql.ErrNoRows
+			}
+		}
+		if !claimed && err != sql.ErrNoRows {
 			return err
 		}
-		if command.Operation == "put" {
+		if !claimed && command.Operation == "put" {
 			return fmt.Errorf("KV PUT conflict without receipt")
 		}
 	}
@@ -2170,12 +2512,13 @@ func (m *Materializer) applyKVWithExpiry(ctx context.Context, tx *sql.Tx, prepar
 			return err
 		}
 	}
+	m.noteInsertedReceiptSlot(slot)
 	if originalsPolicy(m.materializationPolicy) {
 		item, err := types.EncodeManagedKVBatchItem(command)
 		if err != nil {
 			return err
 		}
-		return insertRequestOriginal(ctx, tx, types.MutationKV, command.RequestID, slot, batchIndex, item)
+		return insertRequestOriginal(ctx, tx, prepared, types.MutationKV, command.RequestID, slot, batchIndex, item)
 	}
 	return nil
 }
@@ -2209,8 +2552,8 @@ type kvReadStatement struct {
 }
 
 func (m *Materializer) borrowKVRead() *kvReadStatement {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
 	read := m.kvRead
 	if read != nil {
 		read.refs.Add(1)
@@ -2391,8 +2734,8 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 }
 
 func (m *Materializer) reader() (*sql.DB, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
 	if len(m.readers) == 0 || m.readers[0] == nil {
 		return nil, sql.ErrConnDone
 	}
@@ -2400,29 +2743,29 @@ func (m *Materializer) reader() (*sql.DB, error) {
 }
 
 func (m *Materializer) queryRow(ctx context.Context, query string, args ...interface{}) *sql.Row {
-	m.mu.RLock()
+	m.receiptMu.RLock()
 	var reader *sql.DB
 	if len(m.readers) > 0 && m.readers[0] != nil {
 		reader = m.readers[0]
 	} else {
 		reader = m.db
 	}
-	m.mu.RUnlock()
+	m.receiptMu.RUnlock()
 
 	return reader.QueryRowContext(ctx, query, args...)
 }
 
 // Snapshot is unavailable for the combined store; use CheckpointFilesAt.
 func (m *Materializer) Tip() uint64 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
 	return m.tip
 }
 
 // StateTip returns the last slot that changed user-visible state.
 func (m *Materializer) StateTip() uint64 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.receiptMu.RLock()
+	defer m.receiptMu.RUnlock()
 	return m.stateTip
 }
 
@@ -2459,25 +2802,31 @@ func (m *Materializer) closeConnections() error {
 	m.walCheckpointIO.Wait()
 	m.snapshotPins.Wait()
 	m.managedSchemaVersion.Store(0)
+	m.receiptMu.Lock()
+	graph := m.graph
+	m.graph = nil
+	kvRead := m.kvRead
+	m.kvRead = nil
+	readers := m.readers
+	m.readers = nil
+	m.receiptMu.Unlock()
 	var graphErr error
-	if m.graph != nil {
-		graphErr = m.graph.close()
-		m.graph = nil
+	if graph != nil {
+		graphErr = graph.close()
 	}
 	closeReaders := func() {
-		for _, r := range m.readers {
+		for _, r := range readers {
 			if r != nil {
 				r.Close()
 			}
 		}
-		m.readers = nil
+		readers = nil
 	}
-	if m.kvRead != nil {
+	if kvRead != nil {
 		// Preparing the read opens a read-only connection. Retire it before
 		// the last writable handle so SQLite can checkpoint on close before
 		// restore moves the main file and removes its WAL sidecars.
-		m.kvRead.release()
-		m.kvRead = nil
+		kvRead.release()
 		closeReaders()
 	}
 	if m.db != nil {
@@ -2488,7 +2837,7 @@ func (m *Materializer) closeConnections() error {
 		m.writer.Close()
 		m.writer = nil
 	}
-	if m.readers != nil {
+	if readers != nil {
 		closeReaders()
 	}
 	return graphErr

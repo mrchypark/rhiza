@@ -60,11 +60,15 @@ func (n *Node) ExecuteManagedKV(ctx context.Context, operation string, req netwo
 		if err != nil {
 			return network.KVMutationResponse{}, err
 		}
-		if err := n.admitInternalApplication(ctx); err != nil {
+		if err := n.admitInternalApplicationForWrite(ctx); err != nil {
 			return network.KVMutationResponse{}, err
 		}
 		if err := n.recordManagedApplicationStart(ctx); err != nil {
 			return network.KVMutationResponse{}, err
+		}
+		if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+			network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+			ctx = withManagedWriteGenerationLease(ctx)
 		}
 		return n.server.KVMutate(ctx, operation, owned)
 	}
@@ -82,6 +86,10 @@ func (n *Node) ExecuteManagedKV(ctx context.Context, operation string, req netwo
 	if err := n.recordManagedApplicationStart(ctx); err != nil {
 		return network.KVMutationResponse{}, err
 	}
+	if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+		network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
+		ctx = withManagedWriteGenerationLease(ctx)
+	}
 	return n.server.KVMutate(ctx, operation, req)
 }
 
@@ -89,6 +97,7 @@ func (n *Node) ExecuteManagedKV(ctx context.Context, operation string, req netwo
 // Exact authority is checked before any configured durability barrier, including
 // a retained receipt; public status deliberately uses a different path below.
 func (n *Node) ResolveManagedKV(ctx context.Context, operation string, req network.KVMutationRequest) (network.ResolveKVResult, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if errors.Is(err, errInternalApplicationExpired) {
@@ -190,6 +199,7 @@ func (n *Node) ResolveManagedKV(ctx context.Context, operation string, req netwo
 }
 
 func (n *Node) KVGetManaged(ctx context.Context, req network.KVGetRequest) (network.KVGetResponse, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {
@@ -228,6 +238,7 @@ func (n *Node) KVGetManaged(ctx context.Context, req network.KVGetRequest) (netw
 // RequestStatusManaged observes a local retained receipt. It cannot publish a
 // durability barrier, authorize recovery, finalize, or resubmit a mutation.
 func (n *Node) RequestStatusManaged(ctx context.Context, req network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+	ctx = withoutManagedWriteGenerationLease(ctx)
 	if n.internalApplicationProfile() {
 		_, scoped, release, err := n.borrowInternalApplication(ctx)
 		if err != nil {

@@ -84,6 +84,52 @@ func ConfigFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	walSyncInterval, err := parseConfigEnvDuration("RHIZA_WAL_SYNC_INTERVAL", "1s", func(v time.Duration) bool {
+		return v == 0 || (v >= 10*time.Millisecond && v <= time.Minute)
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	walGroupCommitDelay, err := parseConfigEnvDuration("RHIZA_WAL_GROUP_COMMIT_DELAY", "0s", func(v time.Duration) bool {
+		return v >= 0 && v <= 10*time.Millisecond
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	walAsyncPeriodicSync, err := parseConfigEnvBool("RHIZA_WAL_ASYNC_PERIODIC_SYNC")
+	if err != nil {
+		return Config{}, err
+	}
+	generationGuardLeaseTTL, err := parseConfigEnvDuration("RHIZA_GENERATION_GUARD_LEASE_TTL", "250ms", func(v time.Duration) bool {
+		return v <= 0 || (v >= 10*time.Millisecond && v <= 30*time.Second)
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	admissionLeaseTTL, err := parseConfigEnvDuration("RHIZA_ADMISSION_LEASE_TTL", "250ms", func(v time.Duration) bool {
+		return v <= 0 || (v >= 10*time.Millisecond && v <= 30*time.Second)
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	objStoreFlushMaxSlots, err := parseConfigEnvInt("RHIZA_OBJSTORE_FLUSH_MAX_SLOTS", "512", func(v int) bool {
+		return v <= 65536
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	objStoreFlushMaxBytes, err := parseConfigEnvInt64("RHIZA_OBJSTORE_FLUSH_MAX_BYTES", "4194304", func(v int64) bool {
+		return v <= 0 || (v >= 64<<10 && v <= 64<<20)
+	})
+	if err != nil {
+		return Config{}, err
+	}
+	maxUnflushedWALBytes, err := parseConfigEnvInt64("RHIZA_MAX_UNFLUSHED_WAL_BYTES", "0", func(v int64) bool {
+		return v == 0 || v >= 64<<10
+	})
+	if err != nil {
+		return Config{}, err
+	}
 	objStoreSyncInterval, err := parseConfigEnvDuration("RHIZA_OBJSTORE_SYNC_INTERVAL", "1m", func(v time.Duration) bool { return v >= 0 })
 	if err != nil {
 		return Config{}, err
@@ -160,6 +206,11 @@ func ConfigFromEnv() (Config, error) {
 		ObjStoreArchiveInline:      archiveInline,
 		CheckpointInterval:         checkpointInterval, CheckpointTailBytes: checkpointTailBytes, CheckpointRetainCount: checkpointRetainCount, MaxWALBytes: maxWALBytes,
 		MaxConcurrentReads: maxConcurrentReads, MaxLongPollReads: maxLongPollReads,
+		WALSyncInterval: walSyncInterval, WALGroupCommitDelay: walGroupCommitDelay,
+		WALAsyncPeriodicSync:    walAsyncPeriodicSync,
+		GenerationGuardLeaseTTL: generationGuardLeaseTTL, AdmissionLeaseTTL: admissionLeaseTTL,
+		ObjStoreFlushMaxSlots: objStoreFlushMaxSlots, ObjStoreFlushMaxBytes: objStoreFlushMaxBytes,
+		MaxUnflushedWALBytes:          maxUnflushedWALBytes,
 		LocalGraphNodePropertyIndexes: indexes,
 	}, nil
 }

@@ -1,16 +1,44 @@
 package materializer
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
+
+const maxWriterCachedStmts = 256
+
+var (
+	writerConnMu    sync.Mutex
+	writerConnByRaw = make(map[*sqlite3.Conn]*rollbackWitnessConn)
+)
+
+func registerRollbackWitnessConn(raw *sqlite3.Conn, w *rollbackWitnessConn) {
+	writerConnMu.Lock()
+	writerConnByRaw[raw] = w
+	writerConnMu.Unlock()
+}
+
+func unregisterRollbackWitnessConn(raw *sqlite3.Conn) {
+	writerConnMu.Lock()
+	delete(writerConnByRaw, raw)
+	writerConnMu.Unlock()
+}
+
+func lookupRollbackWitnessConn(raw *sqlite3.Conn) *rollbackWitnessConn {
+	writerConnMu.Lock()
+	w := writerConnByRaw[raw]
+	writerConnMu.Unlock()
+	return w
+}
 
 // openRollbackWitnessSQLite wraps only the single writer connection. Its
 // transaction boundary suppresses a redundant ROLLBACK after SQLite has
@@ -38,11 +66,27 @@ func (c *rollbackWitnessConnector) Connect(ctx context.Context) (driver.Conn, er
 		_ = conn.Close()
 		return nil, fmt.Errorf("unexpected SQLite driver connection %T", conn)
 	}
-	if err := c.init(sqliteConn.Raw()); err != nil {
+	raw := sqliteConn.Raw()
+	if err := c.init(raw); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &rollbackWitnessConn{Conn: sqliteConn}, nil
+	w := &rollbackWitnessConn{
+		Conn:        sqliteConn,
+		cachedStmts: make(map[string]*cachedDriverStmt),
+		stmtLRU:     list.New(),
+	}
+	if err := w.initAuthorizerAndHooks(); err != nil {
+		_ = w.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
+type cachedDriverStmt struct {
+	query string
+	stmt  driver.Stmt
+	elem  *list.Element
 }
 
 type rollbackWitnessConn struct {
@@ -53,6 +97,114 @@ type rollbackWitnessConn struct {
 	stmtErr     error
 	stmtFailed  bool
 	autoSkipped bool
+	closed      bool
+
+	auth  writerAuthorizer
+	rowID rowIDWatcher
+
+	cachedUnsupported   map[string]bool
+	cachedSchemaVersion int64
+	schemaDirty         bool
+	schemaVersionStmt   *sqlite3.Stmt
+
+	cachedStmts map[string]*cachedDriverStmt
+	stmtLRU     *list.List
+	cacheGen    uint64
+
+	stmtCacheHits      atomic.Uint64
+	stmtCacheMisses    atomic.Uint64
+	authRefreshCount   atomic.Uint64
+	setAuthorizerCount atomic.Uint64
+	savepointCount     atomic.Uint64
+}
+
+func (c *rollbackWitnessConn) initAuthorizerAndHooks() error {
+	raw := c.Conn.Raw()
+	registerRollbackWitnessConn(raw, c)
+	if err := c.auth.install(raw); err != nil {
+		return err
+	}
+	c.setAuthorizerCount.Add(1)
+	c.rowID.install(raw)
+	return nil
+}
+
+func (c *rollbackWitnessConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	closeErr := c.invalidateStmtCache()
+	if c.schemaVersionStmt != nil {
+		closeErr = errors.Join(closeErr, c.schemaVersionStmt.Close())
+		c.schemaVersionStmt = nil
+	}
+	unregisterRollbackWitnessConn(c.Conn.Raw())
+	return errors.Join(c.Conn.Close(), closeErr)
+}
+
+func (c *rollbackWitnessConn) invalidateStmtCache() error {
+	c.mu.Lock()
+	c.cacheGen++
+	var stmts []driver.Stmt
+	if len(c.cachedStmts) > 0 {
+		stmts = make([]driver.Stmt, 0, len(c.cachedStmts))
+		for _, entry := range c.cachedStmts {
+			stmts = append(stmts, entry.stmt)
+		}
+		clear(c.cachedStmts)
+		c.stmtLRU.Init()
+	}
+	c.mu.Unlock()
+	var err error
+	for _, stmt := range stmts {
+		err = errors.Join(err, stmt.Close())
+	}
+	return err
+}
+
+func (c *rollbackWitnessConn) popCachedStmt(query string) (driver.Stmt, uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	gen := c.cacheGen
+	if c.closed {
+		return nil, gen, false
+	}
+	entry, ok := c.cachedStmts[query]
+	if !ok {
+		return nil, gen, false
+	}
+	delete(c.cachedStmts, query)
+	c.stmtLRU.Remove(entry.elem)
+	return entry.stmt, gen, true
+}
+
+func (c *rollbackWitnessConn) putCachedStmt(query string, gen uint64, stmt driver.Stmt) (bool, error) {
+	var evicted driver.Stmt
+	c.mu.Lock()
+	if c.closed || c.retire || c.stmtFailed || gen != c.cacheGen {
+		c.mu.Unlock()
+		return false, nil
+	}
+	if _, exists := c.cachedStmts[query]; exists {
+		c.mu.Unlock()
+		return false, nil
+	}
+	if c.stmtLRU.Len() >= maxWriterCachedStmts {
+		if back := c.stmtLRU.Back(); back != nil {
+			old := back.Value.(*cachedDriverStmt)
+			delete(c.cachedStmts, old.query)
+			c.stmtLRU.Remove(back)
+			evicted = old.stmt
+		}
+	}
+	entry := &cachedDriverStmt{query: query, stmt: stmt}
+	entry.elem = c.stmtLRU.PushFront(entry)
+	c.cachedStmts[query] = entry
+	c.mu.Unlock()
+	if evicted != nil {
+		return true, evicted.Close()
+	}
+	return true, nil
 }
 
 type rollbackWitnessTx struct {
@@ -119,7 +271,43 @@ func (c *rollbackWitnessConn) CheckNamedValue(value *driver.NamedValue) error {
 	return checker.CheckNamedValue(value)
 }
 
+func isCacheableWriterStmt(query string) bool {
+	if query == "SAVEPOINT rhiza_command" || query == "RELEASE rhiza_command" {
+		return true
+	}
+	if stringsContainsAny(query) {
+		return false
+	}
+	switch firstSQLKeyword(query) {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "SELECT", "WITH":
+		return true
+	default:
+		return false
+	}
+}
+
+func stringsContainsAny(query string) bool {
+	for i := 0; i < len(query); i++ {
+		if query[i] == ';' || query[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isSchemaChangingKeyword(query string) bool {
+	switch firstSQLKeyword(query) {
+	case "CREATE", "DROP", "ALTER", "VACUUM", "REINDEX":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *rollbackWitnessConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	if query == "SAVEPOINT rhiza_command" {
+		c.savepointCount.Add(1)
+	}
 	// Both command rejection paths prepare this once per ApplyBatch.
 	// Disable reuse permanently, including later executions of the same stmt.
 	if query == "ROLLBACK TO rhiza_command" {
@@ -127,13 +315,31 @@ func (c *rollbackWitnessConn) PrepareContext(ctx context.Context, query string) 
 		if c.tx != nil {
 			c.tx.catalog = applyCatalog{disabled: true}
 		}
+		c.schemaDirty = true
 		c.mu.Unlock()
+		_ = c.invalidateStmtCache()
+	} else if isSchemaChangingKeyword(query) {
+		c.mu.Lock()
+		c.schemaDirty = true
+		c.mu.Unlock()
+		_ = c.invalidateStmtCache()
 	}
+	cacheable := isCacheableWriterStmt(query)
+	if cacheable {
+		if stmt, gen, ok := c.popCachedStmt(query); ok {
+			c.stmtCacheHits.Add(1)
+			return &rollbackWitnessStmt{Stmt: stmt, owner: c, query: query, gen: gen, cacheable: true}, nil
+		}
+	}
+	c.stmtCacheMisses.Add(1)
+	c.mu.Lock()
+	gen := c.cacheGen
+	c.mu.Unlock()
 	stmt, err := c.Conn.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
-	return &rollbackWitnessStmt{Stmt: stmt, owner: c}, nil
+	return &rollbackWitnessStmt{Stmt: stmt, owner: c, query: query, gen: gen, cacheable: cacheable}, nil
 }
 
 func (c *rollbackWitnessConn) takeRetire() bool {
@@ -175,11 +381,22 @@ func (c *rollbackWitnessConn) setStatementCloseError(err error) {
 
 type rollbackWitnessStmt struct {
 	driver.Stmt
-	owner *rollbackWitnessConn
+	owner     *rollbackWitnessConn
+	query     string
+	gen       uint64
+	cacheable bool
+	failed    bool
 }
 
 func (s *rollbackWitnessStmt) Close() error {
-	return errors.Join(s.Stmt.Close(), s.owner.takeStatementCloseError())
+	injectErr := s.owner.takeStatementCloseError()
+	if s.cacheable && injectErr == nil && !s.failed {
+		cached, evictErr := s.owner.putCachedStmt(s.query, s.gen, s.Stmt)
+		if cached {
+			return evictErr
+		}
+	}
+	return errors.Join(s.Stmt.Close(), injectErr)
 }
 
 func (s *rollbackWitnessStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -187,7 +404,11 @@ func (s *rollbackWitnessStmt) ExecContext(ctx context.Context, args []driver.Nam
 	if !ok {
 		return nil, driver.ErrSkip
 	}
-	return exec.ExecContext(ctx, args)
+	res, err := exec.ExecContext(ctx, args)
+	if err != nil {
+		s.failed = true
+	}
+	return res, err
 }
 
 func (s *rollbackWitnessStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
@@ -195,7 +416,11 @@ func (s *rollbackWitnessStmt) QueryContext(ctx context.Context, args []driver.Na
 	if !ok {
 		return nil, driver.ErrSkip
 	}
-	return query.QueryContext(ctx, args)
+	rows, err := query.QueryContext(ctx, args)
+	if err != nil {
+		s.failed = true
+	}
+	return rows, err
 }
 
 func (s *rollbackWitnessStmt) CheckNamedValue(value *driver.NamedValue) error {
@@ -223,14 +448,22 @@ func (tx *rollbackWitnessTx) Commit() error {
 
 func (tx *rollbackWitnessTx) Rollback() error {
 	tx.owner.mu.Lock()
+	hadSchemaChange := tx.catalog.disabled || tx.owner.auth.schemaChanged
+	if hadSchemaChange {
+		tx.owner.schemaDirty = true
+	}
 	if tx.owner.tx == tx && tx.armed && !tx.done && !tx.commitAttempted && !tx.hasReset && tx.owner.Conn.Raw().GetAutocommit() {
 		tx.owner.retire = true
 		tx.owner.autoSkipped = true
 		tx.finish()
 		tx.owner.mu.Unlock()
+		_ = tx.owner.invalidateStmtCache()
 		return nil
 	}
 	tx.finish()
 	tx.owner.mu.Unlock()
+	if hadSchemaChange {
+		_ = tx.owner.invalidateStmtCache()
+	}
 	return tx.Tx.Rollback()
 }

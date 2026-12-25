@@ -19,6 +19,9 @@ import (
 
 func TestLearnGapBlocksQuorumUntilCatchUpInstallsPrefix(t *testing.T) {
 	cluster := newForegroundAPIPeers(t, t.TempDir())
+	for _, srv := range cluster.servers {
+		srv.SetSyncLearnedApply(true)
+	}
 	const lower = quepaxa.Slot(1)
 	const gap = quepaxa.Slot(2)
 	const higher = quepaxa.Slot(3)

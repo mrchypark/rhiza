@@ -44,6 +44,15 @@ type Node struct {
 	checkpoints                  *checkpoint.Manager
 	archive                      *recovery.Manager
 	responseChecks               generationChecks
+	admissionChecks              admissionChecks
+	generationLeaseUntil         atomic.Int64
+	generationSealed             atomic.Bool
+	admissionLease               atomic.Pointer[admissionLeaseSnapshot]
+	archiveWake                  chan struct{}
+	observedArchiveTip           atomic.Uint64
+	archiveDrainedMu             sync.Mutex
+	archiveDrainedCh             chan struct{}
+	archiveBacklogThrottleCount  atomic.Uint64
 	checkpointer                 *checkpoint.AutoCheckpointer
 	localStore                   *localCheckpointIdentity
 	localBackup                  *recovery.LocalArchive
@@ -140,6 +149,7 @@ func New(config *types.ExecutionConfig) *Node {
 	n := &Node{
 		managedGraphInitialRootDone: make(chan struct{}),
 		initialCatchUpDone:          make(chan struct{}),
+		archiveWake:                 make(chan struct{}, 1),
 		config:                      config,
 	}
 	n.checkpointValidation.Store(newCheckpointValidationLifetime())
@@ -767,6 +777,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		if n.archive.Sealed() {
 			return recovery.ErrArchiveSealed
 		}
+		n.noteArchiveTip(n.archive.Tip())
 	}
 	if diskOnly {
 		if err := bindPersistentRoster(n.config, n.wal, localVoter); err != nil {
@@ -906,6 +917,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if deferredManagedGraph && localtesthooks.Enabled {
 		localtesthooks.Hit("node:managed-graph-startup:core_open")
 	}
+	tuning := n.config.TuningOrDefault()
 	coreConfig := quepaxa.Config{
 		ProtectDiskWAL: diskOnly,
 		NodeID:         n.config.NodeID, Cluster: *cluster, WAL: wal, Transport: coreTransport, LocalMode: n.config.Local,
@@ -914,6 +926,10 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		VerifyMembershipAnchor:   n.verifyMembershipAnchor,
 		StoreMembershipAnchor:    n.storeMembershipAnchor,
 		ValidateValue:            validateValue,
+	}
+	if n.config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck {
+		coreConfig.WALGroupCommitDelay = tuning.WALGroupCommitDelay
+		coreConfig.WALAsyncPeriodicSync = tuning.WALAsyncPeriodicSync
 	}
 	if managedPeerProfile != nil {
 		coreConfig.ManagedAppendOnly, err = n.managedAppendOnlyCoreConfig()
@@ -1167,6 +1183,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	if err != nil {
 		return err
 	}
+	server.SetDurabilityMode(n.config.ObjStoreDurability)
 	server.SetTerminalDrain(func(ctx context.Context, expected network.TerminalDrainRequest) (any, error) {
 		return n.TerminalDrain(ctx, expected)
 	})
@@ -1197,23 +1214,40 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		if stats.ReplayGroupingEnabled {
 			replayGroupingEnabled = 1
 		}
+		var unarchivedBytes, unarchivedSlots, softLimit, throttled uint64
+		if n.archive != nil && n.core != nil {
+			archivedTip := n.archive.Tip()
+			coreTip := n.core.Tip()
+			if coreTip > archivedTip {
+				unarchivedSlots = uint64(coreTip - archivedTip)
+			}
+			if bytes := n.core.UnarchivedBytes(archivedTip); bytes > 0 {
+				unarchivedBytes = uint64(bytes)
+			}
+			if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync && n.config.MaxUnflushedWALBytes > 0 {
+				softLimit = uint64(n.config.MaxUnflushedWALBytes)
+				if unarchivedBytes >= softLimit {
+					throttled = 1
+				}
+			}
+		}
 		return map[string]uint64{
-			"sql_retention_barrier_attempts":  n.sqlRetentionBarrierAttempts.Load(),
-			"sql_retention_barrier_completed": n.sqlRetentionBarrierCompleted.Load(),
-			"sql_retention_barrier_errors":    n.sqlRetentionBarrierErrors.Load(),
-			"sql_retention_barrier_target":    n.sqlRetentionBarrierTarget.Load(),
-			"replay_grouping_enabled":         replayGroupingEnabled,
-			"uploads":                         stats.Uploads, "gets": stats.Gets, "lists": stats.Lists, "heads": stats.Heads,
-			"deletes": stats.Deletes, "failures": stats.Failures, "bytes_uploaded": stats.BytesUploaded,
-			"bytes_downloaded": stats.BytesDownloaded, "s3_http_requests": stats.S3HTTPRequests,
-			"s3_http_failures": stats.S3HTTPFailures,
-			"http_requests":    stats.HTTPRequests, "http_failures": stats.HTTPFailures,
-			"http_get_requests": stats.HTTPGetRequests, "http_put_requests": stats.HTTPPutRequests,
-			"http_head_requests": stats.HTTPHeadRequests, "http_delete_requests": stats.HTTPDeleteRequests,
-			"http_other_requests": stats.HTTPOtherRequests,
-			"condition_conflicts": stats.ConditionConflicts, "dedup_hits": stats.DedupHits,
-			"sdk_retries": stats.SDKRetries, "transport_failures": stats.TransportFailures,
-			"http_4xx_unexpected": stats.Unexpected4xx, "http_5xx": stats.HTTP5xx,
+			"sql_retention_barrier_attempts":   n.sqlRetentionBarrierAttempts.Load(),
+			"sql_retention_barrier_completed":  n.sqlRetentionBarrierCompleted.Load(),
+			"sql_retention_barrier_errors":     n.sqlRetentionBarrierErrors.Load(),
+			"sql_retention_barrier_target":     n.sqlRetentionBarrierTarget.Load(),
+			"replay_grouping_enabled":          replayGroupingEnabled,
+			"uploads":                          stats.Uploads, "gets": stats.Gets, "lists": stats.Lists, "heads": stats.Heads,
+			"deletes":                          stats.Deletes, "failures": stats.Failures, "bytes_uploaded": stats.BytesUploaded,
+			"bytes_downloaded":                 stats.BytesDownloaded, "s3_http_requests": stats.S3HTTPRequests,
+			"s3_http_failures":                 stats.S3HTTPFailures,
+			"http_requests":                    stats.HTTPRequests, "http_failures": stats.HTTPFailures,
+			"http_get_requests":                stats.HTTPGetRequests, "http_put_requests": stats.HTTPPutRequests,
+			"http_head_requests":               stats.HTTPHeadRequests, "http_delete_requests": stats.HTTPDeleteRequests,
+			"http_other_requests":              stats.HTTPOtherRequests,
+			"condition_conflicts":              stats.ConditionConflicts, "dedup_hits": stats.DedupHits,
+			"sdk_retries":                      stats.SDKRetries, "transport_failures": stats.TransportFailures,
+			"http_4xx_unexpected":              stats.Unexpected4xx, "http_5xx": stats.HTTP5xx,
 			"observed_request_identities":      stats.ObservedRequestIdentities,
 			"observed_request_repeats":         stats.ObservedRequestRepeats,
 			"request_grouping_unknown":         stats.RequestGroupingUnknown,
@@ -1222,6 +1256,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			"replay_incomplete_operations":     stats.ReplayIncompleteOperations,
 			"replay_tracked_operations_active": stats.ReplayTrackedOperationsActive,
 			"replay_open_readers":              stats.ReplayOpenReaders,
+			"unarchived_wal_bytes":             unarchivedBytes,
+			"unarchived_slots":                 unarchivedSlots,
+			"archive_backlog_soft_limit_bytes": softLimit,
+			"archive_backlog_throttled":        throttled,
+			"archive_backlog_throttle_count":   n.archiveBacklogThrottleCount.Load(),
 		}, ok
 	})
 	archive := n.archive
@@ -1252,8 +1291,13 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			if n.config.EnableReconfiguration && !core.IsVoter() {
 				return network.ErrNotReady
 			}
-			return archive.SyncThrough(ctx, core, core.Tip())
+			err := archive.SyncThrough(ctx, core, core.Tip())
+			n.noteArchiveTip(archive.Tip())
+			return err
 		})
+		if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync && n.config.MaxUnflushedWALBytes > 0 {
+			server.SetArchiveBacklogCheck(n.checkArchiveBacklog)
+		}
 	}
 	n.installManagedGenerationGuard(server)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck {
@@ -1266,11 +1310,11 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			if err != nil {
 				return err
 			}
-			if n.config.Local {
-				return n.syncLocalBackupThrough(ctx, slot)
-			}
 			if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync {
 				return nil
+			}
+			if n.config.Local {
+				return n.syncLocalBackupThrough(ctx, slot)
 			}
 			started = time.Now()
 			err = n.syncBeforeAckArchive(ctx, core, slot)
@@ -1305,6 +1349,7 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		if err != nil {
 			return err
 		}
+		peerServer.SetDurabilityMode(n.config.ObjStoreDurability)
 		peerServer.SetLearnReady(n.managedLearnReady)
 		peerServer.SetCompactedHandler(n.wakeCatchUp)
 		if n.checkpoints != nil {
@@ -1695,13 +1740,40 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	}
 
 	// 8. Start periodic WAL sync
-	core.StartPeriodicSync(ctx, 1*time.Second)
+	core.StartPeriodicSync(ctx, tuning.WALSyncInterval)
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
 		n.runSQLRetentionBarriers(ctx)
 	}()
 	if n.archive != nil {
+		if n.archiveWake == nil {
+			n.archiveWake = make(chan struct{}, 1)
+		}
+		n.noteArchiveTip(n.archive.Tip())
+		flushMaxSlots := tuning.ObjStoreFlushMaxSlots
+		flushMaxBytes := tuning.ObjStoreFlushMaxBytes
+		maxUnflushedBytes := tuning.MaxUnflushedWALBytes
+		if n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&
+			(flushMaxSlots > 0 || flushMaxBytes > 0 || maxUnflushedBytes > 0) {
+			core.SetTipAdvanceHook(func(tip quepaxa.Slot) {
+				if n.config.EnableReconfiguration && !core.IsVoter() {
+					return
+				}
+				archivedTip := quepaxa.Slot(n.observedArchiveTip.Load())
+				if flushMaxSlots > 0 && tip > archivedTip && tip-archivedTip >= quepaxa.Slot(flushMaxSlots) {
+					n.wakeArchive()
+					return
+				}
+				if flushMaxBytes > 0 && core.UnarchivedBytes(archivedTip) >= flushMaxBytes {
+					n.wakeArchive()
+					return
+				}
+				if maxUnflushedBytes > 0 && core.UnarchivedBytes(archivedTip) >= maxUnflushedBytes {
+					n.wakeArchive()
+				}
+			})
+		}
 		interval := n.config.ObjStoreSyncInterval
 		if interval == 0 {
 			interval = time.Minute
@@ -1716,55 +1788,124 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			defer ticker.Stop()
 			var stagger time.Duration
 			var previousBusy bool
+			var errBackoff time.Duration
+			var backoffUntil time.Time
 			for {
+				var tick time.Time
+				var woken bool
 				select {
 				case <-ctx.Done():
 					return
-				case tick := <-ticker.C:
-					active := !n.config.EnableReconfiguration || core.IsVoter()
-					next, delay := interval, time.Duration(0)
-					var cut quepaxa.Slot
-					if active && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
-						if tip := core.Tip(); tip > n.archive.Tip() {
-							if members := core.CurrentCluster().Members; len(members) > 1 {
-								cut = tip
-								if previousBusy {
-									next, delay = archiveRound(time.Now(), interval, core.NodeID(), members)
-								}
-							}
-						}
+				case tick = <-ticker.C:
+				case <-n.archiveWake:
+					woken = true
+				}
+				active := !n.config.EnableReconfiguration || core.IsVoter()
+				if woken {
+					if errBackoff > 0 && time.Now().Before(backoffUntil) {
+						continue
 					}
-					// Align only sustained traffic: an isolated write must not
-					// schedule another HEAD at a nearly coincident boundary.
-					wait := stagger
-					if previousBusy {
-						ticker.Reset(next)
-					}
-					previousBusy, stagger = cut != 0, delay
 					if !active {
 						continue
 					}
-					var hint quepaxa.Slot
-					if cut != 0 && wait > 0 {
-						remaining := time.Until(tick.Add(wait))
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(remaining):
-							hint = n.asyncArchiveHint(cut, remaining)
+					cut := core.Tip()
+					archivedTip := n.archive.Tip()
+					n.noteArchiveTip(archivedTip)
+					if cut <= archivedTip {
+						continue
+					}
+					stagger = 0
+					previousBusy = false
+					if err := n.syncArchiveRoundWithHint(ctx, cut, 0); err != nil {
+						log.Printf("shared archive sync error: %v", err)
+						if errors.Is(err, recovery.ErrArchiveSealed) {
+							n.invalidateGenerationLease()
+							n.generationSealed.Store(true)
 						}
-						if n.config.EnableReconfiguration && !core.IsVoter() {
-							continue
+						if errBackoff == 0 {
+							errBackoff = min(500*time.Millisecond, interval)
+						} else {
+							errBackoff = min(errBackoff*2, interval)
+						}
+						backoffUntil = time.Now().Add(errBackoff)
+						ticker.Reset(errBackoff)
+					} else {
+						errBackoff = 0
+						backoffUntil = time.Time{}
+						ticker.Reset(interval)
+						if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
+							if err := n.compactCertifiedCheckpoint(ctx); err != nil {
+								log.Printf("certified checkpoint compaction skipped: %v", err)
+							}
+						}
+						if n.archiveThresholdsExceeded(core, flushMaxSlots, flushMaxBytes, maxUnflushedBytes) {
+							n.wakeArchive()
 						}
 					}
-					if err := n.syncArchiveRoundWithHint(ctx, cut, hint); err != nil {
-						log.Printf("shared archive sync error: %v", err)
-					} else if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
+					n.noteArchiveTip(n.archive.Tip())
+					continue
+				}
+				next, delay := interval, time.Duration(0)
+				var cut quepaxa.Slot
+				if active && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync {
+					if tip := core.Tip(); tip > n.archive.Tip() {
+						if members := core.CurrentCluster().Members; len(members) > 1 {
+							cut = tip
+							if previousBusy {
+								next, delay = archiveRound(time.Now(), interval, core.NodeID(), members)
+							}
+						}
+					}
+				}
+				// Align only sustained traffic: an isolated write must not
+				// schedule another HEAD at a nearly coincident boundary.
+				wait := stagger
+				if previousBusy {
+					ticker.Reset(next)
+				}
+				previousBusy, stagger = cut != 0, delay
+				if !active {
+					continue
+				}
+				var hint quepaxa.Slot
+				if cut != 0 && wait > 0 {
+					remaining := time.Until(tick.Add(wait))
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(remaining):
+						hint = n.asyncArchiveHint(cut, remaining)
+					}
+					if n.config.EnableReconfiguration && !core.IsVoter() {
+						continue
+					}
+				}
+				if err := n.syncArchiveRoundWithHint(ctx, cut, hint); err != nil {
+					log.Printf("shared archive sync error: %v", err)
+					if errors.Is(err, recovery.ErrArchiveSealed) {
+						n.invalidateGenerationLease()
+						n.generationSealed.Store(true)
+					}
+					if errBackoff == 0 {
+						errBackoff = min(500*time.Millisecond, interval)
+					} else {
+						errBackoff = min(errBackoff*2, interval)
+					}
+					backoffUntil = time.Now().Add(errBackoff)
+					ticker.Reset(errBackoff)
+				} else {
+					if errBackoff > 0 {
+						errBackoff = 0
+						backoffUntil = time.Time{}
+						ticker.Reset(next)
+					}
+					if n.managedStartup == nil && (!n.config.EnableReconfiguration || core.IsVoter()) {
 						if err := n.compactCertifiedCheckpoint(ctx); err != nil {
 							log.Printf("certified checkpoint compaction skipped: %v", err)
 						}
 					}
 				}
+				n.noteArchiveTip(n.archive.Tip())
 			}
 		}()
 	}
@@ -1850,10 +1991,9 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			},
 		)
 		n.checkpointer.Start(ctx, material.StateTip, func(ctx context.Context) error {
-			if err := n.archive.SyncThrough(ctx, core, core.Tip()); err != nil {
-				return err
-			}
-			return nil
+			err := n.archive.SyncThrough(ctx, core, core.Tip())
+			n.noteArchiveTip(n.archive.Tip())
+			return err
 		})
 	}
 	// n.checkpoints is currently initialized only for non-Local append-only
@@ -2107,7 +2247,10 @@ func (n *Node) shutdownWithCapture(closeBucket, syncArchive bool, capture func()
 	n.server = nil
 	n.peerControl = nil
 	n.ready.Store(false)
+	n.invalidateGenerationLease()
+	n.invalidateAdmissionLease()
 	if n.core != nil {
+		n.core.SetTipAdvanceHook(nil)
 		n.core.StopPeriodicSync()
 	}
 	tuning := n.config.TuningOrDefault()
@@ -2219,4 +2362,107 @@ func (n *Node) peerAddr() string {
 		return n.config.BindAddr
 	}
 	return net.JoinHostPort(host, "9090")
+}
+
+func (n *Node) wakeArchive() {
+	if n == nil || n.archiveWake == nil {
+		return
+	}
+	select {
+	case n.archiveWake <- struct{}{}:
+	default:
+	}
+}
+
+func (n *Node) archiveThresholdsExceeded(core *quepaxa.Core, flushMaxSlots int, flushMaxBytes, maxUnflushedBytes int64) bool {
+	if n.archive == nil || core == nil {
+		return false
+	}
+	archivedTip := n.archive.Tip()
+	tip := core.Tip()
+	if flushMaxSlots > 0 && tip > archivedTip && tip-archivedTip >= quepaxa.Slot(flushMaxSlots) {
+		return true
+	}
+	if flushMaxBytes > 0 && core.UnarchivedBytes(archivedTip) >= flushMaxBytes {
+		return true
+	}
+	if maxUnflushedBytes > 0 && core.UnarchivedBytes(archivedTip) >= maxUnflushedBytes {
+		return true
+	}
+	return false
+}
+
+func (n *Node) archiveDrainedSignal() <-chan struct{} {
+	n.archiveDrainedMu.Lock()
+	ch := n.archiveDrainedCh
+	if ch == nil {
+		ch = make(chan struct{})
+		n.archiveDrainedCh = ch
+	}
+	n.archiveDrainedMu.Unlock()
+	return ch
+}
+
+func (n *Node) noteArchiveTip(tip quepaxa.Slot) {
+	if n == nil {
+		return
+	}
+	for {
+		prev := n.observedArchiveTip.Load()
+		if uint64(tip) <= prev {
+			return
+		}
+		if n.observedArchiveTip.CompareAndSwap(prev, uint64(tip)) {
+			n.archiveDrainedMu.Lock()
+			if n.archiveDrainedCh != nil {
+				close(n.archiveDrainedCh)
+				n.archiveDrainedCh = nil
+			}
+			n.archiveDrainedMu.Unlock()
+			return
+		}
+	}
+}
+
+const archiveBacklogWaitWindow = 100 * time.Millisecond
+
+func (n *Node) checkArchiveBacklog(ctx context.Context) error {
+	if n == nil || n.config == nil || n.archive == nil || n.core == nil ||
+		n.config.ObjStoreDurability != types.ObjectStoreDurabilityAsync ||
+		n.config.MaxUnflushedWALBytes <= 0 {
+		return nil
+	}
+	if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityBeforeAck {
+		return nil
+	}
+	limit := n.config.MaxUnflushedWALBytes
+	archivedTip := n.archive.Tip()
+	n.noteArchiveTip(archivedTip)
+	if n.core.UnarchivedBytes(archivedTip) < limit {
+		return nil
+	}
+	n.wakeArchive()
+	deadline := time.NewTimer(archiveBacklogWaitWindow)
+	defer deadline.Stop()
+	for {
+		ch := n.archiveDrainedSignal()
+		archivedTip = n.archive.Tip()
+		n.noteArchiveTip(archivedTip)
+		if n.core.UnarchivedBytes(archivedTip) < limit {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			archivedTip = n.archive.Tip()
+			n.noteArchiveTip(archivedTip)
+			if n.core.UnarchivedBytes(archivedTip) < limit {
+				return nil
+			}
+			n.archiveBacklogThrottleCount.Add(1)
+			return network.ErrOverloaded
+		case <-ch:
+		}
+	}
 }

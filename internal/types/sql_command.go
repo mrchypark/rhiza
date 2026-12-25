@@ -66,15 +66,31 @@ func (w *commandWriter) optionalInt(v *int64) {
 }
 
 func EncodeSQLBatchItem(c SQLCommand) ([]byte, error) {
+	encoded, _, err := encodeSQLBatchItem(c)
+	return encoded, err
+}
+
+// EncodeSQLBatchItemWithFingerprint encodes c once and returns both the
+// batch item wire bytes and its SHA-256 request fingerprint.
+func EncodeSQLBatchItemWithFingerprint(c SQLCommand) ([]byte, [32]byte, error) {
+	encoded, bodyOffset, err := encodeSQLBatchItem(c)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return encoded, fingerprintSQLBody(encoded[bodyOffset:]), nil
+}
+
+func encodeSQLBatchItem(c SQLCommand) ([]byte, int, error) {
 	var w commandWriter
 	w.byte(sqlItemTag)
 	w.text(c.RequestID)
+	bodyOffset := len(w.data)
 	w.text(c.SQL)
 	w.sqlArgs(c.Args)
 	w.flag(c.WantRows)
 	w.flag(c.RequireOne)
 	if !w.count(len(c.Statements), commandSQLStatements) {
-		return nil, w.err
+		return nil, 0, w.err
 	}
 	for _, s := range c.Statements {
 		w.text(s.SQL)
@@ -83,7 +99,7 @@ func EncodeSQLBatchItem(c SQLCommand) ([]byte, error) {
 		w.optionalInt(s.ExpectedRowsAffected)
 		w.optionalInt(s.ExpectedReturnedRows)
 		if !w.count(len(s.OutputRefs), commandSQLArgs) {
-			return nil, w.err
+			return nil, 0, w.err
 		}
 		for _, ref := range s.OutputRefs {
 			w.integer(int64(ref.ArgIndex))
@@ -101,7 +117,10 @@ func EncodeSQLBatchItem(c SQLCommand) ([]byte, error) {
 		w.text(m.Name)
 		w.text(m.Checksum)
 	}
-	return w.data, nil
+	if w.err != nil {
+		return nil, 0, w.err
+	}
+	return w.data, bodyOffset, nil
 }
 
 func (r *commandReader) sqlArgs() []any {
