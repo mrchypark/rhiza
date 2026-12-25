@@ -15,7 +15,7 @@ import (
 
 const (
 	maxMutationBatch       = types.MaxSQLCommandsPerDecidedValue
-	targetBatchBytes       = 1 << 20
+	targetBatchBytes       = 64 << 10
 	minAdaptiveLinger      = 25 * time.Microsecond
 	maxAdaptiveLinger      = 250 * time.Microsecond
 	maxOldestQueueAge      = 5 * time.Millisecond

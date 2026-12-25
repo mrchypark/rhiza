@@ -1063,7 +1063,7 @@ func TestLocalProposalAdmissionSharedWithCheckpointBarrierAndKV(t *testing.T) {
 	}
 	go func() {
 		var nonce [types.ReadBarrierNonceSize]byte
-		nonce[0] = 8
+		nonce[0] = byte(maxLocalProposals)
 		_, err := server.ProposeCheckpointBarrier(ctx, types.EncodeReadBarrier(nonce))
 		results <- err
 	}()
