@@ -15,18 +15,18 @@ import (
 
 const (
 	maxMutationBatch       = types.MaxSQLCommandsPerDecidedValue
-	targetBatchBytes       = 256 << 10
+	targetBatchBytes       = 1 << 20
 	minAdaptiveLinger      = 25 * time.Microsecond
 	maxAdaptiveLinger      = 250 * time.Microsecond
 	maxOldestQueueAge      = 5 * time.Millisecond
 	idleRateReset          = 10 * time.Millisecond
-	maxQueuedRequests      = 4096
-	maxQueuedEncodedBytes  = 16 << 20
-	maxInflightBatches     = 8
-	maxProposalOperations  = 12
-	maxLocalProposals      = 8
-	maxInflightEncodedByte = 4 << 20
-	maxProposalEncodedByte = 4 << 20
+	maxQueuedRequests      = 16384
+	maxQueuedEncodedBytes  = 64 << 20
+	maxInflightBatches     = 32
+	maxProposalOperations  = 40
+	maxLocalProposals      = 32
+	maxInflightEncodedByte = 16 << 20
+	maxProposalEncodedByte = 16 << 20
 	batchItemOverhead      = 128
 )
 
