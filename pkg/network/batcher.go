@@ -20,13 +20,13 @@ const (
 	maxAdaptiveLinger      = 250 * time.Microsecond
 	maxOldestQueueAge      = 5 * time.Millisecond
 	idleRateReset          = 10 * time.Millisecond
-	maxQueuedRequests      = 4096
-	maxQueuedEncodedBytes  = 8 << 20
-	maxInflightBatches     = 8
-	maxProposalOperations  = 12
-	maxLocalProposals      = 8
-	maxInflightEncodedByte = 1 << 20
-	maxProposalEncodedByte = 2 << 20
+	maxQueuedRequests      = 16384
+	maxQueuedEncodedBytes  = 64 << 20
+	maxInflightBatches     = 32
+	maxProposalOperations  = 40
+	maxLocalProposals      = 32
+	maxInflightEncodedByte = 16 << 20
+	maxProposalEncodedByte = 16 << 20
 	batchItemOverhead      = 128
 )
 
@@ -361,14 +361,22 @@ func (b *mutationBatcher[T]) run() {
 				if completion != nil && (recentBurst || hasActive(items, 2)) {
 					wake = completion
 					wait = maxOldestQueueAge - age
-					// Allow just one substantial follow-up batch to overlap
-					// a remote barrier. Never release capacity or ACK early.
+					// Allow substantial follow-up batches to pipeline through
+					// consensus and local apply while an earlier batch is
+					// publishing to object storage; SyncThrough coalesces all
+					// overlapped slots into one archive upload.
 					if lane == laneSync {
-						if h := b.publication; h != nil && len(b.inflight) == 1 && hasActive(items, 4) {
-							if h.waiting.Load() > 0 {
-								wait = adaptiveWait(ewmaRate, encodedSize, age)
-							} else {
-								publishing = h.wake
+						if h := b.publication; h != nil && len(b.inflight) >= 1 && len(b.inflight) < maxInflightBatches {
+							minItems := 4
+							if len(b.inflight) >= 2 {
+								minItems = 16
+							}
+							if hasActive(items, minItems) {
+								if h.waiting.Load() > 0 {
+									wait = adaptiveWait(ewmaRate, encodedSize, age)
+								} else {
+									publishing = h.wake
+								}
 							}
 						}
 					}

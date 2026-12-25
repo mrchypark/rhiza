@@ -6,9 +6,17 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"sync"
 
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
+
+var extentEncodeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 64<<10)
+		return &b
+	},
+}
 
 var archiveCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -53,26 +61,51 @@ func encodeExtent(extent Extent) ([]byte, error) {
 }
 
 func encodeExtentWithValueValidator(extent Extent, validateValue func([]byte) error) ([]byte, error) {
+	data, release, err := encodeExtentPooledWithValueValidator(extent, validateValue)
+	if err != nil {
+		return nil, err
+	}
+	if release == nil {
+		return data, nil
+	}
+	out := append([]byte(nil), data...)
+	release()
+	return out, nil
+}
+
+func encodeExtentPooledWithValueValidator(extent Extent, validateValue func([]byte) error) ([]byte, func(), error) {
 	if extent.Start == 0 || len(extent.Decisions) == 0 || uint64(extent.Start) > math.MaxUint64-uint64(len(extent.Decisions)-1) || extent.End != extent.Start+quepaxa.Slot(len(extent.Decisions))-1 {
-		return nil, fmt.Errorf("invalid archive extent range")
+		return nil, nil, fmt.Errorf("invalid archive extent range")
 	}
 	size := extentHeaderSize + archiveCRCSize
 	prefix := extent.StartPrefix
 	for i, decision := range extent.Decisions {
 		if decision.Slot != extent.Start+quepaxa.Slot(i) || validateArchivePayloadWithValueValidator(decision.Value, decision.Certificate, validateValue) != nil || sha256.Sum256(decision.Value) != decision.Hash {
-			return nil, fmt.Errorf("invalid archived decision size")
+			return nil, nil, fmt.Errorf("invalid archived decision size")
 		}
 		decisionSize := archiveDecisionSize(decision)
 		if decisionSize > maxExtentSize-size {
-			return nil, fmt.Errorf("invalid archive extent size")
+			return nil, nil, fmt.Errorf("invalid archive extent size")
 		}
 		size += decisionSize
 		prefix = quepaxa.AdvancePrefixHash(prefix, decision.Slot, decision.Hash)
 	}
 	if size > maxExtentSize || len(extent.Decisions) > maxExtentItems || prefix != extent.EndPrefix {
-		return nil, fmt.Errorf("invalid archive extent size")
+		return nil, nil, fmt.Errorf("invalid archive extent size")
 	}
-	buf := make([]byte, size)
+	var bp *[]byte
+	var buf []byte
+	if size <= maxPooledExtentBytes {
+		bp = extentEncodeBufPool.Get().(*[]byte)
+		if cap(*bp) < size {
+			*bp = make([]byte, size)
+		} else {
+			*bp = (*bp)[:size]
+		}
+		buf = *bp
+	} else {
+		buf = make([]byte, size)
+	}
 	copy(buf, extentMagic[:])
 	binary.BigEndian.PutUint32(buf[8:12], uint32(size))
 	binary.BigEndian.PutUint64(buf[16:24], uint64(extent.ConfigID))
@@ -93,7 +126,14 @@ func encodeExtentWithValueValidator(extent Extent, validateValue func([]byte) er
 		offset += len(decision.Certificate)
 	}
 	binary.BigEndian.PutUint32(buf[offset:], crc32.Checksum(buf[:offset], archiveCRCTable))
-	return buf, nil
+	var release func()
+	if bp != nil {
+		release = func() {
+			*bp = (*bp)[:0]
+			extentEncodeBufPool.Put(bp)
+		}
+	}
+	return buf, release, nil
 }
 
 func decodeExtent(data []byte) (Extent, error) {
