@@ -27,16 +27,17 @@ import (
 // may contain credentials: keep its JSON in a private file/Secret, never status
 // or logs. Only the reference main image must contain /usr/local/bin/rhiza-ha-init.
 type V1Alpha2RuntimeProfile struct {
-	ApplicationProtocol string `json:",omitempty"`
-	InitImage           string
-	WriterImage         string     `json:",omitempty"`
-	Service             string     `json:",omitempty"`
-	Policy              AutoPolicy `json:",omitempty"`
-	PeerPort            int
-	EvidenceFormat      string
-	Storage             types.ExecutionConfig
-	ProfileSecretName   string
-	TmpSizeLimitMiB     int `json:",omitempty"`
+	ApplicationProtocol  string `json:",omitempty"`
+	InitImage            string
+	WriterImage          string     `json:",omitempty"`
+	Service              string     `json:",omitempty"`
+	Policy               AutoPolicy `json:",omitempty"`
+	PeerPort             int
+	EvidenceFormat       string
+	Storage              types.ExecutionConfig
+	ProfileSecretName    string
+	TmpSizeLimitMiB      int                  `json:",omitempty"`
+	CommittedPodTemplate *V1Alpha2PodTemplate `json:",omitempty"`
 }
 
 // V1Alpha2ManagedSQLEvidenceFormat is the sole supported reference-host format.
@@ -123,6 +124,10 @@ func uniqueManagedProfileJSON(d *json.Decoder) bool {
 
 // ErrV1Alpha2BootstrapPending leaves the candidate and its identity gates intact.
 var ErrV1Alpha2BootstrapPending = errors.New("v1alpha2 bootstrap identities pending")
+
+// ErrV1Alpha2ApplicationInitPending indicates genesis is committed and the
+// cluster is awaiting initial application evidence (applicationInit.state=Unused).
+var ErrV1Alpha2ApplicationInitPending = errors.New("v1alpha2 application initialization pending")
 
 // ReconcileV1Alpha2ManagedInitialization freezes actual gated Pod identities in
 // genesis. A successful return describes the committed plan, never our draft.
@@ -788,6 +793,71 @@ func RunV1Alpha2ManagedInitialization(ctx context.Context, kube *Kubernetes, int
 
 var guardUnselectedLogged sync.Map
 
+const (
+	appInitPendingBaseBackoff = 30 * time.Second
+	appInitPendingMaxBackoff  = 10 * time.Minute
+)
+
+type appInitPendingState struct {
+	namespace       string
+	resourceVersion string
+	backoff         time.Duration
+	nextRetry       time.Time
+}
+
+var (
+	appInitPendingMu    sync.Mutex
+	appInitPendingByUID = map[string]appInitPendingState{}
+	appInitPendingNow   = time.Now
+)
+
+func shouldSkipAppInitPending(uid, rv string, now time.Time) bool {
+	appInitPendingMu.Lock()
+	defer appInitPendingMu.Unlock()
+	state, ok := appInitPendingByUID[uid]
+	if !ok {
+		return false
+	}
+	if rv != "" && state.resourceVersion != rv {
+		delete(appInitPendingByUID, uid)
+		return false
+	}
+	return now.Before(state.nextRetry)
+}
+
+func recordAppInitPending(ref V1Alpha2ClusterRef, rv string, now time.Time) time.Duration {
+	appInitPendingMu.Lock()
+	defer appInitPendingMu.Unlock()
+	prev := appInitPendingByUID[ref.UID]
+	next := appInitPendingBaseBackoff
+	if prev.backoff > 0 && prev.resourceVersion == rv {
+		next = min(prev.backoff*2, appInitPendingMaxBackoff)
+	}
+	appInitPendingByUID[ref.UID] = appInitPendingState{
+		namespace:       ref.Namespace,
+		resourceVersion: rv,
+		backoff:         next,
+		nextRetry:       now.Add(next),
+	}
+	return next
+}
+
+func clearAppInitPending(uid string) {
+	appInitPendingMu.Lock()
+	delete(appInitPendingByUID, uid)
+	appInitPendingMu.Unlock()
+}
+
+func pruneAppInitPending(scopeNamespace string, seenUID map[string]bool) {
+	appInitPendingMu.Lock()
+	defer appInitPendingMu.Unlock()
+	for uid, state := range appInitPendingByUID {
+		if (scopeNamespace == "" || state.namespace == scopeNamespace) && !seenUID[uid] {
+			delete(appInitPendingByUID, uid)
+		}
+	}
+}
+
 func pruneGuardUnselectedLogged(scopeNamespace string, seenUID map[string]bool) {
 	guardUnselectedLogged.Range(func(k, v any) bool {
 		uid, okUID := k.(string)
@@ -823,6 +893,10 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	if err := json.Unmarshal(snapshot.object["spec"], &spec); err != nil {
 		return err
 	}
+	appInitPending := false
+	if appInit, initErr := parseV1Alpha2ApplicationInit(snapshot); initErr == nil && appInit.State == "Unused" {
+		appInitPending = true
+	}
 	guardActive := profile.HasGuardProfile() && !spec.ManagedPVC()
 	guardOK := false
 	if guardActive {
@@ -832,7 +906,7 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		if err != nil {
 			return err
 		}
-		if !selected && !cutoverToOther {
+		if !selected && !cutoverToOther && !appInitPending {
 			admission, err := parseV1Alpha2Admission(snapshot)
 			if err != nil {
 				return err
@@ -858,6 +932,9 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 	}
 	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
 		return err
+	}
+	if appInitPending {
+		return ErrV1Alpha2ApplicationInitPending
 	}
 	if guardOK {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
@@ -1002,10 +1079,12 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		base = "/apis/rhiza.mrchypark.dev/v1alpha2/rhizaclusters"
 	}
 	var refs []V1Alpha2ClusterRef
+	var refRV map[string]string
 	var seenUID map[string]bool
 	goneRetries := 0
 	for {
 		refs = nil
+		refRV = map[string]string{}
 		seen := map[string]bool{}
 		seenUID = map[string]bool{}
 		tokens := map[string]bool{}
@@ -1061,6 +1140,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 				}
 				seen[key] = true
 				seenUID[ref.UID] = true
+				refRV[ref.UID] = rv
 				if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
 					refs = append(refs, ref)
 				}
@@ -1079,18 +1159,31 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		}
 	}
 	pruneGuardUnselectedLogged(kube.Namespace, seenUID)
+	pruneAppInitPending(kube.Namespace, seenUID)
 	reconcileOne := func(ref V1Alpha2ClusterRef) {
+		rv := refRV[ref.UID]
+		if shouldSkipAppInitPending(ref.UID, rv, appInitPendingNow()) {
+			return
+		}
 		timeout := clusterReconcileTimeout()
 		clusterCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		err := reconcile(clusterCtx, ref)
 		if err != nil && ctx.Err() == nil {
+			if errors.Is(err, ErrV1Alpha2ApplicationInitPending) {
+				backoff := recordAppInitPending(ref, rv, appInitPendingNow())
+				log.Printf("initializer cluster %s/%s awaiting initial application evidence (applicationInit.state=Unused); backing off %s", ref.Namespace, ref.Name, backoff)
+				return
+			}
+			clearAppInitPending(ref.UID)
 			if errors.Is(clusterCtx.Err(), context.DeadlineExceeded) {
 				log.Printf("initializer cluster %s/%s timed out after %s: %v", ref.Namespace, ref.Name, timeout, err)
 			} else {
 				log.Printf("initializer cluster %s/%s failed: %v", ref.Namespace, ref.Name, err)
 			}
+			return
 		}
+		clearAppInitPending(ref.UID)
 	}
 	workers := min(reconcileConcurrency(), len(refs))
 	if workers <= 1 {

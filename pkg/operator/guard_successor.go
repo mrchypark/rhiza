@@ -139,6 +139,12 @@ func resolveGuardSuccessorProfile(ctx context.Context, k *Kubernetes, ref V1Alph
 	expected := p
 	expected.WriterImage = effective.WriterImage
 	expected.ProfileSecretName = effective.ProfileSecretName
+	expected.CommittedPodTemplate = effective.CommittedPodTemplate
+	if effective.CommittedPodTemplate != nil {
+		if err := validateV1Alpha2PodTemplate(*effective.CommittedPodTemplate); err != nil {
+			return p, fmt.Errorf("guarded successor profile committed podTemplate invalid: %w", err)
+		}
+	}
 	if !pinnedGuardImage(effective.WriterImage) || !reflect.DeepEqual(effective, expected) {
 		return p, fmt.Errorf("guarded successor profile differs from operator base profile")
 	}
@@ -258,20 +264,35 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if err := json.Unmarshal(source.status.object["spec"], &sourceSpec); err != nil {
 		return zero, err
 	}
+	var targetSpec V1Alpha2ClusterSpec
+	if err := json.Unmarshal(a.status.object["spec"], &targetSpec); err != nil {
+		return zero, err
+	}
 	upgradeDigest := ""
 	sourceSecret := ""
 	if sourceSpec.RuntimeProfileRef != nil {
 		sourceSecret = sourceSpec.RuntimeProfileRef.Name
 	}
-	// Derive whether this hop was a blue-green upgrade from the parent->child
+	// Derive whether this hop was a blue-green rollout from the parent->child
 	// Secret transition so post-upgrade DR (v2 -> v2_dr) and rollbacks
 	// (v2 -> v1) both match their recorded requestID.
-	if p.ProfileSecretName == noPVCTargetSecretName(id) && p.ProfileSecretName != sourceSecret {
-		upgradeDigest = p.WriterImage
+	isBlueGreenHop := p.ProfileSecretName == noPVCTargetSecretName(id) && p.ProfileSecretName != sourceSecret
+	if isBlueGreenHop {
+		if p.CommittedPodTemplate != nil {
+			upgradeDigest = noPVCBlueGreenDigest(*p.CommittedPodTemplate)
+		} else {
+			upgradeDigest = noPVCBlueGreenDigest(targetSpec.Workload.PodTemplate)
+		}
 	}
 	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest}
+	matchedRequestID := intent.requestID(parent) == id
+	if !matchedRequestID && isBlueGreenHop {
+		// Backward compatibility for in-flight primary-image upgrades started before podTemplate digesting.
+		legacyIntent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: p.WriterImage}
+		matchedRequestID = legacyIntent.requestID(parent) == id
+	}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
-	if digest == "" || intent.requestID(parent) != id || nested(svc, "metadata", "annotations", guardCutover) != digest {
+	if digest == "" || !matchedRequestID || nested(svc, "metadata", "annotations", guardCutover) != digest {
 		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence")
 	}
 	now := time.Now().UTC()

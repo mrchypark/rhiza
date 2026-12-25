@@ -10,6 +10,73 @@ import (
 	"strings"
 )
 
+type managedDeploymentTemplate struct {
+	Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
+	Spec     struct {
+		Containers                    []V1Alpha2Container `json:"containers"`
+		Volumes                       []json.RawMessage   `json:"volumes,omitempty"`
+		NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
+		Tolerations                   []json.RawMessage   `json:"tolerations,omitempty"`
+		Affinity                      json.RawMessage     `json:"affinity,omitempty"`
+		PriorityClassName             string              `json:"priorityClassName,omitempty"`
+		TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
+	} `json:"spec"`
+}
+
+func managedPodTemplateChanged(live managedDeploymentTemplate, wantTpl V1Alpha2PodTemplate, profile V1Alpha2RuntimeProfile, checkGuardEnv, requirePinnedImageChange bool) (bool, error) {
+	liveContainers := live.Spec.Containers
+	wantContainers := wantTpl.Spec.Containers
+	if len(liveContainers) != len(wantContainers) || len(wantContainers) == 0 {
+		return false, fmt.Errorf("managed workload container set changed")
+	}
+	changed := false
+	for i, c := range liveContainers {
+		want := wantContainers[i]
+		if c.Name != want.Name {
+			return false, fmt.Errorf("managed workload container identity changed")
+		}
+		if c.Image != want.Image {
+			if requirePinnedImageChange && !pinnedGuardImage(want.Image) {
+				return false, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
+			}
+			changed = true
+		}
+		envEqual := userEnvEqual(c.Env, want.Env)
+		if i == 0 {
+			envEqual = embeddedEnvEqual(c.Env, want.Env)
+		}
+		changed = changed ||
+			!containerResourcesEqual(c.Resources, want.Resources) ||
+			!normalizedPortsEqual(c.Ports, want.Ports) ||
+			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts) ||
+			!slices.Equal(c.Command, want.Command) ||
+			!slices.Equal(c.Args, want.Args) ||
+			!envEqual
+		if i == 0 {
+			wantProbe := want.ReadinessProbe
+			if wantProbe == nil {
+				wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
+			}
+			changed = changed || !embeddedProbeEqual(c.ReadinessProbe, wantProbe)
+			if checkGuardEnv {
+				changed = changed || !embeddedGenerationGuardEqual(c.Env, profile)
+			}
+		} else {
+			changed = changed || !embeddedProbeEqual(c.ReadinessProbe, want.ReadinessProbe)
+		}
+	}
+	if !changed {
+		changed = !podMetadataEqual(live.Metadata, wantTpl.Metadata) ||
+			!auxVolumesEqual(live.Spec.Volumes, wantTpl.Spec.Volumes) ||
+			!stringMapEqual(live.Spec.NodeSelector, wantTpl.Spec.NodeSelector) ||
+			!tolerationsEqual(live.Spec.Tolerations, wantTpl.Spec.Tolerations) ||
+			!optionalJSONEqual(live.Spec.Affinity, wantTpl.Spec.Affinity) ||
+			live.Spec.PriorityClassName != wantTpl.Spec.PriorityClassName ||
+			effectiveGracePeriod(live.Spec.TerminationGracePeriodSeconds) != effectiveGracePeriod(wantTpl.Spec.TerminationGracePeriodSeconds)
+	}
+	return changed, nil
+}
+
 // ReconcileV1Alpha2ManagedImageUpgrade applies one workload image generation
 // only while membership is idle. The Deployment retires one Pod at a time;
 // the surviving quorum admits and restores its replacement before the next Pod.
@@ -31,7 +98,8 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if err != nil {
 		return err
 	}
-	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling {
+	repair, hasRepair := admission.Repair()
+	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling || (hasRepair && repair.State == "Closed") {
 		return nil
 	}
 	rawCluster, err := json.Marshal(snapshot.object)
@@ -55,20 +123,9 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		APIVersion, Kind string
 		Metadata         v1alpha2BootstrapMetadata
 		Spec             struct {
-			Replicas *int32          `json:"replicas"`
-			Strategy json.RawMessage `json:"strategy"`
-			Template struct {
-				Metadata *V1Alpha2PodMetadata `json:"metadata,omitempty"`
-				Spec     struct {
-					Containers                    []V1Alpha2Container `json:"containers"`
-					Volumes                       []json.RawMessage   `json:"volumes,omitempty"`
-					NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
-					Tolerations                   []json.RawMessage   `json:"tolerations,omitempty"`
-					Affinity                      json.RawMessage     `json:"affinity,omitempty"`
-					PriorityClassName             string              `json:"priorityClassName,omitempty"`
-					TerminationGracePeriodSeconds *int64              `json:"terminationGracePeriodSeconds,omitempty"`
-				} `json:"spec"`
-			} `json:"template"`
+			Replicas *int32                    `json:"replicas"`
+			Strategy json.RawMessage           `json:"strategy"`
+			Template managedDeploymentTemplate `json:"template"`
 		} `json:"spec"`
 		Status struct {
 			Replicas           int32 `json:"replicas"`
@@ -84,11 +141,10 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if dep.Status.ObservedGeneration != dep.Metadata.Generation || dep.Status.ReadyReplicas != *dep.Spec.Replicas || dep.Status.UpdatedReplicas != *dep.Spec.Replicas {
 		return nil
 	}
-	if len(dep.Spec.Template.Spec.Containers) != len(cluster.Spec.Workload.PodTemplate.Spec.Containers) {
+	wantTpl := cluster.Spec.Workload.PodTemplate
+	if len(dep.Spec.Template.Spec.Containers) != len(wantTpl.Spec.Containers) {
 		return fmt.Errorf("managed image upgrade container set changed")
 	}
-	changed := !managedRolloutStrategyMatches(dep.Spec.Strategy)
-	wantTpl := cluster.Spec.Workload.PodTemplate
 	for i, c := range dep.Spec.Template.Spec.Containers {
 		want := wantTpl.Spec.Containers[i]
 		if c.Name != want.Name {
@@ -97,32 +153,12 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		if !cluster.Spec.ManagedPVC() && c.Image != want.Image {
 			return fmt.Errorf("in-place image upgrade is unsupported for NoPVC clusters; use blue-green replacement")
 		}
-		changed = changed || c.Image != want.Image ||
-			!containerResourcesEqual(c.Resources, want.Resources) ||
-			!normalizedPortsEqual(c.Ports, want.Ports) ||
-			!volumeMountsEqual(auxVolumeMounts(c.VolumeMounts), want.VolumeMounts) ||
-			!slices.Equal(c.Command, want.Command) ||
-			!slices.Equal(c.Args, want.Args) ||
-			!embeddedEnvEqual(c.Env, want.Env)
-		if i == 0 {
-			wantProbe := want.ReadinessProbe
-			if wantProbe == nil {
-				wantProbe = &V1Alpha2Probe{HTTPGet: &V1Alpha2HTTPGet{Port: managedHTTPPort(want), Path: "/readyz"}}
-			}
-			changed = changed ||
-				!embeddedGenerationGuardEqual(c.Env, profile) ||
-				!embeddedProbeEqual(c.ReadinessProbe, wantProbe)
-		}
 	}
-	if !changed {
-		changed = !podMetadataEqual(dep.Spec.Template.Metadata, wantTpl.Metadata) ||
-			!auxVolumesEqual(dep.Spec.Template.Spec.Volumes, wantTpl.Spec.Volumes) ||
-			!stringMapEqual(dep.Spec.Template.Spec.NodeSelector, wantTpl.Spec.NodeSelector) ||
-			!jsonSliceEqual(dep.Spec.Template.Spec.Tolerations, wantTpl.Spec.Tolerations) ||
-			!optionalJSONEqual(dep.Spec.Template.Spec.Affinity, wantTpl.Spec.Affinity) ||
-			dep.Spec.Template.Spec.PriorityClassName != wantTpl.Spec.PriorityClassName ||
-			effectiveGracePeriod(dep.Spec.Template.Spec.TerminationGracePeriodSeconds) != effectiveGracePeriod(wantTpl.Spec.TerminationGracePeriodSeconds)
+	tplChanged, err := managedPodTemplateChanged(dep.Spec.Template, wantTpl, profile, true, false)
+	if err != nil {
+		return err
 	}
+	changed := !managedRolloutStrategyMatches(dep.Spec.Strategy) || tplChanged
 	if !changed {
 		return nil
 	}
@@ -179,24 +215,32 @@ func managedRolloutStrategyMatches(raw json.RawMessage) bool {
 	return sameJSON(raw, expected)
 }
 
-// embeddedEnvEqual compares user-supplied container env vars only.
-// Operator-injected identity vars and GenerationGuardEnv are skipped here;
-// GenerationGuardEnv is validated separately by embeddedGenerationGuardEqual
-// and enforced on guarded NoPVC clusters by checkGuardPod.
-func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
-	var app []V1Alpha2EnvVar
-	for _, e := range live {
+func stripOperatorInjectedEnv(env []V1Alpha2EnvVar) []V1Alpha2EnvVar {
+	var out []V1Alpha2EnvVar
+	for _, e := range env {
 		switch e.Name {
 		case "POD_UID", "POD_NAME", "POD_NAMESPACE", "RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", GenerationGuardEnv:
 			continue
 		}
-		app = append(app, e)
+		out = append(out, e)
 	}
-	if len(app) != len(want) {
+	return out
+}
+
+// embeddedEnvEqual compares user-supplied primary container env vars only.
+// Operator-injected identity vars and GenerationGuardEnv are skipped here;
+// GenerationGuardEnv is validated separately by embeddedGenerationGuardEqual
+// and enforced on guarded NoPVC clusters by checkGuardPod.
+func embeddedEnvEqual(live, want []V1Alpha2EnvVar) bool {
+	return userEnvEqual(stripOperatorInjectedEnv(live), want)
+}
+
+func userEnvEqual(live, want []V1Alpha2EnvVar) bool {
+	if len(live) != len(want) {
 		return false
 	}
-	for i := range app {
-		if app[i].Name != want[i].Name || !embeddedEnvValueEqual(app[i], want[i]) || !embeddedEnvValueFromEqual(app[i].ValueFrom, want[i].ValueFrom) {
+	for i := range live {
+		if live[i].Name != want[i].Name || !embeddedEnvValueEqual(live[i], want[i]) || !embeddedEnvValueFromEqual(live[i].ValueFrom, want[i].ValueFrom) {
 			return false
 		}
 	}
@@ -293,22 +337,56 @@ func auxVolumeMounts(mounts []V1Alpha2VolumeMount) []V1Alpha2VolumeMount {
 	return out
 }
 
-func auxVolumesEqual(live, want []json.RawMessage) bool {
-	var filtered []json.RawMessage
-	for _, raw := range live {
+func stripReservedVolumes(volumes []json.RawMessage) []json.RawMessage {
+	var out []json.RawMessage
+	for _, raw := range volumes {
 		var vol struct {
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(raw, &vol) == nil && isReservedPodVolume(vol.Name) {
 			continue
 		}
-		filtered = append(filtered, normalizeAuxVolumeJSON(raw))
+		out = append(out, raw)
+	}
+	return out
+}
+
+func auxVolumesEqual(live, want []json.RawMessage) bool {
+	filtered := stripReservedVolumes(live)
+	for i, raw := range filtered {
+		filtered[i] = normalizeAuxVolumeJSON(raw)
 	}
 	normWant := make([]json.RawMessage, len(want))
 	for i, raw := range want {
 		normWant[i] = normalizeAuxVolumeJSON(raw)
 	}
 	return jsonSliceEqual(filtered, normWant)
+}
+
+func normalizeTolerationJSON(raw json.RawMessage) json.RawMessage {
+	var tol map[string]json.RawMessage
+	if json.Unmarshal(raw, &tol) != nil {
+		return raw
+	}
+	if sameJSON(tol["operator"], json.RawMessage(`"Equal"`)) {
+		delete(tol, "operator")
+		if b, err := json.Marshal(tol); err == nil {
+			return b
+		}
+	}
+	return raw
+}
+
+func tolerationsEqual(live, want []json.RawMessage) bool {
+	if len(live) != len(want) {
+		return false
+	}
+	for i := range live {
+		if !sameJSON(normalizeTolerationJSON(live[i]), normalizeTolerationJSON(want[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeAuxVolumeJSON(raw json.RawMessage) json.RawMessage {
@@ -339,22 +417,31 @@ func normalizeAuxVolumeJSON(raw json.RawMessage) json.RawMessage {
 
 const kubectlRestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 
-func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
-	liveLabels := map[string]string{}
-	var liveAnn map[string]string
-	if live != nil {
-		for k, v := range live.Labels {
+func userPodMetadata(meta *V1Alpha2PodMetadata) (labels, annotations map[string]string) {
+	if meta == nil {
+		return nil, nil
+	}
+	if len(meta.Labels) > 0 {
+		labels = map[string]string{}
+		for k, v := range meta.Labels {
 			if !strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
-				liveLabels[k] = v
+				labels[k] = v
 			}
 		}
-		liveAnn = rolloutIndependentAnnotations(live.Annotations)
+		if len(labels) == 0 {
+			labels = nil
+		}
 	}
-	var wantLabels, wantAnn map[string]string
-	if want != nil {
-		wantLabels = want.Labels
-		wantAnn = rolloutIndependentAnnotations(want.Annotations)
+	annotations = rolloutIndependentAnnotations(meta.Annotations)
+	if len(annotations) == 0 {
+		annotations = nil
 	}
+	return labels, annotations
+}
+
+func podMetadataEqual(live, want *V1Alpha2PodMetadata) bool {
+	liveLabels, liveAnn := userPodMetadata(live)
+	wantLabels, wantAnn := userPodMetadata(want)
 	return stringMapEqual(liveLabels, wantLabels) && stringMapEqual(liveAnn, wantAnn)
 }
 
@@ -413,12 +500,71 @@ func containerResourcesEqual(live, want json.RawMessage) bool {
 			return true
 		}
 		defaultRes, _ := json.Marshal(V1Alpha2ManagedResources(false))
-		return sameJSON(live, defaultRes)
+		return semanticResourcesEqual(live, defaultRes)
 	}
 	if isEmpty(live) {
 		return false
 	}
-	return sameJSON(live, want)
+	return semanticResourcesEqual(live, want)
+}
+
+func semanticResourcesEqual(a, b json.RawMessage) bool {
+	if sameJSON(a, b) {
+		return true
+	}
+	parseMap := func(raw json.RawMessage) (map[string]map[string]string, bool) {
+		var outer map[string]map[string]any
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&outer); err != nil {
+			return nil, false
+		}
+		out := make(map[string]map[string]string, len(outer))
+		for section, entries := range outer {
+			if len(entries) == 0 {
+				continue
+			}
+			secMap := make(map[string]string, len(entries))
+			for k, v := range entries {
+				switch val := v.(type) {
+				case string:
+					secMap[k] = val
+				case json.Number:
+					secMap[k] = val.String()
+				default:
+					return nil, false
+				}
+			}
+			out[section] = secMap
+		}
+		return out, true
+	}
+	am, okA := parseMap(a)
+	bm, okB := parseMap(b)
+	if !okA || !okB || len(am) != len(bm) {
+		return false
+	}
+	for section, aEntries := range am {
+		bEntries, ok := bm[section]
+		if !ok || len(aEntries) != len(bEntries) {
+			return false
+		}
+		for k, av := range aEntries {
+			bv, ok := bEntries[k]
+			if !ok {
+				return false
+			}
+			if av == bv {
+				continue
+			}
+			aq, okAQ := managedQuantity(av)
+			bq, okBQ := managedQuantity(bv)
+			if !okAQ || !okBQ || aq.Cmp(bq) != 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizedPortsEqual(live, want []V1Alpha2ContainerPort) bool {
