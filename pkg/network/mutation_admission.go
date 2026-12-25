@@ -39,8 +39,8 @@ func PrepareManagedGraphExecution(command types.GraphCommand) ([]byte, error) {
 }
 
 const (
-	maxAdmittedMutations = 128
-	maxAdmittedBytes     = 32 << 20
+	maxAdmittedMutations = 1024
+	maxAdmittedBytes     = 64 << 20
 	maxMutationCharge    = 1 << 20
 	maxMutationDepth     = 32
 	maxMutationNodes     = 65_536

@@ -1302,26 +1302,39 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 	n.installManagedGenerationGuard(server)
 	if n.config.ObjStoreDurability == types.ObjectStoreDurabilityBeforeAck {
 		server.SetDurabilityBarrier(func(ctx context.Context, slot quepaxa.Slot) error {
-			started := time.Now()
-			err := core.EnsureDurable(slot)
-			if !n.config.Local && n.managedStartup != nil {
-				observeManagedControlBeforeAck(managedControlWAL, started, err)
-			}
-			if err != nil {
+			if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync {
+				started := time.Now()
+				err := core.EnsureDurable(slot)
+				if !n.config.Local && n.managedStartup != nil {
+					observeManagedControlBeforeAck(managedControlWAL, started, err)
+				}
 				return err
 			}
-			if network.RequestDurabilityFromContext(ctx) == types.ObjectStoreDurabilityAsync {
-				return nil
-			}
 			if n.config.Local {
+				if err := core.EnsureDurable(slot); err != nil {
+					return err
+				}
 				return n.syncLocalBackupThrough(ctx, slot)
 			}
-			started = time.Now()
-			err = n.syncBeforeAckArchive(ctx, core, slot)
+			// Run local WAL fsync and object-store archive upload concurrently;
+			// both must succeed before ACK so durability is unchanged while
+			// local fsync latency is hidden behind S3 RTT.
+			walDone := make(chan error, 1)
+			go func() {
+				started := time.Now()
+				err := core.EnsureDurable(slot)
+				if n.managedStartup != nil {
+					observeManagedControlBeforeAck(managedControlWAL, started, err)
+				}
+				walDone <- err
+			}()
+			started := time.Now()
+			archiveErr := n.syncBeforeAckArchive(ctx, core, slot)
 			if n.managedStartup != nil {
-				observeManagedControlBeforeAck(managedControlArchive, started, err)
+				observeManagedControlBeforeAck(managedControlArchive, started, archiveErr)
 			}
-			return err
+			walErr := <-walDone
+			return errors.Join(archiveErr, walErr)
 		})
 		server.EnableBeforeAckBatchOverlap()
 	} else if !n.config.Local && archive != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync && (n.managedStartup == nil || !n.managedStartup.ExperimentalGenerationGuard) {
@@ -1329,10 +1342,13 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 			if network.RequestDurabilityFromContext(ctx) != types.ObjectStoreDurabilityBeforeAck {
 				return nil
 			}
-			if err := core.EnsureDurable(slot); err != nil {
-				return err
-			}
-			return n.syncBeforeAckArchive(ctx, core, slot)
+			walDone := make(chan error, 1)
+			go func() {
+				walDone <- core.EnsureDurable(slot)
+			}()
+			archiveErr := n.syncBeforeAckArchive(ctx, core, slot)
+			walErr := <-walDone
+			return errors.Join(archiveErr, walErr)
 		})
 	}
 	n.server = server
