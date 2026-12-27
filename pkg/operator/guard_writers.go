@@ -22,6 +22,7 @@ type guardStage struct {
 	Target                   V1Alpha2BeforeAckTarget
 	Spec                     V1Alpha2ClusterSpec
 	Deployment, DeploymentRV string
+	DeploymentGen            int64
 }
 
 func (stage guardStage) isClosedAddThenRemove() bool {

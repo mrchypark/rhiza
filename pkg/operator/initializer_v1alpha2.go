@@ -338,7 +338,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: deployment changed", ErrV1Alpha2BootstrapPending)
 	}
 	if stage != nil {
-		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix, VoterIDs: guardBootstrapVoterIDs(bootstrap)}, Deployment: name, DeploymentRV: d.ResourceVersion, Spec: c.Spec}
+		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix, VoterIDs: guardBootstrapVoterIDs(bootstrap)}, Deployment: name, DeploymentRV: d.ResourceVersion, DeploymentGen: d.Generation, Spec: c.Spec}
 		return V1Alpha2StatusSnapshot{}, nil
 	}
 	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, d.ResourceVersion, assignment, bootstrap)

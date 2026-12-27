@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -464,7 +465,13 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 				if err != nil {
 					return zero, err
 				}
-				if live.resourceVersion != a.status.resourceVersion || live.Authority() != a.Authority() {
+				if live.resourceVersion != a.status.resourceVersion {
+					liveAdm, parseErr := parseV1Alpha2Admission(live)
+					if parseErr != nil || !sameAdmissionReservationState(liveAdm, a) {
+						return zero, fmt.Errorf("source changed before reservation")
+					}
+					a = liveAdm
+				} else if live.Authority() != a.Authority() {
 					return zero, fmt.Errorf("source changed before reservation")
 				}
 				if err := intent.check(ctx, a); err != nil {
@@ -521,7 +528,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err := verifyBeforeAckReservation(ctx, store, a, transition); err != nil {
 		return zero, err
 	}
-	cut, err := recovery.Fork(ctx, bucket, r.forkOptions(owner))
+	forkOpts := r.forkOptions(owner)
+	forkOpts.SealedSourceView = final
+	cut, err := recovery.Fork(ctx, bucket, forkOpts)
 	if err != nil {
 		return zero, fmt.Errorf("restore sealed source: %w", err)
 	}
@@ -530,7 +539,9 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		return zero, err
 	}
 	result := V1Alpha2BeforeAckResult{OperationID: owner, TargetPrefix: r.TargetPrefix, Cut: cut, AnchorHash: hash}
-	if err := verifyBeforeAckCut(ctx, bucket, r, final, result); err != nil {
+	// recovery.Fork just verified the target generation anchor and checkpoint
+	// for this exact (bucket, TargetPrefix, hash, policy, graphIndexes).
+	if err := verifyBeforeAckCutInternal(ctx, bucket, r, final, result, true); err != nil {
 		return zero, err
 	}
 	if err := archive.VerifyRecoverySeal(ctx, owner); err != nil {
@@ -631,6 +642,10 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 }
 
 func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAckSealRequest, view *recovery.ReadOnlyView, result V1Alpha2BeforeAckResult) error {
+	return verifyBeforeAckCutInternal(ctx, bucket, r, view, result, false)
+}
+
+func verifyBeforeAckCutInternal(ctx context.Context, bucket objstore.Bucket, r beforeAckSealRequest, view *recovery.ReadOnlyView, result V1Alpha2BeforeAckResult, anchorAlreadyVerified bool) error {
 	if err := r.verifyMembership(view.CertifiedMembership()); err != nil {
 		return err
 	}
@@ -644,10 +659,23 @@ func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAck
 	if err := recovery.VerifyManagedForkTarget(ctx, bucket, options, cut); err != nil {
 		return err
 	}
-	// Fork intent and result do not prove the target's checkpoint still exists.
-	anchor, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, r.TargetPrefix, options.TargetMembership, result.AnchorHash, view.MaterializationPolicy(), r.graphIndexes...)
-	if err != nil {
-		return err
+	var anchor recovery.GenerationAnchor
+	var err error
+	if anchorAlreadyVerified {
+		var gotHash [32]byte
+		anchor, gotHash, err = recovery.ReadGenerationAnchor(ctx, bucket, r.TargetPrefix)
+		if err != nil {
+			return err
+		}
+		if gotHash != result.AnchorHash {
+			return fmt.Errorf("recovery anchor hash mismatch")
+		}
+	} else {
+		// Fork intent and result do not prove the target's checkpoint still exists.
+		anchor, err = recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, r.TargetPrefix, options.TargetMembership, result.AnchorHash, view.MaterializationPolicy(), r.graphIndexes...)
+		if err != nil {
+			return err
+		}
 	}
 	if anchor.SourceBootstrap != hashJSON(options.SourceBootstrap) || anchor.ApplicationProtocol != protocol || anchor.Reconfiguration != options.Reconfiguration ||
 		anchor.OperationID != result.OperationID || anchor.SourcePrefix != r.SourcePrefix || anchor.TargetPrefix != r.TargetPrefix || anchor.SourceTip != cut.Tip || anchor.SourceManifest != cut.ManifestHash || anchor.SourcePrefixHash != cut.PrefixHash {
@@ -665,6 +693,126 @@ func verifyBeforeAckCut(ctx context.Context, bucket objstore.Bucket, r beforeAck
 		return fmt.Errorf("target HEAD lost its recovery anchor")
 	}
 	return nil
+}
+
+// resumeVerifiedBeforeAckCut resumes an already-sealed, already-forked
+// transition (Pass B) without re-downloading and replaying the full sealed S3
+// WAL on every reconciliation poll while waiting for target pods to become
+// Ready. Returns (result, true, nil) only when the live reservation, source
+// seal, target fork metadata, target generation anchor, target archive HEAD,
+// and guards all match cryptographically; returns (zero, false, nil) if the
+// fork is not yet complete so the caller falls back to executeBeforeAckRecovery.
+func resumeVerifiedBeforeAckCut(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest) (V1Alpha2BeforeAckResult, bool, error) {
+	var zero V1Alpha2BeforeAckResult
+	if store == nil || store.Kube == nil || bucket == nil || !validInitString(req.RequestID) || req.SourcePrefix == "" || req.Guards == nil {
+		return zero, false, nil
+	}
+	a, err := LoadV1Alpha2Admission(ctx, store, req.Source)
+	if err != nil {
+		return zero, false, err
+	}
+	if !hasV1Alpha2Transition(a.Transition()) {
+		return zero, false, nil
+	}
+	busy, err := v1alpha2RecoveryMutationBusy(a)
+	if err != nil {
+		return zero, false, err
+	}
+	if busy && !req.canPreempt(a) || req.Automatic != nil && req.Automatic.Authority != a.Authority() {
+		return zero, false, nil
+	}
+	r, err := req.bindTarget(a)
+	if err != nil {
+		return zero, false, err
+	}
+	protocol := r.SourceBootstrap.EvidenceFormat
+	if protocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol && protocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
+		return zero, false, ErrV1Alpha2RestoreUnsupported
+	}
+	owner, err := r.operationID()
+	if err != nil {
+		return zero, false, err
+	}
+	transition, err := r.transition(owner, req.Guards)
+	if err != nil || !sameJSON(a.Transition(), transition) {
+		return zero, false, nil
+	}
+	source, err := beforeAckArchive(bucket, r.SourcePrefix, protocol)
+	if err != nil {
+		return zero, false, err
+	}
+	defer source.Close()
+	if err := source.VerifyRecoverySeal(ctx, owner); err != nil {
+		return zero, false, nil
+	}
+	anchor, hash, err := recovery.ReadGenerationAnchor(ctx, bucket, r.TargetPrefix)
+	if err != nil {
+		if bucket.IsObjNotFoundErr(err) {
+			return zero, false, nil
+		}
+		return zero, false, err
+	}
+	cut := recovery.ForkResult{Tip: anchor.SourceTip, ManifestHash: anchor.SourceManifest, PrefixHash: anchor.SourcePrefixHash}
+	options := r.forkOptions(owner)
+	if err := recovery.VerifyManagedForkTarget(ctx, bucket, options, cut); err != nil {
+		return zero, false, nil
+	}
+	if anchor.SourceBootstrap != hashJSON(options.SourceBootstrap) || anchor.ApplicationProtocol != protocol || anchor.Reconfiguration != options.Reconfiguration ||
+		anchor.OperationID != owner || anchor.SourcePrefix != r.SourcePrefix || anchor.TargetPrefix != r.TargetPrefix || !reflect.DeepEqual(anchor.TargetMembership, options.TargetMembership) {
+		return zero, false, nil
+	}
+	target, err := beforeAckArchive(bucket, r.TargetPrefix, protocol)
+	if err != nil {
+		return zero, false, err
+	}
+	defer target.Close()
+	if err := target.CheckUnsealed(ctx); err != nil {
+		return zero, false, err
+	}
+	if gotHash, ok := target.GenerationAnchor(); !ok || gotHash != hash {
+		return zero, false, nil
+	}
+	if err := req.Guards.VerifyBeforeAckGuards(ctx, r.guardScope(owner)); err != nil {
+		return zero, false, err
+	}
+	if err := verifyBeforeAckReservation(ctx, store, a, transition); err != nil {
+		return zero, false, err
+	}
+	return V1Alpha2BeforeAckResult{OperationID: owner, TargetPrefix: r.TargetPrefix, Cut: cut, AnchorHash: hash}, true, nil
+}
+
+// verifyBeforeAckCutoverReady performs the final pre-cutover check on an
+// already-verified, sealed-source, target-consumed transition without replaying
+// the full sealed S3 WAL again.
+func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, result V1Alpha2BeforeAckResult) error {
+	if result.AnchorHash == ([32]byte{}) {
+		return fmt.Errorf("incomplete managed target verification")
+	}
+	got, ok, err := resumeVerifiedBeforeAckCut(ctx, store, bucket, req)
+	if err != nil {
+		return err
+	}
+	if !ok || got.OperationID != result.OperationID || got.TargetPrefix != result.TargetPrefix || got.AnchorHash != result.AnchorHash || got.Cut != result.Cut {
+		return fmt.Errorf("recovery result differs from live transition")
+	}
+	return nil
+}
+
+func sameAdmissionReservationState(live, prev V1Alpha2AdmissionSnapshot) bool {
+	if live.Authority() != prev.Authority() ||
+		!sameJSON(live.status.object["spec"], prev.status.object["spec"]) ||
+		!sameJSON(live.Evidence(), prev.Evidence()) ||
+		!sameJSON(live.Transition(), prev.Transition()) ||
+		live.EverApplicationReserved() != prev.EverApplicationReserved() {
+		return false
+	}
+	livePending, liveHasPending := live.Pending()
+	prevPending, prevHasPending := prev.Pending()
+	if liveHasPending != prevHasPending || livePending != prevPending {
+		return false
+	}
+	return reflect.DeepEqual(live.status.repair, prev.status.repair) &&
+		reflect.DeepEqual(live.status.replicaStep, prev.status.replicaStep)
 }
 
 func (r beforeAckSealRequest) forkOptions(owner string) recovery.ForkOptions {
@@ -686,7 +834,7 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 	if err != nil {
 		return err
 	}
-	if live.status.resourceVersion != a.status.resourceVersion || live.Authority() != a.Authority() || !sameJSON(live.Transition(), transition) {
+	if live.Authority() != a.Authority() || !sameJSON(live.Transition(), transition) || !sameJSON(live.status.object["spec"], a.status.object["spec"]) || !sameJSON(live.Evidence(), a.Evidence()) {
 		return fmt.Errorf("managed reservation changed")
 	}
 	return nil

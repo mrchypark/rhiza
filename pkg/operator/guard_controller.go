@@ -577,23 +577,27 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
-	execStart := time.Now().UTC()
-	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, nil)
-	if auto != nil && errors.Is(err, errGuardObservationReset) {
-		logGuardPhase("quorum_suspect_reset", ref, name, "previous_since=%s reason=observation_reset", auto.SuspectedSince.Format(time.RFC3339Nano))
-		return errors.Join(err, clearGuardClock(ctx, k, path, svc))
+	var result V1Alpha2BeforeAckResult
+	resumed := false
+	if stage.DeploymentRV == "" {
+		result, resumed, err = resumeVerifiedBeforeAckCut(ctx, store, bucket, req)
+		if err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("guard recovery execute: %w", err)
+	if !resumed {
+		execStart := time.Now().UTC()
+		result, err = executeBeforeAckRecovery(ctx, store, bucket, req, nil)
+		if auto != nil && errors.Is(err, errGuardObservationReset) {
+			logGuardPhase("quorum_suspect_reset", ref, name, "previous_since=%s reason=observation_reset", auto.SuspectedSince.Format(time.RFC3339Nano))
+			return errors.Join(err, clearGuardClock(ctx, k, path, svc))
+		}
+		if err != nil {
+			return fmt.Errorf("guard recovery execute: %w", err)
+		}
+		logGuardPhase("fenced", ref, name, "outcome=ok operation_id=%s anchor=%s tip=%d elapsed_ms=%d",
+			result.OperationID, hex.EncodeToString(result.AnchorHash[:]), result.Cut.Tip, time.Since(execStart).Milliseconds())
 	}
-	logGuardPhase("fenced", ref, name, "outcome=ok operation_id=%s anchor=%s tip=%d elapsed_ms=%d",
-		result.OperationID, hex.EncodeToString(result.AnchorHash[:]), result.Cut.Tip, time.Since(execStart).Milliseconds())
-	verifyStart := time.Now().UTC()
-	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
-		logGuardPhase("target_verify", ref, name, "outcome=error elapsed_ms=%d", time.Since(verifyStart).Milliseconds())
-		return fmt.Errorf("guard recovery verify target: %w", err)
-	}
-	logGuardPhase("target_verify", ref, name, "outcome=ok elapsed_ms=%d", time.Since(verifyStart).Milliseconds())
 	if err := installGuardPin(ctx, k, p, t, result.AnchorHash); err != nil {
 		return err
 	}
@@ -604,7 +608,11 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
 			return fmt.Errorf("guarded candidate changed before activation")
 		}
-		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, stage.DeploymentRV, t.Assignment, t.Bootstrap)
+		deploymentRV, err := refreshGuardCandidateRV(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, stage.DeploymentGen, stage.DeploymentRV)
+		if err != nil {
+			return err
+		}
+		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap)
 		if err == nil {
 			logGuardPhase("candidate_activated", ref, t.Ref.Name, "outcome=ok tip=%d", result.Cut.Tip)
 			scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
@@ -645,7 +653,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	reverifyStart := time.Now().UTC()
-	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+	if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
 		logGuardPhase("target_reverify", ref, t.Ref.Name, "outcome=error elapsed_ms=%d", time.Since(reverifyStart).Milliseconds())
 		return fmt.Errorf("guard recovery re-verify target before cutover: %w", err)
 	}
@@ -672,6 +680,26 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 func isAPIConflict(err error) bool {
 	var api *APIError
 	return errors.As(err, &api) && api.StatusCode == http.StatusConflict
+}
+
+// refreshGuardCandidateRV refreshes the candidate Deployment's resourceVersion
+// when only status fields changed (e.g. ProgressDeadlineExceeded) while UID,
+// generation, and deletionTimestamp remain identical. Any spec change
+// increments metadata.generation and fails closed.
+func refreshGuardCandidateRV(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, deploymentName, expectedUID string, expectedGen int64, fallbackRV string) (string, error) {
+	if expectedGen <= 0 || k == nil {
+		return fallbackRV, nil
+	}
+	var dep struct {
+		Metadata v1alpha2BootstrapMetadata `json:"metadata"`
+	}
+	if err := k.Get(ctx, "/apis/apps/v1/namespaces/"+ref.Namespace+"/deployments/"+deploymentName, &dep); err != nil {
+		return "", err
+	}
+	if dep.Metadata.UID != expectedUID || dep.Metadata.Generation != expectedGen || dep.Metadata.DeletionTimestamp != nil || dep.Metadata.ResourceVersion == "" {
+		return "", fmt.Errorf("candidate changed")
+	}
+	return dep.Metadata.ResourceVersion, nil
 }
 
 func logGuardPhase(phase string, ref V1Alpha2ClusterRef, target, format string, args ...any) {

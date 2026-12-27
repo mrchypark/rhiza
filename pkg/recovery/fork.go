@@ -38,6 +38,11 @@ type ForkOptions struct {
 	OperationID         string
 	ApplicationProtocol string
 	Reconfiguration     bool
+	// SealedSourceView optionally reuses an already-opened ReadOnlyView of the
+	// sealed source archive to avoid redundant S3 downloads and WAL replays.
+	// forkManagedGeneration still cryptographically verifies the view's head
+	// against the live sealed source head and OperationID.
+	SealedSourceView *ReadOnlyView
 }
 
 type ForkResult struct {

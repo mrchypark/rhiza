@@ -371,12 +371,19 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
-	result, err := executeBeforeAckRecovery(ctx, store, bucket, req, nil)
-	if err != nil {
-		return err
+	var result V1Alpha2BeforeAckResult
+	resumed := false
+	if stage.DeploymentRV == "" {
+		result, resumed, err = resumeVerifiedBeforeAckCut(ctx, store, bucket, req)
+		if err != nil {
+			return err
+		}
 	}
-	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
-		return err
+	if !resumed {
+		result, err = executeBeforeAckRecovery(ctx, store, bucket, req, nil)
+		if err != nil {
+			return err
+		}
 	}
 	if err := installGuardPin(ctx, k, targetProfile, t, result.AnchorHash); err != nil {
 		return err
@@ -386,7 +393,11 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
 			return fmt.Errorf("blue-green target candidate changed before activation")
 		}
-		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, stage.DeploymentRV, t.Assignment, t.Bootstrap)
+		deploymentRV, err := refreshGuardCandidateRV(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, stage.DeploymentGen, stage.DeploymentRV)
+		if err != nil {
+			return err
+		}
+		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap)
 		return err
 	}
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
@@ -414,7 +425,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	if err := VerifyV1Alpha2BeforeAckTarget(ctx, store, bucket, req, result); err != nil {
+	if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
 		return err
 	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)

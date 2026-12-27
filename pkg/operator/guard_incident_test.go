@@ -367,3 +367,65 @@ func TestGuardMainContainerStartedEvictedInitPod(t *testing.T) {
 		t.Fatal("failed pod whose main container ran and terminated must report guardMainContainerStarted=true")
 	}
 }
+
+func TestRefreshGuardCandidateRVAllowsStatusOnlyBumpAndRejectsGenerationChange(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "default", Name: "orders", UID: "cr-uid"}
+	var depGen int64 = 1
+	depRV := "105"
+	depUID := "dep-uid-1"
+	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(object{
+			"metadata": object{
+				"name":            "rhiza-test-g0",
+				"namespace":       "default",
+				"uid":             depUID,
+				"generation":      depGen,
+				"resourceVersion": depRV,
+			},
+		})
+	})
+
+	// Status-only RV bump (same UID + same generation) must return fresh RV.
+	gotRV, err := refreshGuardCandidateRV(context.Background(), k, ref, "rhiza-test-g0", depUID, 1, "100")
+	if err != nil || gotRV != "105" {
+		t.Fatalf("status-only RV bump = (%q, %v), want (\"105\", nil)", gotRV, err)
+	}
+
+	// Spec change increments metadata.generation and must fail closed.
+	depGen = 2
+	if _, err := refreshGuardCandidateRV(context.Background(), k, ref, "rhiza-test-g0", depUID, 1, "100"); err == nil {
+		t.Fatal("incremented Deployment generation must fail closed")
+	}
+
+	// UID replacement must fail closed.
+	depGen = 1
+	depUID = "dep-uid-2"
+	if _, err := refreshGuardCandidateRV(context.Background(), k, ref, "rhiza-test-g0", "dep-uid-1", 1, "100"); err == nil {
+		t.Fatal("replaced Deployment UID must fail closed")
+	}
+}
+
+func TestSameAdmissionReservationStateIgnoresMetadataRVOnlyBump(t *testing.T) {
+	base := V1Alpha2AdmissionSnapshot{
+		status: V1Alpha2StatusSnapshot{
+			resourceVersion: "10",
+			object: map[string]json.RawMessage{
+				"spec": mustMarshal(object{"replicas": 3}),
+			},
+		},
+		evidence:   mustMarshal(object{"Anchor": "abc"}),
+		transition: mustMarshal(object{"operationID": "op-1"}),
+	}
+	sameWithNewRV := base
+	sameWithNewRV.status.resourceVersion = "11"
+	if !sameAdmissionReservationState(sameWithNewRV, base) {
+		t.Fatal("metadata-only resourceVersion bump must preserve admission reservation state")
+	}
+	specChanged := sameWithNewRV
+	specChanged.status.object = map[string]json.RawMessage{
+		"spec": mustMarshal(object{"replicas": 5}),
+	}
+	if sameAdmissionReservationState(specChanged, base) {
+		t.Fatal("spec mutation must not match previous admission reservation state")
+	}
+}
