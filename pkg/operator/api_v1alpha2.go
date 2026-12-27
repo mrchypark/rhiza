@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 const V1Alpha2APIVersion = "rhiza.mrchypark.dev/v1alpha2"
@@ -28,13 +28,13 @@ type V1Alpha2Cluster struct {
 }
 
 type V1Alpha2ClusterSpec struct {
-	PersistentVolume            *V1Alpha2PersistentVolume  `json:"persistentVolume,omitempty"`
-	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef `json:"runtimeProfileRef,omitempty"`
-	ApplicationProtocol         string                     `json:"applicationProtocol,omitempty"`
-	GenesisIntent               *string                    `json:"genesisIntent,omitempty"`
-	LogicalID                   string                     `json:"logicalID"`
-	Replicas                    *int32                     `json:"replicas"`
-	Workload                    V1Alpha2Workload           `json:"workload"`
+	PersistentVolume            *V1Alpha2PersistentVolume     `json:"persistentVolume,omitempty"`
+	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef    `json:"runtimeProfileRef,omitempty"`
+	ApplicationProtocol         string                        `json:"applicationProtocol,omitempty"`
+	GenesisIntent               *string                       `json:"genesisIntent,omitempty"`
+	LogicalID                   string                        `json:"logicalID"`
+	Replicas                    *int32                        `json:"replicas"`
+	Workload                    V1Alpha2Workload              `json:"workload"`
 	AutomaticRecovery           string                        `json:"automaticRecovery,omitempty"`
 	FailureGraceSeconds         *int64                        `json:"failureGraceSeconds,omitempty"`
 	ProvisionalRetentionSeconds *int64                        `json:"provisionalRetentionSeconds,omitempty"`
@@ -190,8 +190,8 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	}
 	// Structural decoding is also used to inspect historical recovery intent.
 	// Installed runtime capability is checked separately before initialization.
-	if c.Spec.ApplicationProtocol != "" && c.Spec.ApplicationProtocol != types.ManagedApplicationProtocolSQLKV {
-		if _, _, err := types.ManagedApplicationPolicy(c.Spec.ApplicationProtocol); err != nil {
+	if c.Spec.ApplicationProtocol != "" && c.Spec.ApplicationProtocol != opcontract.ManagedApplicationProtocolSQLKV {
+		if _, _, err := opcontract.ManagedApplicationPolicy(c.Spec.ApplicationProtocol); err != nil {
 			return fmt.Errorf("unsupported application protocol")
 		}
 	}

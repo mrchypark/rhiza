@@ -13,9 +13,7 @@ import (
 	"strings"
 	"time"
 
-	managedstore "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/sqlpolicy"
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/thanos-io/objstore"
@@ -29,14 +27,14 @@ var ErrV1Alpha2RestoreUnsupported = errors.New("managed append-only recovery req
 type beforeAckSealRequest struct {
 	scale            *guardScale
 	repairPreemption *guardRepairPreemption
-	graphIndexes     []types.GraphNodePropertyIndex
+	graphIndexes     []opcontract.GraphNodePropertyIndex
 	archiveCodec     string
 	guardVersion     string
 	RequestID        string
 	Source           V1Alpha2AuthorityView
 	SourcePrefix     string
 	SourceBootstrap  V1Alpha2BootstrapPlan
-	SourceVoterIDs   []types.NodeID `json:",omitempty"`
+	SourceVoterIDs   []opcontract.NodeID `json:",omitempty"`
 	Target           V1Alpha2ClusterRef
 	TargetPrefix     string
 	TargetAssignment V1Alpha2ApplicationInitPlan
@@ -50,7 +48,7 @@ type V1Alpha2BeforeAckTarget struct {
 	Assignment  V1Alpha2ApplicationInitPlan
 	Bootstrap   V1Alpha2BootstrapPlan
 	StorageRoot string
-	VoterIDs    []types.NodeID
+	VoterIDs    []opcontract.NodeID
 }
 
 func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceRoot string, t V1Alpha2BeforeAckTarget) (beforeAckSealRequest, error) {
@@ -128,7 +126,7 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 		init.Plan.DeploymentUID != auth.Binding.DeploymentUID || init.Plan.StorageID != auth.Binding.StorageID {
 		return zero, fmt.Errorf("recovery requires current consumed source assignment")
 	}
-	_, expected, err := managedstore.ManagedNamespacePrefixes(sourceRoot, auth.Owner.UID, auth.Generation, init.Plan.AssignmentID, string(source.ClusterID))
+	_, expected, err := opcontract.ManagedNamespacePrefixes(sourceRoot, auth.Owner.UID, auth.Generation, init.Plan.AssignmentID, string(source.ClusterID))
 	if err != nil || expected != prefix {
 		return zero, fmt.Errorf("source namespace differs from assignment")
 	}
@@ -143,7 +141,7 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 	if err != nil || plan != t.Assignment {
 		return zero, fmt.Errorf("replacement initialization plan mismatch")
 	}
-	_, targetPrefix, err := managedstore.ManagedNamespacePrefixes(t.StorageRoot, t.Ref.UID, 0, plan.AssignmentID, string(t.Bootstrap.ClusterID))
+	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(t.StorageRoot, t.Ref.UID, 0, plan.AssignmentID, string(t.Bootstrap.ClusterID))
 	if err != nil {
 		return zero, err
 	}
@@ -169,7 +167,7 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 			}
 		}
 	}
-	sourceIDs := make(map[types.NodeID]bool, len(sourceVoterIDs))
+	sourceIDs := make(map[opcontract.NodeID]bool, len(sourceVoterIDs))
 	for _, id := range sourceVoterIDs {
 		sourceIDs[id] = true
 	}
@@ -177,8 +175,8 @@ func bindGuardedTargetForIntent(a V1Alpha2AdmissionSnapshot, requestID, prefix, 
 		sourceIDs[repairPreemption.replacementNode] = true
 	}
 	for _, next := range t.Bootstrap.Members {
-		id, idErr := types.ManagedNodeID(next.PodUID)
-		if idErr != nil || sourceIDs[types.NodeID(id)] {
+		id, idErr := opcontract.ManagedNodeID(next.PodUID)
+		if idErr != nil || sourceIDs[opcontract.NodeID(id)] {
 			return zero, errors.Join(fmt.Errorf("replacement reuses current source member"), idErr)
 		}
 		if repairPreemption != nil && (next.PodUID == repairPreemption.replacementUID || next.Member.PublicKey == a.status.repair.Plan.Replacement.PublicKey) {
@@ -226,7 +224,7 @@ func (r beforeAckSealRequest) operationID() (string, error) {
 	if r.repairPreemption != nil {
 		return "managed-" + string(r.SourceBootstrap.Durability) + "/v1/" + hashJSON([]any{r.guardVersion, r, "repair", r.repairPreemption.digest}), nil
 	}
-	if r.SourceBootstrap.Durability == types.ObjectStoreDurabilityAsync {
+	if r.SourceBootstrap.Durability == opcontract.ObjectStoreDurabilityAsync {
 		return "managed-async/v1/" + hashJSON([]any{r.guardVersion, r}), nil
 	}
 	return "managed-before-ack/v1/" + hashJSON(r), nil
@@ -254,13 +252,13 @@ func sealBeforeAckSource(ctx context.Context, bucket objstore.Bucket, request be
 }
 
 func beforeAckArchive(bucket objstore.Bucket, prefix, protocol string) (*recovery.Manager, error) {
-	policy, _, err := types.ManagedApplicationPolicy(protocol)
+	policy, _, err := opcontract.ManagedApplicationPolicy(protocol)
 	if err != nil {
 		return nil, err
 	}
 	var validate func([]byte) error
-	if policy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
-		validate = types.ValidateManagedGraphExecutionPolicy
+	if policy == opcontract.ManagedGraphRequestMaterializationPolicy {
+		validate = opcontract.ValidateManagedGraphExecutionPolicy
 	}
 	return recovery.NewAppendOnlyManagerWithValueValidator(bucket, prefix, 1, validate)
 }
@@ -380,7 +378,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		return zero, err
 	}
 	protocol := r.SourceBootstrap.EvidenceFormat
-	if protocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol && protocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
+	if protocol != opcontract.ManagedRequestAppendOnlyApplicationProtocol && protocol != opcontract.ManagedGraphRequestAppendOnlyApplicationProtocol {
 		return zero, ErrV1Alpha2RestoreUnsupported
 	}
 	owner, err := r.operationID()
@@ -415,7 +413,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err != nil {
 		return zero, err
 	}
-	policy, window, err := types.ManagedApplicationPolicy(protocol)
+	policy, window, err := opcontract.ManagedApplicationPolicy(protocol)
 	if err != nil {
 		return zero, err
 	}
@@ -609,10 +607,10 @@ func VerifyV1Alpha2BeforeAckTarget(ctx context.Context, store *V1Alpha2StatusSto
 		return fmt.Errorf("recovery result differs from live transition")
 	}
 	protocol := r.SourceBootstrap.EvidenceFormat
-	if protocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol && protocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
+	if protocol != opcontract.ManagedRequestAppendOnlyApplicationProtocol && protocol != opcontract.ManagedGraphRequestAppendOnlyApplicationProtocol {
 		return ErrV1Alpha2RestoreUnsupported
 	}
-	policy, window, err := types.ManagedApplicationPolicy(protocol)
+	policy, window, err := opcontract.ManagedApplicationPolicy(protocol)
 	if err != nil {
 		return err
 	}
@@ -726,7 +724,7 @@ func resumeVerifiedBeforeAckCut(ctx context.Context, store *V1Alpha2StatusStore,
 		return zero, false, err
 	}
 	protocol := r.SourceBootstrap.EvidenceFormat
-	if protocol != sqlpolicy.ManagedRequestAppendOnlyApplicationProtocol && protocol != sqlpolicy.ManagedGraphRequestAppendOnlyApplicationProtocol {
+	if protocol != opcontract.ManagedRequestAppendOnlyApplicationProtocol && protocol != opcontract.ManagedGraphRequestAppendOnlyApplicationProtocol {
 		return zero, false, ErrV1Alpha2RestoreUnsupported
 	}
 	owner, err := r.operationID()
@@ -805,7 +803,7 @@ func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore
 	if err != nil {
 		return err
 	}
-	policy, _, err := types.ManagedApplicationPolicy(r.SourceBootstrap.EvidenceFormat)
+	policy, _, err := opcontract.ManagedApplicationPolicy(r.SourceBootstrap.EvidenceFormat)
 	if err != nil {
 		return err
 	}
@@ -895,7 +893,7 @@ func emptyBeforeAckTarget(ctx context.Context, bucket objstore.Bucket, prefix st
 	return bucket.Iter(ctx, prefix+"/", func(string) error { return fmt.Errorf("managed recovery target is not empty") })
 }
 
-func rehearseBeforeAck(ctx context.Context, view *recovery.ReadOnlyView, policy sqlpolicy.MaterializationPolicy, window uint64) (err error) {
+func rehearseBeforeAck(ctx context.Context, view *recovery.ReadOnlyView, policy opcontract.MaterializationPolicy, window uint64) (err error) {
 	dir, err := os.MkdirTemp("", "rhiza-rehearsal-")
 	if err != nil {
 		return err

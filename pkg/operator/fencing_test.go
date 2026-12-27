@@ -21,7 +21,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
 )
 
 func TestCapturedFenceIdentityReadsNodeUID(t *testing.T) {

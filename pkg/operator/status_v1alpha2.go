@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 var (
@@ -42,7 +42,7 @@ type V1Alpha2StatusSnapshot struct {
 	replicaStep             *V1Alpha2ReplicaStep
 	replicaCheck            *V1Alpha2ReplicaCheck
 	appliedVoterCount       *int32
-	appliedVoterIDs         []types.NodeID
+	appliedVoterIDs         []opcontract.NodeID
 }
 
 func (s V1Alpha2StatusSnapshot) Ref() V1Alpha2ClusterRef          { return s.ref }

@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -41,7 +41,7 @@ type V1Alpha2QuorumHealth struct {
 // V1Alpha2ProbeFunc checks one voter pod's ReadIndex-backed /recovery/probe
 // endpoint using an authenticated nonce challenge. Calls for different
 // voters may run concurrently; implementations must synchronize shared state.
-type V1Alpha2ProbeFunc func(ctx context.Context, pod object, clusterID types.ClusterID, nodeID quepaxa.NodeID, adminToken string) (network.VoterRecoveryStatus, bool)
+type V1Alpha2ProbeFunc func(ctx context.Context, pod object, clusterID opcontract.ClusterID, nodeID quepaxa.NodeID, adminToken string) (network.VoterRecoveryStatus, bool)
 
 // AssessV1Alpha2Quorum evaluates quorum health for the active v1alpha2
 // generation using genuine ReadIndex-backed /recovery/probe responses rather
@@ -77,7 +77,7 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		probe = defaultV1Alpha2RecoveryProbe(http.DefaultClient)
 	}
 	generation := snapshot.Authority().Generation
-	sourceClusterID, err := types.ManagedClusterID(ref.UID, generation)
+	sourceClusterID, err := opcontract.ManagedClusterID(ref.UID, generation)
 	if err != nil {
 		return V1Alpha2QuorumHealth{}, err
 	}
@@ -118,7 +118,7 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 		if podUID == "" || seenTargetPod[podUID] {
 			continue
 		}
-		nodeID, idErr := types.ManagedNodeID(podUID)
+		nodeID, idErr := opcontract.ManagedNodeID(podUID)
 		if idErr != nil {
 			continue
 		}
@@ -143,7 +143,7 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	if err := ctx.Err(); err != nil {
 		return V1Alpha2QuorumHealth{}, err
 	}
-	var expectedRoster []types.NodeID
+	var expectedRoster []opcontract.NodeID
 	var scale *guardScale
 	var repairPreemption *guardRepairPreemption
 	if guard != nil {
@@ -230,7 +230,7 @@ func guardLossEvidence(results []v1alpha2ProbeResult) error {
 // v1alpha2ProbeHealth fails closed on mixed configuration or roster answers
 // when the certified scaled roster requires membership-bearing probes. Legacy
 // unscaled clusters leave expected nil and retain the historical aggregation.
-func v1alpha2ProbeHealth(results []v1alpha2ProbeResult, expected []types.NodeID) (reachable int, quorumReported, readOnlyNode bool) {
+func v1alpha2ProbeHealth(results []v1alpha2ProbeResult, expected []opcontract.NodeID) (reachable int, quorumReported, readOnlyNode bool) {
 	if len(expected) != 0 {
 		expected = slices.Clone(expected)
 		slices.Sort(expected)
@@ -278,7 +278,7 @@ func v1alpha2ProbeHealth(results []v1alpha2ProbeResult, expected []types.NodeID)
 }
 
 func defaultV1Alpha2RecoveryProbe(client *http.Client) V1Alpha2ProbeFunc {
-	return func(ctx context.Context, pod object, clusterID types.ClusterID, nodeID quepaxa.NodeID, adminToken string) (network.VoterRecoveryStatus, bool) {
+	return func(ctx context.Context, pod object, clusterID opcontract.ClusterID, nodeID quepaxa.NodeID, adminToken string) (network.VoterRecoveryStatus, bool) {
 		if adminToken == "" {
 			return network.VoterRecoveryStatus{}, false
 		}

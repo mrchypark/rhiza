@@ -23,8 +23,8 @@ type admissionRuleRecorder struct {
 func admissionStatusMatchesRule(body []byte, rule string) bool {
 	var status struct {
 		Kind, APIVersion, Status, Reason string
-		Code                            int
-		Details struct {
+		Code                             int
+		Details                          struct {
 			Causes []struct{ Reason, Message string }
 		}
 	}

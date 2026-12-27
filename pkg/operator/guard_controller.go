@@ -13,8 +13,7 @@ import (
 	"slices"
 	"time"
 
-	storage "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 const (
@@ -35,10 +34,10 @@ func guardHTTPClient() *http.Client {
 	return &http.Client{Timeout: operatorTimeouts().HTTPTimeout, Transport: guardTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*storage.MeteredBucket, error) {
+func guardBucket(ctx context.Context, p V1Alpha2RuntimeProfile) (*opcontract.MeteredBucket, error) {
 	c := p.Storage
-	return storage.NewBucketWithoutProvisioning(ctx, storage.Config{
-		Provider: storage.Provider(c.ObjStoreProvider), Endpoint: c.ObjStoreEndpoint, Bucket: c.ObjStoreBucket, Region: c.ObjStoreRegion,
+	return opcontract.NewBucketWithoutProvisioning(ctx, opcontract.Config{
+		Provider: opcontract.Provider(c.ObjStoreProvider), Endpoint: c.ObjStoreEndpoint, Bucket: c.ObjStoreBucket, Region: c.ObjStoreRegion,
 		Insecure: c.ObjStoreInsecure, MaxRetries: c.ObjStoreRetries, AccessKey: c.ObjStoreAccessKey, SecretKey: c.ObjStoreSecretKey, SessionToken: c.ObjStoreSessionToken,
 		ServiceAccount: c.ObjStoreServiceAccount, AzureTenantID: c.ObjStoreAzureTenantID, AzureClientID: c.ObjStoreAzureClientID,
 		AzureClientSecret: c.ObjStoreAzureClientSecret, AzureStorageAccount: c.ObjStoreAzureStorageAccount, AzureStorageAccountKey: c.ObjStoreAzureStorageAccountKey,
@@ -146,11 +145,11 @@ func armEmbeddedGuard(ctx context.Context, ann object, stamp string, pods []obje
 	return nil
 }
 
-func sameBootstrapRoster(members []V1Alpha2BootstrapMember, applied []types.NodeID) bool {
+func sameBootstrapRoster(members []V1Alpha2BootstrapMember, applied []opcontract.NodeID) bool {
 	if len(members) != len(applied) {
 		return false
 	}
-	want := make([]types.NodeID, len(members))
+	want := make([]opcontract.NodeID, len(members))
 	for i, m := range members {
 		want[i] = m.Member.ID
 	}
@@ -167,7 +166,7 @@ func guardSourceStage(s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec, p V1Al
 	if err != nil {
 		return guardStage{}, err
 	}
-	var voterIDs []types.NodeID
+	var voterIDs []opcontract.NodeID
 	if s.ScaledVoterRoster() {
 		voterIDs, err = s.AppliedVoterIDs()
 		if err != nil {
@@ -240,7 +239,7 @@ type guardChecks interface {
 // The reservation retains the original Service identity across reconciliation.
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
-	graphIndexes []types.GraphNodePropertyIndex
+	graphIndexes []opcontract.GraphNodePropertyIndex
 	archiveCodec string
 	sourcePods   []object
 	guardChecks
@@ -567,7 +566,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	writers.target = stage
 	t := stage.Target
-	_, prefix, err := storage.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))
+	_, prefix, err := opcontract.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))
 	if err != nil {
 		return err
 	}

@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -894,7 +894,7 @@ func CollectV1Alpha2BootstrapMembers(ctx context.Context, kube *Kubernetes, ref 
 		if seenKey[key] || seenEndpoint[endpoint] {
 			return nil, fmt.Errorf("duplicate bootstrap identity")
 		}
-		id, err := types.ManagedNodeID(registrationUID)
+		id, err := opcontract.ManagedNodeID(registrationUID)
 		if err != nil {
 			return nil, err
 		}
@@ -984,12 +984,12 @@ type V1Alpha2BootstrapMember struct {
 
 // V1Alpha2BootstrapPlan is immutable genesis history, not current membership.
 type V1Alpha2BootstrapPlan struct {
-	ClusterID       types.ClusterID             `json:"clusterID"`
-	Members         []V1Alpha2BootstrapMember   `json:"members"`
-	PhysicalBinding string                      `json:"physicalBinding"`
-	EvidenceFormat  string                      `json:"evidenceFormat"`
-	Durability      types.ObjectStoreDurability `json:"durability"`
-	Reconfiguration bool                        `json:"reconfiguration"`
+	ClusterID       opcontract.ClusterID             `json:"clusterID"`
+	Members         []V1Alpha2BootstrapMember        `json:"members"`
+	PhysicalBinding string                           `json:"physicalBinding"`
+	EvidenceFormat  string                           `json:"evidenceFormat"`
+	Durability      opcontract.ObjectStoreDurability `json:"durability"`
+	Reconfiguration bool                             `json:"reconfiguration"`
 }
 
 // DecodeV1Alpha2BootstrapReport accepts only the bounded version-one public

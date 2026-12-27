@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -14,7 +14,7 @@ import (
 // to elect either one. Only certified replay through the seal decides that.
 type guardScale struct {
 	step   V1Alpha2ReplicaStep
-	next   []types.NodeID
+	next   []opcontract.NodeID
 	digest string
 }
 
@@ -26,9 +26,9 @@ type guardRepairPreemption struct {
 	configID        uint64
 	sequence        V1Alpha2RepairSequence
 	replacementUID  string
-	replacementNode types.NodeID
-	mid             []types.NodeID
-	final           []types.NodeID
+	replacementNode opcontract.NodeID
+	mid             []opcontract.NodeID
+	final           []opcontract.NodeID
 	digest          string
 }
 
@@ -49,7 +49,7 @@ func guardScaleState(s V1Alpha2StatusSnapshot) (*guardScale, error) {
 				expected = append(expected, r.Plan.Replacement.NodeID)
 				slices.Sort(expected)
 			} else {
-				expected = slices.DeleteFunc(expected, func(id types.NodeID) bool { return id == r.Plan.OldNodeID })
+				expected = slices.DeleteFunc(expected, func(id opcontract.NodeID) bool { return id == r.Plan.OldNodeID })
 			}
 			if !validGuardVoterIDs(expected) || !slices.Equal(expected, r.Plan.FinalVoterIDs) {
 				return nil, fmt.Errorf("guard scale repair does not identify the exact one-voter change")
@@ -62,11 +62,11 @@ func guardScaleState(s V1Alpha2StatusSnapshot) (*guardScale, error) {
 	return scale, nil
 }
 
-func (scale *guardScale) enrolledLearner(applied []types.NodeID) (types.NodeID, bool) {
+func (scale *guardScale) enrolledLearner(applied []opcontract.NodeID) (opcontract.NodeID, bool) {
 	if scale == nil || scale.step.To <= scale.step.From || len(scale.next) != len(applied)+1 {
 		return "", false
 	}
-	var learner types.NodeID
+	var learner opcontract.NodeID
 	for _, id := range scale.next {
 		if slices.Contains(applied, id) {
 			continue
@@ -89,14 +89,14 @@ func (stage guardStage) matchesDeployment(certified int, deployment int64) bool 
 		stage.scale != nil && guardWriterSpecReplicasValid(stage.Spec.Replicas) && int(stage.scale.step.From) == certified && int64(stage.scale.step.To) == deployment
 }
 
-func (scale *guardScale) probeHealth(results []v1alpha2ProbeResult, applied []types.NodeID) (int, int, bool, bool) {
-	for i, ids := range [][]types.NodeID{applied, scale.next} {
+func (scale *guardScale) probeHealth(results []v1alpha2ProbeResult, applied []opcontract.NodeID) (int, int, bool, bool) {
+	for i, ids := range [][]opcontract.NodeID{applied, scale.next} {
 		if len(ids) == 0 {
 			continue
 		}
 		var responses []v1alpha2ProbeResult
 		for _, res := range results {
-			if res.ok && res.status.ConfigID == scale.step.ConfigID+uint64(i) && slices.Contains(ids, types.NodeID(res.status.NodeID)) {
+			if res.ok && res.status.ConfigID == scale.step.ConfigID+uint64(i) && slices.Contains(ids, opcontract.NodeID(res.status.NodeID)) {
 				responses = append(responses, res)
 			}
 		}
@@ -124,7 +124,7 @@ func guardRepairPreemptionState(s V1Alpha2StatusSnapshot) (*guardRepairPreemptio
 	if r.Plan.Replacement.PodUID == "" || !validRepairText(string(r.Plan.Replacement.NodeID), 256) || !slices.Contains(ids, r.Plan.OldNodeID) || slices.Contains(ids, r.Plan.Replacement.NodeID) {
 		return nil, fmt.Errorf("guard closed repair does not identify a valid one-voter replacement")
 	}
-	var mid []types.NodeID
+	var mid []opcontract.NodeID
 	if seq == V1Alpha2RepairAddThenRemove {
 		mid = append(slices.Clone(ids), r.Plan.Replacement.NodeID)
 		slices.Sort(mid)
@@ -132,12 +132,12 @@ func guardRepairPreemptionState(s V1Alpha2StatusSnapshot) (*guardRepairPreemptio
 			return nil, fmt.Errorf("guard closed repair intermediate roster is invalid")
 		}
 	} else {
-		mid = slices.DeleteFunc(slices.Clone(ids), func(id types.NodeID) bool { return id == r.Plan.OldNodeID })
+		mid = slices.DeleteFunc(slices.Clone(ids), func(id opcontract.NodeID) bool { return id == r.Plan.OldNodeID })
 		if len(mid) < 2 {
 			return nil, fmt.Errorf("guard closed repair intermediate roster is invalid")
 		}
 	}
-	final := slices.DeleteFunc(slices.Clone(ids), func(id types.NodeID) bool { return id == r.Plan.OldNodeID })
+	final := slices.DeleteFunc(slices.Clone(ids), func(id opcontract.NodeID) bool { return id == r.Plan.OldNodeID })
 	final = append(final, r.Plan.Replacement.NodeID)
 	slices.Sort(final)
 	if !validGuardVoterIDs(final) || !slices.Equal(final, r.Plan.FinalVoterIDs) {
@@ -159,14 +159,14 @@ func (rp *guardRepairPreemption) matches(s V1Alpha2StatusSnapshot) bool {
 	return err == nil && (live == nil && rp == nil || live != nil && rp != nil && live.digest == rp.digest)
 }
 
-func (rp *guardRepairPreemption) probeHealth(results []v1alpha2ProbeResult, applied []types.NodeID) (int, int, bool, bool) {
-	for i, ids := range [][]types.NodeID{applied, rp.mid, rp.final} {
+func (rp *guardRepairPreemption) probeHealth(results []v1alpha2ProbeResult, applied []opcontract.NodeID) (int, int, bool, bool) {
+	for i, ids := range [][]opcontract.NodeID{applied, rp.mid, rp.final} {
 		if len(ids) == 0 {
 			continue
 		}
 		var responses []v1alpha2ProbeResult
 		for _, res := range results {
-			if res.ok && res.status.ConfigID == rp.configID+uint64(i) && slices.Contains(ids, types.NodeID(res.status.NodeID)) {
+			if res.ok && res.status.ConfigID == rp.configID+uint64(i) && slices.Contains(ids, opcontract.NodeID(res.status.NodeID)) {
 				responses = append(responses, res)
 			}
 		}
@@ -183,10 +183,10 @@ func (r beforeAckSealRequest) verifyMembership(current, frozen quepaxa.Cluster) 
 	if len(applied) == 0 {
 		applied = guardBootstrapVoterIDs(r.SourceBootstrap)
 	}
-	ids := func(c quepaxa.Cluster) []types.NodeID {
-		out := make([]types.NodeID, len(c.Members))
+	ids := func(c quepaxa.Cluster) []opcontract.NodeID {
+		out := make([]opcontract.NodeID, len(c.Members))
 		for i, m := range c.Members {
-			out[i] = types.NodeID(m.ID)
+			out[i] = opcontract.NodeID(m.ID)
 		}
 		slices.Sort(out)
 		return out
@@ -202,7 +202,7 @@ func (r beforeAckSealRequest) verifyMembership(current, frozen quepaxa.Cluster) 
 		}
 		valid = before && (frozen.ConfigID == 0 || next(frozen)) || next(current) && frozen.ConfigID == 0
 	} else if rp := r.repairPreemption; rp != nil {
-		matches := func(c quepaxa.Cluster, wantCfg uint64, wantIDs []types.NodeID) bool {
+		matches := func(c quepaxa.Cluster, wantCfg uint64, wantIDs []opcontract.NodeID) bool {
 			return len(wantIDs) != 0 && uint64(c.ConfigID) == wantCfg && slices.Equal(ids(c), wantIDs)
 		}
 		c0 := old && uint64(current.ConfigID) == rp.configID

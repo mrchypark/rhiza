@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"reflect"
 
-	storage "github.com/mrchypark/rhiza/internal/objstore"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 func isNoPVCImageUpgrade(spec V1Alpha2ClusterSpec, p V1Alpha2RuntimeProfile) bool {
@@ -353,7 +353,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	targetWriters := &guardWriters{kube: k, profile: targetProfile, sourceProfile: &sourceProfileCopy, source: source, target: stage}
 	intent.guardChecks = targetWriters
 	t := stage.Target
-	_, prefix, err := storage.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))
+	_, prefix, err := opcontract.ManagedNamespacePrefixes(source.Target.StorageRoot, ref.UID, 0, source.Target.Assignment.AssignmentID, string(source.Target.Bootstrap.ClusterID))
 	if err != nil {
 		return err
 	}
