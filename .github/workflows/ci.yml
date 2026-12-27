@@ -74,7 +74,14 @@ jobs:
                 ;;
             esac
             case "$f" in
-              sdk/rust/*|cmd/rhiza-ffi/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/operatorcontract/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
+              cmd/rhiza-ffi/*)
+                rust_hit=true
+                ;;
+              *_test.go)
+                ;;
+              pkg/operator/automatic*.go|pkg/operator/before_ack_recovery.go|pkg/operator/controller.go|pkg/operator/fencing*.go|pkg/operator/guard_access.go|pkg/operator/guard_bluegreen.go|pkg/operator/guard_controller.go|pkg/operator/guard_profile.go|pkg/operator/guard_sql_credential.go|pkg/operator/guard_successor.go|pkg/operator/guard_writers.go|pkg/operator/initializer_v1alpha2.go|pkg/operator/leader.go|pkg/operator/managed_production_v1alpha2.go|pkg/operator/managed_upgrade_v1alpha2.go|pkg/operator/mode_controller*.go|pkg/operator/partition_reader_controller.go|pkg/operator/replica_scale_controller.go|pkg/operator/transition.go|pkg/operator/workload_transition.go)
+                ;;
+              sdk/rust/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/operatorcontract/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
                 rust_hit=true
                 ;;
               */*)
@@ -756,7 +763,9 @@ jobs:
           printf 'go_changed=%s operator_changed=%s go-fast=%s go-tests=%s operator-tests=%s\n' \
             "$GO_CHANGED" "$OPERATOR_CHANGED" "$FAST" "$TESTS" "$OPERATOR"
           if [ "$GO_CHANGED" = "true" ]; then
-            test "$FAST" = success && test "$TESTS" = success && test "$OPERATOR" = success
+            test "$FAST" = success
+            test "$TESTS" = success
+            test "$OPERATOR" = success
             exit 0
           fi
           if [ "$OPERATOR_CHANGED" = "true" ]; then
