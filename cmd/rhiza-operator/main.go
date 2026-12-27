@@ -40,7 +40,7 @@ func main() {
 	}
 	namespace := flag.String("namespace", os.Getenv("POD_NAMESPACE"), "operator control namespace for leader election and the default watch")
 	watchNamespaces := flag.String("watch-namespaces", os.Getenv("RHIZA_OPERATOR_WATCH_NAMESPACES"), "comma-separated managed cluster namespaces, or *; defaults to the control namespace")
-	defaultConcurrency := 1
+	defaultConcurrency := 8
 	if raw := os.Getenv("RHIZA_OPERATOR_CONCURRENCY"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil {

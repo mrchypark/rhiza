@@ -181,9 +181,14 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 	if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
 		return zero, err
 	}
-	view, err := OpenReadOnlyViewForApplicationProtocol(ctx, bucket, source, 1, o.SourceBootstrap, policy, window, o.ApplicationProtocol, o.Reconfiguration, o.LocalGraphNodePropertyIndexes...)
-	if err != nil {
-		return zero, fmt.Errorf("verify managed source: %w", err)
+	var view *ReadOnlyView
+	if o.SealedSourceView != nil {
+		view = o.SealedSourceView
+	} else {
+		view, err = OpenReadOnlyViewForApplicationProtocol(ctx, bucket, source, 1, o.SourceBootstrap, policy, window, o.ApplicationProtocol, o.Reconfiguration, o.LocalGraphNodePropertyIndexes...)
+		if err != nil {
+			return zero, fmt.Errorf("verify managed source: %w", err)
+		}
 	}
 	head, err := decodeHead(view.CapturedHead())
 	if err != nil || !head.Sealed || head.SealOwner != sha256.Sum256([]byte(o.OperationID)) || !archiveHeadsEqual(head, reader.head) {
