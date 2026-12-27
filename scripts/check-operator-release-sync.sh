@@ -39,12 +39,19 @@ fi
 
 tag_version=${tag#operator-v}
 chart=deploy/helm/rhiza-operator/Chart.yaml
+core_manifest=sdk/rust/Cargo.toml
 
 chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' "$chart" | head -n 1)
 app_version=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?/\1/p' "$chart" | head -n 1)
+core_version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$core_manifest" | head -n 1)
 
 if [ -z "$chart_version" ] || [ -z "$app_version" ]; then
     echo "FAIL could not read version/appVersion from $chart" >&2
+    exit 1
+fi
+
+if [ -z "$core_version" ]; then
+    echo "FAIL could not read core version from $core_manifest" >&2
     exit 1
 fi
 
@@ -55,6 +62,13 @@ fi
 
 if [ "$app_version" != "v$tag_version" ]; then
     echo "FAIL $chart appVersion is $app_version, expected v$tag_version" >&2
+    exit 1
+fi
+
+op_minor=$(printf '%s\n' "$tag_version" | cut -d. -f1,2)
+core_minor=$(printf '%s\n' "$core_version" | cut -d. -f1,2)
+if [ "$op_minor" != "$core_minor" ]; then
+    echo "FAIL operator minor $op_minor ($tag) differs from core minor $core_minor ($core_version); align major.minor for compatibility and bump patch independently for bug fixes" >&2
     exit 1
 fi
 

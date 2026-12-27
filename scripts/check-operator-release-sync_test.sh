@@ -36,4 +36,13 @@ if sh scripts/check-release-sync.sh "operator-v$chart_version" 2>/dev/null; then
     exit 1
 fi
 
-echo "OK release-sync separation tests passed"
+# 6. Verify major.minor compatibility alignment between core and operator.
+core_version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
+op_minor=$(printf '%s\n' "$chart_version" | cut -d. -f1,2)
+core_minor=$(printf '%s\n' "$core_version" | cut -d. -f1,2)
+if [ "$op_minor" != "$core_minor" ]; then
+    echo "FAIL current core minor ($core_minor) and operator minor ($op_minor) are out of sync" >&2
+    exit 1
+fi
+
+echo "OK release-sync separation and minor-compatibility tests passed"

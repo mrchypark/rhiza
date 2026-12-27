@@ -46,8 +46,18 @@ Local functional tests are appropriate. Do not use Google Cloud Build.
 
 ## Release PRs and CI
 
-Core (`v<version>`) and Operator (`operator-v<version>`) releases are versioned
-and released independently:
+Core (`v<major>.<minor>.<patch>`) and Operator
+(`operator-v<major>.<minor>.<patch>`) share `<major>.<minor>` for
+compatibility and bump `<patch>` independently for bug fixes:
+
+- **Compatibility & versioning policy**:
+  - **Minor (`X.Y`)**: kept aligned between core (`sdk/rust/Cargo.toml`) and
+    operator (`deploy/helm/rhiza-operator/Chart.yaml`) as the compatibility
+    boundary. Both `check-release-sync.sh` and `check-operator-release-sync.sh`
+    enforce matching `<major>.<minor>`.
+  - **Patch (`Z`)**: bumped independently for bug fixes (e.g., operator-only
+    patch `operator-v0.55.3` while core stays at `v0.55.2`, or core-only patch
+    `v0.55.3` while operator stays at `operator-v0.55.3`).
 
 - **Core / SDK release (`v<version>`)**:
   - Prepare on a `chore/prepare-v<version>` or `feature/prepare-v<version>`

@@ -51,6 +51,19 @@ if [ "$tag_version" != "$manifest_version" ]; then
     exit 1
 fi
 
+chart=deploy/helm/rhiza-operator/Chart.yaml
+chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' "$chart" | head -n 1)
+if [ -z "$chart_version" ]; then
+    echo "FAIL could not read operator chart version from $chart" >&2
+    exit 1
+fi
+core_minor=$(printf '%s\n' "$tag_version" | cut -d. -f1,2)
+op_minor=$(printf '%s\n' "$chart_version" | cut -d. -f1,2)
+if [ "$core_minor" != "$op_minor" ]; then
+    echo "FAIL core minor $core_minor ($tag) differs from operator minor $op_minor ($chart_version); align major.minor for compatibility and bump patch independently for bug fixes" >&2
+    exit 1
+fi
+
 if ! body=$(curl -fsS -H 'User-Agent: rhiza-release-sync' "https://crates.io/api/v1/crates/$crate/$tag_version"); then
     echo "FAIL $crate $tag_version is not visible on crates.io; publish the crate before tagging it" >&2
     exit 1
