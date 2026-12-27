@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "Dockerfile.operator"
+      - ".dockerignore"
       - "operator/**"
       - "cmd/rhiza-ha-init/**"
       - "pkg/operator/**"
@@ -12,13 +13,14 @@ on:
       - "pkg/managedbootstrap/**"
       - "internal/**"
       - "deploy/**"
+      - "!deploy/**/*.md"
       - "go.mod"
       - "go.sum"
       - "scripts/test-operator-image.sh"
       - "scripts/test-operator-image-test.sh"
   push:
     tags:
-      - "operator-v*"
+      - "operator/v*"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -107,7 +109,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   release-image:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator/v')
     needs: image
     strategy:
       fail-fast: true
@@ -138,7 +140,7 @@ jobs:
           case "$ARCH:$(uname -m)" in amd64:x86_64|arm64:aarch64) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
-          test "$RELEASE_TAG" = "operator-v$version"
+          test "$RELEASE_TAG" = "operator/v$version"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/operator-release-$ARCH"
           printf 'EVIDENCE=%s/operator-release-%s\n' "$RUNNER_TEMP" "$ARCH" >> "$GITHUB_ENV"
@@ -213,7 +215,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator/v')
     needs: release-image
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -234,13 +236,13 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
-      - name: Resolve OCI image tags from operator-v* git tag
+      - name: Resolve OCI image tags from operator/v* git tag
         id: tagmeta
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          version="${RELEASE_TAG#operator-v}"
+          version="${RELEASE_TAG#operator/v}"
           test -n "$version"
           printf 'image_tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
           case "$version" in
@@ -307,7 +309,7 @@ jobs:
           retention-days: 14
 
   publish-chart:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/operator/v')
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -328,7 +330,7 @@ jobs:
           set -eu
           chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
           app_version=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
-          test "$RELEASE_TAG" = "operator-v$chart_version"
+          test "$RELEASE_TAG" = "operator/v$chart_version"
           test "v$chart_version" = "$app_version"
       - name: Package and push Helm chart to GHCR
         env:

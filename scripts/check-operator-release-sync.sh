@@ -1,8 +1,9 @@
 #!/bin/sh
-# Verify that an operator release tag (operator-v<version>), Helm Chart.yaml,
-# operator manifests, kustomization, and CRD copies agree.
+# Verify that an operator release tag (operator/v<version>), Helm Chart.yaml,
+# operator/go.mod core dependency, operator manifests, kustomization, and CRD
+# copies agree.
 #
-# Usage: scripts/check-operator-release-sync.sh [--allow-untagged] [operator-v<version>]
+# Usage: scripts/check-operator-release-sync.sh [--allow-untagged] [operator/v<version>]
 set -eu
 
 allow_untagged=0
@@ -16,16 +17,16 @@ cd "$repo_root"
 
 tag=${1:-}
 if [ -z "$tag" ]; then
-    tag=$(git describe --exact-match --tags --match 'operator-v*' 2>/dev/null) || {
-        echo "FAIL no operator-v* tag points at HEAD; pass the operator release tag explicitly" >&2
+    tag=$(git describe --exact-match --tags --match 'operator/v*' 2>/dev/null) || {
+        echo "FAIL no operator/v* tag points at HEAD; pass the operator release tag explicitly" >&2
         exit 1
     }
 fi
 
 case "$tag" in
-    operator-v[0-9]*) ;;
+    operator/v[0-9]*) ;;
     *)
-        echo "FAIL $tag is not an operator release tag (expected operator-v<version>)" >&2
+        echo "FAIL $tag is not an operator release tag (expected operator/v<version>)" >&2
         exit 1
         ;;
 esac
@@ -37,7 +38,7 @@ if [ "$allow_untagged" -eq 0 ]; then
     fi
 fi
 
-tag_version=${tag#operator-v}
+tag_version=${tag#operator/v}
 chart=deploy/helm/rhiza-operator/Chart.yaml
 core_manifest=sdk/rust/Cargo.toml
 
@@ -76,6 +77,27 @@ if ! jq -e --arg op "$op_minor" --arg core "$core_minor" \
     '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
     "$compat" >/dev/null; then
     echo "FAIL compatibility matrix $compat does not map operator minor $op_minor ($tag) to core minor $core_minor ($core_version)" >&2
+    exit 1
+fi
+
+operator_gomod=operator/go.mod
+if [ ! -f "$operator_gomod" ]; then
+    echo "FAIL missing operator submodule $operator_gomod" >&2
+    exit 1
+fi
+op_core_req=$(sed -nE 's/^[[:space:]]*require[[:space:]]+github\.com\/mrchypark\/rhiza[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*)$/\1/p' "$operator_gomod" | head -n 1)
+if [ -z "$op_core_req" ]; then
+    op_core_req=$(sed -nE 's/^[[:space:]]*github\.com\/mrchypark\/rhiza[[:space:]]+v([0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*)$/\1/p' "$operator_gomod" | head -n 1)
+fi
+if [ -z "$op_core_req" ]; then
+    echo "FAIL could not read github.com/mrchypark/rhiza core requirement from $operator_gomod" >&2
+    exit 1
+fi
+op_core_req_minor=$(printf '%s\n' "$op_core_req" | cut -d. -f1,2)
+if ! jq -e --arg op "$op_minor" --arg core "$op_core_req_minor" \
+    '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
+    "$compat" >/dev/null; then
+    echo "FAIL $operator_gomod requires rhiza v$op_core_req (minor $op_core_req_minor), which is not in $compat for operator minor $op_minor" >&2
     exit 1
 fi
 

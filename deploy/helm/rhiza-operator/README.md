@@ -31,7 +31,7 @@ pass credentials as chart values. Operator readiness is not a quorum test.
 ## Compatibility
 
 The Helm chart version and `appVersion` (`rhiza-operator` image tag) always
-match (`0.1.x` ↔ `v0.1.x`, git tag `operator-v0.1.x`). Supported Rhiza core
+match (`0.1.x` ↔ `v0.1.x`, git tag `operator/v0.1.x`). Supported Rhiza core
 minor versions are tracked in
 [`deploy/operator/compatibility.json`](../../operator/compatibility.json):
 

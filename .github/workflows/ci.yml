@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       go: ${{ steps.filter.outputs.go }}
+      operator: ${{ steps.filter.outputs.operator }}
       rust: ${{ steps.filter.outputs.rust }}
       containers: ${{ steps.filter.outputs.containers }}
     steps:
@@ -43,11 +44,13 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             if [ "$EVENT_NAME" = "push" ] && [[ "$HEAD_COMMIT_MSG" == "chore: prepare synchronized v"* || "$HEAD_COMMIT_MSG" == "chore(release): prepare "* || "$HEAD_COMMIT_MSG" == "Prepare synchronized "* || "$HEAD_COMMIT_MSG" == "Prepare operator "* ]]; then
               echo "go=false" >> "$GITHUB_OUTPUT"
+              echo "operator=false" >> "$GITHUB_OUTPUT"
               echo "rust=false" >> "$GITHUB_OUTPUT"
               echo "containers=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "operator=true" >> "$GITHUB_OUTPUT"
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "containers=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -56,17 +59,29 @@ jobs:
           head="${{ github.event.pull_request.head.sha }}"
           changed=$(git diff --name-only "$base" "$head")
           go_hit=false
+          operator_hit=false
           rust_hit=false
           container_hit=false
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             case "$f" in
-              *.go|go.mod|go.sum|operator/*|Dockerfile|.github/workflows/ci.yml|scripts/*|e2e/*)
+              operator/*)
+                operator_hit=true
+                ;;
+              *.go|go.mod|go.sum|Dockerfile|.github/workflows/ci.yml|scripts/*|e2e/*)
                 go_hit=true
+                operator_hit=true
                 ;;
             esac
             case "$f" in
-              sdk/rust/*|cmd/rhiza-ffi/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/operatorcontract/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
+              cmd/rhiza-ffi/*)
+                rust_hit=true
+                ;;
+              *_test.go)
+                ;;
+              pkg/operator/automatic*.go|pkg/operator/before_ack_recovery.go|pkg/operator/controller.go|pkg/operator/fencing*.go|pkg/operator/guard_access.go|pkg/operator/guard_bluegreen.go|pkg/operator/guard_controller.go|pkg/operator/guard_profile.go|pkg/operator/guard_sql_credential.go|pkg/operator/guard_successor.go|pkg/operator/guard_writers.go|pkg/operator/initializer_v1alpha2.go|pkg/operator/leader.go|pkg/operator/managed_production_v1alpha2.go|pkg/operator/managed_upgrade_v1alpha2.go|pkg/operator/mode_controller*.go|pkg/operator/partition_reader_controller.go|pkg/operator/replica_scale_controller.go|pkg/operator/transition.go|pkg/operator/workload_transition.go)
+                ;;
+              sdk/rust/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/operatorcontract/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
                 rust_hit=true
                 ;;
               */*)
@@ -76,7 +91,9 @@ jobs:
                 ;;
             esac
             case "$f" in
-              Dockerfile*|.dockerignore|go.mod|go.sum|cmd/*|pkg/*|internal/*|operator/*|scripts/test-dockerignore-build-context.sh|.github/workflows/ci.yml)
+              operator/*|Dockerfile.operator|Dockerfile.managed-ffi-contract)
+                ;;
+              Dockerfile|.dockerignore|go.mod|go.sum|cmd/*|pkg/*|internal/*|scripts/test-dockerignore-build-context.sh|.github/workflows/ci.yml)
                 container_hit=true
                 ;;
               */*)
@@ -87,6 +104,7 @@ jobs:
             esac
           done <<< "$changed"
           echo "go=$go_hit" >> "$GITHUB_OUTPUT"
+          echo "operator=$operator_hit" >> "$GITHUB_OUTPUT"
           echo "rust=$rust_hit" >> "$GITHUB_OUTPUT"
           echo "containers=$container_hit" >> "$GITHUB_OUTPUT"
 
@@ -708,25 +726,53 @@ jobs:
           fi
           ~/.local/share/rhiza-govulncheck/govulncheck ./...
 
-  # Keep the required check red if either matrix fails, is skipped or is cancelled.
+  operator-tests:
+    needs: changes
+    if: needs.changes.outputs.operator == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: |
+            go.sum
+            operator/go.sum
+      - name: Vet and test operator submodule
+        working-directory: operator
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  # Keep the required check red if any active lane fails, is skipped or is cancelled.
   go:
     if: ${{ !cancelled() }}
-    needs: [changes, go-fast, go-tests]
+    needs: [changes, go-fast, go-tests, operator-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require all Go lanes to succeed
+      - name: Require all active Go lanes to succeed
         env:
           GO_CHANGED: ${{ needs.changes.outputs.go }}
+          OPERATOR_CHANGED: ${{ needs.changes.outputs.operator }}
           FAST: ${{ needs.go-fast.result }}
           TESTS: ${{ needs.go-tests.result }}
+          OPERATOR: ${{ needs.operator-tests.result }}
         run: |
-          printf 'go_changed=%s go-fast=%s go-tests=%s\n' "$GO_CHANGED" "$FAST" "$TESTS"
-          if [ "$GO_CHANGED" != "true" ]; then
-            echo "No Go changes detected; skipping Go lanes."
+          printf 'go_changed=%s operator_changed=%s go-fast=%s go-tests=%s operator-tests=%s\n' \
+            "$GO_CHANGED" "$OPERATOR_CHANGED" "$FAST" "$TESTS" "$OPERATOR"
+          if [ "$GO_CHANGED" = "true" ]; then
+            test "$FAST" = success
+            test "$TESTS" = success
+            test "$OPERATOR" = success
             exit 0
           fi
-          test "$FAST" = success && test "$TESTS" = success
+          if [ "$OPERATOR_CHANGED" = "true" ]; then
+            test "$OPERATOR" = success
+            exit 0
+          fi
+          echo "No Go or operator changes detected; skipping Go lanes."
 
   containers-build:
     needs: changes
@@ -735,14 +781,13 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [rhiza, operator]
+        image: [rhiza]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: Prepare container test tools
-        if: matrix.image == 'rhiza'
         run: |
           awk '
             { print }
@@ -753,10 +798,8 @@ jobs:
             END { if (matched != 1) exit 1 }
           ' Dockerfile > "$RUNNER_TEMP/Dockerfile.ci"
       - name: Dockerignore build context
-        if: matrix.image == 'rhiza'
         run: sh scripts/test-dockerignore-build-context.sh
       - uses: docker/build-push-action@v6
-        if: matrix.image == 'rhiza'
         with:
           context: .
           file: ${{ runner.temp }}/Dockerfile.ci
@@ -764,15 +807,6 @@ jobs:
           tags: rhiza:ci
           cache-from: type=gha,scope=ci-rhiza
           cache-to: type=gha,mode=max,scope=ci-rhiza
-      - uses: docker/build-push-action@v6
-        if: matrix.image == 'operator'
-        with:
-          context: .
-          file: Dockerfile.operator
-          push: false
-          tags: rhiza-operator:ci
-          cache-from: type=gha,scope=ci-operator
-          cache-to: type=gha,mode=max,scope=ci-operator
 
   containers:
     if: ${{ !cancelled() }}
