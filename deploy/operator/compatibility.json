@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "matrix": [
+    {
+      "operatorMinor": "0.1",
+      "supportedCoreMinors": ["0.55"],
+      "notes": "Independent operator release series (operator-v0.1.x / Helm chart 0.1.x) for Rhiza v1alpha2."
+    },
+    {
+      "operatorMinor": "0.55",
+      "supportedCoreMinors": ["0.55"],
+      "notes": "Legacy synchronized operator release series prior to independent operator-v0.1.0 versioning."
+    }
+  ]
+}

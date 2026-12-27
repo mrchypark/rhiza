@@ -28,6 +28,18 @@ installation. Match the CR namespace to the release and separately pin
 the profile InitImage and workload image to the tested version. Never
 pass credentials as chart values. Operator readiness is not a quorum test.
 
+## Compatibility
+
+The Helm chart version and `appVersion` (`rhiza-operator` image tag) always
+match (`0.1.x` ↔ `v0.1.x`, git tag `operator-v0.1.x`). Supported Rhiza core
+minor versions are tracked in
+[`deploy/operator/compatibility.json`](../../operator/compatibility.json):
+
+| Operator / Helm Chart | Supported Rhiza Core |
+| --- | --- |
+| `0.1.x` | `0.55.x` |
+| `0.55.x` (legacy) | `0.55.x` |
+
 ## Upgrades
 
 The RhizaCluster CRD is shared cluster-wide. Helm installs

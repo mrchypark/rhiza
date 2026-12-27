@@ -46,18 +46,25 @@ Local functional tests are appropriate. Do not use Google Cloud Build.
 
 ## Release PRs and CI
 
-Core (`v<major>.<minor>.<patch>`) and Operator
-(`operator-v<major>.<minor>.<patch>`) share `<major>.<minor>` for
-compatibility and bump `<patch>` independently for bug fixes:
+Core (`v<major>.<minor>.<patch>`) and Operator + Helm Chart
+(`operator-v<major>.<minor>.<patch>`, starting independently at `0.1.0`) have
+independent semantic versions, and compatibility between Operator minor versions
+and Core minor versions is tracked in a matrix:
 
-- **Compatibility & versioning policy**:
-  - **Minor (`X.Y`)**: kept aligned between core (`sdk/rust/Cargo.toml`) and
-    operator (`deploy/helm/rhiza-operator/Chart.yaml`) as the compatibility
-    boundary. Both `check-release-sync.sh` and `check-operator-release-sync.sh`
-    enforce matching `<major>.<minor>`.
-  - **Patch (`Z`)**: bumped independently for bug fixes (e.g., operator-only
-    patch `operator-v0.55.3` while core stays at `v0.55.2`, or core-only patch
-    `v0.55.3` while operator stays at `operator-v0.55.3`).
+- **Compatibility matrix (`deploy/operator/compatibility.json`)**:
+  - Maps each `operatorMinor` (e.g. `"0.1"`) to its `supportedCoreMinors`
+    (e.g. `["0.55"]`).
+  - Operator image version and Helm Chart version (`deploy/helm/rhiza-operator/Chart.yaml`)
+    always match (`version: X.Y.Z`, `appVersion: "vX.Y.Z"`, git tag `operator-vX.Y.Z`).
+  - When Core bumps a minor version (e.g. `v0.56.0`) and remains compatible with
+    Operator `0.1.x`, keep Operator at `0.1.x` and add `"0.56"` to `0.1`'s
+    `supportedCoreMinors` in `deploy/operator/compatibility.json` (and update
+    the compatibility tables in `deploy/operator/README.md` /
+    `deploy/helm/rhiza-operator/README.md`).
+  - Bug fixes bump `<patch>` independently on whichever side changed (Core
+    `v0.55.x` vs Operator `operator-v0.1.x`).
+  - Both `scripts/check-release-sync.sh` and
+    `scripts/check-operator-release-sync.sh` enforce the matrix.
 
 - **Core / SDK release (`v<version>`)**:
   - Prepare on a `chore/prepare-v<version>` or `feature/prepare-v<version>`

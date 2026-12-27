@@ -36,13 +36,22 @@ if sh scripts/check-release-sync.sh "operator-v$chart_version" 2>/dev/null; then
     exit 1
 fi
 
-# 6. Verify major.minor compatibility alignment between core and operator.
+# 6. Verify compatibility matrix maps current operator minor and independent 0.1
+#    minor to the current core minor, and rejects unmapped core minors.
 core_version=$(sed -n 's/^version = "\(.*\)"/\1/p' sdk/rust/Cargo.toml | head -n 1)
 op_minor=$(printf '%s\n' "$chart_version" | cut -d. -f1,2)
 core_minor=$(printf '%s\n' "$core_version" | cut -d. -f1,2)
-if [ "$op_minor" != "$core_minor" ]; then
-    echo "FAIL current core minor ($core_minor) and operator minor ($op_minor) are out of sync" >&2
+jq -e --arg op "$op_minor" --arg core "$core_minor" \
+    '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
+    deploy/operator/compatibility.json >/dev/null
+jq -e --arg core "$core_minor" \
+    '.matrix[] | select(.operatorMinor == "0.1") | .supportedCoreMinors | index($core) != null' \
+    deploy/operator/compatibility.json >/dev/null
+if jq -e --arg op "$op_minor" \
+    '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index("99.99") != null' \
+    deploy/operator/compatibility.json >/dev/null; then
+    echo "FAIL compatibility matrix unexpectedly matched unmapped core minor 99.99" >&2
     exit 1
 fi
 
-echo "OK release-sync separation and minor-compatibility tests passed"
+echo "OK release-sync separation and compatibility matrix tests passed"

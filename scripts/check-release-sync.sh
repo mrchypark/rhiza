@@ -59,8 +59,15 @@ if [ -z "$chart_version" ]; then
 fi
 core_minor=$(printf '%s\n' "$tag_version" | cut -d. -f1,2)
 op_minor=$(printf '%s\n' "$chart_version" | cut -d. -f1,2)
-if [ "$core_minor" != "$op_minor" ]; then
-    echo "FAIL core minor $core_minor ($tag) differs from operator minor $op_minor ($chart_version); align major.minor for compatibility and bump patch independently for bug fixes" >&2
+compat=deploy/operator/compatibility.json
+if [ ! -f "$compat" ]; then
+    echo "FAIL missing compatibility matrix $compat" >&2
+    exit 1
+fi
+if ! jq -e --arg op "$op_minor" --arg core "$core_minor" \
+    '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
+    "$compat" >/dev/null; then
+    echo "FAIL compatibility matrix $compat does not list core minor $core_minor ($tag) under operator minor $op_minor ($chart_version)" >&2
     exit 1
 fi
 
