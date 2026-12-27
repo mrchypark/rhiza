@@ -783,7 +783,9 @@ func resumeVerifiedBeforeAckCut(ctx context.Context, store *V1Alpha2StatusStore,
 
 // verifyBeforeAckCutoverReady performs the final pre-cutover check on an
 // already-verified, sealed-source, target-consumed transition without replaying
-// the full sealed S3 WAL again.
+// the full sealed S3 WAL again, while still revalidating the target checkpoint
+// via VerifyGenerationAnchorForPolicy so missing or corrupted target checkpoint
+// blocks cannot pass final cutover.
 func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, result V1Alpha2BeforeAckResult) error {
 	if result.AnchorHash == ([32]byte{}) {
 		return fmt.Errorf("incomplete managed target verification")
@@ -794,6 +796,22 @@ func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore
 	}
 	if !ok || got.OperationID != result.OperationID || got.TargetPrefix != result.TargetPrefix || got.AnchorHash != result.AnchorHash || got.Cut != result.Cut {
 		return fmt.Errorf("recovery result differs from live transition")
+	}
+	a, err := LoadV1Alpha2Admission(ctx, store, req.Source)
+	if err != nil {
+		return err
+	}
+	r, err := req.bindTarget(a)
+	if err != nil {
+		return err
+	}
+	policy, _, err := types.ManagedApplicationPolicy(r.SourceBootstrap.EvidenceFormat)
+	if err != nil {
+		return err
+	}
+	options := r.forkOptions(result.OperationID)
+	if _, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, r.TargetPrefix, options.TargetMembership, result.AnchorHash, policy, r.graphIndexes...); err != nil {
+		return err
 	}
 	return nil
 }
