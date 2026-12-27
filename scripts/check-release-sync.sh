@@ -19,8 +19,8 @@ cd "$repo_root"
 
 tag=${1:-}
 if [ -z "$tag" ]; then
-    tag=$(git describe --exact-match --tags 2>/dev/null) || {
-        echo "FAIL no tag points at HEAD; pass the release tag explicitly" >&2
+    tag=$(git describe --exact-match --tags --match 'v[0-9]*' 2>/dev/null) || {
+        echo "FAIL no core v* tag points at HEAD; pass the release tag explicitly" >&2
         exit 1
     }
 fi

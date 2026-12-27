@@ -69,10 +69,10 @@ jobs:
           RELEASE_IMAGE: ${{ inputs.image }}
         run: |
           set -eu
-          printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          printf '%s\n' "$RELEASE_TAG" | grep -Eq '^(operator-)?v[0-9]+\.[0-9]+\.[0-9]+$'
           printf '%s\n' "$RELEASE_IMAGE" | grep -Eq '^ghcr\.io/mrchypark/rhiza-operator@sha256:[0-9a-f]{64}$'
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,publishedAt | jq -e '.isDraft==false and .publishedAt!=null'
-          test "$(git describe --tags --exact-match)" = "$RELEASE_TAG"
+          test "$(git describe --tags --exact-match --match "$RELEASE_TAG")" = "$RELEASE_TAG"
           if ! grep -Fxq 'managed_manual_proof=vcluster' scripts/test-ha-managed-cluster-chaos.sh ||
              ! grep -Fq 'vcluster|direct-host) managed_verify_first_manual_pod_fault' scripts/ha-managed-bootstrap-fixture.sh; then
             echo 'release tag does not contain the reference-host manual evidence path; refusing cluster execution' >&2
