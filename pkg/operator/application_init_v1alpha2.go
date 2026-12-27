@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 // V1Alpha2ApplicationInitPlan identifies shared genesis inputs, not a member's
@@ -77,8 +77,8 @@ func validInitDigest(s string) bool {
 	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s
 }
 func validateV1Alpha2ApplicationInitPlan(p V1Alpha2ApplicationInitPlan, ref V1Alpha2ClusterRef, g v1alpha2Genesis) error {
-	if p.ApplicationProtocol != "" && p.ApplicationProtocol != types.ManagedApplicationProtocolSQLKV {
-		if _, _, err := types.ManagedApplicationPolicy(p.ApplicationProtocol); err != nil {
+	if p.ApplicationProtocol != "" && p.ApplicationProtocol != opcontract.ManagedApplicationProtocolSQLKV {
+		if _, _, err := opcontract.ManagedApplicationPolicy(p.ApplicationProtocol); err != nil {
 			return fmt.Errorf("unsupported initialization protocol")
 		}
 	}

@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 type guardStage struct {
@@ -84,16 +84,16 @@ func activeGuardReplicaSet(items []object, deploymentUID, depRevision string, de
 	return active, activeUID, nil
 }
 
-func guardBootstrapVoterIDs(boot V1Alpha2BootstrapPlan) []types.NodeID {
-	ids := make([]types.NodeID, 0, len(boot.Members))
+func guardBootstrapVoterIDs(boot V1Alpha2BootstrapPlan) []opcontract.NodeID {
+	ids := make([]opcontract.NodeID, 0, len(boot.Members))
 	for _, member := range boot.Members {
-		ids = append(ids, types.NodeID(member.Member.ID))
+		ids = append(ids, opcontract.NodeID(member.Member.ID))
 	}
 	slices.Sort(ids)
 	return ids
 }
 
-func validGuardVoterIDs(ids []types.NodeID) bool {
+func validGuardVoterIDs(ids []opcontract.NodeID) bool {
 	if len(ids) < 3 || len(ids) > 64 {
 		return false
 	}
@@ -105,7 +105,7 @@ func validGuardVoterIDs(ids []types.NodeID) bool {
 	return true
 }
 
-func guardExpectedVoterIDs(t V1Alpha2BeforeAckTarget) []types.NodeID {
+func guardExpectedVoterIDs(t V1Alpha2BeforeAckTarget) []opcontract.NodeID {
 	if len(t.VoterIDs) != 0 {
 		ids := slices.Clone(t.VoterIDs)
 		slices.Sort(ids)
@@ -336,7 +336,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) {
 		return nil, fmt.Errorf("writer inventory incomplete")
 	}
-	roster := make(map[types.NodeID]bool, len(expectedIDs))
+	roster := make(map[opcontract.NodeID]bool, len(expectedIDs))
 	for _, id := range expectedIDs {
 		roster[id] = true
 	}
@@ -346,8 +346,8 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	for _, pod := range pods.Items {
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
-		nodeID, idErr := types.ManagedNodeID(uid)
-		id := types.NodeID(nodeID)
+		nodeID, idErr := opcontract.ManagedNodeID(uid)
+		id := opcontract.NodeID(nodeID)
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
 		labelsOK := str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
@@ -550,7 +550,7 @@ func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTar
 	}
 	podURLs := make(map[string]string, len(pods))
 	for _, pod := range pods {
-		id, err := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
+		id, err := opcontract.ManagedNodeID(str(nested(pod, "metadata", "uid")))
 		if err != nil {
 			return err
 		}
@@ -563,7 +563,7 @@ func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTar
 	var confirmedConfig uint64
 	var confirmedMembers []network.VoterRecoveryMember
 	for _, pod := range pods {
-		id, _ := types.ManagedNodeID(str(nested(pod, "metadata", "uid")))
+		id, _ := opcontract.ManagedNodeID(str(nested(pod, "metadata", "uid")))
 		status, ok := probe(ctx, pod, t.Bootstrap.ClusterID, id, token)
 		if !ok || !status.Ready || !status.Quorum || status.Durability != string(t.Bootstrap.Durability) || status.AppliedTip < tip || status.CertifiedTip < tip {
 			return ErrV1Alpha2BootstrapPending

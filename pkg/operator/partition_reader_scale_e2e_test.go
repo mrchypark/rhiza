@@ -33,29 +33,29 @@ type probeMetrics struct {
 }
 
 type phaseReport struct {
-	Phase                  string         `json:"phase"`
-	DesiredReaders         int32          `json:"desired_readers"`
-	ReadyReaders           int            `json:"ready_readers"`
-	WindowSeconds          float64        `json:"window_seconds"`
-	VoterReplicas          int32          `json:"voter_replicas"`
-	VoterReadyReplicas     int32          `json:"voter_ready_replicas"`
-	VoterPodUIDs           []string       `json:"voter_pod_uids"`
-	VoterRestarts          int32          `json:"voter_restarts"`
-	SourceRequests         uint64         `json:"source_requests_total"`
-	SourceRequestsDelta    uint64         `json:"source_requests_delta"`
-	SourceRequestsPerSec   float64        `json:"source_requests_per_sec"`
-	SourceBytesSent        uint64         `json:"source_bytes_sent_total"`
-	SourceBytesSentDelta   uint64         `json:"source_bytes_sent_delta"`
-	SourceBytesSentPerSec  float64        `json:"source_bytes_sent_per_sec"`
-	SourceRSSBytes         uint64         `json:"source_rss_bytes"`
-	SourceCPUSeconds       float64        `json:"source_cpu_seconds"`
-	ReaderSyncsTotal       uint64         `json:"reader_syncs_total"`
-	ReaderErrorsTotal      uint64         `json:"reader_errors_total"`
-	ReaderBytesReceived    uint64         `json:"reader_bytes_received_total"`
-	ReaderRSSBytesTotal    uint64         `json:"reader_rss_bytes_total"`
-	ReaderCPUSeconds       float64        `json:"reader_cpu_seconds_total"`
-	Readers                []probeMetrics `json:"readers"`
-	Timestamp              time.Time      `json:"timestamp"`
+	Phase                 string         `json:"phase"`
+	DesiredReaders        int32          `json:"desired_readers"`
+	ReadyReaders          int            `json:"ready_readers"`
+	WindowSeconds         float64        `json:"window_seconds"`
+	VoterReplicas         int32          `json:"voter_replicas"`
+	VoterReadyReplicas    int32          `json:"voter_ready_replicas"`
+	VoterPodUIDs          []string       `json:"voter_pod_uids"`
+	VoterRestarts         int32          `json:"voter_restarts"`
+	SourceRequests        uint64         `json:"source_requests_total"`
+	SourceRequestsDelta   uint64         `json:"source_requests_delta"`
+	SourceRequestsPerSec  float64        `json:"source_requests_per_sec"`
+	SourceBytesSent       uint64         `json:"source_bytes_sent_total"`
+	SourceBytesSentDelta  uint64         `json:"source_bytes_sent_delta"`
+	SourceBytesSentPerSec float64        `json:"source_bytes_sent_per_sec"`
+	SourceRSSBytes        uint64         `json:"source_rss_bytes"`
+	SourceCPUSeconds      float64        `json:"source_cpu_seconds"`
+	ReaderSyncsTotal      uint64         `json:"reader_syncs_total"`
+	ReaderErrorsTotal     uint64         `json:"reader_errors_total"`
+	ReaderBytesReceived   uint64         `json:"reader_bytes_received_total"`
+	ReaderRSSBytesTotal   uint64         `json:"reader_rss_bytes_total"`
+	ReaderCPUSeconds      float64        `json:"reader_cpu_seconds_total"`
+	Readers               []probeMetrics `json:"readers"`
+	Timestamp             time.Time      `json:"timestamp"`
 }
 
 func newEnvKubernetesClient(t *testing.T) *Kubernetes {

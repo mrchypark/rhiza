@@ -15,15 +15,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	objectstore "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 type V1Alpha2RepairMember struct {
 	PodName   string            `json:"podName"`
 	PodUID    string            `json:"podUID"`
-	NodeID    types.NodeID      `json:"nodeID"`
+	NodeID    opcontract.NodeID `json:"nodeID"`
 	PublicKey quepaxa.PublicKey `json:"publicKey"`
 	PeerURL   string            `json:"peerURL"`
 }
@@ -61,11 +60,11 @@ type V1Alpha2RepairPlan struct {
 	StorageID           string                 `json:"storageID"`
 	ExpectedConfigID    uint64                 `json:"expectedConfigID"`
 	ExpectedAbortSlot   uint64                 `json:"expectedAbortSlot"`
-	OldNodeID           types.NodeID           `json:"oldNodeID"`
+	OldNodeID           opcontract.NodeID      `json:"oldNodeID"`
 	OldWALIdentity      string                 `json:"oldWALIdentity"`
 	Replacement         V1Alpha2RepairMember   `json:"replacement"`
 	BootstrapPlanDigest string                 `json:"bootstrapPlanDigest"`
-	FinalVoterIDs       []types.NodeID         `json:"finalVoterIDs"`
+	FinalVoterIDs       []opcontract.NodeID    `json:"finalVoterIDs"`
 }
 
 func (p V1Alpha2RepairPlan) Digest() string {
@@ -77,15 +76,15 @@ func (p V1Alpha2RepairPlan) Digest() string {
 // or abort to this handoff. The status helper does not verify consensus proof;
 // a trusted host must verify the retained operation/terminal before calling it.
 type V1Alpha2RepairCompletion struct {
-	OperationID       string         `json:"operationID"`
-	PlanDigest        string         `json:"planDigest"`
-	ExpectedConfigID  uint64         `json:"expectedConfigID"`
-	ExpectedAbortSlot uint64         `json:"expectedAbortSlot"`
-	Kind              string         `json:"kind"`
-	ConfigID          uint64         `json:"configID"`
-	Slot              uint64         `json:"slot"`
-	Hash              string         `json:"hash"`
-	FinalVoterIDs     []types.NodeID `json:"finalVoterIDs,omitempty"`
+	OperationID       string              `json:"operationID"`
+	PlanDigest        string              `json:"planDigest"`
+	ExpectedConfigID  uint64              `json:"expectedConfigID"`
+	ExpectedAbortSlot uint64              `json:"expectedAbortSlot"`
+	Kind              string              `json:"kind"`
+	ConfigID          uint64              `json:"configID"`
+	Slot              uint64              `json:"slot"`
+	Hash              string              `json:"hash"`
+	FinalVoterIDs     []opcontract.NodeID `json:"finalVoterIDs,omitempty"`
 }
 
 type V1Alpha2RepairRecord struct {
@@ -129,8 +128,8 @@ func validateRepairHandoff(s V1Alpha2StatusSnapshot, p V1Alpha2RepairPlan, h V1A
 	if decodeV1Alpha2(status["applicationInit"], &assignment) != nil {
 		return fmt.Errorf("handoff assignment missing")
 	}
-	cluster, err := types.ManagedClusterID(p.ClusterUID, p.Generation)
-	_, prefix, namespaceErr := objectstore.ManagedNamespacePrefixes(h.SourceRoot, p.ClusterUID, p.Generation, assignment.Plan.AssignmentID, string(cluster))
+	cluster, err := opcontract.ManagedClusterID(p.ClusterUID, p.Generation)
+	_, prefix, namespaceErr := opcontract.ManagedNamespacePrefixes(h.SourceRoot, p.ClusterUID, p.Generation, assignment.Plan.AssignmentID, string(cluster))
 	if err != nil || namespaceErr != nil || h.SourcePrefix != prefix || path.Clean(h.SourcePrefix) != h.SourcePrefix || h.PhysicalBinding != assignment.Plan.PhysicalBinding || h.PlanDigest != p.Digest() || len(h.Head) == 0 || len(h.Head) > V1Alpha2RepairHeadLimit || h.HeadHash != fmt.Sprintf("%x", sha256.Sum256(h.Head)) {
 		return fmt.Errorf("invalid repair handoff binding or budget")
 	}
@@ -143,8 +142,8 @@ func validateRepairHandoff(s V1Alpha2StatusSnapshot, p V1Alpha2RepairPlan, h V1A
 	if h.PreparedConfig != nil || h.PreparedSlot != 0 || h.PreparedHash != "" || h.RemoveTerminalSlot <= p.ExpectedAbortSlot || h.RemoveTerminalSlot > math.MaxInt64 || !validInitDigest(h.RemoveTerminalHash) || uint64(h.Survivors.ConfigID) != p.ExpectedConfigID+1 {
 		return fmt.Errorf("invalid REMOVE-first handoff")
 	}
-	ids := make([]types.NodeID, 0, len(h.Survivors.Members)+1)
-	seen := map[types.NodeID]bool{}
+	ids := make([]opcontract.NodeID, 0, len(h.Survivors.Members)+1)
+	seen := map[opcontract.NodeID]bool{}
 	for _, m := range h.Survivors.Members {
 		if m.ID == p.OldNodeID || m.ID == p.Replacement.NodeID || seen[m.ID] || !validRepairText(string(m.ID), 256) || m.PublicKey == (quepaxa.PublicKey{}) {
 			return fmt.Errorf("invalid repair survivors")
@@ -166,11 +165,11 @@ func validateAddFirstPreparedConfig(p V1Alpha2RepairPlan, source quepaxa.Cluster
 	if len(source.Members) < 2 || len(source.Members) >= 64 {
 		return fmt.Errorf("ADD-first source roster exceeds bounded intermediate target")
 	}
-	ids := make([]types.NodeID, 0, len(source.Members))
-	seen := make(map[types.NodeID]bool, len(source.Members))
+	ids := make([]opcontract.NodeID, 0, len(source.Members))
+	seen := make(map[opcontract.NodeID]bool, len(source.Members))
 	oldFound := false
 	for _, member := range source.Members {
-		id := types.NodeID(member.ID)
+		id := opcontract.NodeID(member.ID)
 		if id == "" || seen[id] || id == p.Replacement.NodeID || !validRepairText(string(id), 256) || member.PublicKey == (quepaxa.PublicKey{}) {
 			return fmt.Errorf("invalid ADD-first source membership")
 		}
@@ -190,7 +189,7 @@ func validateAddFirstPreparedConfig(p V1Alpha2RepairPlan, source quepaxa.Cluster
 	// Replacement removes the bound old identity from its final target. Add-only
 	// enrollment keeps every current voter and only appends N.
 	if repairSequence(p) != V1Alpha2RepairAdd {
-		ids = slices.DeleteFunc(ids, func(id types.NodeID) bool { return id == p.OldNodeID })
+		ids = slices.DeleteFunc(ids, func(id opcontract.NodeID) bool { return id == p.OldNodeID })
 	}
 	slices.Sort(ids)
 	if !slices.Equal(ids, p.FinalVoterIDs) {
@@ -307,7 +306,7 @@ func validateV1Alpha2RepairPlan(s V1Alpha2StatusSnapshot, p V1Alpha2RepairPlan, 
 			return fmt.Errorf("invalid leave member endpoint")
 		}
 	} else {
-		id, err := types.ManagedNodeID(p.Replacement.PodUID)
+		id, err := opcontract.ManagedNodeID(p.Replacement.PodUID)
 		u, urlErr := url.Parse(p.Replacement.PeerURL)
 		if err != nil || urlErr != nil || u.Scheme != "quic" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || net.ParseIP(u.Hostname()) == nil || net.ParseIP(u.Hostname()).IsUnspecified() {
 			return fmt.Errorf("invalid repair member endpoint")
@@ -382,9 +381,9 @@ func validateV1Alpha2RepairAddition(p V1Alpha2RepairPlan, h V1Alpha2RepairHandof
 	if repairSequence(p) != V1Alpha2RepairAddThenRemove || h.PreparedConfig == nil || c.OperationID != p.OperationID || c.PlanDigest != p.Digest() || c.ExpectedConfigID != p.ExpectedConfigID || c.ExpectedAbortSlot != p.ExpectedAbortSlot || c.Kind != "Terminal" || c.ConfigID != p.ExpectedConfigID+1 || c.ConfigID > math.MaxInt64 || c.Slot <= h.PreparedSlot || c.Slot > math.MaxInt64 || !validInitDigest(c.Hash) {
 		return false
 	}
-	ids := make([]types.NodeID, 0, len(h.PreparedConfig.Members)+1)
+	ids := make([]opcontract.NodeID, 0, len(h.PreparedConfig.Members)+1)
 	for _, member := range h.PreparedConfig.Members {
-		ids = append(ids, types.NodeID(member.ID))
+		ids = append(ids, opcontract.NodeID(member.ID))
 	}
 	ids = append(ids, p.Replacement.NodeID)
 	if len(ids) > 64 {

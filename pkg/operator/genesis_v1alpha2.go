@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -83,14 +83,14 @@ func InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx context.Context, s *V1
 }
 
 func validateV1Alpha2BootstrapPlan(ref V1Alpha2ClusterRef, assignment V1Alpha2ApplicationInitPlan, p V1Alpha2BootstrapPlan, count int) error {
-	cluster, err := types.ManagedClusterID(ref.UID, 0)
-	if err != nil || p.ClusterID != cluster || len(p.Members) < 3 || len(p.Members) > 64 || count != len(p.Members) || p.PhysicalBinding != assignment.PhysicalBinding || p.EvidenceFormat != assignment.EvidenceFormat || (p.Durability != types.ObjectStoreDurabilityBeforeAck && p.Durability != types.ObjectStoreDurabilityAsync) {
+	cluster, err := opcontract.ManagedClusterID(ref.UID, 0)
+	if err != nil || p.ClusterID != cluster || len(p.Members) < 3 || len(p.Members) > 64 || count != len(p.Members) || p.PhysicalBinding != assignment.PhysicalBinding || p.EvidenceFormat != assignment.EvidenceFormat || (p.Durability != opcontract.ObjectStoreDurabilityBeforeAck && p.Durability != opcontract.ObjectStoreDurabilityAsync) {
 		return fmt.Errorf("invalid bootstrap plan binding")
 	}
 	members := make([]quepaxa.Member, 0, len(p.Members))
 	seen := map[string]bool{}
 	for _, entry := range p.Members {
-		id, err := types.ManagedNodeID(entry.PodUID)
+		id, err := opcontract.ManagedNodeID(entry.PodUID)
 		u, urlErr := url.Parse(entry.Member.PeerURL)
 		if err != nil || entry.Member.ID != id || seen[entry.PodUID] || entry.Member.WALIdentity != "" || urlErr != nil || u.Scheme != "quic" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("invalid bootstrap member")
@@ -103,7 +103,7 @@ func validateV1Alpha2BootstrapPlan(ref V1Alpha2ClusterRef, assignment V1Alpha2Ap
 		seen[entry.PodUID] = true
 		members = append(members, entry.Member)
 	}
-	digest, err := types.ManagedBootstrapPlanDigestForProtocol(string(p.ClusterID), members, p.PhysicalBinding, p.EvidenceFormat, p.Durability, p.Reconfiguration, assignment.ApplicationProtocol)
+	digest, err := opcontract.ManagedBootstrapPlanDigestForProtocol(string(p.ClusterID), members, p.PhysicalBinding, p.EvidenceFormat, p.Durability, p.Reconfiguration, assignment.ApplicationProtocol)
 	if err != nil || digest != assignment.BootstrapPlanDigest {
 		return fmt.Errorf("bootstrap digest mismatch")
 	}

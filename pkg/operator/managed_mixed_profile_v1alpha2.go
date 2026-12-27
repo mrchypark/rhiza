@@ -7,7 +7,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 // This is the application's supported mixed-object profile, not an API limit.
@@ -79,7 +79,7 @@ func validateMixedRepairBudget(raw json.RawMessage) error {
 	// Terminal completion is larger than Abort and retains the same handoff.
 	// Preserve every existing field while projecting the complete successor.
 	if repairSequence(plan) == V1Alpha2RepairAddThenRemove {
-		intermediate := slices.DeleteFunc(slices.Clone(plan.FinalVoterIDs), func(id types.NodeID) bool { return id == plan.Replacement.NodeID })
+		intermediate := slices.DeleteFunc(slices.Clone(plan.FinalVoterIDs), func(id opcontract.NodeID) bool { return id == plan.Replacement.NodeID })
 		intermediate = append(intermediate, plan.OldNodeID)
 		slices.Sort(intermediate)
 		addition := V1Alpha2RepairCompletion{OperationID: plan.OperationID, PlanDigest: plan.Digest(), ExpectedConfigID: plan.ExpectedConfigID, ExpectedAbortSlot: plan.ExpectedAbortSlot, Kind: "Terminal", ConfigID: plan.ExpectedConfigID + 1, Slot: math.MaxInt64 - 1, Hash: fmt.Sprintf("%064x", 0), FinalVoterIDs: intermediate}
@@ -101,8 +101,8 @@ func mixedApplicationProtocol(obj map[string]json.RawMessage) (string, error) {
 		if json.Unmarshal(raw, &protocol) != nil || protocol == "" {
 			return "", fmt.Errorf("unsupported application protocol")
 		}
-		if protocol != types.ManagedApplicationProtocolSQLKV {
-			if _, _, err := types.ManagedApplicationPolicy(protocol); err != nil {
+		if protocol != opcontract.ManagedApplicationProtocolSQLKV {
+			if _, _, err := opcontract.ManagedApplicationPolicy(protocol); err != nil {
 				return "", fmt.Errorf("unsupported application protocol")
 			}
 		}
@@ -113,7 +113,7 @@ func mixedApplicationProtocol(obj map[string]json.RawMessage) (string, error) {
 // Retired markers are recognized only for inspecting retained control evidence.
 // They never pass ValidateV1Alpha2ApplicationProfile or managed startup.
 func validateObservedApplicationProfile(protocol, evidence string) error {
-	if protocol == "" && evidence == V1Alpha2ManagedSQLEvidenceFormat || protocol == types.ManagedApplicationProtocolSQLKV && evidence == protocol {
+	if protocol == "" && evidence == V1Alpha2ManagedSQLEvidenceFormat || protocol == opcontract.ManagedApplicationProtocolSQLKV && evidence == protocol {
 		return nil
 	}
 	return ValidateV1Alpha2ApplicationProfile(protocol, evidence)
@@ -280,7 +280,7 @@ func validateManagedMixedProfile(obj map[string]json.RawMessage) error {
 			return err
 		}
 		for _, key := range []string{"originalSQL", "originalKV"} {
-			if err := mixedComponentSize(pending[key], types.MaxManagedKVOriginalBytes); err != nil {
+			if err := mixedComponentSize(pending[key], opcontract.MaxManagedKVOriginalBytes); err != nil {
 				return err
 			}
 			delete(pending, key)

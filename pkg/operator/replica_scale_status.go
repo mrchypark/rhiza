@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 // V1Alpha2ReplicaStep is the Host-approved membership transition target.
@@ -57,7 +57,7 @@ func (s V1Alpha2AdmissionSnapshot) ReplicaCheck() (V1Alpha2ReplicaCheck, bool, e
 // AppliedVoterIDs returns the current certified roster when a completed
 // replica step recorded it, or the immutable initial roster before the first
 // completed step. Genesis bootstrap history remains separately available.
-func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
+func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]opcontract.NodeID, error) {
 	if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) > 0 {
 		// A terminal 1-Pod repair replaces OldNodeID without always rewriting
 		// status.appliedVoterIDs. When appliedVoterIDs is absent (before any
@@ -84,9 +84,9 @@ func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
 	if s.appliedVoterCount != nil {
 		plan, err := s.BootstrapPlan()
 		if err == nil && len(plan.Members) == int(*s.appliedVoterCount) {
-			ids := make([]types.NodeID, 0, len(plan.Members))
+			ids := make([]opcontract.NodeID, 0, len(plan.Members))
 			for _, entry := range plan.Members {
-				ids = append(ids, types.NodeID(entry.Member.ID))
+				ids = append(ids, opcontract.NodeID(entry.Member.ID))
 			}
 			slices.Sort(ids)
 			return ids, nil
@@ -97,15 +97,15 @@ func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]types.NodeID, 0, len(plan.Members))
+	ids := make([]opcontract.NodeID, 0, len(plan.Members))
 	for _, entry := range plan.Members {
-		ids = append(ids, types.NodeID(entry.Member.ID))
+		ids = append(ids, opcontract.NodeID(entry.Member.ID))
 	}
 	slices.Sort(ids)
 	return ids, nil
 }
 
-func (s V1Alpha2AdmissionSnapshot) AppliedVoterIDs() ([]types.NodeID, error) {
+func (s V1Alpha2AdmissionSnapshot) AppliedVoterIDs() ([]opcontract.NodeID, error) {
 	return s.status.AppliedVoterIDs()
 }
 
@@ -192,7 +192,7 @@ func parseV1Alpha2ReplicaStep(s V1Alpha2StatusSnapshot) (*V1Alpha2ReplicaStep, *
 	return &step, applied, nil
 }
 
-func parseV1Alpha2AppliedVoterIDs(s V1Alpha2StatusSnapshot, applied *int32) ([]types.NodeID, error) {
+func parseV1Alpha2AppliedVoterIDs(s V1Alpha2StatusSnapshot, applied *int32) ([]opcontract.NodeID, error) {
 	status, err := jsonObject(s.object["status"])
 	if err != nil {
 		return nil, err
@@ -208,7 +208,7 @@ func parseV1Alpha2AppliedVoterIDs(s V1Alpha2StatusSnapshot, applied *int32) ([]t
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, fmt.Errorf("appliedVoterIDs cannot be null")
 	}
-	var ids []types.NodeID
+	var ids []opcontract.NodeID
 	if json.Unmarshal(raw, &ids) != nil || len(ids) < 3 || len(ids) > 64 {
 		return nil, fmt.Errorf("invalid appliedVoterIDs")
 	}

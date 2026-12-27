@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 type V1Alpha2RepairPodRequest = V1Alpha2RepairMember
@@ -117,7 +117,7 @@ func ObserveV1Alpha2ManagedPods(ctx context.Context, store *V1Alpha2StatusStore,
 				}
 				uid = report.RegistrationUID
 			}
-			id, err := types.ManagedNodeID(uid)
+			id, err := opcontract.ManagedNodeID(uid)
 			if err != nil {
 				return nil, err
 			}

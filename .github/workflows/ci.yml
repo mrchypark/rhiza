@@ -66,7 +66,7 @@ jobs:
                 ;;
             esac
             case "$f" in
-              sdk/rust/*|cmd/rhiza-ffi/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
+              sdk/rust/*|cmd/rhiza-ffi/*|go.mod|go.sum|.github/workflows/ci.yml|internal/*|pkg/checkpoint/*|pkg/fencing/*|pkg/managedbootstrap/*|pkg/managedruntime/*|pkg/managedsql/*|pkg/materializer/*|pkg/network/*|pkg/node/*|pkg/operator/*|pkg/operatorcontract/*|pkg/qlog/*|pkg/quepaxa/*|pkg/recovery/*|pkg/recoveryanchor/*)
                 rust_hit=true
                 ;;
               */*)

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
@@ -16,7 +16,7 @@ import (
 // exact identity is already in the certified roster (a same-Pod restart), or
 // when an active, approved scale-up step owns the identical closed/terminal
 // add-only enrollment. Ordinary replacements are never authorized here.
-func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID types.NodeID) (bool, error) {
+func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) (bool, error) {
 	if hasV1Alpha2Transition(a.Transition()) {
 		return false, nil
 	}
@@ -33,7 +33,10 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		if repair, ok := a.Repair(); ok && repair.State == "Completed" && repair.Completion != nil &&
 			repair.Completion.Kind == "Terminal" && saved.Replacement.NodeID == nodeID &&
 			slices.Contains(saved.FinalVoterIDs, nodeID) &&
-			(saved.Replacement.PodUID == "" || func() bool { podID, err := types.ManagedNodeID(saved.Replacement.PodUID); return err == nil && types.NodeID(podID) == nodeID }()) &&
+			(saved.Replacement.PodUID == "" || func() bool {
+				podID, err := opcontract.ManagedNodeID(saved.Replacement.PodUID)
+				return err == nil && opcontract.NodeID(podID) == nodeID
+			}()) &&
 			reflect.DeepEqual(repair.Plan, saved) {
 			return true, nil
 		}
@@ -47,12 +50,12 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 	return guardScaleRepairAuthorizedState(applied, step, active, repair, repairOK, saved, nodeID), nil
 }
 
-func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID types.NodeID) bool {
+func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) bool {
 	if saved.Sequence != V1Alpha2RepairAdd || saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) {
 		return false
 	}
 	if saved.Replacement.PodUID != "" {
-		podID, err := types.ManagedNodeID(saved.Replacement.PodUID)
+		podID, err := opcontract.ManagedNodeID(saved.Replacement.PodUID)
 		if err != nil || podID != nodeID {
 			return false
 		}
@@ -60,7 +63,7 @@ func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID types.NodeID)
 	return true
 }
 
-func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2ReplicaStep, active bool, repair V1Alpha2RepairRecord, repairOK bool, saved V1Alpha2RepairPlan, nodeID types.NodeID) bool {
+func guardScaleRepairAuthorizedState(applied []opcontract.NodeID, step V1Alpha2ReplicaStep, active bool, repair V1Alpha2RepairRecord, repairOK bool, saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) bool {
 	if slices.Contains(applied, nodeID) {
 		return guardScaleRestartPlanMatches(saved, nodeID)
 	}
@@ -89,7 +92,7 @@ func guardScaleRepairAuthorizedState(applied []types.NodeID, step V1Alpha2Replic
 
 const (
 	BeforeAckVersion      = "before-ack-v1"
-	AsyncVersion     = "async-v1"
+	AsyncVersion          = "async-v1"
 	GenerationGuardEnv    = "RHIZA_GENERATION_GUARD"
 	guardTargetPrefix     = "rhiza-dr-"
 	guardAssignmentPrefix = "guard-v1-"
@@ -114,11 +117,11 @@ func pinnedGuardImage(image string) bool {
 	return ok && name != "" && !strings.ContainsAny(name, " @\t\n") && validInitDigest(digest) && digest != strings.Repeat("0", 64)
 }
 
-func guardVersionFor(d types.ObjectStoreDurability) string {
+func guardVersionFor(d opcontract.ObjectStoreDurability) string {
 	switch d {
-	case types.ObjectStoreDurabilityBeforeAck:
+	case opcontract.ObjectStoreDurabilityBeforeAck:
 		return BeforeAckVersion
-	case types.ObjectStoreDurabilityAsync:
+	case opcontract.ObjectStoreDurabilityAsync:
 		return AsyncVersion
 	}
 	return ""

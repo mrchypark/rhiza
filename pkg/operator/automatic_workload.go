@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -73,7 +73,7 @@ func (c *Controller) ensureAutomaticLearner(ctx context.Context, sts object, con
 	if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
 		// Secret absent — create with the fresh private peer token. Only the
 		// public half is stored in the replicated member record.
-		member = quepaxa.Member{ID: quepaxa.NodeID(learnerName), URL: httpURL, PeerURL: peerURL, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(types.ClusterID(clusterID), quepaxa.NodeID(learnerName), newToken))}
+		member = quepaxa.Member{ID: quepaxa.NodeID(learnerName), URL: httpURL, PeerURL: peerURL, PublicKey: quepaxa.PublicKey(network.PeerPublicKey(opcontract.ClusterID(clusterID), quepaxa.NodeID(learnerName), newToken))}
 		secret := object{
 			"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": true,
 			"metadata": object{"name": secretName, "annotations": object{ownerAnnotation: operationID}},

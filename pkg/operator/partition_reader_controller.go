@@ -12,7 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 const (
@@ -126,7 +126,7 @@ func validatePartitionReaderSpecs(ref V1Alpha2ClusterRef, readers []V1Alpha2Part
 		if profile.ProfileSecretName != "" && r.CredentialsSecretName == profile.ProfileSecretName {
 			return fmt.Errorf("partition reader %q must not mount the runtime profile Secret %q", r.Name, r.CredentialsSecretName)
 		}
-		if profile.Storage.ObjStoreDurability == types.ObjectStoreDurabilityAsync && !r.AllowAsyncLossConsent {
+		if profile.Storage.ObjStoreDurability == opcontract.ObjectStoreDurabilityAsync && !r.AllowAsyncLossConsent {
 			return fmt.Errorf("partition reader %q requires allowAsyncLossConsent under Async durability", r.Name)
 		}
 	}
@@ -196,7 +196,7 @@ func reconcilePartitionReaderDeployment(ctx context.Context, kube *Kubernetes, r
 	}
 	durability := string(profile.Storage.ObjStoreDurability)
 	if durability == "" {
-		durability = string(types.ObjectStoreDurabilityBeforeAck)
+		durability = string(opcontract.ObjectStoreDurabilityBeforeAck)
 	}
 	indexesJSON, err := json.Marshal(r.Indexes)
 	if err != nil {

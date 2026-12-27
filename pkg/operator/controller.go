@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/mrchypark/rhiza/pkg/recoveryanchor"
@@ -847,7 +847,7 @@ func freshMembers(source []quepaxa.Member, clusterID string) ([]quepaxa.Member, 
 		if err != nil {
 			return nil, "", nil, err
 		}
-		members[i].PublicKey = quepaxa.PublicKey(network.PeerPublicKey(types.ClusterID(clusterID), members[i].ID, token))
+		members[i].PublicKey = quepaxa.PublicKey(network.PeerPublicKey(opcontract.ClusterID(clusterID), members[i].ID, token))
 		peerTokens[string(members[i].ID)] = token
 	}
 	admin, err := randomToken()

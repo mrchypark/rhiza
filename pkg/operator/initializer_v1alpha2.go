@@ -18,8 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	objectstore "github.com/mrchypark/rhiza/internal/objstore"
-	"github.com/mrchypark/rhiza/internal/types"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -34,7 +33,7 @@ type V1Alpha2RuntimeProfile struct {
 	Policy               AutoPolicy `json:",omitempty"`
 	PeerPort             int
 	EvidenceFormat       string
-	Storage              types.ExecutionConfig
+	Storage              opcontract.ExecutionConfig
 	ProfileSecretName    string
 	TmpSizeLimitMiB      int                  `json:",omitempty"`
 	CommittedPodTemplate *V1Alpha2PodTemplate `json:",omitempty"`
@@ -48,7 +47,7 @@ const V1Alpha2ManagedSQLKVEvidenceFormat = "rhiza-managed-sql-kv/v1"
 
 // ValidateV1Alpha2ApplicationProfile checks installed capability, not authority.
 func ValidateV1Alpha2ApplicationProfile(protocol, evidenceFormat string) error {
-	if _, _, err := types.ManagedApplicationPolicy(protocol); err != nil {
+	if _, _, err := opcontract.ManagedApplicationPolicy(protocol); err != nil {
 		return err
 	}
 	if evidenceFormat != protocol {
@@ -509,29 +508,29 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 		return assignment, plan, err
 	}
 	config := profile.Storage
-	if err := types.ValidateManagedGraphIndexes(profile.ApplicationProtocol, config.LocalGraphNodePropertyIndexes); err != nil {
+	if err := opcontract.ValidateManagedGraphIndexes(profile.ApplicationProtocol, config.LocalGraphNodePropertyIndexes); err != nil {
 		return assignment, plan, err
 	}
-	provider := objectstore.Provider(config.ObjStoreProvider)
-	if config.ObjStoreDir != "" || (provider != objectstore.ProviderS3 && provider != objectstore.ProviderGCS && provider != objectstore.ProviderAzure) {
+	provider := opcontract.Provider(config.ObjStoreProvider)
+	if config.ObjStoreDir != "" || (provider != opcontract.ProviderS3 && provider != opcontract.ProviderGCS && provider != opcontract.ProviderAzure) {
 		return assignment, plan, fmt.Errorf("managed HA requires explicit shared S3, GCS, or Azure storage")
 	}
-	if config.ObjStoreDurability != "" && config.ObjStoreDurability != types.ObjectStoreDurabilityBeforeAck && config.ObjStoreDurability != types.ObjectStoreDurabilityAsync {
+	if config.ObjStoreDurability != "" && config.ObjStoreDurability != opcontract.ObjectStoreDurabilityBeforeAck && config.ObjStoreDurability != opcontract.ObjectStoreDurabilityAsync {
 		return assignment, plan, fmt.Errorf("managed HA requires before-ack or async durability")
 	}
 	// This is the runtime's side-effect-free provider validation, not a bucket
 	// constructor: pre-genesis checks must not contact or provision storage.
-	if err := objectstore.ValidateConfig(objectstore.Config{
+	if err := opcontract.ValidateConfig(opcontract.Config{
 		Provider: provider, Endpoint: config.ObjStoreEndpoint, Bucket: config.ObjStoreBucket,
 		Insecure: config.ObjStoreInsecure, AzureStorageAccount: config.ObjStoreAzureStorageAccount,
 	}); err != nil {
 		return assignment, plan, fmt.Errorf("invalid managed storage profile: %w", err)
 	}
 	// The actual S3 adapter also requires an explicit endpoint at construction.
-	if provider == objectstore.ProviderS3 && strings.TrimSpace(config.ObjStoreEndpoint) == "" {
+	if provider == opcontract.ProviderS3 && strings.TrimSpace(config.ObjStoreEndpoint) == "" {
 		return assignment, plan, fmt.Errorf("managed S3 endpoint is required")
 	}
-	cluster, err := types.ManagedClusterID(ref.UID, 0)
+	cluster, err := opcontract.ManagedClusterID(ref.UID, 0)
 	if err != nil {
 		return assignment, plan, err
 	}
@@ -543,25 +542,25 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 		}
 		id = guardAssignmentID(ref, deploymentUID, profile)
 	}
-	configPrefix, _, err := objectstore.ManagedNamespacePrefixes(profile.Storage.ObjStorePrefix, ref.UID, 0, id, string(cluster))
+	configPrefix, _, err := opcontract.ManagedNamespacePrefixes(profile.Storage.ObjStorePrefix, ref.UID, 0, id, string(cluster))
 	if err != nil {
 		return assignment, plan, err
 	}
 	config.ClusterID = cluster
 	config.ObjStorePrefix = configPrefix
-	binding, err := types.ManagedStorageBinding(config)
+	binding, err := opcontract.ManagedStorageBinding(config)
 	if err != nil {
 		return assignment, plan, err
 	}
 	durability := config.ObjStoreDurability
 	if durability == "" {
-		durability = types.ObjectStoreDurabilityBeforeAck
+		durability = opcontract.ObjectStoreDurabilityBeforeAck
 	}
 	common := make([]quepaxa.Member, 0, len(members))
 	for _, member := range members {
 		common = append(common, member.Member)
 	}
-	digest, err := types.ManagedBootstrapPlanDigestForProtocol(string(cluster), common, binding, profile.EvidenceFormat, durability, config.EnableReconfiguration, profile.ApplicationProtocol)
+	digest, err := opcontract.ManagedBootstrapPlanDigestForProtocol(string(cluster), common, binding, profile.EvidenceFormat, durability, config.EnableReconfiguration, profile.ApplicationProtocol)
 	if err != nil {
 		return assignment, plan, err
 	}
@@ -626,7 +625,7 @@ func ReconcileV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, ref 
 	}
 	// Historical CRs remain structurally readable but cannot start an execution
 	// profile. The provider is invoked only once below, with the real live UID.
-	if _, _, err := types.ManagedApplicationPolicy(c.Spec.ApplicationProtocol); err != nil {
+	if _, _, err := opcontract.ManagedApplicationPolicy(c.Spec.ApplicationProtocol); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	for _, key := range []string{"authority", "applicationInit", "recoveryQueue", "pendingWrite", "transition", "receipt", "decision"} {
@@ -981,9 +980,9 @@ func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval t
 }
 
 const (
-	v1alpha2MinRequeueDelay        = 250 * time.Millisecond
-	v1alpha2ActiveTransitionDelay  = 1 * time.Second
-	v1alpha2ImmediateRequeueDelay  = 250 * time.Millisecond
+	v1alpha2MinRequeueDelay       = 250 * time.Millisecond
+	v1alpha2ActiveTransitionDelay = 1 * time.Second
+	v1alpha2ImmediateRequeueDelay = 250 * time.Millisecond
 )
 
 // scheduleV1Alpha2Requeue records an earlier wake time for the next scan loop

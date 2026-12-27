@@ -403,9 +403,9 @@ func TestGuardWritersAllowsRunningClosedReplacementPod(t *testing.T) {
 
 	pods := []object{
 		makeRunningPod(members[1].PodUID, "10.0.0.2"), // 1 surviving voter
-		makeRunningPod(repUID, "10.0.0.9"),          // running closed replacement pod
-		makePendingPod("new-init-pod-1"),            // init-gated replacement for deleted voter
-		makePendingPod("new-init-pod-2"),            // init-gated replacement for deleted voter
+		makeRunningPod(repUID, "10.0.0.9"),            // running closed replacement pod
+		makePendingPod("new-init-pod-1"),              // init-gated replacement for deleted voter
+		makePendingPod("new-init-pod-2"),              // init-gated replacement for deleted voter
 	}
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("test-token"), 0o600); err != nil {

@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
 
 // V1Alpha2WriteRequest is the stable identity of one protected mutation.
@@ -88,26 +88,26 @@ func (s V1Alpha2AdmissionSnapshot) Pending() (V1Alpha2WriteRequest, bool) {
 func (s V1Alpha2AdmissionSnapshot) Transition() json.RawMessage { return bytes.Clone(s.transition) }
 
 // PendingKV returns a detached logical intent, not permission to submit it.
-func (s V1Alpha2AdmissionSnapshot) PendingKV() (types.KVCommand, bool, error) {
+func (s V1Alpha2AdmissionSnapshot) PendingKV() (opcontract.KVCommand, bool, error) {
 	if s.pending == nil || len(s.pending.OriginalKV) == 0 {
-		return types.KVCommand{}, false, nil
+		return opcontract.KVCommand{}, false, nil
 	}
 	command, err := decodePendingKV(s.pending.OriginalKV, s.pending.V1Alpha2WriteRequest)
 	return command, err == nil, err
 }
 
-func decodePendingKV(raw json.RawMessage, request V1Alpha2WriteRequest) (types.KVCommand, error) {
-	command, err := types.DecodeManagedKVOriginal(raw)
+func decodePendingKV(raw json.RawMessage, request V1Alpha2WriteRequest) (opcontract.KVCommand, error) {
+	command, err := opcontract.DecodeManagedKVOriginal(raw)
 	if err != nil {
-		return types.KVCommand{}, err
+		return opcontract.KVCommand{}, err
 	}
-	id, err := types.ManagedKVPendingWireID(command.RequestID)
+	id, err := opcontract.ManagedKVPendingWireID(command.RequestID)
 	if err != nil {
-		return types.KVCommand{}, err
+		return opcontract.KVCommand{}, err
 	}
-	fingerprint, err := types.ManagedKVFingerprint(command)
+	fingerprint, err := opcontract.ManagedKVFingerprint(command)
 	if err != nil || request.Kind != "kv" || request.ID != id || request.Fingerprint != fmt.Sprintf("%x", fingerprint) {
-		return types.KVCommand{}, fmt.Errorf("pending KV fingerprint mismatch")
+		return opcontract.KVCommand{}, fmt.Errorf("pending KV fingerprint mismatch")
 	}
 	return command, nil
 }
@@ -123,7 +123,7 @@ func (s V1Alpha2AdmissionSnapshot) PendingSQL() (network.ExecuteRequest, bool, e
 }
 
 func sqlRequestFingerprint(req network.ExecuteRequest) ([32]byte, error) {
-	return types.SQLFingerprint(types.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements})
+	return opcontract.SQLFingerprint(opcontract.SQLCommand{RequestID: req.RequestID, SQL: req.SQL, Args: req.Args, WantRows: req.WantRows, RequireOne: req.RequireOne, Statements: req.Statements})
 }
 
 func decodePendingSQL(raw []byte, request V1Alpha2WriteRequest) (network.ExecuteRequest, error) {
@@ -131,12 +131,12 @@ func decodePendingSQL(raw []byte, request V1Alpha2WriteRequest) (network.Execute
 	if len(raw) == 0 || len(raw) > maxPendingSQLBytes {
 		return r, fmt.Errorf("invalid pending SQL size")
 	}
-	commands, ok, err := types.DecodeSQLBatch(types.AssembleSQLBatch([][]byte{raw}))
+	commands, ok, err := opcontract.DecodeSQLBatch(opcontract.AssembleSQLBatch([][]byte{raw}))
 	if err != nil || !ok || len(commands) != 1 || commands[0].Migration != nil {
 		return r, fmt.Errorf("invalid pending SQL command")
 	}
 	command := commands[0]
-	canonical, err := types.EncodeSQLBatchItem(command)
+	canonical, err := opcontract.EncodeSQLBatchItem(command)
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return r, fmt.Errorf("noncanonical pending SQL command")
 	}
@@ -212,14 +212,14 @@ func parseV1Alpha2Admission(s V1Alpha2StatusSnapshot) (V1Alpha2AdmissionSnapshot
 			}
 		}
 		if len(r.OriginalKV) > 0 {
-			if protocol != types.ManagedApplicationProtocolSQLKV || len(r.OriginalSQL) > 0 {
+			if protocol != opcontract.ManagedApplicationProtocolSQLKV || len(r.OriginalSQL) > 0 {
 				return V1Alpha2AdmissionSnapshot{}, fmt.Errorf("invalid pending original union")
 			}
 			if _, err := decodePendingKV(r.OriginalKV, r.V1Alpha2WriteRequest); err != nil {
 				return V1Alpha2AdmissionSnapshot{}, err
 			}
 		}
-		if protocol == types.ManagedApplicationProtocolSQLKV && !((r.Kind == "sql" && len(r.OriginalSQL) > 0 && len(r.OriginalKV) == 0) || (r.Kind == "kv" && len(r.OriginalKV) > 0 && len(r.OriginalSQL) == 0)) {
+		if protocol == opcontract.ManagedApplicationProtocolSQLKV && !((r.Kind == "sql" && len(r.OriginalSQL) > 0 && len(r.OriginalKV) == 0) || (r.Kind == "kv" && len(r.OriginalKV) > 0 && len(r.OriginalSQL) == 0)) {
 			return V1Alpha2AdmissionSnapshot{}, fmt.Errorf("mixed pending requires exactly one typed original")
 		}
 		request = &r
