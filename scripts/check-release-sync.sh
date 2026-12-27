@@ -1,11 +1,14 @@
 #!/bin/sh
-# Verify that a release tag, the Rust SDK version, and crates.io agree.
+# Verify that a core release tag (v<version>), the Rust SDK version, and
+# crates.io agree. Operator releases are versioned and verified independently
+# via scripts/check-operator-release-sync.sh (operator-v<version>).
 #
 # Usage: scripts/check-release-sync.sh [tag]
 #
 # Without an argument the tag pointing at HEAD is used. Exits non-zero when the
-# tag is not annotated, when its version differs from sdk/rust/Cargo.toml, or
-# when crates.io does not serve that crate version as a live release.
+# tag is not annotated, is not a v<version> tag, when its version differs from
+# sdk/rust/Cargo.toml, or when crates.io does not serve that crate version as a
+# live release.
 set -eu
 
 crate=rhizadb
@@ -21,6 +24,14 @@ if [ -z "$tag" ]; then
         exit 1
     }
 fi
+
+case "$tag" in
+    v[0-9]*) ;;
+    *)
+        echo "FAIL $tag is not a core release tag (expected v<version>; use check-operator-release-sync.sh for operator-v<version>)" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$(git cat-file -t "refs/tags/$tag" 2>/dev/null || true)" != tag ]; then
     echo "FAIL $tag is not an annotated tag; create it with: git tag -a $tag -m 'Rhiza $tag'" >&2
@@ -40,26 +51,6 @@ if [ "$tag_version" != "$manifest_version" ]; then
     exit 1
 fi
 
-operator_refs=$(grep -R -l 'ghcr.io/mrchypark/rhiza-operator:v[0-9]' deploy/operator deploy/operator-managed || true)
-if [ -z "$operator_refs" ]; then
-    echo "FAIL no versioned rhiza-operator deployment refs found" >&2
-    exit 1
-fi
-for file in $operator_refs; do
-    versions=$(sed -n 's/.*ghcr\.io\/mrchypark\/rhiza-operator:v\([0-9][^"[:space:]]*\).*/\1/p' "$file")
-    for version in $versions; do
-        if [ "$version" != "$tag_version" ]; then
-            echo "FAIL $file references rhiza-operator:v$version, expected v$tag_version" >&2
-            exit 1
-        fi
-    done
-done
-managed_tag=$(sed -n 's/^[[:space:]]*newTag:[[:space:]]*v\(.*\)$/\1/p' deploy/operator-managed/kustomization.yaml | head -n 1)
-if [ "$managed_tag" != "$tag_version" ]; then
-    echo "FAIL deploy/operator-managed kustomization image tag is ${managed_tag:-missing}, expected $tag_version" >&2
-    exit 1
-fi
-
 if ! body=$(curl -fsS -H 'User-Agent: rhiza-release-sync' "https://crates.io/api/v1/crates/$crate/$tag_version"); then
     echo "FAIL $crate $tag_version is not visible on crates.io; publish the crate before tagging it" >&2
     exit 1
@@ -73,4 +64,4 @@ case $body in
         ;;
 esac
 
-echo "OK $tag == $crate $tag_version, published and not yanked; operator manifests synchronized"
+echo "OK $tag == $crate $tag_version, published and not yanked"

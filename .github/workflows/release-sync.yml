@@ -2,11 +2,11 @@ name: Release sync
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "operator-v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to verify, for example v0.15.1
+        description: Release tag to verify, for example v0.56.0 or operator-v0.55.3
         required: true
 
 permissions:
@@ -24,11 +24,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Tag, crate version, and registry agree
+      - name: Verify release tag synchronization
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -eu
           # actions/checkout fetches with --no-tags, so the tag object that
-          # check-release-sync.sh inspects is not in the clone yet.
+          # the sync scripts inspect is not in the clone yet.
           git fetch --tags --force origin
-          ./scripts/check-release-sync.sh "${INPUT_TAG:-$GITHUB_REF_NAME}"
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          case "$tag" in
+            operator-v*)
+              ./scripts/check-operator-release-sync.sh "$tag"
+              ;;
+            v*)
+              ./scripts/check-release-sync.sh "$tag"
+              ;;
+            *)
+              echo "FAIL unsupported release tag format: $tag" >&2
+              exit 1
+              ;;
+          esac
