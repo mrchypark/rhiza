@@ -47,24 +47,25 @@ Local functional tests are appropriate. Do not use Google Cloud Build.
 ## Release PRs and CI
 
 Core (`v<major>.<minor>.<patch>`) and Operator + Helm Chart
-(`operator-v<major>.<minor>.<patch>`, starting independently at `0.1.0`) have
-independent semantic versions, and compatibility between Operator minor versions
-and Core minor versions is tracked in a matrix:
+(`operator/v<major>.<minor>.<patch>`, Go submodule tag starting independently at
+`0.1.0`) have independent semantic versions, and compatibility between Operator
+minor versions and Core minor versions is tracked in a matrix:
 
 - **Compatibility matrix (`deploy/operator/compatibility.json`)**:
   - Maps each `operatorMinor` (e.g. `"0.1"`) to its `supportedCoreMinors`
     (e.g. `["0.55"]`).
   - Operator image version and Helm Chart version (`deploy/helm/rhiza-operator/Chart.yaml`)
-    always match (`version: X.Y.Z`, `appVersion: "vX.Y.Z"`, git tag `operator-vX.Y.Z`).
+    always match (`version: X.Y.Z`, `appVersion: "vX.Y.Z"`, git tag `operator/vX.Y.Z`).
   - When Core bumps a minor version (e.g. `v0.56.0`) and remains compatible with
     Operator `0.1.x`, keep Operator at `0.1.x` and add `"0.56"` to `0.1`'s
     `supportedCoreMinors` in `deploy/operator/compatibility.json` (and update
     the compatibility tables in `deploy/operator/README.md` /
     `deploy/helm/rhiza-operator/README.md`).
   - Bug fixes bump `<patch>` independently on whichever side changed (Core
-    `v0.55.x` vs Operator `operator-v0.1.x`).
+    `v0.55.x` vs Operator `operator/v0.1.x`).
   - Both `scripts/check-release-sync.sh` and
-    `scripts/check-operator-release-sync.sh` enforce the matrix.
+    `scripts/check-operator-release-sync.sh` enforce the matrix (including
+    `operator/go.mod`'s `github.com/mrchypark/rhiza` core requirement).
 
 - **Core / SDK release (`v<version>`)**:
   - Prepare on a `chore/prepare-v<version>` or `feature/prepare-v<version>`
@@ -77,16 +78,16 @@ and Core minor versions is tracked in a matrix:
   - Pushing `v<version>` triggers `release-sync.yml` (core + crates.io) and
     publishing the GitHub Release triggers `native-archives.yml`; it does **not**
     publish operator images or Helm charts.
-- **Operator release (`operator-v<version>`)**:
+- **Operator release (`operator/v<version>`)**:
   - Prepare on a `chore/prepare-operator-v<version>` or
     `feature/prepare-operator-v<version>` branch (or with a `Prepare operator ...`
     PR title) touching only operator release files
     (`deploy/helm/rhiza-operator/{Chart.yaml,README.md}`,
-    `deploy/operator/*`, `deploy/operator-managed/*`, `docs/`).
-  - Before pushing an annotated `operator-v<version>` tag, verify
-    `scripts/check-operator-release-sync.sh operator-v<version>` (or
+    `deploy/operator/*`, `deploy/operator-managed/*`, `operator/go.mod`, `docs/`).
+  - Before pushing an annotated `operator/v<version>` tag, verify
+    `scripts/check-operator-release-sync.sh operator/v<version>` (or
     `--allow-untagged` prior to tagging) and `sh scripts/check-operator-chart.sh`.
-  - Pushing `operator-v<version>` triggers `operator-release.yml` (multi-arch
+  - Pushing `operator/v<version>` triggers `operator-release.yml` (multi-arch
     `ghcr.io/mrchypark/rhiza-operator:v<version>` + `latest` and Helm chart
     `oci://ghcr.io/mrchypark/charts/rhiza-operator` at `<version>`) and
     `release-sync.yml`, without publishing `rhizadb` or native FFI archives.

@@ -6,6 +6,8 @@ on:
       - deploy/helm/rhiza-operator/**
       - deploy/operator/**
       - deploy/operator-managed/**
+      - operator/go.mod
+      - sdk/rust/Cargo.toml
       - scripts/check-operator-chart.sh
       - scripts/check-operator-release-sync.sh
       - scripts/check-operator-release-sync_test.sh
@@ -15,6 +17,8 @@ on:
       - deploy/helm/rhiza-operator/**
       - deploy/operator/**
       - deploy/operator-managed/**
+      - operator/go.mod
+      - sdk/rust/Cargo.toml
       - scripts/check-operator-chart.sh
       - scripts/check-operator-release-sync.sh
       - scripts/check-operator-release-sync_test.sh

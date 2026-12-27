@@ -1,7 +1,7 @@
 #!/bin/sh
 # Verify that a core release tag (v<version>), the Rust SDK version, and
 # crates.io agree. Operator releases are versioned and verified independently
-# via scripts/check-operator-release-sync.sh (operator-v<version>).
+# via scripts/check-operator-release-sync.sh (operator/v<version>).
 #
 # Usage: scripts/check-release-sync.sh [tag]
 #
@@ -28,7 +28,7 @@ fi
 case "$tag" in
     v[0-9]*) ;;
     *)
-        echo "FAIL $tag is not a core release tag (expected v<version>; use check-operator-release-sync.sh for operator-v<version>)" >&2
+        echo "FAIL $tag is not a core release tag (expected v<version>; use check-operator-release-sync.sh for operator/v<version>)" >&2
         exit 1
         ;;
 esac
