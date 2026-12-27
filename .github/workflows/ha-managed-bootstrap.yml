@@ -2,7 +2,7 @@ name: HA managed kubelet bootstrap
 on:
   pull_request:
     paths:
-      - "cmd/rhiza-operator/**"
+      - "operator/**"
       - "cmd/rhiza-ha-init/**"
       - "internal/hainit/**"
       - "pkg/operator/**"
@@ -13,7 +13,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "cmd/rhiza-operator/**"
+      - "operator/**"
       - "cmd/rhiza-ha-init/**"
       - "internal/hainit/**"
       - "pkg/operator/**"

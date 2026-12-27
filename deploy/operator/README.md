@@ -30,7 +30,7 @@ reference application container via `command`/`args` in `podTemplate`.
 | Reference managed host | Run the background replacement loop, discover gated candidates, admit one learner at a time through certified ADD-first repair, and serve authenticated private leave from a surviving Host. |
 | Rhiza engine | Validate WAL identity, membership and certified history, catch up the learner, and certify/apply decisions. |
 
-See the [operator entry point](../../cmd/rhiza-operator/main.go),
+See the [operator entry point](../../operator/cmd/rhiza-operator/main.go),
 [initialization reconciler](../../pkg/operator/initializer_v1alpha2.go),
 [Pod/init contract](../../pkg/operator/bootstrap_members_v1alpha2.go),
 [reference-host replacement loop](../../cmd/rhiza-ha-init/serve.go), and
