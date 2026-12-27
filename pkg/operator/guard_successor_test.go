@@ -283,6 +283,32 @@ func TestGuardCompletionOmitsLegacyManual(t *testing.T) {
 	}
 }
 
+func TestGuardHistoryPlannedBlueGreenDoesNotConsumeRecoveryQuota(t *testing.T) {
+	now := time.Now().UTC()
+	h := guardLineage{
+		{SourceUID: "gen-0", TargetUID: "gen-1", OperationID: "op-bg-1", Anchor: hashJSON("bg-1"), CompletedAt: now.Add(-10 * time.Minute), Planned: true},
+	}
+	s := V1Alpha2StatusSnapshot{
+		ref:    V1Alpha2ClusterRef{Name: guardTargetPrefix + "bg", UID: "gen-1"},
+		object: map[string]json.RawMessage{"status": mustMarshal(object{"recoveryHistory": h})},
+	}
+	history, err := guardHistory(s)
+	if err != nil {
+		t.Fatalf("guardHistory rejected planned blue-green entry: %v", err)
+	}
+	if got := history.completions(); len(got) != 0 {
+		t.Fatalf("planned blue-green entry consumed recovery quota: completions=%v", got)
+	}
+	p := testGuardProfile().Policy
+	p.MaxRecoveriesPerDay = 1
+	p.CooldownSeconds = 3600
+	obs := AutoObservation{Known: true, StoreAvailable: true, Durability: "before-ack", Voters: 3}
+	since := now.Add(-time.Minute)
+	if decision, reason := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, history.completions()); decision != AutoRecover {
+		t.Fatalf("planned blue-green blocked DR recovery: decision=%v reason=%s", decision, reason)
+	}
+}
+
 type guardRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f guardRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

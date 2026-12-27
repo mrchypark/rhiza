@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
@@ -69,5 +70,27 @@ func TestRequestFromEnvironmentRequiresIdentity(t *testing.T) {
 	}
 	if _, err := requestFromEnvironment(); err == nil {
 		t.Fatal("missing managed identity must fail closed")
+	}
+}
+
+func TestReplacementAttemptTimeoutAndBackoff(t *testing.T) {
+	if replacementAttemptTimeout < 3*time.Minute {
+		t.Fatalf("replacementAttemptTimeout=%v, want >= 3m for large S3 handoff verification", replacementAttemptTimeout)
+	}
+	cases := []struct {
+		failures int
+		want     time.Duration
+	}{
+		{0, 2 * time.Second},
+		{1, 2 * time.Second},
+		{2, 4 * time.Second},
+		{3, 8 * time.Second},
+		{4, 15 * time.Second},
+		{10, 15 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := replacementRetryDelay(tc.failures); got != tc.want {
+			t.Fatalf("replacementRetryDelay(%d)=%v, want %v", tc.failures, got, tc.want)
+		}
 	}
 }

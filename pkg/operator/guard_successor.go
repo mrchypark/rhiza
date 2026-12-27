@@ -24,6 +24,7 @@ type guardCompletion struct {
 	OperationID string    `json:"operationID"`
 	Anchor      string    `json:"anchor"`
 	CompletedAt time.Time `json:"completedAt"`
+	Planned     bool      `json:"planned,omitempty"`
 }
 
 type guardLineage []guardCompletion
@@ -38,9 +39,12 @@ func guardHistoryPolicy(p AutoPolicy) AutoPolicy {
 }
 
 func (h guardLineage) completions() []time.Time {
-	times := make([]time.Time, len(h))
+	times := make([]time.Time, 0, len(h))
 	for i := range h {
-		times[i] = h[i].CompletedAt
+		if h[i].Planned {
+			continue
+		}
+		times = append(times, h[i].CompletedAt)
 	}
 	return times
 }
@@ -302,7 +306,7 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if len(history) == guardHistoryLimit {
 		history = history[1:]
 	}
-	history = append(history, guardCompletion{SourceUID: parent.UID, TargetUID: ref.UID, OperationID: transition.OperationID, Anchor: anchor, CompletedAt: now})
+	history = append(history, guardCompletion{SourceUID: parent.UID, TargetUID: ref.UID, OperationID: transition.OperationID, Anchor: anchor, CompletedAt: now, Planned: isBlueGreenHop})
 	updated, _, err := updateV1Alpha2AdmissionStatus(ctx, store, a, func(status, _ map[string]json.RawMessage) {
 		status["recoveryHistory"] = mustMarshal(history)
 	})

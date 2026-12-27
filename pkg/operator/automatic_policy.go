@@ -121,20 +121,10 @@ func DecideAutoRecovery(
 		return AutoDegraded, "quorum verified but some voters unreachable"
 	}
 
-	// No verified quorum — require persisted suspect timestamp unless grace is 0.
-	if policy.FailureGraceSeconds > 0 {
-		if suspectedSince.IsZero() {
-			return AutoSuspect, "no verified quorum and suspect timestamp not persisted"
-		}
-
-		// Not yet past the grace period — still suspect.
-		elapsed := now.Sub(suspectedSince)
-		if elapsed < time.Duration(policy.FailureGraceSeconds)*time.Second {
-			return AutoSuspect, "within failure grace period"
-		}
-	}
-
-	// Past grace but async source without AllowDataLoss — blocked.
+	// Policy gates (allowDataLoss, 24h recovery limit, cooldown) block
+	// automatic recovery regardless of grace timer state. Checking them before
+	// FailureGraceSeconds prevents starting and immediately resetting
+	// quorum-lost-since annotations in a tight loop while blocked.
 	if obs.Durability == "async" && !policy.AllowDataLoss {
 		return AutoBlocked, "async source requires allowDataLoss for recovery"
 	}
@@ -162,6 +152,19 @@ func DecideAutoRecovery(
 	}
 	if !lastCompletion.IsZero() && now.Sub(lastCompletion) < time.Duration(policy.CooldownSeconds)*time.Second {
 		return AutoBlocked, "cooldown period not elapsed"
+	}
+
+	// No verified quorum — require persisted suspect timestamp unless grace is 0.
+	if policy.FailureGraceSeconds > 0 {
+		if suspectedSince.IsZero() {
+			return AutoSuspect, "no verified quorum and suspect timestamp not persisted"
+		}
+
+		// Not yet past the grace period — still suspect.
+		elapsed := now.Sub(suspectedSince)
+		if elapsed < time.Duration(policy.FailureGraceSeconds)*time.Second {
+			return AutoSuspect, "within failure grace period"
+		}
 	}
 
 	return AutoRecover, "recovery authorized"

@@ -365,3 +365,32 @@ func TestEmptyCompletedSliceAllowsRecovery(t *testing.T) {
 		t.Fatalf("got %v, want Recover", d)
 	}
 }
+
+func TestPolicyGateBlocksBeforeStartingSuspectClock(t *testing.T) {
+	obs := healthyObs
+	obs.QuorumVerified = false
+	t.Run("daily limit reached", func(t *testing.T) {
+		p := goodPolicy
+		p.MaxRecoveriesPerDay = 1
+		d, _ := DecideAutoRecovery(p, obs, tBase, time.Time{}, []time.Time{tBase.Add(-time.Hour)})
+		if d != AutoBlocked {
+			t.Fatalf("got %v, want Blocked (must not start suspect clock when daily limit reached)", d)
+		}
+	})
+	t.Run("cooldown active", func(t *testing.T) {
+		d, _ := DecideAutoRecovery(goodPolicy, obs, tBase, time.Time{}, []time.Time{tBase.Add(-10 * time.Second)})
+		if d != AutoBlocked {
+			t.Fatalf("got %v, want Blocked (must not start suspect clock during cooldown)", d)
+		}
+	})
+	t.Run("async without allowDataLoss", func(t *testing.T) {
+		asyncObs := obs
+		asyncObs.Durability = "async"
+		p := goodPolicy
+		p.AllowDataLoss = false
+		d, _ := DecideAutoRecovery(p, asyncObs, tBase, time.Time{}, nil)
+		if d != AutoBlocked {
+			t.Fatalf("got %v, want Blocked (must not start suspect clock when async lacks allowDataLoss)", d)
+		}
+	})
+}

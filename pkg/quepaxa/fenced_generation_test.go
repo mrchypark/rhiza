@@ -101,6 +101,20 @@ func TestInstallFencedGenerationBasePersistsTargetLineage(t *testing.T) {
 	if restarted.CompactionFloor() != index {
 		t.Fatalf("recovered floor=%d want %d", restarted.CompactionFloor(), index)
 	}
+	// Idempotent re-install after compaction (c.floor > fenced.Index) must
+	// succeed for the same generation anchor and reject mismatched anchor or
+	// regressed floor (fenced.Index > c.floor).
+	if err := restarted.InstallFencedGenerationBase(context.Background(), fenced); err != nil {
+		t.Fatalf("fenced base after compaction failed: %v", err)
+	}
+	if err := restarted.InstallFencedGenerationBase(context.Background(), wrong); err == nil {
+		t.Fatal("accepted mismatched anchor after compaction")
+	}
+	future := fenced
+	future.Index = index + 10
+	if err := restarted.InstallFencedGenerationBase(context.Background(), future); err == nil {
+		t.Fatal("accepted fenced base ahead of local compacted floor")
+	}
 	if slot, _, err := restarted.Propose(context.Background(), []byte("target-after-restart")); err != nil || slot != index+2 {
 		t.Fatalf("restart proposal = %d, %v", slot, err)
 	}
