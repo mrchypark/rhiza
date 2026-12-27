@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mrchypark/rhiza/internal/hainit"
+	"github.com/mrchypark/rhiza/pkg/hainit"
 	"github.com/mrchypark/rhiza/pkg/operator"
 )
 

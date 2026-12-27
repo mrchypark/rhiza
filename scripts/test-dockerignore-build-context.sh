@@ -14,7 +14,7 @@ docker buildx version >/dev/null 2>&1 || { echo "docker buildx unavailable" >&2;
 
 ctx=$work/context
 mkdir -p "$ctx/nested/deep" "$ctx/sdk/rust/src" "$ctx/sdk/rust/target/debug" \
-  "$ctx/sdk/rust/native" "$ctx/.git" "$ctx/cmd/rhiza" "$ctx/cmd/rhiza-operator" \
+  "$ctx/sdk/rust/native" "$ctx/.git" "$ctx/cmd/rhiza" "$ctx/operator/cmd/rhiza-operator" \
   "$ctx/pkg/node" "$ctx/internal/objstore"
 cp "$repo_root/.dockerignore" "$ctx/.dockerignore"
 for fixture in \
@@ -23,7 +23,7 @@ for fixture in \
   pkg/node/node.test pkg/node/append_only_test.go \
   internal/objstore/local_owner.go \
   go.mod go.sum Dockerfile \
-  cmd/rhiza/main.go cmd/rhiza-operator/main.go \
+  cmd/rhiza/main.go operator/cmd/rhiza-operator/main.go \
   sdk/rust/Cargo.toml sdk/rust/build.rs sdk/rust/src/lib.rs \
   sdk/rust/target/debug/blob sdk/rust/native/libfoo.a sdk/rust/native_notes.txt; do
   : > "$ctx/$fixture"
@@ -74,7 +74,7 @@ expect_present go.sum
 expect_present Dockerfile
 expect_present keep.go
 expect_present cmd/rhiza/main.go
-expect_present cmd/rhiza-operator/main.go
+expect_present operator/cmd/rhiza-operator/main.go
 expect_present sdk/rust/Cargo.toml
 expect_present sdk/rust/build.rs
 expect_present sdk/rust/src/lib.rs

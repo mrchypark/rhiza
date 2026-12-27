@@ -61,7 +61,7 @@ jobs:
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             case "$f" in
-              *.go|go.mod|go.sum|Dockerfile|.github/workflows/ci.yml|scripts/*|e2e/*)
+              *.go|go.mod|go.sum|operator/*|Dockerfile|.github/workflows/ci.yml|scripts/*|e2e/*)
                 go_hit=true
                 ;;
             esac
@@ -76,7 +76,7 @@ jobs:
                 ;;
             esac
             case "$f" in
-              Dockerfile*|.dockerignore|go.mod|go.sum|cmd/*|pkg/*|internal/*|scripts/test-dockerignore-build-context.sh|.github/workflows/ci.yml)
+              Dockerfile*|.dockerignore|go.mod|go.sum|cmd/*|pkg/*|internal/*|operator/*|scripts/test-dockerignore-build-context.sh|.github/workflows/ci.yml)
                 container_hit=true
                 ;;
               */*)
@@ -178,7 +178,7 @@ jobs:
       - name: Reject unsupported legacy recovery before side effects
         if: matrix.lane == 'operator-reject'
         run: |
-          go test ./cmd/rhiza-operator -run '^TestPhase9InitializerRejectsLegacyAutomaticRecoveryBeforeKubernetes$' -count=1 -timeout=60s
+          (cd operator && go test ./cmd/rhiza-operator -run '^TestPhase9InitializerRejectsLegacyAutomaticRecoveryBeforeKubernetes$' -count=1 -timeout=60s)
 
   membership-e2e:
     needs: changes
@@ -498,7 +498,7 @@ jobs:
         if: matrix.lane == 'build'
         env:
           CGO_ENABLED: 0
-        run: go build ./cmd/rhiza ./cmd/rhiza-operator
+        run: go build ./cmd/rhiza && (cd operator && go build ./cmd/rhiza-operator)
       - name: Real server E2E
         if: matrix.lane == 'e2e'
         env:
