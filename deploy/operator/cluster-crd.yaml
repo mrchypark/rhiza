@@ -400,6 +400,7 @@ spec:
                       operationID: {type: string, minLength: 1, maxLength: 256}
                       anchor: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
                       completedAt: {type: string, format: date-time}
+                      planned: {type: boolean}
                 selector:
                   type: string
                   maxLength: 307

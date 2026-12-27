@@ -693,8 +693,8 @@ func verifyBeforeAckReservation(ctx context.Context, store *V1Alpha2StatusStore,
 }
 
 func (req V1Alpha2BeforeAckRequest) canPreempt(a V1Alpha2AdmissionSnapshot) bool {
-	_, ok := req.Guards.(*guardIntent)
-	if !ok || (req.Automatic == nil && !hasV1Alpha2Transition(a.Transition())) {
+	g, ok := req.Guards.(*guardIntent)
+	if !ok || (req.Automatic == nil && !g.manualRecover && !hasV1Alpha2Transition(a.Transition())) {
 		return false
 	}
 	if a.status.replicaStep != nil {

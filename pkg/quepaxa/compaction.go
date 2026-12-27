@@ -102,18 +102,24 @@ func (c *Core) InstallFencedGenerationBase(ctx context.Context, fenced FencedGen
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	beforeTip := c.tip
-	if fenced.ConfigID != c.config.ConfigID {
-		return fmt.Errorf("fenced generation base config does not match target bootstrap configuration")
-	}
 	if c.generationAnchorHash != ([32]byte{}) {
 		if c.generationAnchorHash != fenced.AnchorHash {
 			return fmt.Errorf("fenced generation base anchor does not match local lineage")
+		}
+		if c.config.ConfigID < fenced.ConfigID {
+			return fmt.Errorf("fenced generation base config does not match target bootstrap configuration")
+		}
+		if c.floor > fenced.Index {
+			return nil
 		}
 		prefix, ok := c.prefixHashLocked(fenced.Index)
 		if c.floor != fenced.Index || c.floorRoot != fenced.RootHash || !ok || prefix != fenced.PrefixHash {
 			return fmt.Errorf("fenced generation base is inconsistent with local lineage")
 		}
 		return nil
+	}
+	if fenced.ConfigID != c.config.ConfigID {
+		return fmt.Errorf("fenced generation base config does not match target bootstrap configuration")
 	}
 	if c.tip != 0 || c.floor != 0 || len(c.decided) != 0 || len(c.cold) != 0 || len(c.recorders) != 0 || len(c.preparedCheckpoints) != 0 || c.reconfiguration != nil || len(c.configHistory) != 1 {
 		return fmt.Errorf("fenced generation base requires an empty target core")

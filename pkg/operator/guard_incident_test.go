@@ -272,3 +272,98 @@ func TestClearGuardClockWhenDisabled(t *testing.T) {
 		}
 	})
 }
+
+func TestManualRecoverSourceUIDAnnotation(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Namespace: "default", Name: "orders", UID: "source-uid-1"}
+	transition := mustMarshal(object{
+		"serviceUID":       "orig-svc-uid",
+		"targetClusterUID": "target-uid-1",
+	})
+
+	// Without matching recover-source-uid, a replaced Service must fail closed.
+	replacedSvc := incidentService(ref.UID, nil)
+	asObject(replacedSvc["metadata"])["uid"] = "new-svc-uid"
+	g := &guardIntent{version: BeforeAckVersion}
+	if err := g.bind(replacedSvc, ref, transition); err == nil {
+		t.Fatal("bind accepted replaced Service without recover-source-uid annotation")
+	}
+
+	// With mismatched recover-source-uid, it must still fail closed.
+	wrongSvc := incidentService(ref.UID, object{guardManualRecover: "other-uid"})
+	asObject(wrongSvc["metadata"])["uid"] = "new-svc-uid"
+	g = &guardIntent{version: BeforeAckVersion}
+	if err := g.bind(wrongSvc, ref, transition); err == nil {
+		t.Fatal("bind accepted replaced Service with mismatched recover-source-uid")
+	}
+
+	// With matching recover-source-uid == ref.UID, bind adopts originalUID so
+	// an already-sealed transition can resume, while check() still refuses to
+	// initiate a new seal (g.uid != g.originalUID).
+	manualSvc := incidentService(ref.UID, object{guardManualRecover: ref.UID})
+	asObject(manualSvc["metadata"])["uid"] = "new-svc-uid"
+	g = &guardIntent{version: BeforeAckVersion, manualRecover: true}
+	if err := g.bind(manualSvc, ref, transition); err != nil {
+		t.Fatalf("bind rejected replaced Service with matching recover-source-uid: %v", err)
+	}
+	if g.originalUID != "orig-svc-uid" || g.uid != "new-svc-uid" || g.reservedTarget != "target-uid-1" {
+		t.Fatalf("unexpected bound intent: uid=%s originalUID=%s target=%s", g.uid, g.originalUID, g.reservedTarget)
+	}
+
+	// Explicit manual recovery can preempt a stuck closed 1-Pod repair.
+	closedSnap := V1Alpha2AdmissionSnapshot{
+		status: V1Alpha2StatusSnapshot{
+			ref:    ref,
+			repair: &V1Alpha2RepairRecord{State: "Closed", Plan: V1Alpha2RepairPlan{Sequence: V1Alpha2RepairAddThenRemove}},
+		},
+	}
+	req := V1Alpha2BeforeAckRequest{Guards: g}
+	if !req.canPreempt(closedSnap) {
+		t.Fatal("manual recover-source-uid request must be able to preempt stuck closed 1-Pod repair")
+	}
+
+	// applyGuardCutover removes recover-source-uid so it does not linger.
+	srcSnap := V1Alpha2AdmissionSnapshot{
+		status:     V1Alpha2StatusSnapshot{ref: ref},
+		transition: mustMarshal(object{"op": "1"}),
+	}
+	applyGuardCutover(manualSvc, srcSnap, V1Alpha2ClusterRef{UID: "target-uid-1"}, V1Alpha2BeforeAckResult{OperationID: "op-1"}, nil)
+	if ann := asObject(nested(manualSvc, "metadata", "annotations")); ann[guardManualRecover] != nil {
+		t.Fatalf("applyGuardCutover left %s annotation behind: %+v", guardManualRecover, ann)
+	}
+}
+
+func TestGuardMainContainerStartedEvictedInitPod(t *testing.T) {
+	evictedInitPod := object{
+		"status": object{
+			"phase":  "Failed",
+			"reason": "Evicted",
+			"containerStatuses": []any{
+				object{
+					"name":    "app",
+					"started": false,
+					"state":   object{"waiting": object{"reason": "PodInitializing"}},
+				},
+			},
+		},
+	}
+	if guardMainContainerStarted(evictedInitPod) {
+		t.Fatal("evicted pod that never started main container must report guardMainContainerStarted=false")
+	}
+
+	evictedRunningPod := object{
+		"status": object{
+			"phase":  "Failed",
+			"reason": "Evicted",
+			"containerStatuses": []any{
+				object{
+					"name":    "app",
+					"started": false,
+					"state":   object{"terminated": object{"containerID": "containerd://abc", "exitCode": 137}},
+				},
+			},
+		},
+	}
+	if !guardMainContainerStarted(evictedRunningPod) {
+		t.Fatal("failed pod whose main container ran and terminated must report guardMainContainerStarted=true")
+	}
+}

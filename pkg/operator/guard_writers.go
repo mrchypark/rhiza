@@ -402,7 +402,8 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 }
 
 func guardMainContainerStarted(pod object) bool {
-	if str(nested(pod, "status", "phase")) != "Pending" {
+	phase := str(nested(pod, "status", "phase"))
+	if phase != "Pending" && phase != "Failed" {
 		return true
 	}
 	for _, raw := range list(nested(pod, "status", "containerStatuses")) {

@@ -12,11 +12,15 @@ watchNamespaces: ""
 pollInterval: ""
 # 0 uses the operator default (1). Increase (e.g. 32 or 64) for large fleets.
 concurrency: 0
+# Size limit for the operator's /tmp emptyDir volume used during before-ack
+# WAL rehearsal and checkpoint staging.
+tmpVolume:
+  sizeLimit: 1Gi
 resources:
   requests:
     cpu: 100m
     memory: 128Mi
   limits:
     cpu: 500m
-    memory: 256Mi
-    ephemeral-storage: 256Mi
+    memory: 512Mi
+    ephemeral-storage: 2Gi

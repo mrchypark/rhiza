@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	guardArmed   = "rhiza.mrchypark.dev/embedded-guard-armed"
-	guardSuspect = "rhiza.mrchypark.dev/quorum-lost-since"
-	guardSource  = "rhiza.mrchypark.dev/recovery-source"
+	guardArmed         = "rhiza.mrchypark.dev/embedded-guard-armed"
+	guardSuspect       = "rhiza.mrchypark.dev/quorum-lost-since"
+	guardSource        = "rhiza.mrchypark.dev/recovery-source"
+	guardManualRecover = "rhiza.mrchypark.dev/recover-source-uid"
 )
 
 // Direct Pod requests carry a bearer; never delegate routing to HTTP_PROXY.
@@ -245,6 +246,7 @@ type guardIntent struct {
 	guardChecks
 	version                    string
 	upgradeDigest              string
+	manualRecover              bool
 	kube                       *Kubernetes
 	reservedTarget             string
 	path, uid, rv, originalUID string
@@ -275,7 +277,9 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 			return fmt.Errorf("reserved guard version mismatch")
 		}
 		if saved.ServiceUID != g.uid {
-			return fmt.Errorf("recovery Service changed before completion")
+			if str(nested(svc, "metadata", "annotations", guardManualRecover)) != ref.UID {
+				return fmt.Errorf("recovery Service changed before completion")
+			}
 		}
 		g.originalUID = saved.ServiceUID
 		g.reservedTarget = saved.TargetClusterUID
@@ -419,7 +423,8 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
 	deferBlueGreen := closedReplacement || s.replicaStep != nil
-	if !hasV1Alpha2Transition(admission.Transition()) && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+	manualRecover := str(annotations[guardManualRecover]) == ref.UID
+	if !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
 		}
@@ -462,7 +467,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		meta["annotations"] = annotations
 	}
 	var auto *V1Alpha2AutomaticAttempt
-	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), manualRecover: manualRecover, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
@@ -472,7 +477,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	name := guardTargetPrefix + requestID[:40]
 	// An existing reservation closes normal admission. The common executor
 	// checks the exact operation, source and target before resuming.
-	if !hasV1Alpha2Transition(admission.Transition()) {
+	if !hasV1Alpha2Transition(admission.Transition()) && manualRecover {
+		logGuardPhase("manual_recovery_requested", ref, name, "source_uid=%s", ref.UID)
+	} else if !hasV1Alpha2Transition(admission.Transition()) {
 		if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 			if len(sourcePods) == 0 {
 				return fmt.Errorf("no source writer pods present while automaticRecovery is OFF")
@@ -690,6 +697,7 @@ func applyGuardCutover(svc object, source V1Alpha2AdmissionSnapshot, target V1Al
 	asObject(svc["spec"])["selector"] = object{guardClusterLabel: target.UID, guardGenerationLabel: "0"}
 	delete(annotations, guardArmed)
 	delete(annotations, guardSuspect)
+	delete(annotations, guardManualRecover)
 	annotations[guardSource] = source.status.ref.UID
 	annotations[guardCutover] = guardCutoverDigest(svc, source, target.UID, result.OperationID, hex.EncodeToString(result.AnchorHash[:]), history)
 }

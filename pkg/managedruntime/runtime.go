@@ -161,6 +161,23 @@ func requestFromEnvironment() (RuntimeRequest, error) {
 	}, nil
 }
 
+var (
+	replacementAttemptTimeout = 3 * time.Minute
+	replacementBaseDelay      = 2 * time.Second
+	replacementMaxBackoff     = 15 * time.Second
+)
+
+func replacementRetryDelay(consecutiveFailures int) time.Duration {
+	delay := replacementBaseDelay
+	for i := 1; i < consecutiveFailures && delay < replacementMaxBackoff; i++ {
+		delay *= 2
+		if delay > replacementMaxBackoff {
+			delay = replacementMaxBackoff
+		}
+	}
+	return delay
+}
+
 // RunReplacementLoop reconciles managed membership until ctx is cancelled.
 // The caller must wait for it to return before closing host.
 func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg managedsql.Config) {
@@ -173,23 +190,27 @@ func RunReplacementLoop(ctx context.Context, host *managedsql.Host, cfg manageds
 	}
 	logLabel := "managed replacement"
 	last := ""
+	consecutiveFailures := 0
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+		attempt, cancel := context.WithTimeout(ctx, replacementAttemptTimeout)
 		stage, err := reconcile(attempt)
 		cancel()
 		outcome := stage + ":ok"
 		if err != nil {
 			outcome = fmt.Sprintf("%s:%T", stage, err)
+			consecutiveFailures++
+		} else {
+			consecutiveFailures = 0
 		}
 		if outcome != last && ctx.Err() == nil {
 			// Only fixed stage and error type are logged, never SDK/profile content.
 			log.Printf("%s %s", logLabel, outcome)
 			last = outcome
 		}
-		wait := 2*time.Second + time.Duration(rand.IntN(1000))*time.Millisecond
+		wait := replacementRetryDelay(consecutiveFailures) + time.Duration(rand.IntN(1000))*time.Millisecond
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
