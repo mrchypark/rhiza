@@ -1,5 +1,18 @@
 # Rhiza recovery operator: v1alpha2 managed HA
 
+## Compatibility matrix
+
+The operator and its Helm chart (`deploy/helm/rhiza-operator`) share an
+independent semantic version (`operator-v<X.Y.Z>` / chart `<X.Y.Z>` / image
+`v<X.Y.Z>`) starting at `0.1.0`. Compatibility with Rhiza core (`v<A.B.C>`) is
+tracked by minor version in [`compatibility.json`](./compatibility.json); patch
+releases on either side are bumped independently for bug fixes.
+
+| Operator / Helm Chart Minor | Supported Rhiza Core Minors | Notes |
+| --- | --- | --- |
+| `0.1.x` (`operator-v0.1.x`) | `0.55.x` | Independent operator release series for Rhiza v1alpha2. |
+| `0.55.x` (legacy) | `0.55.x` | Legacy synchronized release series prior to `operator-v0.1.0`. |
+
 ## Responsibilities and deployment shape
 
 This guide covers the NoPVC managed host: two init containers and

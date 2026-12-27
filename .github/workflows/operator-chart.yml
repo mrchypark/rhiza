@@ -7,6 +7,8 @@ on:
       - deploy/operator/**
       - deploy/operator-managed/**
       - scripts/check-operator-chart.sh
+      - scripts/check-operator-release-sync.sh
+      - scripts/check-operator-release-sync_test.sh
   push:
     branches: [main]
     paths:
@@ -14,6 +16,8 @@ on:
       - deploy/operator/**
       - deploy/operator-managed/**
       - scripts/check-operator-chart.sh
+      - scripts/check-operator-release-sync.sh
+      - scripts/check-operator-release-sync_test.sh
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -48,4 +52,6 @@ jobs:
           echo "$tools" >> "$GITHUB_PATH"
       - name: Lint and compare offline renders
         shell: sh
-        run: sh scripts/check-operator-chart.sh
+        run: |
+          sh scripts/check-operator-chart.sh
+          sh scripts/check-operator-release-sync_test.sh

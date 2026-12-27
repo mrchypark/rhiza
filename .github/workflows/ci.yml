@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            if [ "$EVENT_NAME" = "push" ] && [[ "$HEAD_COMMIT_MSG" == "chore: prepare synchronized v"* ]]; then
+            if [ "$EVENT_NAME" = "push" ] && [[ "$HEAD_COMMIT_MSG" == "chore: prepare synchronized v"* || "$HEAD_COMMIT_MSG" == "chore(release): prepare "* || "$HEAD_COMMIT_MSG" == "Prepare synchronized "* || "$HEAD_COMMIT_MSG" == "Prepare operator "* ]]; then
               echo "go=false" >> "$GITHUB_OUTPUT"
               echo "rust=false" >> "$GITHUB_OUTPUT"
               echo "containers=false" >> "$GITHUB_OUTPUT"

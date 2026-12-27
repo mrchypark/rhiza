@@ -44,7 +44,7 @@ permissions:
 jobs:
   unit-and-race:
     if: >-
-      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.head_ref, 'chore/prepare-operator-v') || startsWith(github.head_ref, 'feature/prepare-operator-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized ') || startsWith(github.event.pull_request.title, 'Prepare operator '))) &&
       !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -64,7 +64,7 @@ jobs:
 
   api-server-contract:
     if: >-
-      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.head_ref, 'chore/prepare-operator-v') || startsWith(github.head_ref, 'feature/prepare-operator-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized ') || startsWith(github.event.pull_request.title, 'Prepare operator '))) &&
       !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -102,7 +102,7 @@ jobs:
 
   migration-and-startup-race:
     if: >-
-      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized '))) &&
+      !(github.event_name == 'pull_request' && (startsWith(github.head_ref, 'chore/prepare-v') || startsWith(github.head_ref, 'feature/prepare-v') || startsWith(github.head_ref, 'chore/prepare-operator-v') || startsWith(github.head_ref, 'feature/prepare-operator-v') || startsWith(github.event.pull_request.title, 'Prepare synchronized ') || startsWith(github.event.pull_request.title, 'Prepare operator '))) &&
       !(github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore: prepare synchronized v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10

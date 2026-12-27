@@ -1,11 +1,14 @@
 #!/bin/sh
-# Verify that a release tag, the Rust SDK version, and crates.io agree.
+# Verify that a core release tag (v<version>), the Rust SDK version, and
+# crates.io agree. Operator releases are versioned and verified independently
+# via scripts/check-operator-release-sync.sh (operator-v<version>).
 #
 # Usage: scripts/check-release-sync.sh [tag]
 #
 # Without an argument the tag pointing at HEAD is used. Exits non-zero when the
-# tag is not annotated, when its version differs from sdk/rust/Cargo.toml, or
-# when crates.io does not serve that crate version as a live release.
+# tag is not annotated, is not a v<version> tag, when its version differs from
+# sdk/rust/Cargo.toml, or when crates.io does not serve that crate version as a
+# live release.
 set -eu
 
 crate=rhizadb
@@ -16,11 +19,19 @@ cd "$repo_root"
 
 tag=${1:-}
 if [ -z "$tag" ]; then
-    tag=$(git describe --exact-match --tags 2>/dev/null) || {
-        echo "FAIL no tag points at HEAD; pass the release tag explicitly" >&2
+    tag=$(git describe --exact-match --tags --match 'v[0-9]*' 2>/dev/null) || {
+        echo "FAIL no core v* tag points at HEAD; pass the release tag explicitly" >&2
         exit 1
     }
 fi
+
+case "$tag" in
+    v[0-9]*) ;;
+    *)
+        echo "FAIL $tag is not a core release tag (expected v<version>; use check-operator-release-sync.sh for operator-v<version>)" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$(git cat-file -t "refs/tags/$tag" 2>/dev/null || true)" != tag ]; then
     echo "FAIL $tag is not an annotated tag; create it with: git tag -a $tag -m 'Rhiza $tag'" >&2
@@ -40,23 +51,23 @@ if [ "$tag_version" != "$manifest_version" ]; then
     exit 1
 fi
 
-operator_refs=$(grep -R -l 'ghcr.io/mrchypark/rhiza-operator:v[0-9]' deploy/operator deploy/operator-managed || true)
-if [ -z "$operator_refs" ]; then
-    echo "FAIL no versioned rhiza-operator deployment refs found" >&2
+chart=deploy/helm/rhiza-operator/Chart.yaml
+chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' "$chart" | head -n 1)
+if [ -z "$chart_version" ]; then
+    echo "FAIL could not read operator chart version from $chart" >&2
     exit 1
 fi
-for file in $operator_refs; do
-    versions=$(sed -n 's/.*ghcr\.io\/mrchypark\/rhiza-operator:v\([0-9][^"[:space:]]*\).*/\1/p' "$file")
-    for version in $versions; do
-        if [ "$version" != "$tag_version" ]; then
-            echo "FAIL $file references rhiza-operator:v$version, expected v$tag_version" >&2
-            exit 1
-        fi
-    done
-done
-managed_tag=$(sed -n 's/^[[:space:]]*newTag:[[:space:]]*v\(.*\)$/\1/p' deploy/operator-managed/kustomization.yaml | head -n 1)
-if [ "$managed_tag" != "$tag_version" ]; then
-    echo "FAIL deploy/operator-managed kustomization image tag is ${managed_tag:-missing}, expected $tag_version" >&2
+core_minor=$(printf '%s\n' "$tag_version" | cut -d. -f1,2)
+op_minor=$(printf '%s\n' "$chart_version" | cut -d. -f1,2)
+compat=deploy/operator/compatibility.json
+if [ ! -f "$compat" ]; then
+    echo "FAIL missing compatibility matrix $compat" >&2
+    exit 1
+fi
+if ! jq -e --arg op "$op_minor" --arg core "$core_minor" \
+    '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
+    "$compat" >/dev/null; then
+    echo "FAIL compatibility matrix $compat does not list core minor $core_minor ($tag) under operator minor $op_minor ($chart_version)" >&2
     exit 1
 fi
 
@@ -73,4 +84,4 @@ case $body in
         ;;
 esac
 
-echo "OK $tag == $crate $tag_version, published and not yanked; operator manifests synchronized"
+echo "OK $tag == $crate $tag_version, published and not yanked"
