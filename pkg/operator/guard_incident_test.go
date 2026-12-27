@@ -331,3 +331,39 @@ func TestManualRecoverSourceUIDAnnotation(t *testing.T) {
 		t.Fatalf("applyGuardCutover left %s annotation behind: %+v", guardManualRecover, ann)
 	}
 }
+
+func TestGuardMainContainerStartedEvictedInitPod(t *testing.T) {
+	evictedInitPod := object{
+		"status": object{
+			"phase":  "Failed",
+			"reason": "Evicted",
+			"containerStatuses": []any{
+				object{
+					"name":    "app",
+					"started": false,
+					"state":   object{"waiting": object{"reason": "PodInitializing"}},
+				},
+			},
+		},
+	}
+	if guardMainContainerStarted(evictedInitPod) {
+		t.Fatal("evicted pod that never started main container must report guardMainContainerStarted=false")
+	}
+
+	evictedRunningPod := object{
+		"status": object{
+			"phase":  "Failed",
+			"reason": "Evicted",
+			"containerStatuses": []any{
+				object{
+					"name":    "app",
+					"started": false,
+					"state":   object{"terminated": object{"containerID": "containerd://abc", "exitCode": 137}},
+				},
+			},
+		},
+	}
+	if !guardMainContainerStarted(evictedRunningPod) {
+		t.Fatal("failed pod whose main container ran and terminated must report guardMainContainerStarted=true")
+	}
+}

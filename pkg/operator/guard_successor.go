@@ -15,6 +15,7 @@ const (
 	guardParent       = "rhiza.mrchypark.dev/recovery-parent"
 	guardParentUID    = "rhiza.mrchypark.dev/recovery-parent-uid"
 	guardCutover      = "rhiza.mrchypark.dev/recovery-cutover"
+	guardAdoptCutover = "rhiza.mrchypark.dev/adopt-cutover-uid"
 	guardHistoryLimit = 64
 )
 
@@ -40,11 +41,22 @@ func guardHistoryPolicy(p AutoPolicy) AutoPolicy {
 
 func (h guardLineage) completions() []time.Time {
 	times := make([]time.Time, 0, len(h))
+	planned := 0
 	for i := range h {
 		if h[i].Planned {
+			planned++
 			continue
 		}
 		times = append(times, h[i].CompletedAt)
+	}
+	// When the bounded lineage is full (guardHistoryLimit), each planned
+	// blue-green entry may have displaced an older unplanned recovery at or
+	// before h[0].CompletedAt. Conservatively attribute displaced entries to
+	// h[0].CompletedAt so planned rollouts can never evict 24h quota evidence.
+	if len(h) == guardHistoryLimit && planned > 0 {
+		for range planned {
+			times = append(times, h[0].CompletedAt)
+		}
 	}
 	return times
 }
@@ -296,8 +308,32 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 		matchedRequestID = legacyIntent.requestID(parent) == id
 	}
 	digest := guardCutoverDigest(svc, source, ref.UID, transition.OperationID, anchor, history)
-	if digest == "" || !matchedRequestID || nested(svc, "metadata", "annotations", guardCutover) != digest {
-		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence")
+	if digest == "" || !matchedRequestID {
+		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence (requestID or reservation mismatch)")
+	}
+	gotCutover := str(nested(svc, "metadata", "annotations", guardCutover))
+	if gotCutover == "" {
+		if str(nested(svc, "metadata", "annotations", guardAdoptCutover)) != ref.UID {
+			return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence (missing %s annotation; set %s=%s on Service %s to adopt verified cutover)", guardCutover, guardAdoptCutover, ref.UID, p.Service)
+		}
+		meta := asObject(svc["metadata"])
+		ann := asObject(meta["annotations"])
+		if ann == nil {
+			ann = object{}
+			meta["annotations"] = ann
+		}
+		ann[guardCutover] = digest
+		ann[guardSource] = parent.UID
+		delete(ann, guardAdoptCutover)
+		delete(ann, guardArmed)
+		delete(ann, guardSuspect)
+		delete(ann, guardManualRecover)
+		svcPath := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
+		if err := store.Kube.Put(ctx, svcPath, svc, nil); err != nil {
+			return zero, fmt.Errorf("adopt Service cutover annotation: %w", err)
+		}
+	} else if gotCutover != digest {
+		return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence (cutover digest mismatch)")
 	}
 	now := time.Now().UTC()
 	if len(history) > 0 && now.Before(history[len(history)-1].CompletedAt) {

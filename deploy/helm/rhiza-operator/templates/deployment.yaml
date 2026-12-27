@@ -82,4 +82,4 @@ spec:
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: {{ (.Values.tmpVolume).sizeLimit | default "1Gi" | quote }}

@@ -68,7 +68,7 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		switch {
 		case r.Method == http.MethodPost && (url == base || url == pins):
 			url += "/" + str(nested(body, "metadata", "name"))
-		case r.Method == http.MethodPut && strings.HasSuffix(url, "/status"):
+		case r.Method == http.MethodPut && (strings.HasSuffix(url, "/status") || url == "/api/v1/namespaces/ns/services/"+p.Service):
 			url = strings.TrimSuffix(url, "/status")
 			rv++
 			asObject(body["metadata"])["resourceVersion"] = fmt.Sprint(rv)
@@ -176,9 +176,14 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		}
 		cutover := ann[guardCutover]
 		delete(ann, guardCutover)
-		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil {
-			t.Fatal("selector alone admitted")
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil || !strings.Contains(err.Error(), guardAdoptCutover) {
+			t.Fatalf("selector alone admitted or missing adopt hint: %v", err)
 		}
+		ann[guardAdoptCutover] = "wrong-uid"
+		if _, err = selectedGuardSuccessor(ctx, k, target.Ref, p); err == nil {
+			t.Fatal("mismatched adopt-cutover-uid admitted")
+		}
+		delete(ann, guardAdoptCutover)
 		ann[guardCutover] = cutover
 		transition := asObject(nested(live[base+"/"+ref.Name], "status", "authority", "transition"))
 		transition["changedAfterVerification"] = true
@@ -186,9 +191,24 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal("changed predecessor transition admitted")
 		}
 		delete(transition, "changedAfterVerification")
+		if i == 2 {
+			// Exercise verified cutover adoption when an external controller
+			// already switched the Service selector without recovery-cutover.
+			delete(ann, guardCutover)
+			ann[guardAdoptCutover] = target.Ref.UID
+		}
 		s, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if i == 2 {
+			svcURL := "/api/v1/namespaces/ns/services/" + p.Service
+			svc = live[svcURL]
+			liveAnn := asObject(nested(svc, "metadata", "annotations"))
+			if liveAnn[guardCutover] != cutover || liveAnn[guardAdoptCutover] != nil {
+				t.Fatalf("verified adoption did not persist cutover or clear adopt annotation: %+v", liveAnn)
+			}
+			ann = liveAnn
 		}
 		history, err = guardHistory(s)
 		if err != nil || len(history) != i || history[i-1].SourceUID != ref.UID || history[i-1].OperationID != result.OperationID {
@@ -306,6 +326,42 @@ func TestGuardHistoryPlannedBlueGreenDoesNotConsumeRecoveryQuota(t *testing.T) {
 	since := now.Add(-time.Minute)
 	if decision, reason := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, history.completions()); decision != AutoRecover {
 		t.Fatalf("planned blue-green blocked DR recovery: decision=%v reason=%s", decision, reason)
+	}
+
+	// Codex P2: when a full 64-entry lineage has recent recoveries and a planned
+	// rollout trims the oldest entry, completions() must conservatively preserve
+	// the 24h quota so maxRecoveriesPerDay=64 cannot be bypassed.
+	full := make(guardLineage, 0, guardHistoryLimit)
+	for i := range guardHistoryLimit - 1 {
+		full = append(full, guardCompletion{
+			SourceUID:   fmt.Sprintf("u-%d", i),
+			TargetUID:   fmt.Sprintf("u-%d", i+1),
+			OperationID: fmt.Sprintf("op-%d", i),
+			Anchor:      hashJSON(i),
+			CompletedAt: now.Add(-time.Hour),
+		})
+	}
+	full = append(full, guardCompletion{
+		SourceUID:   fmt.Sprintf("u-%d", guardHistoryLimit-1),
+		TargetUID:   fmt.Sprintf("u-%d", guardHistoryLimit),
+		OperationID: "op-bg-trim",
+		Anchor:      hashJSON("bg-trim"),
+		CompletedAt: now.Add(-5 * time.Minute),
+		Planned:     true,
+	})
+	p.MaxRecoveriesPerDay = guardHistoryLimit
+	p.CooldownSeconds = 60
+	if decision, reason := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, full.completions()); decision != AutoBlocked {
+		t.Fatalf("full 64-entry history bypassed daily limit after planned trim: decision=%v reason=%s", decision, reason)
+	}
+	// When the oldest entry is outside the 24h window, a displaced entry is also
+	// older than 24h and must not block recovery.
+	full[0].CompletedAt = now.Add(-25 * time.Hour)
+	for i := 1; i < guardHistoryLimit-1; i++ {
+		full[i].CompletedAt = now.Add(-25 * time.Hour)
+	}
+	if decision, reason := DecideAutoRecovery(guardHistoryPolicy(p), obs, now, since, full.completions()); decision != AutoRecover {
+		t.Fatalf("expired full history with recent planned rollout blocked recovery: decision=%v reason=%s", decision, reason)
 	}
 }
 
