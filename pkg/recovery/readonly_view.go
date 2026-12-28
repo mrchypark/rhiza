@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/scratchdir"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/checkpoint"
@@ -258,7 +259,7 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			return nil, err
 		}
 	}
-	dir, err := os.MkdirTemp("", "rhiza-readonly-verify-*")
+	dir, err := scratchdir.MkdirTemp("rhiza-readonly-verify-*")
 	if err != nil {
 		return nil, err
 	}

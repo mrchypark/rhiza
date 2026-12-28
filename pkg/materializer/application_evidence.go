@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mrchypark/rhiza/internal/scratchdir"
 	"github.com/mrchypark/rhiza/internal/types"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
@@ -72,7 +73,7 @@ func inspectApplicationFile(ctx context.Context, dbPath string, mixedWindow uint
 	if err != nil {
 		return state, 0, err
 	}
-	privateDir, err := os.MkdirTemp("", "rhiza-sql-evidence-")
+	privateDir, err := scratchdir.MkdirTemp("rhiza-sql-evidence-")
 	if err != nil {
 		return state, 0, err
 	}
@@ -201,7 +202,7 @@ func inspectApplicationTransaction(ctx context.Context, tx *sql.Tx, stateTip, mi
 		}
 	}
 	// Keep canonical sorting on disk, not in a total-database-sized Go slice.
-	private, err := os.MkdirTemp("", "rhiza-sql-evidence-sort-")
+	private, err := scratchdir.MkdirTemp("rhiza-sql-evidence-sort-")
 	if err != nil {
 		return state, err
 	}

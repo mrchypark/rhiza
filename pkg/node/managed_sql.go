@@ -604,10 +604,32 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 		b := n.managedStartup.recoveryBase
 		base, root, ok := n.core.RecoveryRoot()
 		prefix, known := n.core.PrefixHash(base)
-		if !ok || !known || base == 0 || base != floor || base != b.Index || root != b.RootHash ||
-			prefix != b.PrefixHash || n.core.GenerationAnchorHash() != b.AnchorHash || b.AnchorHash != n.managedStartup.RecoveryAnchorHash ||
+		if !ok || !known || base == 0 || base != floor || base < b.Index ||
+			root == ([32]byte{}) || prefix == ([32]byte{}) ||
+			n.core.GenerationAnchorHash() != b.AnchorHash || b.AnchorHash != n.managedStartup.RecoveryAnchorHash ||
 			before.AppliedTip < uint64(base) || before.CertifiedTip < uint64(base) {
 			return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
+		}
+		if base == b.Index {
+			if root != b.RootHash || prefix != b.PrefixHash {
+				return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
+			}
+		} else if adoption := n.managedStartup.verifiedAdoption; adoption != nil {
+			if adoption.BaseSeal == nil || adoption.WALIdentity != before.WALIdentity {
+				return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
+			}
+			membership, membershipErr := n.core.MembershipHistory()
+			if membershipErr != nil || adoption.Membership == nil || !membershipHistoryHasPrefix(*adoption.Membership, membership) || n.core.Tip() < adoption.Tip {
+				return fail(errors.Join(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"), membershipErr))
+			}
+			if base == adoption.BaseSeal.Index {
+				adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
+				if root != adoption.BaseSeal.RootHash || prefix != adoption.BaseSeal.PrefixHash || !adoptedOK || adoptedPrefix != adoption.PrefixHash {
+					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+				}
+			} else if base < adoption.BaseSeal.Index {
+				return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+			}
 		}
 	} else if floor > 0 {
 		adoption := n.managedStartup.verifiedAdoption

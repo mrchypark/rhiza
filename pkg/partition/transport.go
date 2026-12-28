@@ -224,11 +224,13 @@ func SnapshotHandler(token string, source Source) http.Handler {
 			return
 		}
 		if source == nil {
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		s, err := source(r.Context())
 		if err != nil {
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -298,6 +300,11 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				client.CloseIdleConnections()
+			}
 			return Snapshot{}, fmt.Errorf("partition HTTP status %d", resp.StatusCode)
 		}
 		kind := resp.Header.Get("Content-Type")
