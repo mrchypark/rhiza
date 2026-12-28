@@ -602,4 +602,108 @@ func TestFeedReviewRegressions(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("ServiceUnavailableSetsConnectionClose", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			handler http.Handler
+		}{
+			{
+				name:    "FeedHandlerNilResolver",
+				handler: FeedHandler(nil, nil),
+			},
+			{
+				name: "FeedHandlerHTTPError503",
+				handler: FeedHandler(func(*http.Request) (ResolvedSource, error) {
+					return ResolvedSource{}, &HTTPError{Code: http.StatusServiceUnavailable}
+				}, nil),
+			},
+			{
+				name: "FeedHandlerIncompleteResolved",
+				handler: FeedHandler(func(*http.Request) (ResolvedSource, error) {
+					return ResolvedSource{}, nil
+				}, nil),
+			},
+			{
+				name: "FeedHandlerSourceError",
+				handler: FeedHandler(func(*http.Request) (ResolvedSource, error) {
+					return ResolvedSource{
+						Scope: Scope{SourceID: "src-1", Table: "grants", Partition: "A"},
+						Key:   "tok",
+						Source: func(context.Context) (Snapshot, error) {
+							return Snapshot{}, errors.New("frozen predecessor")
+						},
+					}, nil
+				}, nil),
+			},
+			{
+				name:    "TransportHandlerNilSource",
+				handler: SnapshotHandler("tok", nil),
+			},
+			{
+				name: "TransportHandlerSourceError",
+				handler: SnapshotHandler("tok", func(context.Context) (Snapshot, error) {
+					return Snapshot{}, errors.New("frozen predecessor")
+				}),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, "/partition", nil)
+				req.Header.Set("Authorization", "Bearer tok")
+				rec := httptest.NewRecorder()
+				tc.handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("expected 503, got %d", rec.Code)
+				}
+				if got := rec.Header().Get("Connection"); got != "close" {
+					t.Fatalf("expected Connection: close on 503, got %q", got)
+				}
+			})
+		}
+
+		// End-to-end: after a 503 from a retired predecessor, the next request
+		// must dial a fresh TCP connection rather than reusing the pinned socket.
+		var mu sync.Mutex
+		var remoteAddrs []string
+		var unavailable atomic.Bool
+		unavailable.Store(true)
+		scope := Scope{SourceID: "src-1", Table: "grants", Partition: "A"}
+		snap := feedSnapshot("A", 1, []any{"u1", "A", "ok"})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			remoteAddrs = append(remoteAddrs, r.RemoteAddr)
+			mu.Unlock()
+			FeedHandler(func(*http.Request) (ResolvedSource, error) {
+				if unavailable.Load() {
+					return ResolvedSource{}, &HTTPError{Code: http.StatusServiceUnavailable}
+				}
+				return ResolvedSource{
+					Scope:  scope,
+					Key:    "tok",
+					Source: func(context.Context) (Snapshot, error) { return snap, nil },
+				}, nil
+			}, nil).ServeHTTP(w, r)
+		}))
+		defer srv.Close()
+
+		remote, err := RemoteFeedSource(srv.URL+"/partition", "tok", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote(t.Context()); err == nil {
+			t.Fatal("expected 503 error on first call")
+		}
+		unavailable.Store(false)
+		got, err := remote(t.Context())
+		if err != nil || got.Slot != 1 {
+			t.Fatalf("expected second call to succeed after 503, got %+v err=%v", got, err)
+		}
+		mu.Lock()
+		addrs := append([]string(nil), remoteAddrs...)
+		mu.Unlock()
+		if len(addrs) != 2 || addrs[0] == addrs[1] {
+			t.Fatalf("expected fresh TCP connection after 503, got remoteAddrs=%v", addrs)
+		}
+	})
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 
+	"github.com/mrchypark/rhiza/internal/scratchdir"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/node"
@@ -88,6 +89,7 @@ func ManagedRuntimeConfig(ctx context.Context, kube *operator.Kubernetes, ref op
 	if persistent {
 		cfg.DataDir = filepath.Join(filepath.Dir(identityPath), "data")
 	}
+	scratchdir.SetDefaultBase(filepath.Join(filepath.Dir(cfg.DataDir), ".rhiza-tmp"))
 	cfg.ObjStorePrefix = namespace.ConfigPrefix
 	cfg.BindAddr = ""
 	cfg.PeerAddr = net.JoinHostPort("0.0.0.0", fmt.Sprint(profile.PeerPort))

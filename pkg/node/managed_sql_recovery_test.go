@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 type lagRecoveryChecker struct {
@@ -146,5 +148,79 @@ func TestManagedSQLRecoveryControlledApplyLag(t *testing.T) {
 				t.Fatalf("original execution count/receipt changed: %+v %v", after, err)
 			}
 		})
+	}
+}
+
+func TestManagedSQLRestoredCompactionBeyondRecoveryBase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Build a 3-node cluster, install a fenced generation base at slot 5 (simulating
+	// a restored generation), then advance compaction to slot 10 within the same
+	// generation anchor lineage (simulating a replacement pod booting from a newer
+	// compacted checkpoint as reported in issue #628).
+	anchor := sha256.Sum256([]byte("restored-generation-anchor-628"))
+	initialBase := quepaxa.FencedGenerationBase{
+		ConfigID:   1,
+		Index:      5,
+		RootHash:   sha256.Sum256([]byte("initial-root-5")),
+		PrefixHash: sha256.Sum256([]byte("initial-prefix-5")),
+		AnchorHash: anchor,
+	}
+	compactedBase := quepaxa.FencedGenerationBase{
+		ConfigID:   1,
+		Index:      10,
+		RootHash:   sha256.Sum256([]byte("compacted-root-10")),
+		PrefixHash: sha256.Sum256([]byte("compacted-prefix-10")),
+		AnchorHash: anchor,
+	}
+
+	n, _, _, _ := terminalRetryFixture(t, nil)
+	if err := n.core.InstallFencedGenerationBase(ctx, compactedBase); err != nil {
+		t.Fatalf("install compacted generation base: %v", err)
+	}
+	m, err := materializer.Open(filepath.Join(t.TempDir(), "sql.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	// Advance materializer tip to match the compacted floor (slot 10).
+	for slot := uint64(1); slot <= 10; slot++ {
+		sqlText := "CREATE TABLE IF NOT EXISTS compacted_628 (id INTEGER)"
+		batch, err := types.EncodeSQLBatch([]types.SQLCommand{{RequestID: "compacted-" + time.Duration(slot).String(), SQL: sqlText}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(ctx, slot, batch); err != nil {
+			t.Fatalf("advance materializer tip to %d: %v", slot, err)
+		}
+	}
+	n.material = m
+	n.opened.Store(true)
+	n.server = network.NewServer(n.core, m, "cluster", false, nil)
+	t.Cleanup(n.server.Close)
+	n.managedStartup = &ManagedStartupConfig{
+		Checker:            &managedTestChecker{},
+		RecoveryAnchorHash: anchor,
+		recoveryBase:       initialBase,
+	}
+
+	// 1. Monotonic compaction beyond recoveryBase.Index with matching
+	// GenerationAnchorHash must pass admission inspection.
+	if _, _, _, err := n.inspectManagedApplicationAtCut(ctx, false, true, nil); err != nil {
+		t.Fatalf("restored runtime compacted beyond recoveryBase should pass admission: %v", err)
+	}
+
+	// 2. Regression below recoveryBase.Index must still fail closed.
+	n.managedStartup.recoveryBase.Index = 12
+	if _, _, _, err := n.inspectManagedApplicationAtCut(ctx, false, true, nil); err == nil {
+		t.Fatal("compaction floor below recoveryBase.Index must fail closed")
+	}
+
+	// 3. Mismatched GenerationAnchorHash must still fail closed.
+	n.managedStartup.recoveryBase = initialBase
+	n.managedStartup.RecoveryAnchorHash = sha256.Sum256([]byte("wrong-anchor"))
+	if _, _, _, err := n.inspectManagedApplicationAtCut(ctx, false, true, nil); err == nil {
+		t.Fatal("mismatched RecoveryAnchorHash must fail closed")
 	}
 }

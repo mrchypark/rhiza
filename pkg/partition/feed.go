@@ -465,6 +465,7 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			return
 		}
 		if resolver == nil {
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -472,6 +473,9 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 		if err != nil {
 			var he *HTTPError
 			if errors.As(err, &he) && he.Code >= 400 && he.Code < 600 {
+				if he.Code == http.StatusServiceUnavailable {
+					w.Header().Set("Connection", "close")
+				}
 				w.WriteHeader(he.Code)
 				return
 			}
@@ -479,6 +483,7 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			return
 		}
 		if !resolved.Scope.valid() || resolved.Source == nil || resolved.Key == "" {
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -525,6 +530,7 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 
 		snap, prevSnap, err := store.loadSnapshot(r.Context(), resolved.Scope, resolved.Source)
 		if err != nil {
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -659,6 +665,11 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 			return *curSnap, nil
 		}
 		if resp.StatusCode != http.StatusOK {
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				client.CloseIdleConnections()
+			}
 			return Snapshot{}, fmt.Errorf("partition HTTP status %d", resp.StatusCode)
 		}
 
