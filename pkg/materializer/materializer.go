@@ -1270,6 +1270,17 @@ func (m *Materializer) noteInsertedReceiptSlot(slot uint64) {
 	}
 }
 
+// Originals and receipts have the same primary key and commit slot. Drive
+// steady-state expiry from the covering receipt index instead of walking
+// every retained execution twice. Bound SQLite's IN scratch set to eight
+// decisions; after long control-only gaps keep the streaming scan path.
+const expiredOriginalKeys = ` WHERE commit_slot < ?1 AND (kind, request_id) IN (
+ SELECT kind, request_id FROM _rhiza_idempotency INDEXED BY _rhiza_idempotency_slot WHERE commit_slot < ?1
+)`
+
+const originalByteSum = `SELECT COALESCE(SUM(length(execution)),0) FROM _rhiza_request_original`
+const originalDelete = `DELETE FROM _rhiza_request_original`
+
 func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, prepared map[string]*sql.Stmt, tip uint64) error {
 	if tip <= m.idempotencyWindow {
 		return nil
@@ -1293,7 +1304,12 @@ func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, prepared m
 		return err
 	}
 	if originalsPolicy(m.materializationPolicy) {
-		origRow, err := queryKVRow(ctx, tx, prepared, `SELECT COALESCE(SUM(length(execution)),0) FROM _rhiza_request_original WHERE commit_slot < ?`, floor)
+		const scan = ` WHERE commit_slot < ?`
+		sumSQL, deleteSQL := originalByteSum+scan, originalDelete+scan
+		if floor-m.oldestReceiptSlot <= 8 {
+			sumSQL, deleteSQL = originalByteSum+expiredOriginalKeys, originalDelete+expiredOriginalKeys
+		}
+		origRow, err := queryKVRow(ctx, tx, prepared, sumSQL, floor)
 		if err != nil {
 			return err
 		}
@@ -1304,7 +1320,7 @@ func (m *Materializer) pruneReceipts(ctx context.Context, tx *sql.Tx, prepared m
 		if err := adjustOriginalBytes(ctx, tx, prepared, -expiredBytes); err != nil {
 			return err
 		}
-		if _, err := execKV(ctx, tx, prepared, `DELETE FROM _rhiza_request_original WHERE commit_slot < ?`, floor); err != nil {
+		if _, err := execKV(ctx, tx, prepared, deleteSQL, floor); err != nil {
 			return err
 		}
 	}
