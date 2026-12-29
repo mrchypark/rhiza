@@ -17,7 +17,10 @@ HTTP server `WriteTimeout` that covers query and transfer time. Client
 deadlines do not replace these controls.
 
 Server setup inside a function returning an error, with a managed SQL host
-`h`, an application-owned HTTPS mux, and a per-source secret:
+`h`, an application-owned HTTPS mux, and a per-source secret. Use a trusted
+rowid table with an accessible SQLite `rowid` and a TEXT `partition_id`.
+The source filters by partition and orders by rowid; do not use a
+`WITHOUT ROWID` table or shadow the rowid with an application column.
 
 ```go
 limits := partition.Limits{
@@ -60,9 +63,11 @@ materialization is lazy. Refresh and index changes share an installation lock.
 A refresh retires only the view current under that lock, even if an index
 change replaced the original view during preparation.
 
-Missing, modified, reordered or trailing
-pages, or a failed build, leave the previous view visible. Without a prior
-view the learner remains unready. Retry the entire refresh, not one page.
+Missing, modified, reordered or trailing pages and pre-installation build
+failures leave the previous view visible. Without a prior view the learner
+remains unready. Retry the entire refresh, not one page. For `native_kv`,
+verify SQL access separately if needed: a failed lazy SQL build after
+publication does not roll back the native view.
 
 `RemoteSource` has a 10-second HTTP deadline. `RemoteFeedSource` adds
 the requested wait (capped at 30 seconds). A shorter caller deadline wins.
@@ -93,8 +98,8 @@ that can serve different images at the same slot.
   16 MiB total, and 4,096 rows and 16 MiB per page, capped by the respective
   totals for page defaults. Maximums are 1,000,000 rows, 64 MiB total and
   16 MiB per page. The image must have 1–999 columns and at most 1,000,000
-  cells. Count uncompressed
-  binary bytes including metadata and cell framing, not SQL result bytes.
+  cells. Count uncompressed binary bytes including metadata and cell framing,
+  not SQL result bytes.
   The schema header and each individual row must each fit a page.
 - **Installation:** SQLite's 8 MiB length limit applies to values and encoded
   rows. A valid transfer can still fail to install. Budget for both complete
