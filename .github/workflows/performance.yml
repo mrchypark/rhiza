@@ -637,3 +637,80 @@ jobs:
           path: ${{ runner.temp }}/hiqlite-reference
           if-no-files-found: error
           retention-days: 30
+
+  b56-hotpaths:
+    if: github.ref == 'refs/heads/perf/b56-hotpaths' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BASE_SHA: c6eaa1a801764f771aea38ab4b7be292337646ec
+      CGO_ENABLED: '0'
+      GOFLAGS: -tags=s3
+      RHIZA_HA_RESOURCE: '1'
+      RHIZA_SERVER_BENCH_REQUESTS: '512'
+      RHIZA_SERVER_BENCH_CONCURRENCY: '16'
+      RHIZA_SERVER_BENCH_DURABILITY: before-ack
+      RHIZA_SERVER_BENCH_PROFILE: sql
+      RHIZA_SERVER_BENCH_STORE: s3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build both servers and the common candidate read driver
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths"
+          mkdir "$out"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          {
+            echo "base=$BASE_SHA candidate=$GITHUB_SHA"
+            go version
+            go env GOFLAGS CGO_ENABLED
+            lscpu
+            sha256sum benchmarks/{run-server-reference.sh,sample-voter-rss.sh,service_read_driver_test.go}
+          } > "$out/environment.txt"
+          (cd "$RUNNER_TEMP/base" && go build -o "$RUNNER_TEMP/base-server" ./cmd/rhiza)
+          go build -o "$RUNNER_TEMP/candidate-server" ./cmd/rhiza
+          go test -c -o "$RUNNER_TEMP/read-driver" ./benchmarks
+          sha256sum "$RUNNER_TEMP"/{base-server,candidate-server,read-driver} >> "$out/environment.txt"
+      - name: Interleave healthy three-voter writes and post-write linearizable reads
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths"
+          export RHIZA_POST_WRITE_READ_DRIVER="$RUNNER_TEMP/read-driver"
+          echo '|sample|write/s|read/s (1)|read/s (8)|write HTTP requests|read HTTP requests (1/8)|' >> "$GITHUB_STEP_SUMMARY"
+          echo '|---|---:|---:|---:|---:|---:|' >> "$GITHUB_STEP_SUMMARY"
+          for sample in 1-base 2-candidate 3-candidate 4-base; do
+            variant=${sample#*-}
+            src="$GITHUB_WORKSPACE"
+            if [[ "$variant" == base ]]; then src="$RUNNER_TEMP/base"; fi
+            RHIZA_SERVICE_SERVER_BIN="$RUNNER_TEMP/$variant-server" \
+              bash benchmarks/run-server-reference.sh "$src" "$out/$sample.json"
+            test "$(cat "$out/$sample-cleanup.exit")" = 0
+            jq -e '
+              (.object_metric_nodes|length)==3 and
+              ([.resources.phases[] | select(.phase!="verification-and-drain")] |
+                length==3 and all(.[]; .samples>=2 and .sampled_cpu_seconds!=null and
+                  .sampled_cluster_rss_peak_bytes>0 and (.voters|length)==3))
+            ' "$out/$sample.json" >/dev/null
+            jq -r --arg sample "$sample" '
+              "|\($sample)|\(.result.success_ops_per_sec)|\(.resources.reads.throughput)|\(.resources.parallel_reads.throughput)|\(.object_workload_delta.http_requests)|\(.resources.reads.object_delta.http_requests)/\(.resources.parallel_reads.object_delta.http_requests)|"
+            ' "$out/$sample.json" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Compare candidate JSON size checks in isolation
+        run: |
+          set -euo pipefail
+          go test ./pkg/materializer -run '^TestQueryJSONBudget$' -bench '^BenchmarkQueryJSONBudget$' \
+            -benchmem -count=3 | tee "$RUNNER_TEMP/hotpaths/json-budget.txt"
+          grep -q '^BenchmarkQueryJSONBudget/bounded' "$RUNNER_TEMP/hotpaths/json-budget.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hotpaths-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hotpaths
+          if-no-files-found: error
+          retention-days: 14
