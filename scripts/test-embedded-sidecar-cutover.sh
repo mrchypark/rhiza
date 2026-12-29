@@ -22,7 +22,8 @@ post() {
 }
 rows() {
   post query '{"sql":"SELECT id FROM application_items ORDER BY id","consistency":"linearizable"}' |
-    jq -e --argjson n "$1" '.rows == [range(0;$n)|[.]]' >/dev/null
+    jq -e --argjson n "$1" '.columns==["id"] and has("rows") and
+      (if .rows==null then [] else .rows end) == [range(0;$n)|[.]]' >/dev/null
 }
 active() {
   k get svc rhiza-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)'
