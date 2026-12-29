@@ -16,6 +16,10 @@ export. Reject excess work with HTTP 503 before fetching rows. Set a finite
 HTTP server `WriteTimeout` that covers query and transfer time. Client
 deadlines do not replace these controls.
 
+Budget separately for idle state. Each snapshot handler can retain its last
+full image and row offsets for deltas. Cap the number of resident endpoints
+and include feed caches and reader baselines before sizing concurrency.
+
 Server setup inside a function returning an error, with a managed SQL host
 `h`, an application-owned HTTPS mux, and a per-source secret. Use a trusted
 rowid table with an accessible SQLite `rowid` and a TEXT `partition_id`.
@@ -62,6 +66,9 @@ database and indexes before swapping views. For `native_kv`, SQLite
 materialization is lazy. Refresh and index changes share an installation lock.
 A refresh retires only the view current under that lock, even if an index
 change replaced the original view during preparation.
+`SetIndexes` can block SQL reads while rebuilding SQLite. If indexes change
+during SQL preparation, the refresh can fail; retry the whole refresh after
+the index change completes.
 
 Missing, modified, reordered or trailing pages and pre-installation build
 failures leave the previous view visible. Without a prior view the learner
