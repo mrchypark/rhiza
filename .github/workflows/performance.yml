@@ -677,6 +677,15 @@ jobs:
           go build -o "$RUNNER_TEMP/candidate-server" ./cmd/rhiza
           go test -c -o "$RUNNER_TEMP/read-driver" ./benchmarks
           sha256sum "$RUNNER_TEMP"/{base-server,candidate-server,read-driver} >> "$out/environment.txt"
+      - name: Compare full retention windows and archive replay page copies
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths"
+          cp pkg/materializer/original_window_bench_test.go "$RUNNER_TEMP/base/pkg/materializer/"
+          for src in "$RUNNER_TEMP/base" "$GITHUB_WORKSPACE"; do
+            (cd "$src" && go test ./pkg/materializer -run '^$' -bench '^BenchmarkOriginalWindowWrite$' -benchmem -count=3) | tee "$out/expiry-$(basename "$src").txt"
+          done
+          go test ./pkg/recovery -run '^Test(DecisionPage|ArchiveConcurrentReplayGET)$' -bench '^BenchmarkArchiveReplayPage$' -benchmem -count=3 | tee "$out/replay.txt"
       - name: Interleave healthy three-voter writes and post-write linearizable reads
         run: |
           set -euo pipefail
