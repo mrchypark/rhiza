@@ -56,7 +56,8 @@ for side in "" "$SIDECAR_A" "$SIDECAR_B" ""; do
     patch=$(jq -cn --arg id "$previous" --arg image "$side" --argjson n "$step" '
       "/spec/workload/podTemplate/spec/containers" as $c |
       [{op:"test",path:"/metadata/uid",value:$id},
-       (if $n==1 then {op:"add",path:($c+"/-"),value:{name:"observer",image:$image,command:["sleep","1800"]}}
+       (if $n==1 then {op:"add",path:($c+"/-"),value:{name:"observer",image:$image,command:["sleep","1800"],
+         resources:{requests:{cpu:"5m",memory:"8Mi"},limits:{cpu:"50m",memory:"32Mi"}}}}
         elif $n==2 then {op:"replace",path:($c+"/1/image"),value:$image}
         else {op:"remove",path:($c+"/1")} end)]')
     k patch "$resource" "$cluster" --type=json -p "$patch"
