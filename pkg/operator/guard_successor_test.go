@@ -68,6 +68,10 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		switch {
 		case r.Method == http.MethodPost && (url == base || url == pins):
 			url += "/" + str(nested(body, "metadata", "name"))
+			if live[url] != nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 		case r.Method == http.MethodPut && (strings.HasSuffix(url, "/status") || url == "/api/v1/namespaces/ns/services/"+p.Service):
 			url = strings.TrimSuffix(url, "/status")
 			rv++
@@ -170,7 +174,39 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err != nil {
+			t.Fatal(err)
+		}
+		handoff := live[pins+"/"+guardHandoffName(target.Ref)]
+		metadata := asObject(handoff["metadata"])
+		metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err == nil {
+			t.Fatal("accepted terminating guard handoff")
+		}
+		delete(metadata, "deletionTimestamp")
+		data := asObject(handoff["data"])
+		payload := data["handoff"]
+		data["handoff"] = "{}"
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err == nil {
+			t.Fatal("accepted conflicting guard handoff")
+		}
+		data["handoff"] = payload
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err != nil {
+			t.Fatal("retry after lost response", err)
+		}
+		if _, err := loadGuardHandoff(ctx, k, svc, ref, target.Ref); err == nil {
+			t.Fatal("staged handoff counted as completed cutover")
+		}
 		applyGuardCutover(svc, reserved, target.Ref, result, history)
+		saved, err := loadGuardHandoff(ctx, k, svc, ref, target.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		savedHistory, err := guardHistory(saved.status)
+		if err != nil || !reflect.DeepEqual(history, savedHistory) ||
+			guardCutoverDigest(svc, saved, target.Ref.UID, result.OperationID, hex.EncodeToString(result.AnchorHash[:]), savedHistory) != ann[guardCutover] {
+			t.Fatalf("handoff failed to preserve full lineage and reservation: %v", err)
+		}
 		if ann[guardArmed] != nil || ann[guardSuspect] != nil {
 			t.Fatal("stale incident")
 		}

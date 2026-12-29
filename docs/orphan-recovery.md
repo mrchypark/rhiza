@@ -1,0 +1,70 @@
+# 부모 RhizaCluster 삭제 후 GuardOnly 승계
+
+### 언제 필요한가요?
+
+NoPVC GuardOnly의 Service가 후속 클러스터를 선택했지만, 후속 CR의
+`status.recoveryHistory`가 기록되기 전에 부모 CR이 사라진 경우입니다.
+새 오퍼레이터는 Service 전환 전에 후속 CR 소유의 불변 ConfigMap에 승계 증거를
+저장하고 다시 읽습니다. 부모 조회가 404이면 이 증거를 먼저 사용합니다.
+정상 전환에서도 후속 CR의 이력 기록을 확인한 뒤 이전 CR을 정리하세요.
+
+다음은 **부모와 승계 ConfigMap이 모두 404인 이전 전환**에만 해당합니다.
+403, 통신 오류, 다른 UID로 재생성된 부모, 손상된 승계 증거는 우회하지 않습니다.
+기존 Service의 `rhiza.mrchypark.dev/recovery-cutover` 값을 변경하거나
+`adopt-cutover-uid`와 동시에 사용하지 마세요. 이 절차는 Service 선택자를
+바꾸거나 이전 쓰기 권한을 복원하지 않습니다.
+
+### 증거와 승인
+
+신뢰할 수 있는 백업에서 최종 전환 예약이 포함된 부모의 전체
+`RhizaCluster` JSON을 `parent.json`으로 준비합니다. Kubernetes 감사 로그의
+`responseObject`도 최종 CR 전체가 남은 경우 가능합니다. 삭제 결과가
+`Status`뿐이면 불가능합니다. 메타데이터의 `managedFields`와 민감한
+부가 주석은 제거할 수 있지만 `apiVersion`, `kind`, 원래 이름·네임스페이스·UID·
+`resourceVersion`, `spec`, `status`는 보존하세요. 삭제 시각이 있는 감사 사본은
+그대로 제출할 수 있습니다. Secret 제한(1 MiB)을 넘으면 중단하세요.
+출처를 증명할 수 없는 자료, 빈 이력이나 임의로 만든 예약은 사용하지 마세요.
+원본이 없으면 해시만으로 복원할 수 없으며 관리 작업은 계속 차단됩니다.
+
+Service 수정과 Secret 생성은 신뢰하는 관리자에게만 허용하세요. 해시는 서명이
+아니므로 Service 전환 증거와 백업을 함께 조작할 수 있는 권한은 신뢰 경계입니다.
+잘못된 클러스터에 적용하지 않도록 현재 kubectl 컨텍스트, 네임스페이스
+(`ns`), 후속 CR 이름(`child`), 애플리케이션 Service 이름(`service`)을 확인합니다.
+외부 컨트롤러의 Service 편집과 동시 배포를 중지하고 아래 각 단계가 성공한 경우에만
+다음 단계로 진행합니다.
+
+```sh
+set -eu
+: "${ns:?}" "${child:?}" "${service:?}"
+uid=$(kubectl -n "$ns" get rhizacluster "$child" -o jsonpath='{.metadata.uid}')
+test -n "$uid" || exit 1
+kubectl -n "$ns" create secret generic "rhiza-orphan-$uid" \
+  --from-file=parent.json=parent.json --dry-run=client -o json |
+  kubectl patch --local -f - --type=merge -p '{"immutable":true}' -o json |
+  kubectl -n "$ns" create -f -
+kubectl -n "$ns" annotate service "$service" "rhiza.mrchypark.dev/adopt-orphan-uid=$uid"
+```
+
+오퍼레이터는 후속 Deployment 신원, 초기화·앵커, 부모 신원과 예약, Service UID,
+요청 ID와 기존 이력을 검증하고 전환 해시를 재계산합니다. 일치하면 후속 CR의
+상태만 조건부 갱신합니다. 이번 완료 시각은 검증 시점으로 기록되므로 기존 일일
+한도와 대기 시간이 보수적으로 적용됩니다.
+
+### 확인과 정리
+
+```sh
+kubectl -n "$ns" get rhizacluster "$child" -o jsonpath='{.metadata.uid}{"\n"}{.status.recoveryHistory[-1:]}{"\n"}'
+kubectl -n "$ns" get service "$service" -o jsonpath='{.spec.selector}{"\n"}'
+```
+
+마지막 항목의 `sourceUID`가 삭제된 부모의 UID이고 `targetUID`가 현재 후속
+UID이며, Service가 계속 같은 후속 세대를 선택하는지 확인하세요. 확인 후 직접
+추가한 승인 주석과 Secret만 제거하고 백업 원본은 별도로 보관하세요.
+
+```sh
+kubectl -n "$ns" annotate service "$service" rhiza.mrchypark.dev/adopt-orphan-uid-
+kubectl -n "$ns" delete secret "rhiza-orphan-$uid"
+```
+
+후속 CR을 다시 조회해 기록이 유지되는지, 앱의 정상 읽기와 오퍼레이터의
+조정이 재개됐는지 확인한 뒤 사이드카 변경 등 다음 작업을 진행합니다.
