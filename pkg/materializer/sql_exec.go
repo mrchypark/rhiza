@@ -495,9 +495,10 @@ func NormalizeSQLArgs(args []any) ([]any, error) {
 }
 
 type resultBudget struct {
-	rows  int
-	bytes int
-	limit int
+	rows     int
+	bytes    int
+	limit    int
+	rowLimit int // zero for the default shared batch budget
 }
 
 func sqlResultWorkingBytes(result types.SQLCommandResult) int {
@@ -620,7 +621,11 @@ func collectRowsWithBudget(rows *sql.Rows, budget *resultBudget, expectedRows *i
 			return result, fmt.Errorf("%w: statement returned more than %d rows", errSQLPreconditionFailed, *expectedRows)
 		}
 		if budget.rows == 0 {
-			return result, fmt.Errorf("result exceeds %d rows", MaxReturningRows)
+			limit := budget.rowLimit
+			if limit == 0 {
+				limit = MaxReturningRows
+			}
+			return result, fmt.Errorf("result exceeds %d rows", limit)
 		}
 		rowCharge := maxSQLRowCharge + len(columns)*maxSQLCellCharge
 		if rowCharge > budget.bytes {

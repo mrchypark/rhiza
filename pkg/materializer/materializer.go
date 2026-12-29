@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mrchypark/rhiza/internal/partitionread"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
@@ -2700,6 +2701,10 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
+	rowLimit, byteLimit := MaxReturningRows, MaxResultBytes
+	if limits, ok := partitionread.ForQuery(ctx, query, args); ok {
+		rowLimit, byteLimit = limits.Rows, limits.Bytes
+	}
 	snapshot, err := m.beginSQLiteReadSnapshot(ctx)
 	if err != nil {
 		return types.SQLStatementResult{}, 0, queryContextCause(ctx, err)
@@ -2719,7 +2724,9 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 		return types.SQLStatementResult{}, 0, err
 	}
 	defer rows.Close()
-	result, err := collectRows(rows, MaxReturningRows)
+	result, err := collectRowsWithBudget(rows, &resultBudget{
+		rows: rowLimit, rowLimit: rowLimit, bytes: byteLimit - maxSQLStatementCharge, limit: byteLimit,
+	}, nil)
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
@@ -2727,8 +2734,8 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
-	if encodedBytes > MaxResultBytes {
-		return types.SQLStatementResult{}, 0, fmt.Errorf("result exceeds %d encoded bytes", MaxResultBytes)
+	if encodedBytes > byteLimit {
+		return types.SQLStatementResult{}, 0, fmt.Errorf("result exceeds %d encoded bytes", byteLimit)
 	}
 	return result, snapshot.index, nil
 }
