@@ -53,6 +53,13 @@ indexes before swapping views. Missing, modified, reordered or trailing
 pages, or a failed build, leave the previous view visible. Without a prior
 view the learner remains unready. Retry the entire refresh, not one page.
 
+`RemoteSource` has a 10-second HTTP deadline. `RemoteFeedSource` adds
+the requested wait (capped at 30 seconds). A shorter caller deadline wins.
+Include source work and actual wire bytes: 64 MiB in 10 seconds needs at
+least 6.4 MiB/s before overhead. Bound retries with backoff; on repeated
+timeouts stop and reduce the partition size or improve throughput.
+Smaller frames do not reset the deadline.
+
 Pages may use adaptive S2 compression and row-copy deltas against an exact
 base image. A missing base, more than 65,536 base rows or no size benefit
 causes a fallback to full pages.
@@ -73,7 +80,8 @@ that can serve different images at the same slot.
 - **Transport:** Zero fields in `WithLimits` default to 1,000,000 rows and
   16 MiB total, and 4,096 rows and 16 MiB per page, capped by the respective
   totals for page defaults. Maximums are 1,000,000 rows, 64 MiB total and
-  16 MiB per page. The image cannot exceed 1,000,000 cells. Count uncompressed
+  16 MiB per page. The image must have 1–999 columns and at most 1,000,000
+  cells. Count uncompressed
   binary bytes including metadata and cell framing, not SQL result bytes.
   The schema header and each individual row must each fit a page.
 - **Installation:** SQLite's 8 MiB length limit applies to values and encoded
