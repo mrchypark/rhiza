@@ -26,10 +26,10 @@ const snapshotType = "application/vnd.rhiza.partition-v1"
 var errInvalidSnapshot = errors.New("invalid partition encoding")
 
 func encode(s Snapshot) ([]byte, error) {
-	return encodeRows(s, nil)
+	return encodeRows(s, nil, maxSnapshotBytes)
 }
 
-func encodeRows(s Snapshot, starts []int) ([]byte, error) {
+func encodeRows(s Snapshot, starts []int, maxBytes int) ([]byte, error) {
 	if len(s.Columns) == 0 || len(s.Columns) > 999 || len(s.Rows) > 1_000_000/len(s.Columns) {
 		return nil, errInvalidSnapshot
 	}
@@ -39,7 +39,7 @@ func encodeRows(s Snapshot, starts []int) ([]byte, error) {
 	}
 	b := []byte("RHP1")
 	push := func(p []byte) bool {
-		if len(p) > maxSnapshotBytes-len(b)-4 {
+		if len(p) > maxBytes-len(b)-4 {
 			return false
 		}
 		b = binary.BigEndian.AppendUint32(b, uint32(len(p)))
@@ -89,15 +89,19 @@ func encodeRows(s Snapshot, starts []int) ([]byte, error) {
 			}
 		}
 	}
-	if len(b) > maxSnapshotBytes {
+	if len(b) > maxBytes {
 		return nil, errInvalidSnapshot
 	}
 	return b, nil
 }
 
 func decode(data []byte) (Snapshot, error) {
+	return decodeRows(data, Limits{MaxBytes: maxSnapshotBytes, MaxRows: 1_000_000}, nil)
+}
+
+func decodeRows(data []byte, limits Limits, pages []int) (Snapshot, error) {
 	var zero Snapshot
-	if len(data) > maxSnapshotBytes || !bytes.HasPrefix(data, []byte("RHP1")) {
+	if len(data) > limits.MaxBytes || !bytes.HasPrefix(data, []byte("RHP1")) {
 		return zero, errInvalidSnapshot
 	}
 	r := bytes.NewBuffer(data[4:])
@@ -134,11 +138,23 @@ func decode(data []byte) (Snapshot, error) {
 		s.Columns[i] = field()
 	}
 	count := size()
-	if bad || count < 0 || count > 1_000_000/n || count*n > r.Len() {
+	if bad || count < 0 || count > limits.MaxRows || count > 1_000_000/n || count*n > r.Len() {
 		return zero, errInvalidSnapshot
 	}
 	s.Rows = make([][]any, count)
+	pageRows := 0
 	for i := range s.Rows {
+		if len(pages) != 0 {
+			offset := len(data) - r.Len()
+			if pages[0] == offset {
+				pages = pages[1:]
+				pageRows = 0
+			}
+			pageRows++
+			if len(pages) == 0 || pages[0] < offset || pageRows > limits.PageRows {
+				return zero, errInvalidSnapshot
+			}
+		}
 		row := make([]any, n)
 		for j := range row {
 			tag, err := r.ReadByte()
@@ -164,7 +180,7 @@ func decode(data []byte) (Snapshot, error) {
 		}
 		s.Rows[i] = row
 	}
-	if r.Len() != 0 {
+	if r.Len() != 0 || len(pages) > 1 {
 		return zero, errInvalidSnapshot
 	}
 	return s, nil
@@ -228,19 +244,28 @@ func SnapshotHandler(token string, source Source) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		limits, paged, err := pageLimits(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		s, err := source(r.Context())
 		if err != nil {
 			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		next, err := pack(s)
+		next, err := packLimited(s, limits, paged)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		base := r.Header.Get(baseHeader)
 		nonce := r.Header.Get("X-Rhiza-Nonce")
+		if paged {
+			writePages(w, token, nonce, base, prior.Swap(next), next, limits)
+			return
+		}
 		kind, body := snapshotType, next.body
 		if prev := prior.Swap(next); prev != nil && base == prev.digest {
 			if diff := delta(prev, next); diff != nil {
@@ -281,6 +306,10 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 		client.Transport = &http.Transport{DisableKeepAlives: true}
 	}
 	return func(ctx context.Context) (Snapshot, error) {
+		limits, paged, err := pageLimits(ctx)
+		if err != nil {
+			return Snapshot{}, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return Snapshot{}, err
@@ -308,6 +337,13 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 			return Snapshot{}, fmt.Errorf("partition HTTP status %d", resp.StatusCode)
 		}
 		kind := resp.Header.Get("Content-Type")
+		if paged {
+			s, next, err := readPages(resp, token, nonce, req.Header.Get(baseHeader), prev, limits)
+			if err == nil {
+				prior.Store(next)
+			}
+			return s, err
+		}
 		if (kind != snapshotType && kind != deltaType) || resp.Header.Get("X-Rhiza-Nonce") != nonce || resp.ContentLength > maxSnapshotBytes {
 			return Snapshot{}, errInvalidSnapshot
 		}
