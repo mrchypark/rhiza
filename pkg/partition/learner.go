@@ -97,7 +97,12 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	if s.SourceID == "" || s.Partition != l.partition || s.Table != l.table {
 		return errors.New("partition source mismatch")
 	}
-	if l.guard != nil {
+	// Recheck the Service after private SQL construction, before taking the
+	// reader gate. The unchanged-slot fast path needs the same validation.
+	verifySelection := func() error {
+		if l.guard == nil {
+			return nil
+		}
 		after, err := l.guard.resolve(ctx)
 		if err != nil {
 			return err
@@ -105,6 +110,7 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 		if before != after || !guardedID(s.SourceID, after.uid) {
 			return errors.New("partition Service changed or sent a mismatched source")
 		}
+		return nil
 	}
 	old := l.current.Load()
 	if old != nil {
@@ -116,6 +122,9 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 			return errors.New("partition lineage mismatch")
 		}
 		if !replaced && s.Slot == old.Slot && !nativeExpiryOnly(old.Snapshot, s, time.Now()) {
+			if err := verifySelection(); err != nil {
+				return err
+			}
 			if !reflect.DeepEqual(s.Rows, old.Rows) {
 				return errors.New("conflicting partition snapshot")
 			}
@@ -135,6 +144,24 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Build privately so local SQL readers can keep using the current view.
+	indexes := l.indexes.Load()
+	if indexes != nil {
+		next.indexes = cloneIndexSpecs(*indexes)
+	}
+	if next.Table != "native_kv" {
+		if err := next.prepareSQL(ctx); err != nil {
+			return err
+		}
+		defer func() {
+			if syncErr != nil {
+				_ = next.db.Close()
+			}
+		}()
+	}
+	if err := verifySelection(); err != nil {
+		return err
+	}
 	select {
 	case l.sqlGate <- struct{}{}:
 		defer func() { <-l.sqlGate }()
@@ -144,16 +171,23 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	if l.closed.Load() {
 		return network.ErrNotReady
 	}
-	if ptr := l.indexes.Load(); ptr != nil {
+	if ptr := l.indexes.Load(); next.db != nil && ptr != indexes {
+		return errors.New("partition indexes changed during refresh")
+	} else if next.db == nil && ptr != nil {
 		next.indexes = cloneIndexSpecs(*ptr)
 	}
 	if err := checkNativeRefresh(next.Snapshot, time.Now()); err != nil {
 		return err
 	}
-	l.current.Store(next)
-	if old != nil && old.db != nil {
-		return old.db.Close()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if old != nil && old.db != nil {
+		if err := old.db.Close(); err != nil {
+			return err
+		}
+	}
+	l.current.Store(next)
 	return nil
 }
 
@@ -304,6 +338,29 @@ func bind(stmt *sqlite3.Stmt, args []any) error {
 
 func quote(s string) string { return "\"" + strings.ReplaceAll(s, "\"", "\"\"") + "\"" }
 
+func (v *view) prepareSQL(ctx context.Context) error {
+	db, err := sqlite3.Open(":memory:")
+	if err != nil {
+		return err
+	}
+	db.SetInterrupt(ctx)
+	db.Limit(sqlite3.LIMIT_LENGTH, 8<<20)
+	db.Limit(sqlite3.LIMIT_VARIABLE_NUMBER, 999)
+	if err = v.populate(db); err == nil {
+		err = db.SetAuthorizer(v.authorize)
+	}
+	db.SetInterrupt(context.Background())
+	if err != nil {
+		_ = db.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	v.db = db
+	return nil
+}
+
 func (v *view) populate(db *sqlite3.Conn) error {
 	cols := make([]string, len(v.Columns))
 	for i, name := range v.Columns {
@@ -395,22 +452,9 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 		return zero, network.ErrNotReady
 	}
 	if v.db == nil {
-		db, err := sqlite3.Open(":memory:")
-		if err != nil {
+		if err := v.prepareSQL(ctx); err != nil {
 			return zero, err
 		}
-		db.SetInterrupt(ctx)
-		db.Limit(sqlite3.LIMIT_LENGTH, 8<<20)
-		db.Limit(sqlite3.LIMIT_VARIABLE_NUMBER, 999)
-		if err := v.populate(db); err != nil {
-			db.Close()
-			return zero, err
-		}
-		if err := db.SetAuthorizer(v.authorize); err != nil {
-			db.Close()
-			return zero, err
-		}
-		v.db = db
 	}
 	v.db.SetInterrupt(ctx)
 	defer v.db.SetInterrupt(context.Background())
