@@ -223,9 +223,27 @@ func TestHAContractSchemas(t *testing.T) {
 			if containers["minItems"] != 1 || len(containers["x-kubernetes-validations"].([]any)) == 0 {
 				t.Fatal("containers must be nonempty and unique")
 			}
-			containerRules := containers["x-kubernetes-validations"].([]any)
-			if containerRules[1].(map[string]any)["rule"] != "self.map(c, c.name) == oldSelf.map(c, c.name)" {
-				t.Fatal("container names must remain immutable while image updates are allowed")
+			var rules []string
+			for _, validation := range containers["x-kubernetes-validations"].([]any) {
+				rules = append(rules, validation.(map[string]any)["rule"].(string))
+			}
+			guards := strings.Join(rules, "\n")
+			if strings.Contains(guards, "self.map(c, c.name) == oldSelf.map(c, c.name)") {
+				t.Fatal("sidecar names and order must remain editable")
+			}
+			for _, required := range []string{
+				"self.filter(d, d.name == c.name).size() == 1",
+				"self[0].name == oldSelf[0].name",
+				"oldSelf.exists(o, o.name == c.name && o.image == c.image) || (c.image.matches(",
+				"@sha256:[0-9a-f]{64}$",
+				"!c.image.endsWith(\"@sha256:" + strings.Repeat("0", 64) + "\")",
+				"oldSelf.exists(o, o.name == c.name && has(o.ports)",
+				"self.exists(o, o.name == c.name && has(o.ports)",
+				"q.name == \"peer-quic\" && q.containerPort == p.containerPort",
+			} {
+				if !strings.Contains(guards, required) {
+					t.Errorf("missing container admission guard %q", required)
+				}
 			}
 			item := containers["items"].(map[string]any)
 			itemProps := item["properties"].(map[string]any)
