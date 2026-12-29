@@ -57,6 +57,14 @@ func newSnapshotRelay(ctx context.Context) (*snapshotRelay, error) {
 	internal, cancel := context.WithCancel(context.Background())
 	r := &snapshotRelay{caller: ctx, ctx: internal, cancel: cancel}
 	if callerDone != nil {
+		// Cancellation may already be visible after the Err preflight.
+		// A short snapshot can finish before a relay goroutine gets to run.
+		select {
+		case <-callerDone:
+			cancel()
+			return r, nil
+		default:
+		}
 		r.done = make(chan struct{})
 		go func() {
 			defer close(r.done)
