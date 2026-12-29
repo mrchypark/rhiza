@@ -13,6 +13,7 @@ import (
 	"path"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -164,6 +165,7 @@ type Manager struct {
 	cache             map[extentObject]Extent
 	cacheLRU          []extentObject
 	cacheMu           sync.Mutex
+	reads             map[extentObject]*extentRead
 	head              archiveHead
 	tip               quepaxa.Slot
 	headCAS           *objstore.ObjectVersion
@@ -987,10 +989,7 @@ func (s *RecoverySnapshot) DecisionsFrom(ctx context.Context, from quepaxa.Slot,
 		limit = 256
 	}
 	values := make([]quepaxa.DecidedValue, 0, limit)
-	for _, ref := range s.refs {
-		if ref.End < from {
-			continue
-		}
+	for _, ref := range decisionPage(s.refs, from, limit) {
 		extent, err := s.manager.extentForRef(ctx, ref)
 		if err != nil {
 			return nil, s.head.Tip, err
@@ -1762,17 +1761,14 @@ func (m *Manager) DecisionsFrom(ctx context.Context, from quepaxa.Slot, limit in
 	m.readMu.Lock()
 	m.readers++
 	m.readMu.Unlock()
-	refs, tip := slices.Clone(m.extents), m.tip
-	m.mu.Unlock()
-	defer m.endRead()
 	if limit <= 0 {
 		limit = 256
 	}
+	refs, tip := slices.Clone(decisionPage(m.extents, from, limit)), m.tip
+	m.mu.Unlock()
+	defer m.endRead()
 	values := make([]quepaxa.DecidedValue, 0, limit)
 	for _, ref := range refs {
-		if ref.End < from {
-			continue
-		}
 		extent, err := m.extentForRef(ctx, ref)
 		if err != nil {
 			return nil, tip, err
@@ -1791,6 +1787,17 @@ func (m *Manager) DecisionsFrom(ctx context.Context, from quepaxa.Slot, limit in
 		}
 	}
 	return values, tip, nil
+}
+
+// Validated extents have strictly increasing ends. Subtract only after
+// locating the first overlapping extent so a page near MaxUint64 cannot wrap.
+func decisionPage(refs []Extent, from quepaxa.Slot, limit int) []Extent {
+	start := sort.Search(len(refs), func(i int) bool { return refs[i].End >= from })
+	refs = refs[start:]
+	end := sort.Search(len(refs), func(i int) bool {
+		return refs[i].End-from >= quepaxa.Slot(limit-1)
+	})
+	return refs[:min(len(refs), end+1)]
 }
 
 func (m *Manager) endRead() {
@@ -3046,21 +3053,67 @@ func archiveAnchorsEqual(a, b *archiveAnchorRef) bool {
 	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 
-func (m *Manager) extentForRef(ctx context.Context, ref Extent) (Extent, error) {
+type extentRead struct {
+	done   chan struct{}
+	extent Extent
+	err    error
+	retry  bool
+}
+
+// Share only immutable block downloads. Each reader still validates its own
+// reference, and a cancelled downloader cannot cancel independent readers.
+func (m *Manager) cachedExtent(ctx context.Context, ref Extent) (Extent, error) {
 	key := extentObject{hash: ref.hash, id: ref.object}
+retry:
 	m.cacheMu.Lock()
 	extent, ok := m.cache[key]
 	if ok {
 		m.touchExtentLocked(key)
+		m.cacheMu.Unlock()
+		return extent, nil
 	}
-	m.cacheMu.Unlock()
-	if !ok {
-		var err error
-		extent, err = m.readExtentRef(ctx, ref)
-		if err != nil {
-			return Extent{}, err
+	if len(ref.inline) != 0 {
+		m.cacheMu.Unlock()
+		extent, err := m.readExtentRef(ctx, ref)
+		if err == nil {
+			m.rememberExtent(extent)
 		}
-		m.rememberExtent(extent)
+		return extent, err
+	}
+	if pending := m.reads[key]; pending != nil {
+		m.cacheMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return Extent{}, ctx.Err()
+		case <-pending.done:
+			if pending.retry && ctx.Err() == nil {
+				goto retry
+			}
+			return pending.extent, pending.err
+		}
+	}
+	if m.reads == nil {
+		m.reads = make(map[extentObject]*extentRead)
+	}
+	pending := &extentRead{done: make(chan struct{})}
+	m.reads[key] = pending
+	m.cacheMu.Unlock()
+	pending.extent, pending.err = m.readExtentRef(ctx, ref)
+	if pending.err == nil {
+		m.rememberExtent(pending.extent)
+	}
+	pending.retry = pending.err != nil && ctx.Err() != nil
+	m.cacheMu.Lock()
+	delete(m.reads, key)
+	close(pending.done)
+	m.cacheMu.Unlock()
+	return pending.extent, pending.err
+}
+
+func (m *Manager) extentForRef(ctx context.Context, ref Extent) (Extent, error) {
+	extent, err := m.cachedExtent(ctx, ref)
+	if err != nil {
+		return Extent{}, err
 	}
 	if ref.Start < extent.Start || ref.End != extent.End || ref.EndPrefix != extent.EndPrefix || ref.PreviousHash != extent.PreviousHash || ref.PreviousObject != extent.PreviousObject {
 		return Extent{}, fmt.Errorf("invalid shared archive extent reference")
