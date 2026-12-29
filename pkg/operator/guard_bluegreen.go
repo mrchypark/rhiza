@@ -457,6 +457,9 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
 		return err
 	}
+	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
+		return err
+	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
 	return k.Put(ctx, path, svc, nil)
 }

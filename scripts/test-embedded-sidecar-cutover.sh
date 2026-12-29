@@ -3,6 +3,11 @@
 # provisions and removes a 3-voter NoPVC managed-embedded-app, stable rhiza-sql
 # Service, in-namespace curl Pod "client" and two pinned sleep-capable images.
 # Never use an application namespace: the script patches live cluster specs.
+# For #640, a caller may hold the first recoveryHistory update with a CEL
+# admission rule in a disposable API group, archive/delete the old parent
+# after cutover, upgrade the controller, then remove the hold. Supply that
+# archive via ORPHAN_PARENT_JSON only for this explicitly isolated test.
+# Publish the archive at that path atomically when the operator is upgraded.
 set -eu
 : "${TEST_CONTEXT:?}" "${TEST_NAMESPACE:?}" "${TEST_NAMESPACE_UID:?}"
 : "${SIDECAR_A:?}" "${SIDECAR_B:?}"
@@ -27,6 +32,29 @@ rows() {
 }
 active() {
   k get svc rhiza-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(length>0)'
+}
+history_ready() {
+  k get "$resource" "$cluster" -o json | jq -e --arg from "$previous" --arg to "$uid" --argjson n "$step" '
+    .metadata.uid==$to and (.status.recoveryHistory|length)==$n and
+    (.status.recoveryHistory[-1]|.sourceUID==$from and .targetUID==$to and .planned==true)' >/dev/null
+}
+adopt_orphan() {
+  until [ -f "$ORPHAN_PARENT_JSON" ]; do
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "missing archived parent" >&2; exit 1; }
+    sleep 2
+  done
+  owned
+  [ "$(active)" = "$uid" ]
+  jq -e --arg from "$previous" --arg to "$uid" --arg ns "$TEST_NAMESPACE" '
+    .metadata.namespace==$ns and .metadata.uid==$from and
+    .status.authority.transition.targetClusterUID==$to' "$ORPHAN_PARENT_JSON" >/dev/null
+  parent=$(jq -er '.metadata.name' "$ORPHAN_PARENT_JSON")
+  live=$(k get "$resource" "$parent" --ignore-not-found -o name)
+  [ -z "$live" ]
+  k get "$resource" "$cluster" -o json | jq -e '.status.recoveryHistory==null' >/dev/null
+  k create secret generic "rhiza-orphan-$uid" --from-file="parent.json=$ORPHAN_PARENT_JSON" --dry-run=client -o json |
+    jq '.immutable=true' | k create -f -
+  k annotate service rhiza-sql "rhiza.mrchypark.dev/adopt-orphan-uid=$uid"
 }
 ready() {
   uid=$(active) || return 1
@@ -69,6 +97,21 @@ for side in "" "$SIDECAR_A" "$SIDECAR_B" ""; do
     [ "$(date +%s)" -lt "$deadline" ] || { echo "cutover $step timed out" >&2; exit 1; }
     sleep 2
   done
+  if [ "$step" -gt 0 ]; then
+    if [ "$step" -eq 1 ] && [ -n "${ORPHAN_PARENT_JSON:-}" ]; then
+      adopt_orphan
+    fi
+    until history_ready; do
+      [ "$(date +%s)" -lt "$deadline" ] || { echo "history $step timed out" >&2; exit 1; }
+      sleep 2
+    done
+    if [ "$step" -eq 1 ] && [ -n "${ORPHAN_PARENT_JSON:-}" ]; then
+      k patch service rhiza-sql --type=json -p "$(jq -nc --arg uid "$uid" '
+        "/metadata/annotations/rhiza.mrchypark.dev~1adopt-orphan-uid" as $path |
+        [{op:"test",path:$path,value:$uid},{op:"remove",path:$path}]')"
+      k delete secret "rhiza-orphan-$uid"
+    fi
+  fi
   # Never re-submit a write on an ambiguous result.
   post execute "{\"request_id\":\"side-$step\",\"sql\":\"INSERT INTO application_items (id,value) VALUES ($step,'side')\"}" |
     jq -e '.status=="committed" and .rows_affected==1' >/dev/null

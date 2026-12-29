@@ -14,16 +14,20 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + "test", UID: "target"}
 	profile := testGuardProfile()
 	pin := guardPinName(ref)
+	handoff := guardHandoffName(ref)
 	for _, tc := range []struct {
 		name, deny string
 		host, ok   bool
 	}{
 		{"operator complete", "", false, true},
 		{"operator no create", "configmaps/create/", false, false},
+		{"operator pin only", "configmaps/get/" + handoff, false, false},
+		{"operator handoff occupied", handoff, false, false},
+		{"operator handoff unavailable", "handoff-unavailable", false, false},
 		{"operator cannot route", "services/update/public-sql", false, false},
 		{"operator review unavailable", "unavailable", false, false},
 		{"operator uncertain", "uncertain", false, false},
-		{"operator pin occupied", "occupied", false, false},
+		{"operator pin occupied", pin, false, false},
 		{"host complete", "", true, true},
 		{"host cannot read", "configmaps/get/" + pin, true, false},
 		{"host cannot read SQL secret", "secrets/get/sql-only", true, false},
@@ -41,8 +45,13 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 				if r.Header.Get("Authorization") != "Bearer "+token {
 					t.Error("reviewed wrong principal")
 				}
-				if !tc.host && r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/ns/configmaps/"+pin {
-					if tc.deny == "occupied" {
+				const cm = "/api/v1/namespaces/ns/configmaps/"
+				if !tc.host && r.Method == http.MethodGet && (r.URL.Path == cm+pin || r.URL.Path == cm+handoff) {
+					if r.URL.Path == cm+handoff && tc.deny == "handoff-unavailable" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if r.URL.Path == cm+tc.deny {
 						_ = json.NewEncoder(w).Encode(object{})
 						return
 					}

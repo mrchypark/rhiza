@@ -674,6 +674,9 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	logGuardPhase("target_reverify", ref, t.Ref.Name, "outcome=ok elapsed_ms=%d", time.Since(reverifyStart).Milliseconds())
 	// Retain the original Service resourceVersion: a concurrent edit must win.
 	cutoverStart := time.Now().UTC()
+	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
+		return err
+	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
 	if err := k.Put(ctx, path, svc, nil); err != nil {
 		if isAPIConflict(err) {

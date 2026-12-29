@@ -261,6 +261,12 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 		return zero, fmt.Errorf("missing predecessor history on transitioning successor")
 	}
 	source, err := LoadV1Alpha2Admission(ctx, store, parent)
+	if apiNotFound(err) {
+		source, err = loadGuardHandoff(ctx, store.Kube, svc, parent, ref)
+		if apiNotFound(err) {
+			source, err = archivedGuardParent(ctx, store, parent, ref, svc, plan)
+		}
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -315,6 +321,9 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if gotCutover == "" {
 		if str(nested(svc, "metadata", "annotations", guardAdoptCutover)) != ref.UID {
 			return zero, fmt.Errorf("guarded successor lacks matching Service cutover evidence (missing %s annotation; set %s=%s on Service %s to adopt verified cutover)", guardCutover, guardAdoptCutover, ref.UID, p.Service)
+		}
+		if err := stageGuardHandoff(ctx, store.Kube, source, ref, history); err != nil {
+			return zero, err
 		}
 		meta := asObject(svc["metadata"])
 		ann := asObject(meta["annotations"])

@@ -68,6 +68,10 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		switch {
 		case r.Method == http.MethodPost && (url == base || url == pins):
 			url += "/" + str(nested(body, "metadata", "name"))
+			if live[url] != nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 		case r.Method == http.MethodPut && (strings.HasSuffix(url, "/status") || url == "/api/v1/namespaces/ns/services/"+p.Service):
 			url = strings.TrimSuffix(url, "/status")
 			rv++
@@ -170,7 +174,39 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err != nil {
+			t.Fatal(err)
+		}
+		handoff := live[pins+"/"+guardHandoffName(target.Ref)]
+		metadata := asObject(handoff["metadata"])
+		metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err == nil {
+			t.Fatal("accepted terminating guard handoff")
+		}
+		delete(metadata, "deletionTimestamp")
+		data := asObject(handoff["data"])
+		payload := data["handoff"]
+		data["handoff"] = "{}"
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err == nil {
+			t.Fatal("accepted conflicting guard handoff")
+		}
+		data["handoff"] = payload
+		if err := stageGuardHandoff(ctx, k, reserved, target.Ref, history); err != nil {
+			t.Fatal("retry after lost response", err)
+		}
+		if _, err := loadGuardHandoff(ctx, k, svc, ref, target.Ref); err == nil {
+			t.Fatal("staged handoff counted as completed cutover")
+		}
 		applyGuardCutover(svc, reserved, target.Ref, result, history)
+		saved, err := loadGuardHandoff(ctx, k, svc, ref, target.Ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		savedHistory, err := guardHistory(saved.status)
+		if err != nil || !reflect.DeepEqual(history, savedHistory) ||
+			guardCutoverDigest(svc, saved, target.Ref.UID, result.OperationID, hex.EncodeToString(result.AnchorHash[:]), savedHistory) != ann[guardCutover] {
+			t.Fatalf("handoff failed to preserve full lineage and reservation: %v", err)
+		}
 		if ann[guardArmed] != nil || ann[guardSuspect] != nil {
 			t.Fatal("stale incident")
 		}
@@ -191,6 +227,14 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal("changed predecessor transition admitted")
 		}
 		delete(transition, "changedAfterVerification")
+		if i == 1 {
+			// Lose the predecessor after the selector CAS but before the
+			// successor has recorded its history. Only the handoff remains.
+			delete(live, base+"/"+ref.Name)
+			if _, err := LoadV1Alpha2Admission(ctx, store, ref); !apiNotFound(err) {
+				t.Fatalf("expected predecessor 404, got %v", err)
+			}
+		}
 		if i == 2 {
 			// Exercise verified cutover adoption when an external controller
 			// already switched the Service selector without recovery-cutover.
@@ -224,6 +268,10 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		again, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
 		if err != nil || again.ResourceVersion() != s.ResourceVersion() {
 			t.Fatal("replayed cutover", err)
+		}
+		reloaded, err := guardHistory(again)
+		if err != nil || !reflect.DeepEqual(reloaded, history) {
+			t.Fatalf("history changed on reload: %v, %v", reloaded, err)
 		}
 		cm := live[pins+"/"+guardPinName(target.Ref)]
 		cm["immutable"] = false
