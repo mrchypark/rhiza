@@ -312,6 +312,19 @@ func TestNoPVCRepeatedSidecarRollouts(t *testing.T) {
 		}).Kube
 		next := current
 		next.Workload.PodTemplate.Spec.Containers = want
+		snap.object = map[string]json.RawMessage{"metadata": mustMarshal(object{"generation": 8})}
+		unbound := p
+		unbound.CommittedPodTemplate = nil
+		if i != 4 {
+			if changed, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, unbound, snap, next); err == nil || changed {
+				t.Fatalf("step %d: unbound structural drift accepted after unrelated generation bump", i)
+			}
+		}
+		snap.object["status"] = mustMarshal(object{"guardSourceIdentity": strings.Repeat("0", 64)})
+		if changed, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, unbound, snap, next); err == nil || changed {
+			t.Fatalf("step %d: mismatched source identity accepted", i)
+		}
+		snap.object["status"] = mustMarshal(object{"guardSourceIdentity": guardSourceIdentity(current.Workload.PodTemplate.Spec.Containers)})
 		for _, committed := range []*V1Alpha2PodTemplate{nil, &current.Workload.PodTemplate} {
 			profile := p
 			profile.CommittedPodTemplate = committed

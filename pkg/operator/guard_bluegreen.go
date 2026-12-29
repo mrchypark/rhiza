@@ -91,6 +91,18 @@ func validateBlueGreenContainers(old, next []V1Alpha2Container) error {
 	return nil
 }
 
+func guardSourceIdentity(containers []V1Alpha2Container) string {
+	type identity struct {
+		Name, Image string
+		PeerPort    int32
+	}
+	ids := make([]identity, len(containers))
+	for i, c := range containers {
+		ids[i] = identity{c.Name, c.Image, peerPortOf(c.Ports)}
+	}
+	return hashJSON(ids)
+}
+
 // detectNoPVCBlueGreenUpgrade checks whether a NoPVC RhizaCluster has any
 // desired podTemplate change relative to its live source Deployment (primary
 // image, digest-pinned sidecar image, or mutable non-image podTemplate fields).
@@ -102,20 +114,20 @@ func detectNoPVCBlueGreenUpgrade(ctx context.Context, k *Kubernetes, ref V1Alpha
 	if primaryChanged && !pinnedGuardImage(spec.Workload.PodTemplate.Spec.Containers[0].Image) {
 		return false, spec, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
 	}
-	// When the immutable runtime profile Secret records the committed
-	// podTemplate for this generation, compare desired spec directly against
-	// that immutable source record instead of trusting the live Deployment.
-	if p.CommittedPodTemplate != nil {
-		if !primaryChanged && noPVCBlueGreenDigest(spec.Workload.PodTemplate) == noPVCBlueGreenDigest(*p.CommittedPodTemplate) {
+	// Successors carry their source in an immutable profile. Genesis uses
+	// the independent, verified generation-one status record instead.
+	committed := p.CommittedPodTemplate
+	if committed != nil {
+		if !primaryChanged && noPVCBlueGreenDigest(spec.Workload.PodTemplate) == noPVCBlueGreenDigest(*committed) {
 			return false, spec, nil
 		}
-		committedContainers := p.CommittedPodTemplate.Spec.Containers
+		committedContainers := committed.Spec.Containers
 		wantContainers := spec.Workload.PodTemplate.Spec.Containers
 		if err := validateBlueGreenContainers(committedContainers, wantContainers); err != nil {
 			return false, spec, err
 		}
 		committedSource := spec
-		committedSource.Workload.PodTemplate = *p.CommittedPodTemplate
+		committedSource.Workload.PodTemplate = *committed
 		return true, committedSource, nil
 	}
 	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
@@ -137,7 +149,19 @@ func detectNoPVCBlueGreenUpgrade(ctx context.Context, k *Kubernetes, ref V1Alpha
 	if err := json.Unmarshal(mustMarshal(rawDep), &dep); err != nil {
 		return false, spec, fmt.Errorf("invalid writer deployment template: %w", err)
 	}
-	changed, err := managedPodTemplateChanged(dep.Spec.Template, spec.Workload.PodTemplate, p, false, true)
+	var identity string
+	if len(s.object["status"]) != 0 {
+		status, err := jsonObject(s.object["status"])
+		if err != nil {
+			return false, spec, err
+		}
+		if raw, ok := status["guardSourceIdentity"]; ok {
+			if json.Unmarshal(raw, &identity) != nil || identity != guardSourceIdentity(dep.Spec.Template.Spec.Containers) {
+				return false, spec, fmt.Errorf("live Deployment differs from committed guard source identity")
+			}
+		}
+	}
+	changed, err := managedPodTemplateChanged(dep.Spec.Template, spec.Workload.PodTemplate, p, false, true, identity != "")
 	if err != nil {
 		return false, spec, err
 	}
