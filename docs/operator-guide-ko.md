@@ -170,7 +170,11 @@ spec:
 
 - `metadata.labels`와 `metadata.annotations`는 각각 최대 64개입니다. `rhiza.mrchypark.dev/` 접두사는 예약되어 있습니다.
 - `spec.nodeSelector`, `tolerations`, `affinity`, `priorityClassName`과 `terminationGracePeriodSeconds`(최소 30초)를 지정할 수 있습니다. 기본 분산 규칙은 강제가 아닙니다. 노드·가용 영역 배치를 따로 확인하세요.
-- `spec.containers`는 스키마상 1~64개지만 실행 경로에서는 한 개만 지정합니다. `name`과 `image`는 필수입니다. 이름은 변경할 수 없고 `rhiza-`로 시작할 수 없습니다. `resources.requests`와 `resources.limits`를 지원합니다.
+- `spec.containers`는 1~64개입니다. 첫 컨테이너가 앱이며 이름과 첫 위치는 고정입니다. 각 컨테이너에는 고유한 `name`과 `image`가 필요하며 이름은 `rhiza-`로 시작할 수 없습니다. `resources.requests`와 `resources.limits`를 지원합니다.
+- NoPVC 내장 앱의 사이드카 변경은 기존 Pod를 직접 수정하는 방식이 아니라 Guarded BlueGreen 세대 전환입니다. 먼저 운영자와 같은 버전의 `RhizaCluster` CRD를 명시적으로 업데이트하세요. Helm 업그레이드만으로는 기존 CRD가 갱신되지 않습니다.
+- Guard 프로필, 다이제스트로 고정한 기본 앱·초기화 이미지, 세대 전환에 사용할 고정 Service가 필요합니다. 복구 전환이 예약되지 않았는지 확인하세요.
+- 운영자는 CR의 `metadata.generation: 1`에서 원본을 검증한 뒤 `status.guardSourceIdentity`를 기록합니다. 이 값은 변경하거나 삭제할 수 없습니다. 후속 클러스터는 `profile.CommittedPodTemplate`을 사용합니다. 이미 generation이 1을 넘은 기존 CR에 두 근거가 모두 없으면 사이드카 구조를 변경할 수 없습니다.
+- 사이드카를 추가·삭제하거나 이름, 순서, 설정을 바꾸려면 CR에 원하는 전체 목록을 지정하세요. 새 이름(이름 변경 포함)과 이미지 변경에는 0이 아닌 SHA-256 다이제스트(`저장소@sha256:소문자16진수64자리`)가 필요합니다. 기존 `peer-quic` 포트를 다른 컨테이너로 옮길 수 없습니다. PVC 워크로드는 변경할 수 없습니다.
 - `ports`는 최대 4개입니다. HTTP는 `http`/TCP, 피어는 `peer-quic`/UDP로 각각 하나씩 지정하세요. 피어 포트는 프로필과 일치해야 하며 생성 후 번호를 바꿀 수 없습니다. 두 포트는 달라야 합니다.
 - 참조 호스트는 `command`, `args`, `env`를 받지 않습니다. 운영자가 `serve-managed-sql`과 실행형 준비 상태 검사를 지정합니다. 내장 앱에는 `readinessProbe.httpGet.port`와 앱의 경로(`path`)를 지정하세요. `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `successThreshold`, `failureThreshold`를 조정할 수 있습니다.
 - 내장 앱의 `env`는 최대 64개로 이름이 고유해야 합니다. `value` 또는 `valueFrom`의 `secretKeyRef`, `configMapKeyRef`, `fieldRef`를 사용합니다. 주입되는 `POD_UID`, `POD_NAME`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`를 재정의하지 마세요. 고정 PVC에서는 `RHIZA_` 전체가 예약됩니다.

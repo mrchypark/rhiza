@@ -40,6 +40,48 @@ func phase1Cluster() V1Alpha2Cluster {
 	return V1Alpha2Cluster{APIVersion: V1Alpha2APIVersion, Kind: "RhizaCluster", Spec: V1Alpha2ClusterSpec{LogicalID: "cluster", Replicas: phase1Int32(3), Workload: V1Alpha2Workload{PodTemplate: V1Alpha2PodTemplate{Spec: V1Alpha2PodSpec{Containers: []V1Alpha2Container{{Name: "app", Image: "image"}}}}}}}
 }
 
+func TestNoPVCSidecarUpdates(t *testing.T) {
+	app := V1Alpha2Container{Name: "app", Image: "app:v1", Ports: []V1Alpha2ContainerPort{{Name: "peer-quic", Protocol: "UDP", ContainerPort: 9090}}}
+	legacy := V1Alpha2Container{Name: "logs", Image: "logs:v1"}
+	metrics := V1Alpha2Container{Name: "metrics", Image: "metrics@sha256:" + strings.Repeat("a", 64)}
+	cluster := func(containers ...V1Alpha2Container) V1Alpha2Cluster {
+		c := phase1Cluster()
+		c.Spec.Workload.PodTemplate.Spec.Containers = containers
+		return c
+	}
+	old := cluster(app, legacy, metrics)
+	newSidecar := V1Alpha2Container{Name: "proxy", Image: metrics.Image}
+	tag := V1Alpha2Container{Name: "proxy", Image: legacy.Image}
+	changed := legacy
+	changed.Args = []string{"--debug"}
+	peer := newSidecar
+	peer.Ports = app.Ports
+	for _, tc := range []struct {
+		name  string
+		next  V1Alpha2Cluster
+		valid bool
+	}{
+		{"add", cluster(app, legacy, metrics, newSidecar), true},
+		{"remove", cluster(app, legacy), true},
+		{"remove all", cluster(app), true},
+		{"rename", cluster(app, legacy, newSidecar), true},
+		{"reorder", cluster(app, metrics, legacy), true},
+		{"modify", cluster(app, changed, metrics), true},
+		{"promote", cluster(metrics, app, legacy), false},
+		{"duplicate", cluster(app, metrics, metrics), false},
+		{"rename tag", cluster(app, tag, metrics), false},
+		{"add tag", cluster(app, legacy, metrics, tag), false},
+		{"add peer", cluster(app, legacy, metrics, peer), false},
+		{"remove peer", cluster(V1Alpha2Container{Name: app.Name, Image: app.Image}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateV1Alpha2ClusterUpdate(old, tc.next); (err == nil) != tc.valid {
+				t.Fatalf("want valid=%v, got %v", tc.valid, err)
+			}
+		})
+	}
+}
+
 func TestPhase1RecoveryValidation(t *testing.T) {
 	tests := []struct {
 		name    string

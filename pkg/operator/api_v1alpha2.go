@@ -552,30 +552,39 @@ func sameRuntimeProfileRef(old, next *V1Alpha2RuntimeProfileRef) bool {
 	return old.Name == next.Name && runtimeProfileKey(old) == runtimeProfileKey(next)
 }
 
-// compatibleWorkloadUpdate enforces fixed container count, names, and peer-quic port.
+// Only the first container is positional. Peer ports remain bound to their
+// original container names, including across sidecar list edits.
 func compatibleWorkloadUpdate(old, next V1Alpha2Workload) bool {
 	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
-	if len(a) != len(b) {
+	if len(a) == 0 || len(b) == 0 || a[0].Name != b[0].Name {
 		return false
 	}
-	for i := range a {
-		if a[i].Name != b[i].Name {
-			return false
-		}
-		if peerPortOf(a[i].Ports) != peerPortOf(b[i].Ports) {
-			return false
+	peers := make(map[string]int32)
+	for _, c := range a {
+		if port := peerPortOf(c.Ports); port != 0 {
+			peers[c.Name] = port
 		}
 	}
-	return true
+	for _, c := range b {
+		if peers[c.Name] != peerPortOf(c.Ports) {
+			return false
+		}
+		delete(peers, c.Name)
+	}
+	return len(peers) == 0
 }
 
 func validNoPVCImageUpdate(old, next V1Alpha2Workload) bool {
 	a, b := old.PodTemplate.Spec.Containers, next.PodTemplate.Spec.Containers
-	if len(a) != len(b) {
+	if len(a) == 0 || len(b) == 0 {
 		return false
 	}
-	for i := range a {
-		if a[i].Image != b[i].Image && !pinnedGuardImage(b[i].Image) {
+	images := make(map[string]string, len(a))
+	for _, c := range a {
+		images[c.Name] = c.Image
+	}
+	for _, c := range b {
+		if images[c.Name] != c.Image && !pinnedGuardImage(c.Image) {
 			return false
 		}
 	}

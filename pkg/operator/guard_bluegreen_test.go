@@ -282,6 +282,80 @@ func TestDetectNoPVCBlueGreenSidecarImageUpgrade(t *testing.T) {
 	}
 }
 
+func TestNoPVCRepeatedSidecarRollouts(t *testing.T) {
+	p := phase9RuntimeProfile()
+	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)
+	p.InitImage = "example.com/init@sha256:" + strings.Repeat("a", 64)
+	p.Service, p.ProfileSecretName, p.PeerPort = "rhiza-sql", "runtime", 9443
+	p.Policy = AutoPolicy{FailureGraceSeconds: 30, CooldownSeconds: 60, MaxRecoveriesPerDay: 1}
+	ref := V1Alpha2ClusterRef{Name: "sql", Namespace: "ns", UID: "src-uid"}
+	current := V1Alpha2ClusterSpec{
+		LogicalID: "sql", ApplicationProtocol: p.ApplicationProtocol,
+		RuntimeProfileRef: &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName},
+	}
+	containers := sidecarContainers(p.WriterImage)
+	app, a := containers[0], containers[1]
+	b := a
+	b.Name = "metrics"
+	c := b
+	c.Name = "monitor"
+	modified := c
+	modified.Args = []string{"--verbose"}
+	current.Workload.PodTemplate.Spec.Containers = []V1Alpha2Container{app}
+	snap := V1Alpha2StatusSnapshot{ref: ref, authority: V1Alpha2AuthorityView{Binding: V1Alpha2AuthorityBinding{DeploymentUID: "dep"}}}
+	for i, want := range [][]V1Alpha2Container{
+		{app, a}, {app, a, b}, {app, b, a}, {app, c, a}, {app, modified, a}, {app, modified}, {app},
+	} {
+		live := testLiveNoPVCDeploymentForSpec(t, ref, p, current, "dep")
+		kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+			return phase2Response(200, string(mustMarshal(live))), nil
+		}).Kube
+		next := current
+		next.Workload.PodTemplate.Spec.Containers = want
+		snap.object = map[string]json.RawMessage{"metadata": mustMarshal(object{"generation": 8})}
+		unbound := p
+		unbound.CommittedPodTemplate = nil
+		if i != 4 {
+			if changed, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, unbound, snap, next); err == nil || changed {
+				t.Fatalf("step %d: unbound structural drift accepted after unrelated generation bump", i)
+			}
+		}
+		snap.object["status"] = mustMarshal(object{"guardSourceIdentity": strings.Repeat("0", 64)})
+		if changed, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, unbound, snap, next); err == nil || changed {
+			t.Fatalf("step %d: mismatched source identity accepted", i)
+		}
+		snap.object["status"] = mustMarshal(object{"guardSourceIdentity": guardSourceIdentity(current.Workload.PodTemplate.Spec.Containers)})
+		for _, committed := range []*V1Alpha2PodTemplate{nil, &current.Workload.PodTemplate} {
+			profile := p
+			profile.CommittedPodTemplate = committed
+			mutable := a
+			mutable.Name, mutable.Image = "extra", "example.com/extra:latest"
+			for _, invalid := range [][]V1Alpha2Container{{a, app}, {app, mutable}} {
+				bad := current
+				bad.Workload.PodTemplate.Spec.Containers = invalid
+				if _, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, profile, snap, bad); err == nil {
+					t.Fatalf("step %d: invalid update admitted", i)
+				}
+			}
+			changed, source, err := detectNoPVCBlueGreenUpgrade(t.Context(), kube, ref, profile, snap, next)
+			if err != nil || !changed || hashJSON(testLiveNoPVCDeploymentForSpec(t, ref, profile, source, "dep")) != hashJSON(live) {
+				t.Fatalf("step %d: incorrect source or missed upgrade: changed=%v err=%v", i, changed, err)
+			}
+		}
+		_, target, spec, err := plannedNoPVCBlueGreenTarget(current, next, p, noPVCBlueGreenDigest(next.Workload.PodTemplate))
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if target.CommittedPodTemplate == nil || target.WriterImage != app.Image || noPVCBlueGreenDigest(*target.CommittedPodTemplate) != noPVCBlueGreenDigest(next.Workload.PodTemplate) {
+			t.Fatalf("step %d: target differs from desired template", i)
+		}
+		if changed, _, err := detectNoPVCBlueGreenUpgrade(t.Context(), nil, ref, target, snap, spec); err != nil || changed {
+			t.Fatalf("step %d: redundant rollout: %v", i, err)
+		}
+		p, current = target, spec
+	}
+}
+
 func TestDetectNoPVCBlueGreenNonImagePodTemplateUpdate(t *testing.T) {
 	p := phase9RuntimeProfile()
 	p.WriterImage = "example.com/app@sha256:" + strings.Repeat("1", 64)

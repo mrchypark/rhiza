@@ -56,6 +56,8 @@ spec:
               message: initial bootstrap roster must match replicas
             - rule: '!has(oldSelf.status) || !has(oldSelf.status.authority) || !has(oldSelf.status.authority.transition) || self.spec.workload == oldSelf.spec.workload'
               message: workload cannot change while a recovery transition is reserved
+            - rule: '!has(oldSelf.status) || !has(oldSelf.status.guardSourceIdentity) || (has(self.status) && has(self.status.guardSourceIdentity) && self.status.guardSourceIdentity == oldSelf.status.guardSourceIdentity)'
+              message: guard source identity cannot be changed or removed
           properties:
             spec:
               type: object
@@ -65,8 +67,6 @@ spec:
                   message: persistent voter configuration is immutable except for managed replicas and partitionReaders
                 - rule: '!has(self.persistentVolume) || (has(self.applicationProtocol) && has(self.genesisIntent) && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) >= 1)'
                   message: persistent voters require at least one app container, recovery OFF and genesis with a runtime profile
-                - rule: 'has(self.persistentVolume) || self.workload.podTemplate.spec.containers.size() <= 1 || self.workload.podTemplate.spec.containers.filter(c, c.name != self.workload.podTemplate.spec.containers[0].name).map(c, c.image) == oldSelf.workload.podTemplate.spec.containers.filter(o, o.name != oldSelf.workload.podTemplate.spec.containers[0].name).map(o, o.image) || self.workload.podTemplate.spec.containers.all(c, c.name == self.workload.podTemplate.spec.containers[0].name || (c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$") && !c.image.endsWith("@sha256:0000000000000000000000000000000000000000000000000000000000000000")))'
-                  message: sidecar container image upgrades on NoPVC clusters must be @sha256 digest-pinned
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && self.genesisIntent == "Create")'
                   message: mixed application protocol requires new genesis intent
                 - rule: 'has(self.applicationProtocol) == has(oldSelf.applicationProtocol) && (!has(self.applicationProtocol) || self.applicationProtocol == oldSelf.applicationProtocol)'
@@ -176,9 +176,13 @@ spec:
                               x-kubernetes-validations:
                                 - rule: 'self.all(c, self.filter(d, d.name == c.name).size() == 1)'
                                   message: container names must be unique
-                                - rule: 'self.map(c, c.name) == oldSelf.map(c, c.name)'
-                                  message: container identities are immutable
-                                - rule: 'self.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : []) == oldSelf.map(c, has(c.ports) ? c.ports.filter(p, has(p.name) && p.name == "peer-quic").map(p, p.containerPort) : [])'
+                                - rule: 'self[0].name == oldSelf[0].name'
+                                  message: primary container identities are immutable
+                                - rule: 'self.all(c, oldSelf.exists(o, o.name == c.name && o.image == c.image) || (c.image.matches("^[^ @\\t\\n]+@sha256:[0-9a-f]{64}$") && !c.image.endsWith("@sha256:0000000000000000000000000000000000000000000000000000000000000000")))'
+                                  message: new or changed container images must be @sha256 digest-pinned
+                                - rule: 'self.all(c, !has(c.ports) || c.ports.filter(p, has(p.name) && p.name == "peer-quic").size() <= 1)'
+                                  message: duplicate peer-quic port
+                                - rule: 'self.all(c, !has(c.ports) || c.ports.all(p, !has(p.name) || p.name != "peer-quic" || oldSelf.exists(o, o.name == c.name && has(o.ports) && o.ports.exists(q, has(q.name) && q.name == "peer-quic" && q.containerPort == p.containerPort)))) && oldSelf.all(c, !has(c.ports) || c.ports.all(p, !has(p.name) || p.name != "peer-quic" || self.exists(o, o.name == c.name && has(o.ports) && o.ports.exists(q, has(q.name) && q.name == "peer-quic" && q.containerPort == p.containerPort))))'
                                   message: peer-quic port is immutable after creation
                               items:
                                 type: object
@@ -436,6 +440,7 @@ spec:
                     id: {type: string, minLength: 1, maxLength: 256}
                     deploymentResourceVersion: {type: string, minLength: 1, maxLength: 256}
                     expiresAt: {type: string, format: date-time}
+                guardSourceIdentity: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
                 authority:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true

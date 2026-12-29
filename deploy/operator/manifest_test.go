@@ -196,7 +196,16 @@ func TestHAContractSchemas(t *testing.T) {
 			for _, raw := range v["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["x-kubernetes-validations"].([]any) {
 				foundRules[raw.(map[string]any)["rule"].(string)] = true
 			}
-			for _, rule := range []string{"self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))"} {
+			root := v["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
+			status := root["properties"].(map[string]any)["status"].(map[string]any)
+			identity := status["properties"].(map[string]any)["guardSourceIdentity"].(map[string]any)
+			if identity["type"] != "string" || identity["pattern"] != "^[0-9a-f]{64}$" {
+				t.Fatal("guard source identity must be 64 lowercase hex digits")
+			}
+			for _, rule := range []string{
+				"self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))",
+				"!has(oldSelf.status) || !has(oldSelf.status.guardSourceIdentity) || (has(self.status) && has(self.status.guardSourceIdentity) && self.status.guardSourceIdentity == oldSelf.status.guardSourceIdentity)",
+			} {
 				if !foundRules[rule] {
 					t.Fatalf("missing cluster transition rule %q", rule)
 				}
@@ -223,9 +232,27 @@ func TestHAContractSchemas(t *testing.T) {
 			if containers["minItems"] != 1 || len(containers["x-kubernetes-validations"].([]any)) == 0 {
 				t.Fatal("containers must be nonempty and unique")
 			}
-			containerRules := containers["x-kubernetes-validations"].([]any)
-			if containerRules[1].(map[string]any)["rule"] != "self.map(c, c.name) == oldSelf.map(c, c.name)" {
-				t.Fatal("container names must remain immutable while image updates are allowed")
+			var rules []string
+			for _, validation := range containers["x-kubernetes-validations"].([]any) {
+				rules = append(rules, validation.(map[string]any)["rule"].(string))
+			}
+			guards := strings.Join(rules, "\n")
+			if strings.Contains(guards, "self.map(c, c.name) == oldSelf.map(c, c.name)") {
+				t.Fatal("sidecar names and order must remain editable")
+			}
+			for _, required := range []string{
+				"self.filter(d, d.name == c.name).size() == 1",
+				"self[0].name == oldSelf[0].name",
+				"oldSelf.exists(o, o.name == c.name && o.image == c.image) || (c.image.matches(",
+				"@sha256:[0-9a-f]{64}$",
+				"!c.image.endsWith(\"@sha256:" + strings.Repeat("0", 64) + "\")",
+				"oldSelf.exists(o, o.name == c.name && has(o.ports)",
+				"self.exists(o, o.name == c.name && has(o.ports)",
+				"q.name == \"peer-quic\" && q.containerPort == p.containerPort",
+			} {
+				if !strings.Contains(guards, required) {
+					t.Errorf("missing container admission guard %q", required)
+				}
 			}
 			item := containers["items"].(map[string]any)
 			itemProps := item["properties"].(map[string]any)

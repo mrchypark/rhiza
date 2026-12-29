@@ -180,8 +180,10 @@ reject cluster-scale-before-genesis 'replicas cannot change before genesis' patc
 cluster_json legacy 3 '' | sed 's/"replicas":/"voterCount":/' > "$logs/legacy.json"
 reject cluster-legacy-size 'voterCount' create --validate=strict --dry-run=server -f "$logs/legacy.json"
 reject cluster-container-name 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"other","image":"example.invalid/app"}]}}}}}'
-ok cluster-container-image patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
-reject cluster-container-list 'container identities are immutable' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
+reject cluster-container-image 'new or changed container images' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"other"}]}}}}}'
+reject cluster-container-list 'new or changed container images' patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/app"}]}}}}}'
+ok cluster-container-add patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"},{"name":"extra","image":"example.invalid/helper@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}}}}}'
+ok cluster-container-remove patch rhizacluster cluster -n "$namespace" --type=merge -p '{"spec":{"workload":{"podTemplate":{"spec":{"containers":[{"name":"app","image":"example.invalid/app"}]}}}}}'
 ok cluster-status patch rhizacluster cluster -n "$namespace" --subresource=status --type=merge -p '{"status":{"authority":{"everApplicationReserved":false,"opaque":"keep"}}}'
 ok cluster-metadata patch rhizacluster cluster -n "$namespace" --type=merge -p '{"metadata":{"labels":{"test":"updated"}}}'
 ok cluster-authority get rhizacluster cluster -n "$namespace" -o jsonpath='{.status.authority.opaque}'

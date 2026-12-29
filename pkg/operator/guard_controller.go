@@ -459,6 +459,21 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	// Capture only the original CR, after independent writer verification.
+	// A later generation cannot distinguish a desired edit from live drift.
+	if !upgrade && p.CommittedPodTemplate == nil {
+		var initial struct{ Generation int64 }
+		status, err := jsonObject(s.object["status"])
+		if err != nil {
+			return err
+		}
+		if _, exists := status["guardSourceIdentity"]; !exists && json.Unmarshal(s.object["metadata"], &initial) == nil && initial.Generation == 1 {
+			_, _, err := updateV1Alpha2AdmissionStatus(ctx, s.store, admission, func(status, _ map[string]json.RawMessage) {
+				status["guardSourceIdentity"] = mustMarshal(guardSourceIdentity(sourceSpec.Workload.PodTemplate.Spec.Containers))
+			})
+			return err
+		}
+	}
 	meta := asObject(svc["metadata"])
 	annotations = asObject(meta["annotations"])
 	if annotations == nil {

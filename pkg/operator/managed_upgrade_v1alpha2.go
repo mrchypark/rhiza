@@ -23,9 +23,20 @@ type managedDeploymentTemplate struct {
 	} `json:"spec"`
 }
 
-func managedPodTemplateChanged(live managedDeploymentTemplate, wantTpl V1Alpha2PodTemplate, profile V1Alpha2RuntimeProfile, checkGuardEnv, requirePinnedImageChange bool) (bool, error) {
+func managedPodTemplateChanged(live managedDeploymentTemplate, wantTpl V1Alpha2PodTemplate, profile V1Alpha2RuntimeProfile, checkGuardEnv, requirePinnedImageChange, verifiedSource bool) (bool, error) {
 	liveContainers := live.Spec.Containers
 	wantContainers := wantTpl.Spec.Containers
+	if requirePinnedImageChange {
+		if err := validateBlueGreenContainers(liveContainers, wantContainers); err != nil {
+			return false, err
+		}
+		if !slices.EqualFunc(liveContainers, wantContainers, func(a, b V1Alpha2Container) bool { return a.Name == b.Name }) {
+			if !verifiedSource {
+				return false, fmt.Errorf("managed container list changed without a committed source identity")
+			}
+			return true, nil
+		}
+	}
 	if len(liveContainers) != len(wantContainers) || len(wantContainers) == 0 {
 		return false, fmt.Errorf("managed workload container set changed")
 	}
@@ -36,9 +47,6 @@ func managedPodTemplateChanged(live managedDeploymentTemplate, wantTpl V1Alpha2P
 			return false, fmt.Errorf("managed workload container identity changed")
 		}
 		if c.Image != want.Image {
-			if requirePinnedImageChange && !pinnedGuardImage(want.Image) {
-				return false, fmt.Errorf("NoPVC blue-green upgrade requires a @sha256-pinned target image")
-			}
 			changed = true
 		}
 		envEqual := userEnvEqual(c.Env, want.Env)
@@ -154,7 +162,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 			return fmt.Errorf("in-place image upgrade is unsupported for NoPVC clusters; use blue-green replacement")
 		}
 	}
-	tplChanged, err := managedPodTemplateChanged(dep.Spec.Template, wantTpl, profile, true, false)
+	tplChanged, err := managedPodTemplateChanged(dep.Spec.Template, wantTpl, profile, true, false, false)
 	if err != nil {
 		return err
 	}
