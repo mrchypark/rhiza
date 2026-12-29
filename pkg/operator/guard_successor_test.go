@@ -227,6 +227,14 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 			t.Fatal("changed predecessor transition admitted")
 		}
 		delete(transition, "changedAfterVerification")
+		if i == 1 {
+			// Lose the predecessor after the selector CAS but before the
+			// successor has recorded its history. Only the handoff remains.
+			delete(live, base+"/"+ref.Name)
+			if _, err := LoadV1Alpha2Admission(ctx, store, ref); !apiNotFound(err) {
+				t.Fatalf("expected predecessor 404, got %v", err)
+			}
+		}
 		if i == 2 {
 			// Exercise verified cutover adoption when an external controller
 			// already switched the Service selector without recovery-cutover.
@@ -260,6 +268,10 @@ func testGuardChain(t *testing.T, p V1Alpha2RuntimeProfile) {
 		again, err := selectedGuardSuccessor(ctx, k, target.Ref, p)
 		if err != nil || again.ResourceVersion() != s.ResourceVersion() {
 			t.Fatal("replayed cutover", err)
+		}
+		reloaded, err := guardHistory(again)
+		if err != nil || !reflect.DeepEqual(reloaded, history) {
+			t.Fatalf("history changed on reload: %v, %v", reloaded, err)
 		}
 		cm := live[pins+"/"+guardPinName(target.Ref)]
 		cm["immutable"] = false
