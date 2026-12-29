@@ -647,7 +647,7 @@ jobs:
       CGO_ENABLED: '0'
       GOFLAGS: -tags=s3
       RHIZA_HA_RESOURCE: '1'
-      RHIZA_SERVER_BENCH_REQUESTS: '512'
+      RHIZA_SERVER_BENCH_REQUESTS: '1024'
       RHIZA_SERVER_BENCH_CONCURRENCY: '16'
       RHIZA_SERVER_BENCH_DURABILITY: before-ack
       RHIZA_SERVER_BENCH_PROFILE: sql
@@ -693,7 +693,7 @@ jobs:
           export RHIZA_POST_WRITE_READ_DRIVER="$RUNNER_TEMP/read-driver"
           echo '|sample|write/s|read/s (1)|read/s (8)|write HTTP requests|read HTTP requests (1/8)|' >> "$GITHUB_STEP_SUMMARY"
           echo '|---|---:|---:|---:|---:|---:|' >> "$GITHUB_STEP_SUMMARY"
-          for sample in 1-base 2-candidate 3-candidate 4-base; do
+          for sample in 1-base 2-candidate 3-candidate 4-base 5-candidate 6-base 7-base 8-candidate; do
             variant=${sample#*-}
             src="$GITHUB_WORKSPACE"
             if [[ "$variant" == base ]]; then src="$RUNNER_TEMP/base"; fi
