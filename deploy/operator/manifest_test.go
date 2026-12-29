@@ -196,7 +196,16 @@ func TestHAContractSchemas(t *testing.T) {
 			for _, raw := range v["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["x-kubernetes-validations"].([]any) {
 				foundRules[raw.(map[string]any)["rule"].(string)] = true
 			}
-			for _, rule := range []string{"self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))"} {
+			root := v["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
+			status := root["properties"].(map[string]any)["status"].(map[string]any)
+			identity := status["properties"].(map[string]any)["guardSourceIdentity"].(map[string]any)
+			if identity["type"] != "string" || identity["pattern"] != "^[0-9a-f]{64}$" {
+				t.Fatal("guard source identity must be 64 lowercase hex digits")
+			}
+			for _, rule := range []string{
+				"self.spec.replicas == oldSelf.spec.replicas || (has(oldSelf.status) && has(oldSelf.status.genesis))",
+				"!has(oldSelf.status) || !has(oldSelf.status.guardSourceIdentity) || (has(self.status) && has(self.status.guardSourceIdentity) && self.status.guardSourceIdentity == oldSelf.status.guardSourceIdentity)",
+			} {
 				if !foundRules[rule] {
 					t.Fatalf("missing cluster transition rule %q", rule)
 				}
