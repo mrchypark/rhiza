@@ -303,7 +303,6 @@ func (b *mutationBatcher[T]) releaseQueue(size int) {
 func (b *mutationBatcher[T]) run() {
 	defer b.wg.Done()
 	defer close(b.jobs)
-	_, sql := any(b).(*mutationBatcher[types.SQLCommand])
 	var carrySync, carryAsync *batchItem
 	lastLane := laneAsync
 	var ewmaRate float64
@@ -346,23 +345,15 @@ func (b *mutationBatcher[T]) run() {
 				if !coalesce && len(items) == 1 {
 					break collect
 				}
-				// Skip the final linger of a substantial, fully collected wave.
+				// Only HA SQL tracks participants across receipt lookup and
+				// submission. Use this hint solely to skip the final linger
+				// of a substantial, fully collected BeforeAck wave.
 				if len(items) >= 16 && b.publication != nil && !b.localMode && len(b.inflight) == 0 &&
 					b.participants.Load() == int64(len(items)) && hasActive(items, len(items)) {
 					break collect
 				}
 				age := time.Since(first.enqueued)
 				wait := adaptiveWait(ewmaRate, encodedSize, age)
-				// Closely spaced arrivals can make the byte-rate estimate
-				// predict a full batch in a few microseconds. When more SQL
-				// callers are already checking receipts, give them the ordinary
-				// linger window. A receipt hit may never enqueue, so neither
-				// wait for a specific count nor extend the oldest-item cap.
-				if sql && lane == laneSync && b.publication != nil && !b.localMode &&
-					completion == nil && len(b.inflight) == 0 && wait > 0 && wait < maxAdaptiveLinger &&
-					b.participants.Load() > int64(len(items)) && hasActive(items, 2) {
-					wait = min(maxAdaptiveLinger, maxOldestQueueAge-age)
-				}
 				// Only sustained demand can wait for a worker. A lone
 				// overlapping request keeps its ordinary adaptive window.
 				var wake <-chan struct{}
