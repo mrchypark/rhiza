@@ -10,7 +10,7 @@ releases on either side are bumped independently for bug fixes.
 
 | Operator / Helm Chart Minor | Supported Rhiza Core Minors | Notes |
 | --- | --- | --- |
-| `0.1.x` (`operator/v0.1.x`) | `0.55.x` | Independent operator release series for Rhiza v1alpha2 (Go submodule tag `operator/v0.1.x`). |
+| `0.1.x` (`operator/v0.1.x`) | `0.55.x`, `0.56.x` | Independent operator release series for Rhiza v1alpha2 (Go submodule tag `operator/v0.1.x`). |
 | `0.55.x` (legacy) | `0.55.x` | Legacy synchronized release series prior to independent `0.1.x` versioning. |
 
 ## Responsibilities and deployment shape

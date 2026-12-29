@@ -37,7 +37,7 @@ minor versions are tracked in
 
 | Operator / Helm Chart | Supported Rhiza Core |
 | --- | --- |
-| `0.1.x` | `0.55.x` |
+| `0.1.x` | `0.55.x`, `0.56.x` |
 | `0.55.x` (legacy) | `0.55.x` |
 
 ## Upgrades
