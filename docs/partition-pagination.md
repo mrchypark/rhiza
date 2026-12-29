@@ -108,10 +108,14 @@ that can serve different images at the same slot.
   cells. Count uncompressed binary bytes including metadata and cell framing,
   not SQL result bytes.
   The schema header and each individual row must each fit a page.
+  Each frame adds a 69-byte header outside the image budget and requires
+  authentication. Avoid tiny pages: a million frames add about 66 MiB.
 - **Installation:** SQLite's 8 MiB length limit applies to values and encoded
   rows. A valid transfer can still fail to install. Budget for both complete
   images, old and new in-memory databases, indexes and decoding buffers.
-  Page size is not a memory cap.
+  Avoid concurrent index rebuilds or allow a third database with indexes
+  when a refresh and `SetIndexes` overlap. These are working-set estimates,
+  not a memory cap; measure peak usage for your own workload.
 
 ## Alternatives
 
