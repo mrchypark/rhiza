@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +47,23 @@ func pageLimits(ctx context.Context) (Limits, bool, error) {
 		return Limits{}, false, errInvalidSnapshot
 	}
 	return l, ok, nil
+}
+
+// These request fields are signed once per page. Bound them before doing
+// any source work, including the feed's long poll.
+func validPageHeaders(h http.Header) bool {
+	nonce := h.Get("X-Rhiza-Nonce")
+	if len(h.Values("X-Rhiza-Nonce")) != 1 || len(nonce) == 0 || len(nonce) > 64 {
+		return false
+	}
+	if values := h.Values(baseHeader); len(values) != 0 {
+		if len(values) != 1 || len(values[0]) != 64 {
+			return false
+		}
+		_, err := hex.DecodeString(values[0])
+		return err == nil
+	}
+	return true
 }
 
 func indexRows(b *baseline) map[string]int {
@@ -207,7 +225,7 @@ func readPages(resp *http.Response, key, nonce, base string, prev *baseline, l L
 			if err != nil {
 				return zero, nil, err
 			}
-			return s, &baseline{body: bytes.Clone(body), digest: digest}, nil
+			return s, &baseline{body: bytes.Clone(body), digest: digest, slot: s.Slot, rows: len(s.Rows)}, nil
 		}
 	}
 	return zero, nil, errInvalidSnapshot

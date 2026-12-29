@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -34,7 +36,7 @@ func TestPagesLargeAndDelta(t *testing.T) {
 					return ResolvedSource{Scope: Scope{SourceID: "src-1", Partition: "a", Table: "grants"}, Key: "key", Source: source}, nil
 				}, nil)
 			}
-			var deltas atomic.Int32
+			var deltaAttempts atomic.Uint32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, r.WithContext(WithLimits(r.Context(), l)))
@@ -43,7 +45,7 @@ func TestPagesLargeAndDelta(t *testing.T) {
 				}
 				body := rec.Body.Bytes()
 				if len(body) > 0 && body[0]&pageDelta != 0 {
-					deltas.Add(1)
+					deltaAttempts.Or(1 << calls.Load())
 				}
 				if calls.Load() == 3 && len(body) > 0 {
 					body = body[:len(body)/2]
@@ -64,7 +66,7 @@ func TestPagesLargeAndDelta(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer learner.Close()
-			for attempt, want := range []uint64{1, 2, 2, 4} {
+			for attempt, want := range []uint64{1, 2, 2, 4, 5} {
 				err := learner.Sync(WithLimits(t.Context(), l))
 				if (err != nil) != (attempt == 2) || calls.Load() != uint64(attempt+1) {
 					t.Fatalf("sync %d: calls=%d err=%v", attempt+1, calls.Load(), err)
@@ -74,10 +76,111 @@ func TestPagesLargeAndDelta(t *testing.T) {
 					t.Fatalf("view after sync %d: slot=%d rows=%v err=%v", attempt+1, got.AppliedSlot, got.Rows, err)
 				}
 			}
-			if deltas.Load() != 2 {
-				t.Fatalf("deltas %d", deltas.Load())
+			if got := deltaAttempts.Load(); got != 1<<2|1<<3|1<<5 {
+				t.Fatalf("delta attempts %b; want deltas on 2, 3 and 5, full fallback on 4", got)
 			}
 		})
+	}
+}
+
+func TestFeedPrivateBaseline(t *testing.T) {
+	for _, paged := range []bool{false, true} {
+		want := feedSnapshot("a", 1, []any{"1", "a", []byte("red")})
+		handler := FeedHandler(func(*http.Request) (ResolvedSource, error) {
+			return ResolvedSource{Scope: Scope{SourceID: "src-1", Partition: "a", Table: "grants"}, Key: "key",
+				Source: func(context.Context) (Snapshot, error) { return want, nil }}, nil
+		}, nil)
+		ctx := t.Context()
+		if paged {
+			ctx = WithLimits(ctx, Limits{})
+		}
+		var unchanged atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r.WithContext(ctx))
+			if rec.Code == http.StatusNotModified {
+				unchanged.Add(1)
+			}
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			w.Write(rec.Body.Bytes())
+		}))
+		defer srv.Close()
+		remote, err := RemoteFeedSource(srv.URL+"/partition", "key", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			got, err := remote(ctx)
+			if err != nil || !reflect.DeepEqual(got, want) || int(unchanged.Load()) != i {
+				t.Fatalf("paged=%t call=%d got=%v err=%v 304s=%d", paged, i, got, err, unchanged.Load())
+			}
+			got.Columns[0] = "changed"
+			got.Rows[0][0] = "changed"
+			got.Rows[0][2].([]byte)[0] = 'x'
+		}
+	}
+}
+
+func TestFeedRejects304AfterBudgetReduction(t *testing.T) {
+	want := feedSnapshot("a", 1, []any{"1", "a", "red"}, []any{"2", "a", "blue"})
+	base, err := pack(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nonce := r.Header.Get("X-Rhiza-Nonce")
+		if calls.Add(1) == 1 {
+			writePages(w, "key", nonce, "", nil, base, Limits{MaxRows: 2, MaxBytes: 1024, PageRows: 2, PageBytes: 1024})
+			return
+		}
+		if r.Header.Get(baseHeader) != "" || r.Header.Get("If-None-Match") != "" || r.URL.Query().Get("since") != "0" {
+			t.Error("advertised oversized baseline")
+		}
+		writeNotModified(w, "key", nonce, want.Slot, base.digest)
+	}))
+	defer srv.Close()
+	remote, err := RemoteFeedSource(srv.URL+"/partition", "key", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote(WithLimits(t.Context(), Limits{})); err != nil {
+		t.Fatal(err)
+	}
+	for _, limits := range []Limits{{MaxRows: 1}, {MaxBytes: len(base.body) - 1}} {
+		if got, err := remote(WithLimits(t.Context(), limits)); err != errInvalidSnapshot || got.Rows != nil {
+			t.Fatalf("limits=%v snapshot=%v err=%v", limits, got, err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("requests=%d", calls.Load())
+	}
+}
+
+func TestPagesBoundHeadersBeforeRead(t *testing.T) {
+	var calls atomic.Int32
+	source := func(context.Context) (Snapshot, error) {
+		calls.Add(1)
+		return feedSnapshot("a", 1), nil
+	}
+	feed := FeedHandler(func(*http.Request) (ResolvedSource, error) {
+		return ResolvedSource{Scope: Scope{SourceID: "src-1", Partition: "a", Table: "grants"}, Key: "key", Source: source}, nil
+	}, nil)
+	for _, handler := range []http.Handler{feed, SnapshotHandler("key", source)} {
+		for _, field := range []string{"X-Rhiza-Nonce", baseHeader} {
+			r := httptest.NewRequestWithContext(WithLimits(t.Context(), Limits{}), "GET", "/partition", nil)
+			r.Header.Set("Authorization", "Bearer key")
+			r.Header.Set("X-Rhiza-Nonce", "nonce")
+			r.Header.Set(field, strings.Repeat("a", 512<<10))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			if rec.Code != http.StatusBadRequest || calls.Load() != 0 {
+				t.Fatalf("%s: status=%d calls=%d", field, rec.Code, calls.Load())
+			}
+		}
 	}
 }
 

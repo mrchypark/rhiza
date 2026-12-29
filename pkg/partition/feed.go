@@ -501,6 +501,15 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			return
 		}
 
+		limits, paged, err := pageLimits(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if paged && !validPageHeaders(r.Header) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		q := r.URL.Query()
 		var since uint64
 		if rawSince := q.Get("since"); rawSince != "" {
@@ -536,11 +545,6 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			}
 		}
 
-		limits, paged, err := pageLimits(r.Context())
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
 		// Page deltas bind to an exact image, not an operation cursor.
 		if !paged {
 			if feedRaw, toSlot, digest, ok := store.tryFeed(resolved.Scope, since); ok {
@@ -644,26 +648,24 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 	client := &http.Client{Timeout: 10*time.Second + wait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	var mu sync.Mutex
-	var lastSnap *Snapshot
 	var lastBase *baseline
 
 	return func(ctx context.Context) (Snapshot, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		curSnap := lastSnap
 		curBase := lastBase
 		limits, paged, err := pageLimits(ctx)
 		if err != nil {
 			return Snapshot{}, err
 		}
-		if curBase != nil && (len(curBase.body) > limits.MaxBytes || len(curSnap.Rows) > limits.MaxRows) {
-			curBase, curSnap = nil, nil
+		if curBase != nil && (len(curBase.body) > limits.MaxBytes || curBase.rows > limits.MaxRows) {
+			curBase = nil
 		}
 
 		reqURL := *u
 		q := reqURL.Query()
-		if curSnap != nil && curSnap.Slot > 0 {
-			q.Set("since", strconv.FormatUint(curSnap.Slot, 10))
+		if curBase != nil && curBase.slot > 0 {
+			q.Set("since", strconv.FormatUint(curBase.slot, 10))
 			if wait > 0 {
 				q.Set("wait", strconv.FormatInt(wait.Milliseconds(), 10))
 			}
@@ -693,16 +695,17 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 		defer resp.Body.Close()
 
 		if resp.StatusCode == http.StatusNotModified {
-			if curSnap == nil {
+			if curBase == nil {
 				return Snapshot{}, errInvalidSnapshot
 			}
 			slotStr := resp.Header.Get(slotHeader)
 			slotVal, parseErr := strconv.ParseUint(slotStr, 10, 64)
 			wantMAC := signature(token, nonce, "", "304", slotStr, nil)
-			if parseErr != nil || slotVal != curSnap.Slot || resp.Header.Get("X-Rhiza-Nonce") != nonce || subtle.ConstantTimeCompare([]byte(wantMAC), []byte(resp.Header.Get(macHeader))) != 1 {
+			if parseErr != nil || slotVal != curBase.slot || resp.Header.Get("X-Rhiza-Nonce") != nonce || subtle.ConstantTimeCompare([]byte(wantMAC), []byte(resp.Header.Get(macHeader))) != 1 {
 				return Snapshot{}, errInvalidSnapshot
 			}
-			return *curSnap, nil
+			// Decoded blobs alias their input. Never expose the private base.
+			return decodeRows(bytes.Clone(curBase.body), limits, nil)
 		}
 		if resp.StatusCode != http.StatusOK {
 			if resp.StatusCode == http.StatusServiceUnavailable {
@@ -718,7 +721,7 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 			if err != nil {
 				return Snapshot{}, err
 			}
-			lastSnap, lastBase = &s, next
+			lastBase = next
 			return s, nil
 		}
 		kind := resp.Header.Get("Content-Type")
@@ -756,10 +759,14 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 		var nextSnap Snapshot
 		var nextBody []byte
 		if kind == feedType {
-			if curSnap == nil || checksum(body) != digest {
+			if curBase == nil || checksum(body) != digest {
 				return Snapshot{}, errInvalidSnapshot
 			}
-			nextSnap, err = applyFeed(*curSnap, body)
+			current, err := decode(bytes.Clone(curBase.body))
+			if err != nil {
+				return Snapshot{}, err
+			}
+			nextSnap, err = applyFeed(current, body)
 			if err != nil {
 				return Snapshot{}, err
 			}
@@ -784,10 +791,7 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 			nextBody = bytes.Clone(body)
 		}
 
-		snapCopy := nextSnap
-		baseDigest := checksum(nextBody)
-		lastSnap = &snapCopy
-		lastBase = &baseline{body: nextBody, digest: baseDigest}
+		lastBase = &baseline{body: nextBody, digest: checksum(nextBody), slot: nextSnap.Slot, rows: len(nextSnap.Rows)}
 		return nextSnap, nil
 	}, nil
 }

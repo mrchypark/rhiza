@@ -249,6 +249,10 @@ func SnapshotHandler(token string, source Source) http.Handler {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		if paged && !validPageHeaders(r.Header) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		s, err := source(r.Context())
 		if err != nil {
 			w.Header().Set("Connection", "close")
