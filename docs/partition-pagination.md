@@ -56,7 +56,11 @@ the reconstructed image digest and row boundaries before installation.
 
 The learner serializes refreshes. For SQL tables it prepares the new SQLite
 database and indexes before swapping views. For `native_kv`, SQLite
-materialization is lazy. Missing, modified, reordered or trailing
+materialization is lazy. Refresh and index changes share an installation lock.
+A refresh retires only the view current under that lock, even if an index
+change replaced the original view during preparation.
+
+Missing, modified, reordered or trailing
 pages, or a failed build, leave the previous view visible. Without a prior
 view the learner remains unready. Retry the entire refresh, not one page.
 
@@ -69,7 +73,8 @@ Smaller frames do not reset the deadline.
 
 Pages may use adaptive S2 compression and row-copy deltas against an exact
 base image. A missing base, more than 65,536 base rows or no size benefit
-causes a fallback to full pages.
+causes a fallback to full pages. Size comparison precedes S2 compression;
+a delta need not be smaller on the wire than a compressed full page.
 
 With the same context option, `FeedHandler` and `RemoteFeedSource` use image
 deltas rather than the operation journal. A feed may reuse a trusted cached
