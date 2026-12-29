@@ -10,6 +10,12 @@ expose a partial image.
 Use a dedicated HTTPS endpoint for paged readers. Both sides must opt in.
 Only trusted server configuration can raise the source and transport budgets.
 
+The example sets per-request limits, not a process-wide memory budget.
+Use server middleware to cap concurrent exports based on peak memory per
+export. Reject excess work with HTTP 503 before fetching rows. Set a finite
+HTTP server `WriteTimeout` that covers query and transfer time. Client
+deadlines do not replace these controls.
+
 Server setup inside a function returning an error, with a managed SQL host
 `h`, an application-owned HTTPS mux, and a per-source secret:
 
@@ -48,8 +54,9 @@ base digest (64 hex digits) before reading. Each page authenticates the
 nonce, base and final digests, position, flags and payload. The reader checks
 the reconstructed image digest and row boundaries before installation.
 
-The learner serializes refreshes and prepares the new SQL database and
-indexes before swapping views. Missing, modified, reordered or trailing
+The learner serializes refreshes. For SQL tables it prepares the new SQLite
+database and indexes before swapping views. For `native_kv`, SQLite
+materialization is lazy. Missing, modified, reordered or trailing
 pages, or a failed build, leave the previous view visible. Without a prior
 view the learner remains unready. Retry the entire refresh, not one page.
 
