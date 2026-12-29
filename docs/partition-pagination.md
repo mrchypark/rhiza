@@ -1,8 +1,14 @@
 # Partition snapshot pages
 
-Use a dedicated endpoint for paged readers. Both sides must opt in; neither
-request parameters nor client headers can raise the server's budget. The
-existing unframed endpoint retains its 16 MiB cap.
+A learner cannot bootstrap a partition larger than the unframed 16 MiB
+limit. Paged replication lets it install a larger image from one consistent
+read, even while the voter accepts writes. A failed refresh must never
+expose a partial image.
+
+## Server
+
+Use a dedicated HTTPS endpoint for paged readers. Both sides must opt in.
+Only trusted server configuration can raise the source and transport budgets.
 
 Server setup inside a function returning an error, with a managed SQL host
 `h`, an application-owned HTTPS mux, and a per-source secret:
@@ -20,7 +26,9 @@ mux.HandleFunc("/partition", func(w http.ResponseWriter, r *http.Request) {
 })
 ```
 
-Reader setup, using the same limits and secret:
+## Reader
+
+Use the same limits and secret:
 
 ```go
 source, err := partition.RemoteSource("https://reader-source.example/partition", token)
@@ -32,23 +40,51 @@ if err := learner.Sync(partition.WithLimits(ctx, limits)); err != nil { return e
 // Use the learner here. Pass the same context option on every refresh.
 ```
 
-A page is a transport frame, not SQL LIMIT/OFFSET. One source snapshot, one
-slot and one HTTP response cover the whole result. Authentication covers
-the request nonce, base and final digests, page position, flags and bytes.
-Missing, modified, reordered or trailing pages fail the refresh; no partial
-view is installed. The server and reader still materialize complete images;
-allow memory for the previous image, the next image and decoding scratch.
+## Refresh and recovery
 
-- Zero limits default to 1,000,000 rows, 16 MiB total, 4096 rows and up to
-  16 MiB per page. Maximum total is 64 MiB, maximum page 16 MiB. The
-  1,000,000-cell ceiling and SQL engine limits apply independently.
-- Byte limits count canonical uncompressed snapshot bytes including metadata
-  and cell framing, not just SQL values. Allow headroom. A single row and the
-  schema header must each fit a page. Rows are never split.
-- Pages can use adaptive S2 and row-copy deltas referencing the previous
-  exact image, even for images larger than 16 MiB. A missing base, more than
-  65,536 base rows, or no size benefit falls back to full pages.
-- The same context option works with FeedHandler and RemoteFeedSource.
-  Paged feeds use image deltas rather than the operation journal and may
-  reuse a trusted cached snapshot or return authenticated 304 responses.
-  Use separate endpoints for framed and unframed readers.
+One linearizable managed SQL read supplies all pages at one applied slot
+in one HTTP response. The server checks the nonce (1–64 bytes) and optional
+base digest (64 hex digits) before reading. Each page authenticates the
+nonce, base and final digests, position, flags and payload. The reader checks
+the reconstructed image digest and row boundaries before installation.
+
+The learner serializes refreshes and prepares the new SQL database and
+indexes before swapping views. Missing, modified, reordered or trailing
+pages, or a failed build, leave the previous view visible. Without a prior
+view the learner remains unready. Retry the entire refresh, not one page.
+
+Pages may use adaptive S2 compression and row-copy deltas against an exact
+base image. A missing base, more than 65,536 base rows or no size benefit
+causes a fallback to full pages.
+
+With the same context option, `FeedHandler` and `RemoteFeedSource` use image
+deltas rather than the operation journal. A feed may reuse a trusted cached
+snapshot. A 304 authenticates the nonce and slot, **not** the image digest.
+The reader requires its private baseline at that slot and decodes a copy.
+Use a stable source scope and secret; do not share a feed across sources
+that can serve different images at the same slot.
+
+## Independent limits
+
+- **SQL export:** `ManagedSourceWithLimits` requires positive row and byte
+  limits (at most 1,000,000 rows and 64 MiB). Both SQL result accounting
+  and the encoded SQL result must fit the byte budget. The 1 MiB cell
+  limit still applies. Excess results fail rather than truncate.
+- **Transport:** Zero fields in `WithLimits` default to 1,000,000 rows and
+  16 MiB total, and 4,096 rows and 16 MiB per page, capped by the respective
+  totals for page defaults. Maximums are 1,000,000 rows, 64 MiB total and
+  16 MiB per page. The image cannot exceed 1,000,000 cells. Count uncompressed
+  binary bytes including metadata and cell framing, not SQL result bytes.
+  The schema header and each individual row must each fit a page.
+- **Installation:** SQLite's 8 MiB length limit applies to values and encoded
+  rows. A valid transfer can still fail to install. Budget for both complete
+  images, old and new in-memory databases, indexes and decoding buffers.
+  Page size is not a memory cap.
+
+## Alternatives
+
+Independent SQL `LIMIT/OFFSET` reads can skip or duplicate rows when writes
+change the result between queries. Raising the unframed cap alone would
+keep the whole response as one authentication unit. Framing one snapshot
+allows early rejection of corrupt pages without a server-side cursor, at
+the cost of retaining the full image and restarting interrupted transfers.
