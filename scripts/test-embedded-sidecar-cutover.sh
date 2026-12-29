@@ -31,8 +31,10 @@ active() {
 ready() {
   uid=$(active) || return 1
   [ "$uid" != "$previous" ] || return 1
-  cluster=$(k get "$resource" -o json | jq -er --arg uid "$uid" '
+  # The first structural edit must follow the verified genesis record.
+  cluster=$(k get "$resource" -o json | jq -er --arg uid "$uid" --argjson step "$step" '
     .items[]|select(.metadata.uid==$uid and .spec.replicas==3 and .spec.persistentVolume==null and
+      ($step>0 or ((.status.guardSourceIdentity // "")|test("^[0-9a-f]{64}$"))) and
       .status.authority.transition==null and .status.authority.generation==0)|.metadata.name') || return 1
   k get pods -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json |
     jq -e --arg image "$side" --arg primary "$primary" '
