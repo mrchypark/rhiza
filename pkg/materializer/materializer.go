@@ -2678,12 +2678,8 @@ func (m *Materializer) QueryResult(ctx context.Context, query string, args []any
 	if err != nil {
 		return types.SQLStatementResult{}, queryContextCause(ctx, err)
 	}
-	encodedBytes, err := encodedJSONSize(result)
-	if err != nil {
+	if err := checkQueryJSONBudget(result, MaxResultBytes); err != nil {
 		return types.SQLStatementResult{}, err
-	}
-	if encodedBytes > MaxResultBytes {
-		return types.SQLStatementResult{}, fmt.Errorf("result exceeds %d encoded bytes", MaxResultBytes)
 	}
 	return result, nil
 }
@@ -2730,12 +2726,8 @@ func (m *Materializer) QueryResultAt(ctx context.Context, query string, args []a
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}
-	encodedBytes, err := encodedJSONSize(result)
-	if err != nil {
+	if err := checkQueryJSONBudget(result, byteLimit); err != nil {
 		return types.SQLStatementResult{}, 0, err
-	}
-	if encodedBytes > byteLimit {
-		return types.SQLStatementResult{}, 0, fmt.Errorf("result exceeds %d encoded bytes", byteLimit)
 	}
 	return result, snapshot.index, nil
 }
