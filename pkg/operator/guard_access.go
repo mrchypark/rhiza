@@ -2,7 +2,6 @@ package operator
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -71,10 +70,11 @@ func (g *guardWriters) verifyActivationAccess(ctx context.Context) error {
 	if k == nil || !g.profile.HasGuardProfile() || k.Namespace != ref.Namespace || !validNamespace(g.profile.Service) || ref.Name == "" || ref.UID == "" {
 		return fmt.Errorf("missing guard access scope")
 	}
-	pin := guardPinName(ref)
+	pin, handoff := guardPinName(ref), guardHandoffName(ref)
 	for _, item := range []struct{ group, resource, verb, name string }{
 		{"", "configmaps", "create", ""},
 		{"", "configmaps", "get", pin},
+		{"", "configmaps", "get", handoff},
 		{"", "services", "update", g.profile.Service},
 		{"rhiza.mrchypark.dev", "rhizaclusters/status", "update", ref.Name},
 		{"policy", "poddisruptionbudgets", "create", ""},
@@ -84,14 +84,18 @@ func (g *guardWriters) verifyActivationAccess(ctx context.Context) error {
 			return err
 		}
 	}
-	// Even the right permissions cannot overwrite a pre-existing immutable pin.
-	var cm object
-	err := k.Get(ctx, "/api/v1/namespaces/"+k.Namespace+"/configmaps/"+pin, &cm)
-	var api *APIError
-	if errors.As(err, &api) && api.StatusCode == http.StatusNotFound {
-		return nil
+	// Both immutable objects must have vacant names before the source is sealed.
+	for _, name := range []string{pin, handoff} {
+		var cm object
+		err := k.Get(ctx, "/api/v1/namespaces/"+k.Namespace+"/configmaps/"+name, &cm)
+		if err == nil {
+			return fmt.Errorf("recovery ConfigMap %s already exists", name)
+		}
+		if !apiNotFound(err) {
+			return fmt.Errorf("check recovery ConfigMap %s: %w", name, err)
+		}
 	}
-	return fmt.Errorf("could not establish empty recovery pin name")
+	return nil
 }
 
 // Re-establish the exact target writer cohort, then review access using a fresh
