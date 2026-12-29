@@ -16,6 +16,48 @@ func assertAtomicView(t *testing.T, l *Learner, slot uint64) {
 	}
 }
 
+func TestSetIndexesFailurePreservesView(t *testing.T) {
+	s := sample(1)
+	s.Rows = append(s.Rows, s.Rows[0])
+	l := reader(t, func(context.Context) (Snapshot, error) { return s, nil })
+	if err := l.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.SetIndexes(IndexSpec{Name: "uniq", Columns: []string{"key"}, Unique: true}); err == nil {
+		t.Error("accepted unique index on duplicate keys")
+	}
+	for _, slot := range []uint64{1, 2} {
+		s.Slot = slot
+		if err := l.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := l.Query(t.Context(), network.QueryRequest{SQL: "SELECT key FROM items", Consistency: "local"})
+		if err != nil || got.AppliedSlot != slot || len(got.Rows) != 2 {
+			t.Fatalf("wanted readable slot %d: %+v, %v", slot, got, err)
+		}
+	}
+}
+
+func TestSetIndexesBusyClosePreservesView(t *testing.T) {
+	l := reader(t, func(context.Context) (Snapshot, error) { return sample(1), nil })
+	if err := l.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	old := l.current.Load()
+	stmt, _, err := old.db.Prepare("SELECT key FROM items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.SetIndexes(IndexSpec{Name: "idx", Columns: []string{"key"}})
+	if closeErr := stmt.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err == nil || l.current.Load() != old || l.indexes.Load() != nil {
+		t.Fatalf("busy close changed view or indexes: %v", err)
+	}
+	assertAtomicView(t, l, 1)
+}
+
 func TestAtomicViewRejectsFailedBuildAndBusyClose(t *testing.T) {
 	s := sample(1)
 	l := reader(t, func(context.Context) (Snapshot, error) { return s, nil })
