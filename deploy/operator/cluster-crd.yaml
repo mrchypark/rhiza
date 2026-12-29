@@ -181,11 +181,10 @@ spec:
                                 - rule: 'self.all(c, !has(c.ports) || c.ports.filter(p, has(p.name) && p.name == "peer-quic").size() <= 1)'
                                   message: duplicate peer-quic port
                                 - rule: >-
-                                    sets.equivalent(
-                                      self.filter(c, has(c.ports) && c.ports.exists(p, has(p.name) && p.name == "peer-quic"))
-                                        .map(c, c.name + ":" + string(c.ports.filter(p, has(p.name) && p.name == "peer-quic")[0].containerPort)),
-                                      oldSelf.filter(c, has(c.ports) && c.ports.exists(p, has(p.name) && p.name == "peer-quic"))
-                                        .map(c, c.name + ":" + string(c.ports.filter(p, has(p.name) && p.name == "peer-quic")[0].containerPort)))
+                                    self.all(c, !has(c.ports) || c.ports.all(p, !has(p.name) || p.name != "peer-quic" ||
+                                      oldSelf.exists(o, o.name == c.name && has(o.ports) && o.ports.exists(q, has(q.name) && q.name == "peer-quic" && q.containerPort == p.containerPort)))) &&
+                                    oldSelf.all(c, !has(c.ports) || c.ports.all(p, !has(p.name) || p.name != "peer-quic" ||
+                                      self.exists(o, o.name == c.name && has(o.ports) && o.ports.exists(q, has(q.name) && q.name == "peer-quic" && q.containerPort == p.containerPort))))
                                   message: peer-quic port is immutable after creation
                               items:
                                 type: object
