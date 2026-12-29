@@ -348,6 +348,10 @@ func (fs *FeedStore) waitForSlot(ctx context.Context, ps *partitionState, since 
 }
 
 func (fs *FeedStore) loadSnapshot(ctx context.Context, scope Scope, source Source) (*cachedSnapshot, *cachedSnapshot, error) {
+	limits, paged, err := pageLimits(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	ps := fs.state(scope)
 	ps.mu.Lock()
 	knownSlot := ps.latestSlot
@@ -370,7 +374,7 @@ func (fs *FeedStore) loadSnapshot(ctx context.Context, scope Scope, source Sourc
 		}
 	}
 
-	flightKey := fmt.Sprintf("%s:%d", scope.key(), knownSlot)
+	flightKey := fmt.Sprintf("%s:%d:%t:%d:%d", scope.key(), knownSlot, paged, limits.MaxRows, limits.MaxBytes)
 	snap, err, _ := fs.flights.Do(ctx, flightKey, func() (*cachedSnapshot, error) {
 		if fs.trustHints && knownSlot > 0 && fs.cache != nil {
 			if cached, ok := fs.cache.Get(scope, knownSlot); ok {
@@ -386,7 +390,16 @@ func (fs *FeedStore) loadSnapshot(ctx context.Context, scope Scope, source Sourc
 		if s.SourceID != scope.SourceID || s.Table != scope.Table || s.Partition != scope.Partition {
 			return nil, errInvalidSnapshot
 		}
-		built, err := buildCachedSnapshot(s)
+		var built *cachedSnapshot
+		if paged {
+			base, e := packLimited(s, limits, true)
+			if e != nil {
+				return nil, e
+			}
+			built = &cachedSnapshot{base: base, s2Body: base.body}
+		} else {
+			built, err = buildCachedSnapshot(s)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -488,6 +501,15 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			return
 		}
 
+		limits, paged, err := pageLimits(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if paged && !validPageHeaders(r.Header) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		q := r.URL.Query()
 		var since uint64
 		if rawSince := q.Get("since"); rawSince != "" {
@@ -523,9 +545,12 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			}
 		}
 
-		if feedRaw, toSlot, digest, ok := store.tryFeed(resolved.Scope, since); ok {
-			writeSignedPayload(w, r, resolved.Key, nonce, "", feedType, digest, toSlot, feedRaw, nil)
-			return
+		// Page deltas bind to an exact image, not an operation cursor.
+		if !paged {
+			if feedRaw, toSlot, digest, ok := store.tryFeed(resolved.Scope, since); ok {
+				writeSignedPayload(w, r, resolved.Key, nonce, "", feedType, digest, toSlot, feedRaw, nil)
+				return
+			}
 		}
 
 		snap, prevSnap, err := store.loadSnapshot(r.Context(), resolved.Scope, resolved.Source)
@@ -535,6 +560,10 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 			return
 		}
 		base := r.Header.Get(baseHeader)
+		if len(snap.base.body) > limits.MaxBytes || snap.base.rows > limits.MaxRows {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		inm := strings.TrimSpace(r.Header.Get("If-None-Match"))
 		if inm != "" && (inm == snap.base.digest || inm == `"`+snap.base.digest+`"`) {
 			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
@@ -542,6 +571,14 @@ func FeedHandler(resolver SourceResolver, store *FeedStore) http.Handler {
 		}
 		if since > 0 && snap.base.slot <= since && (base == "" || base == snap.base.digest) {
 			writeNotModified(w, resolved.Key, nonce, snap.base.slot, `"`+snap.base.digest+`"`)
+			return
+		}
+		if paged {
+			var prev *baseline
+			if prevSnap != nil {
+				prev = prevSnap.base
+			}
+			writePages(w, resolved.Key, nonce, base, prev, snap.base, limits)
 			return
 		}
 		kind, body := snapshotType, snap.base.body
@@ -610,20 +647,32 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 	}
 	client := &http.Client{Timeout: 10*time.Second + wait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-	var mu sync.Mutex
-	var lastSnap *Snapshot
+	gate := make(chan struct{}, 1)
 	var lastBase *baseline
 
 	return func(ctx context.Context) (Snapshot, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		curSnap := lastSnap
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-ctx.Done():
+			return Snapshot{}, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return Snapshot{}, err
+		}
 		curBase := lastBase
+		limits, paged, err := pageLimits(ctx)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if curBase != nil && (len(curBase.body) > limits.MaxBytes || curBase.rows > limits.MaxRows) {
+			curBase = nil
+		}
 
 		reqURL := *u
 		q := reqURL.Query()
-		if curSnap != nil && curSnap.Slot > 0 {
-			q.Set("since", strconv.FormatUint(curSnap.Slot, 10))
+		if curBase != nil && curBase.slot > 0 {
+			q.Set("since", strconv.FormatUint(curBase.slot, 10))
 			if wait > 0 {
 				q.Set("wait", strconv.FormatInt(wait.Milliseconds(), 10))
 			}
@@ -653,16 +702,17 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 		defer resp.Body.Close()
 
 		if resp.StatusCode == http.StatusNotModified {
-			if curSnap == nil {
+			if curBase == nil {
 				return Snapshot{}, errInvalidSnapshot
 			}
 			slotStr := resp.Header.Get(slotHeader)
 			slotVal, parseErr := strconv.ParseUint(slotStr, 10, 64)
 			wantMAC := signature(token, nonce, "", "304", slotStr, nil)
-			if parseErr != nil || slotVal != curSnap.Slot || resp.Header.Get("X-Rhiza-Nonce") != nonce || subtle.ConstantTimeCompare([]byte(wantMAC), []byte(resp.Header.Get(macHeader))) != 1 {
+			if parseErr != nil || slotVal != curBase.slot || resp.Header.Get("X-Rhiza-Nonce") != nonce || subtle.ConstantTimeCompare([]byte(wantMAC), []byte(resp.Header.Get(macHeader))) != 1 {
 				return Snapshot{}, errInvalidSnapshot
 			}
-			return *curSnap, nil
+			// Decoded blobs alias their input. Never expose the private base.
+			return decodeRows(bytes.Clone(curBase.body), limits, nil)
 		}
 		if resp.StatusCode != http.StatusOK {
 			if resp.StatusCode == http.StatusServiceUnavailable {
@@ -673,6 +723,17 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 			return Snapshot{}, fmt.Errorf("partition HTTP status %d", resp.StatusCode)
 		}
 
+		if paged {
+			s, next, err := readPages(resp, token, nonce, req.Header.Get(baseHeader), curBase, limits)
+			if ctx.Err() != nil {
+				return Snapshot{}, ctx.Err()
+			}
+			if err != nil {
+				return Snapshot{}, err
+			}
+			lastBase = next
+			return s, nil
+		}
 		kind := resp.Header.Get("Content-Type")
 		if (kind != snapshotType && kind != deltaType && kind != feedType) || resp.Header.Get("X-Rhiza-Nonce") != nonce || resp.ContentLength > maxSnapshotBytes {
 			return Snapshot{}, errInvalidSnapshot
@@ -708,10 +769,14 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 		var nextSnap Snapshot
 		var nextBody []byte
 		if kind == feedType {
-			if curSnap == nil || checksum(body) != digest {
+			if curBase == nil || checksum(body) != digest {
 				return Snapshot{}, errInvalidSnapshot
 			}
-			nextSnap, err = applyFeed(*curSnap, body)
+			current, err := decode(bytes.Clone(curBase.body))
+			if err != nil {
+				return Snapshot{}, err
+			}
+			nextSnap, err = applyFeed(current, body)
 			if err != nil {
 				return Snapshot{}, err
 			}
@@ -736,10 +801,7 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 			nextBody = bytes.Clone(body)
 		}
 
-		snapCopy := nextSnap
-		baseDigest := checksum(nextBody)
-		lastSnap = &snapCopy
-		lastBase = &baseline{body: nextBody, digest: baseDigest}
+		lastBase = &baseline{body: nextBody, digest: checksum(nextBody), slot: nextSnap.Slot, rows: len(nextSnap.Rows)}
 		return nextSnap, nil
 	}, nil
 }

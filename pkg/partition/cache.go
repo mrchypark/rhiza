@@ -388,15 +388,16 @@ func decodeDiskCacheRecord(data []byte) (*cachedSnapshot, error) {
 	flags := data[len(diskCacheMagic)]
 	rawLen := int(binary.BigEndian.Uint32(data[len(diskCacheMagic)+1 : len(diskCacheMagic)+5]))
 	s2Len := int(binary.BigEndian.Uint32(data[len(diskCacheMagic)+5 : headerLen]))
-	if rawLen <= 0 || rawLen > maxSnapshotBytes || s2Len < 0 || s2Len > maxSnapshotBytes || headerLen+rawLen+s2Len != len(data) {
+	if rawLen <= 0 || rawLen > 64<<20 || s2Len < 0 || s2Len > maxSnapshotBytes || headerLen+rawLen+s2Len != len(data) {
 		return nil, errors.New("corrupt disk cache record")
 	}
 	rawBody := append([]byte(nil), data[headerLen:headerLen+rawLen]...)
-	s, err := decode(rawBody)
+	l := Limits{MaxRows: 1_000_000, MaxBytes: 64 << 20}
+	s, err := decodeRows(rawBody, l, nil)
 	if err != nil {
 		return nil, err
 	}
-	base, err := pack(s)
+	base, err := packLimited(s, l, true)
 	if err != nil {
 		return nil, err
 	}

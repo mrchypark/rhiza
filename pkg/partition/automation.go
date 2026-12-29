@@ -188,8 +188,8 @@ func execIndex(db *sqlite3.Conn, table string, idx IndexSpec) error {
 	return db.Exec(prefix + quote(idx.Name) + " ON " + quote(table) + "(" + strings.Join(cols, ",") + ")")
 }
 
-// SetIndexes configures local SQLite read indexes for the learner and resets
-// any cached in-memory SQLite handle so subsequent queries rebuild with them.
+// SetIndexes replaces local SQLite indexes atomically. Before the first
+// snapshot, index construction is deferred until Sync.
 func (l *Learner) SetIndexes(indexes ...IndexSpec) error {
 	seen := make(map[string]bool, len(indexes))
 	for _, idx := range indexes {
@@ -205,15 +205,24 @@ func (l *Learner) SetIndexes(indexes ...IndexSpec) error {
 	cloned := cloneIndexSpecs(indexes)
 	l.sqlGate <- struct{}{}
 	defer func() { <-l.sqlGate }()
-	l.indexes.Store(&cloned)
 	if v := l.current.Load(); v != nil {
-		v.indexes = cloneIndexSpecs(cloned)
-		if v.db != nil {
-			err := v.db.Close()
-			v.db = nil
-			return err
+		// Snapshot and kv are immutable. Keep the old database and index
+		// configuration usable until the replacement is ready.
+		next := &view{Snapshot: v.Snapshot, kv: v.kv, indexes: cloned}
+		if v.Table != "native_kv" || v.db != nil || len(cloned) != 0 {
+			if err := next.prepareSQL(context.Background()); err != nil {
+				return err
+			}
 		}
+		if v.db != nil {
+			if err := v.db.Close(); err != nil {
+				_ = next.db.Close()
+				return err
+			}
+		}
+		l.current.Store(next)
 	}
+	l.indexes.Store(&cloned)
 	return nil
 }
 

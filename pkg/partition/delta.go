@@ -28,6 +28,7 @@ type baseline struct {
 	source, partition, table string
 	columns                  []string
 	slot                     uint64
+	rows                     int
 }
 
 func checksum(body []byte) string {
@@ -43,17 +44,24 @@ func signature(token, nonce, base, kind, digest string, body []byte) string {
 }
 
 func pack(s Snapshot) (*baseline, error) {
+	return packLimited(s, Limits{MaxRows: 1_000_000, MaxBytes: maxSnapshotBytes}, false)
+}
+
+func packLimited(s Snapshot, limits Limits, paged bool) (*baseline, error) {
+	if len(s.Rows) > limits.MaxRows {
+		return nil, errInvalidSnapshot
+	}
 	var starts []int
 	// Bound the row index (and the temporary lookup table) independent of
 	// the payload limit. Larger tables are still available by full transfer.
-	if len(s.Rows) > 0 && len(s.Rows) <= 65536 {
+	if len(s.Rows) > 0 && (paged || len(s.Rows) <= 65536) {
 		starts = make([]int, len(s.Rows))
 	}
-	body, err := encodeRows(s, starts)
+	body, err := encodeRows(s, starts, limits.MaxBytes)
 	if err != nil {
 		return nil, err
 	}
-	return &baseline{body: body, digest: checksum(body), starts: starts, source: s.SourceID, partition: s.Partition, table: s.Table, columns: slices.Clone(s.Columns), slot: s.Slot}, nil
+	return &baseline{body: body, digest: checksum(body), starts: starts, source: s.SourceID, partition: s.Partition, table: s.Table, columns: slices.Clone(s.Columns), slot: s.Slot, rows: len(s.Rows)}, nil
 }
 
 func (b *baseline) row(i int) []byte {
@@ -68,14 +76,20 @@ func (b *baseline) row(i int) []byte {
 // by literal bytes, or (high bit set) a byte offset into that immutable base.
 // Copy whole matching rows, not keys: duplicates and arbitrary order are legal.
 func delta(prev, next *baseline) []byte {
+	if len(prev.starts) > 65536 || len(next.starts) > 65536 {
+		return nil
+	}
+	return indexedDelta(prev, next, nil)
+}
+
+func indexedDelta(prev, next *baseline, index map[string]int) []byte {
 	if prev.source != next.source || prev.partition != next.partition || prev.table != next.table ||
 		!slices.Equal(prev.columns, next.columns) || next.slot < prev.slot ||
 		len(prev.starts) == 0 || len(next.starts) == 0 {
 		return nil
 	}
-	index := make(map[string]int, len(prev.starts))
-	for i := range prev.starts {
-		index[string(prev.row(i))] = i
+	if index == nil {
+		index = indexRows(prev)
 	}
 	out := []byte(prev.digest)
 	literal := func(b []byte) {
@@ -116,7 +130,11 @@ func delta(prev, next *baseline) []byte {
 }
 
 func expand(prev *baseline, b []byte) ([]byte, error) {
-	if prev == nil || len(prev.digest) != sha256.Size*2 || !bytes.HasPrefix(b, []byte(prev.digest)) || len(b) > maxSnapshotBytes {
+	return expandLimited(prev, b, maxSnapshotBytes)
+}
+
+func expandLimited(prev *baseline, b []byte, maxBytes int) ([]byte, error) {
+	if prev == nil || len(prev.digest) != sha256.Size*2 || !bytes.HasPrefix(b, []byte(prev.digest)) || len(b) > maxBytes {
 		return nil, errInvalidSnapshot
 	}
 	b = b[len(prev.digest):]
@@ -125,7 +143,7 @@ func expand(prev *baseline, b []byte) ([]byte, error) {
 		tag := binary.BigEndian.Uint32(b)
 		b = b[4:]
 		n := int(tag &^ copyFlag)
-		if n == 0 || n > maxSnapshotBytes-len(result) {
+		if n == 0 || n > maxBytes-len(result) {
 			return nil, errInvalidSnapshot
 		}
 		if tag&copyFlag != 0 {
