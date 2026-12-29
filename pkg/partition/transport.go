@@ -343,6 +343,9 @@ func remoteSource(endpoint, token string, guarded bool) (Source, error) {
 		kind := resp.Header.Get("Content-Type")
 		if paged {
 			s, next, err := readPages(resp, token, nonce, req.Header.Get(baseHeader), prev, limits)
+			if ctx.Err() != nil {
+				return Snapshot{}, ctx.Err()
+			}
 			if err == nil {
 				prior.Store(next)
 			}

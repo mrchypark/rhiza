@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -171,6 +172,13 @@ func writePages(w http.ResponseWriter, key, nonce, base string, prev, next *base
 	}
 }
 
+func pageReadError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errInvalidSnapshot
+}
+
 func readPages(resp *http.Response, key, nonce, base string, prev *baseline, l Limits) (Snapshot, *baseline, error) {
 	var zero Snapshot
 	digest := resp.Header.Get(digestHeader)
@@ -182,7 +190,7 @@ func readPages(resp *http.Response, key, nonce, base string, prev *baseline, l L
 	for pos := 0; pos <= l.MaxRows; pos++ {
 		var header [69]byte
 		if _, err := io.ReadFull(resp.Body, header[:]); err != nil {
-			return zero, nil, errInvalidSnapshot
+			return zero, nil, pageReadError(err)
 		}
 		flags := header[0]
 		n := int(binary.BigEndian.Uint32(header[1:5]))
@@ -192,7 +200,7 @@ func readPages(resp *http.Response, key, nonce, base string, prev *baseline, l L
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(resp.Body, buf); err != nil {
-			return zero, nil, errInvalidSnapshot
+			return zero, nil, pageReadError(err)
 		}
 		expected := pageMAC(key, nonce, base, digest, pos, flags, buf)
 		if subtle.ConstantTimeCompare(header[5:], []byte(expected)) != 1 {
@@ -218,7 +226,10 @@ func readPages(resp *http.Response, key, nonce, base string, prev *baseline, l L
 		body = append(body, buf...)
 		ends = append(ends, len(body))
 		if flags&pageLast != 0 {
-			if _, err := io.ReadFull(resp.Body, header[:1]); err != io.EOF || checksum(body) != digest {
+			if _, err := io.ReadFull(resp.Body, header[:1]); err != io.EOF {
+				return zero, nil, pageReadError(err)
+			}
+			if checksum(body) != digest {
 				return zero, nil, errInvalidSnapshot
 			}
 			s, err := decodeRows(body, l, ends)

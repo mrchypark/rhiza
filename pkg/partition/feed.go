@@ -647,12 +647,19 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 	}
 	client := &http.Client{Timeout: 10*time.Second + wait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-	var mu sync.Mutex
+	gate := make(chan struct{}, 1)
 	var lastBase *baseline
 
 	return func(ctx context.Context) (Snapshot, error) {
-		mu.Lock()
-		defer mu.Unlock()
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-ctx.Done():
+			return Snapshot{}, ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return Snapshot{}, err
+		}
 		curBase := lastBase
 		limits, paged, err := pageLimits(ctx)
 		if err != nil {
@@ -718,6 +725,9 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 
 		if paged {
 			s, next, err := readPages(resp, token, nonce, req.Header.Get(baseHeader), curBase, limits)
+			if ctx.Err() != nil {
+				return Snapshot{}, ctx.Err()
+			}
 			if err != nil {
 				return Snapshot{}, err
 			}

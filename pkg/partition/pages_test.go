@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,9 +13,65 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
 )
+
+func TestPagesReadCancellation(t *testing.T) {
+	base, err := pack(feedSnapshot("a", 1, []any{"1", "a", "red"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, _, _ := pageLimits(t.Context())
+	rec := httptest.NewRecorder()
+	writePages(rec, "key", "nonce", "", nil, base, l)
+	for _, at := range []int{1, 70, rec.Body.Len()} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			resp := &http.Response{Header: rec.Header(), Body: io.NopCloser(io.MultiReader(
+				bytes.NewReader(rec.Body.Bytes()[:at]), iotest.ErrReader(cause)))}
+			_, next, err := readPages(resp, "key", "nonce", "", nil, l)
+			if !errors.Is(err, cause) || next != nil {
+				t.Errorf("at %d: want %v, got %v", at, cause, err)
+			}
+		}
+	}
+}
+
+func TestRemoteFeedCanceledWaiter(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	remote, err := RemoteFeedSource(srv.URL, "key", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := remote(ctx); done <- err }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request never reached server")
+	}
+	waitCtx, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	waiter := make(chan error, 1)
+	go func() { _, err := remote(waitCtx); waiter <- err }()
+	select {
+	case err := <-waiter:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("deadline blocked behind active request")
+	}
+}
 
 func TestPagesLargeAndDelta(t *testing.T) {
 	for _, flow := range []string{"snapshot", "feed"} {
