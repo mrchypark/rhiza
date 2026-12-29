@@ -182,8 +182,10 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if old != nil && old.db != nil {
-		if err := old.db.Close(); err != nil {
+	// SetIndexes may have replaced the view since the lineage check.
+	// Only the view selected under sqlGate owns the database to retire.
+	if current := l.current.Load(); current != nil && current.db != nil {
+		if err := current.db.Close(); err != nil {
 			return err
 		}
 	}

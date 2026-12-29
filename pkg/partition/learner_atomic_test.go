@@ -16,6 +16,76 @@ func assertAtomicView(t *testing.T, l *Learner, slot uint64) {
 	}
 }
 
+type indexSwapContext struct {
+	context.Context
+	swap func()
+}
+
+func (c *indexSwapContext) Err() error {
+	if swap := c.swap; swap != nil {
+		c.swap = nil
+		swap()
+	}
+	return c.Context.Err()
+}
+
+func TestSyncClosesActualIndexedView(t *testing.T) {
+	for _, table := range []string{"items", "native_kv"} {
+		t.Run(table, func(t *testing.T) {
+			s := sample(1)
+			if table == "native_kv" {
+				s.SourceID, s.Table = "native-kv-v1:src", table
+				s.Columns = append(s.Columns, "expires_at_unix_ms")
+				s.Rows[0] = append(s.Rows[0], int64(0))
+			}
+			ctx := &indexSwapContext{Context: t.Context()}
+			var swap func()
+			l, err := NewLearner("a", table, func(context.Context) (Snapshot, error) {
+				// The next cancellation check falls between loading the old
+				// view and capturing the index configuration.
+				ctx.swap = swap
+				return s, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			if err := l.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s.Slot++
+			var indexed *view
+			var release func() error
+			swap = func() {
+				if err := l.SetIndexes(IndexSpec{Name: "idx", Columns: []string{"key"}}); err != nil {
+					t.Fatal(err)
+				}
+				indexed = l.current.Load()
+				stmt, _, err := indexed.db.Prepare("SELECT key FROM " + table)
+				if err != nil {
+					t.Fatal(err)
+				}
+				release = stmt.Close
+			}
+			err = l.Sync(ctx)
+			if release == nil {
+				t.Fatal("index swap did not run")
+			}
+			if closeErr := release(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if l.current.Load() != indexed || err == nil {
+				_ = indexed.db.Close()
+				t.Fatalf("refresh bypassed busy indexed view: %v", err)
+			}
+			swap = nil
+			if err := l.Sync(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSetIndexesFailurePreservesView(t *testing.T) {
 	s := sample(1)
 	s.Rows = append(s.Rows, s.Rows[0])
