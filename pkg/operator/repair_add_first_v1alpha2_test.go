@@ -419,3 +419,78 @@ func TestFinishV1Alpha2RepairUpdatesAppliedVoterIDs(t *testing.T) {
 		t.Fatalf("status.appliedVoterIDs=%v, want %v", finished.status.appliedVoterIDs, f.plan.FinalVoterIDs)
 	}
 }
+
+func TestV1Alpha2AddFirstPreRegistrationAbortUnblocksSuccessor(t *testing.T) {
+	ctx := context.Background()
+	f, old := repairTestSetup(t)
+	f.plan.Sequence = V1Alpha2RepairAddThenRemove
+	closed, _, err := BeginV1Alpha2Repair(ctx, f.store, old, old.Authority(), f.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff := addFirstHandoff(t, f, closed)
+	captured, _, err := CaptureV1Alpha2RepairHandoff(ctx, f.store, closed, closed.Authority(), handoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate pre-registration abort (replacement Pod evicted before learner WAL
+	// registration, so no consensus ConfigAbort slot was written).
+	preRegAbort := V1Alpha2RepairCompletion{
+		OperationID:       f.plan.OperationID,
+		PlanDigest:        f.plan.Digest(),
+		ExpectedConfigID:  f.plan.ExpectedConfigID,
+		ExpectedAbortSlot: f.plan.ExpectedAbortSlot,
+		Kind:              "Abort",
+		ConfigID:          f.plan.ExpectedConfigID,
+		Slot:              handoff.PreparedSlot,
+		Hash:              handoff.PreparedHash,
+	}
+	aborted, obs, err := FinishV1Alpha2Repair(ctx, f.store, captured, captured.Authority(), preRegAbort)
+	if err != nil || obs != V1Alpha2CASApplied {
+		t.Fatalf("pre-registration abort FinishV1Alpha2Repair: obs=%s err=%v", obs, err)
+	}
+	rec, ok := aborted.Repair()
+	if !ok || rec.State != "Aborted" || aborted.SQLReservationsClosed() {
+		t.Fatalf("expected Aborted and open reservations, got state=%q closed=%v", rec.State, aborted.SQLReservationsClosed())
+	}
+
+	// Re-using the dead replacement Pod UID must be rejected even with a new OperationID.
+	samePod := f.plan
+	samePod.OperationID = "repair-same-pod"
+	if _, _, err := BeginV1Alpha2Repair(ctx, f.store, aborted, aborted.Authority(), samePod); err == nil {
+		t.Fatal("BeginV1Alpha2Repair accepted same PodUID after pre-registration abort")
+	}
+
+	// A new replacement Pod at the same (ExpectedConfigID, ExpectedAbortSlot)
+	// must be accepted cleanly.
+	next := f.plan
+	next.OperationID = "repair-2"
+	meta := f.pod["metadata"].(map[string]any)
+	meta["name"] = "replacement-2"
+	meta["uid"] = "replacement-uid-2"
+	podStatus := f.pod["status"].(map[string]any)
+	podStatus["podIP"] = "10.0.0.2"
+	var nextKey quepaxa.PublicKey = next.Replacement.PublicKey
+	nextKey[0] ^= 0xff
+	nextNodeID, err := types.ManagedNodeID("replacement-uid-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initStatuses := podStatus["initContainerStatuses"].([]any)
+	initState := initStatuses[0].(map[string]any)["state"].(map[string]any)
+	initState["terminated"].(map[string]any)["message"] = fmt.Sprintf(`{"version":1,"publicKey":%q}`, base64.StdEncoding.EncodeToString(nextKey[:]))
+	next.Replacement = V1Alpha2RepairMember{
+		PodName: "replacement-2", PodUID: "replacement-uid-2", NodeID: nextNodeID,
+		PublicKey: nextKey, PeerURL: "quic://10.0.0.2:9090",
+	}
+	next.FinalVoterIDs = slices.Clone(f.plan.FinalVoterIDs)
+	next.FinalVoterIDs = slices.DeleteFunc(next.FinalVoterIDs, func(id types.NodeID) bool { return id == f.plan.Replacement.NodeID })
+	next.FinalVoterIDs = append(next.FinalVoterIDs, next.Replacement.NodeID)
+	slices.Sort(next.FinalVoterIDs)
+
+	nextClosed, obs, err := BeginV1Alpha2Repair(ctx, f.store, aborted, aborted.Authority(), next)
+	if err != nil || obs != V1Alpha2CASApplied || !nextClosed.SQLReservationsClosed() {
+		t.Fatalf("successor BeginV1Alpha2Repair after pre-registration abort failed: obs=%s err=%v", obs, err)
+	}
+}

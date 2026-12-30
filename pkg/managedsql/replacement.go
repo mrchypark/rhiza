@@ -418,18 +418,40 @@ func (h *Host) abortRepairAddition(ctx context.Context, record operator.V1Alpha2
 	if err != nil {
 		return errors.Join(cause, err)
 	}
-	if snapshot.LearnerWALIdentity == "" || uint64(snapshot.Current.ConfigID) != record.Plan.ExpectedConfigID {
+	if uint64(snapshot.Current.ConfigID) != record.Plan.ExpectedConfigID {
 		return cause
 	}
-	request, err := managedRepairAddRequest(record, record.PreparedHandoff, snapshot.LearnerWALIdentity)
-	if err != nil {
-		return errors.Join(cause, err)
+	var completion operator.V1Alpha2RepairCompletion
+	if snapshot.LearnerWALIdentity == "" {
+		// The bound replacement Pod disappeared before completing learner WAL
+		// registration, so no consensus ADD was ever proposed. Abort the closed
+		// repair record using the prepared handoff cut so a new replacement Pod
+		// can be planned and planned NoPVC blue-green upgrades are unblocked.
+		if snapshot.PendingOK || uint64(snapshot.AbortSlot) != record.Plan.ExpectedAbortSlot ||
+			record.PreparedHandoff.PreparedSlot <= record.Plan.ExpectedAbortSlot || record.PreparedHandoff.PreparedHash == "" {
+			return cause
+		}
+		completion = operator.V1Alpha2RepairCompletion{
+			OperationID:       record.Plan.OperationID,
+			PlanDigest:        record.Plan.Digest(),
+			ExpectedConfigID:  record.Plan.ExpectedConfigID,
+			ExpectedAbortSlot: record.Plan.ExpectedAbortSlot,
+			Kind:              "Abort",
+			ConfigID:          record.Plan.ExpectedConfigID,
+			Slot:              record.PreparedHandoff.PreparedSlot,
+			Hash:              record.PreparedHandoff.PreparedHash,
+		}
+	} else {
+		request, err := managedRepairAddRequest(record, record.PreparedHandoff, snapshot.LearnerWALIdentity)
+		if err != nil {
+			return errors.Join(cause, err)
+		}
+		abort, err := h.node.AbortManagedRepairAddition(ctx, request)
+		if err != nil {
+			return errors.Join(cause, err)
+		}
+		completion = operator.V1Alpha2RepairCompletion{OperationID: record.Plan.OperationID, PlanDigest: record.Plan.Digest(), ExpectedConfigID: record.Plan.ExpectedConfigID, ExpectedAbortSlot: record.Plan.ExpectedAbortSlot, Kind: "Abort", ConfigID: uint64(abort.ConfigID), Slot: uint64(abort.Slot), Hash: abort.Hash}
 	}
-	abort, err := h.node.AbortManagedRepairAddition(ctx, request)
-	if err != nil {
-		return errors.Join(cause, err)
-	}
-	completion := operator.V1Alpha2RepairCompletion{OperationID: record.Plan.OperationID, PlanDigest: record.Plan.Digest(), ExpectedConfigID: record.Plan.ExpectedConfigID, ExpectedAbortSlot: record.Plan.ExpectedAbortSlot, Kind: "Abort", ConfigID: uint64(abort.ConfigID), Slot: uint64(abort.Slot), Hash: abort.Hash}
 	latest, err := h.live(ctx)
 	if err != nil {
 		return repairResumeFailure(repairResumeCompletion, err)
