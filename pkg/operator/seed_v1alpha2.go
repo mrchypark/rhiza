@@ -2,7 +2,6 @@ package operator
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 )
 
 const (
-	seedAssignmentPrefix      = "seed-v1-"
 	guardSeedAssignmentPrefix = "guard-seed-v1-"
 )
 
@@ -46,7 +44,8 @@ func validateV1Alpha2SeedSpec(spec V1Alpha2ClusterSpec) error {
 		return fmt.Errorf("genesisIntent Seed requires seedSource")
 	}
 	prefix := spec.SeedSource.SourcePrefix
-	if prefix == "" || len(prefix) > 512 || strings.TrimSpace(prefix) != prefix ||
+	if prefix == "" || prefix == "." || len(prefix) > 512 || strings.TrimSpace(prefix) != prefix ||
+		strings.ContainsAny(prefix, " \t\n\r\f\v") ||
 		strings.HasPrefix(prefix, "/") || strings.HasSuffix(prefix, "/") ||
 		path.Clean(prefix) != prefix || strings.Contains(prefix, "..") {
 		return fmt.Errorf("invalid seedSource.sourcePrefix")
@@ -69,14 +68,34 @@ func validateV1Alpha2SeedSpec(spec V1Alpha2ClusterSpec) error {
 	return nil
 }
 
-func seedAssignmentID(ref V1Alpha2ClusterRef, deploymentUID string) string {
-	sum := sha256.Sum256([]byte("rhiza-seed-assignment-v1\x00" + ref.UID + "\x00" + deploymentUID))
-	return fmt.Sprintf("%s%x", seedAssignmentPrefix, sum)
+func seedMembersDigest(members []V1Alpha2BootstrapMember) string {
+	return hashJSON(members)[:16]
 }
 
-func guardSeedAssignmentID(ref V1Alpha2ClusterRef, deploymentUID string, p V1Alpha2RuntimeProfile) string {
+func guardSeedAssignmentBase(ref V1Alpha2ClusterRef, deploymentUID string, p V1Alpha2RuntimeProfile) string {
 	base := guardAssignmentID(ref, deploymentUID, p)
-	return guardSeedAssignmentPrefix + strings.TrimPrefix(base, guardAssignmentPrefix)
+	return guardSeedAssignmentPrefix + strings.TrimPrefix(base, guardAssignmentPrefix)[:32]
+}
+
+func guardSeedAssignmentID(ref V1Alpha2ClusterRef, deploymentUID string, p V1Alpha2RuntimeProfile, members []V1Alpha2BootstrapMember) string {
+	return guardSeedAssignmentBase(ref, deploymentUID, p) + "-" + seedMembersDigest(members)
+}
+
+func validSeedAssignmentID(got, expectedBase string) bool {
+	prefix := expectedBase + "-"
+	if !strings.HasPrefix(got, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(got, prefix)
+	if len(suffix) != 16 {
+		return false
+	}
+	for _, c := range suffix {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func seedOperationID(ref V1Alpha2ClusterRef, assignment V1Alpha2ApplicationInitPlan, seed V1Alpha2SeedSource) string {
@@ -89,16 +108,53 @@ func seedOperationID(ref V1Alpha2ClusterRef, assignment V1Alpha2ApplicationInitP
 	}{ref, assignment.DeploymentUID, assignment.AssignmentID, seed.SourcePrefix, seed.ExpectedAnchorHash})[:40]
 }
 
-// materializeV1Alpha2Seed forks a verified, anchor-pinned object-store prefix
-// into the fresh target cluster's isolated namespace and installs the immutable
-// rhiza-anchor-<hash> ConfigMap before genesis authority is committed.
+// verifySeedPreconditions validates operator RBAC and checks that the target
+// rhiza-anchor-<hash> ConfigMap is vacant (or already holds an immutable pin
+// for this exact assignment) before any S3 I/O or fork begins.
+func verifySeedPreconditions(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, assignment V1Alpha2ApplicationInitPlan) error {
+	if k == nil || k.Namespace != ref.Namespace || ref.Name == "" || ref.UID == "" {
+		return fmt.Errorf("missing seed Kubernetes scope")
+	}
+	pin := guardPinName(ref)
+	for _, item := range []struct{ group, resource, verb, name string }{
+		{"", "configmaps", "create", ""},
+		{"", "configmaps", "get", pin},
+		{"rhiza.mrchypark.dev", "rhizaclusters/status", "update", ref.Name},
+	} {
+		if err := guardAccess(ctx, k, item.group, item.resource, item.verb, item.name); err != nil {
+			return err
+		}
+	}
+	var cm object
+	err := k.Get(ctx, "/api/v1/namespaces/"+ref.Namespace+"/configmaps/"+pin, &cm)
+	if err == nil {
+		if cm["immutable"] == true && nested(cm, "metadata", "deletionTimestamp") == nil &&
+			str(nested(cm, "data", "assignment")) == hashJSON(assignment) &&
+			validInitDigest(str(nested(cm, "data", "anchor"))) {
+			return nil
+		}
+		return fmt.Errorf("seed anchor ConfigMap %s already exists with a different assignment", pin)
+	}
+	if !apiNotFound(err) {
+		return fmt.Errorf("check seed anchor ConfigMap %s: %w", pin, err)
+	}
+	return nil
+}
+
+// materializeV1Alpha2SeedArchive forks a verified, already-sealed, anchor-pinned
+// object-store prefix into the fresh target cluster's isolated namespace without
+// mutating or sealing sourcePrefix. Callers must re-verify bootstrap members and
+// Deployment RV, then call installSeedPin before committing genesis authority.
 //
 // It is idempotent across operator retries: if the target prefix already holds
-// the verified generation anchor for this exact seed operation, it skips sealing
-// and re-forking and verifies/re-installs the immutable pin.
-func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, spec V1Alpha2ClusterSpec, profile V1Alpha2RuntimeProfile, assignment V1Alpha2ApplicationInitPlan, bootstrap V1Alpha2BootstrapPlan) ([32]byte, error) {
+// the verified generation anchor for this exact seed operation, it skips
+// re-replaying.
+func materializeV1Alpha2SeedArchive(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, spec V1Alpha2ClusterSpec, profile V1Alpha2RuntimeProfile, assignment V1Alpha2ApplicationInitPlan, bootstrap V1Alpha2BootstrapPlan) ([32]byte, error) {
 	var zero [32]byte
 	if err := validateV1Alpha2SeedSpec(spec); err != nil {
+		return zero, err
+	}
+	if err := verifySeedPreconditions(ctx, kube, ref, assignment); err != nil {
 		return zero, err
 	}
 	seed := *spec.SeedSource
@@ -137,6 +193,13 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 	if srcAnchor.Reconfiguration != bootstrap.Reconfiguration {
 		return zero, fmt.Errorf("seed source reconfiguration mode differs from target")
 	}
+	if srcAnchor.TargetMembership.Durability != string(bootstrap.Durability) {
+		return zero, fmt.Errorf("seed source durability %q differs from target %q", srcAnchor.TargetMembership.Durability, bootstrap.Durability)
+	}
+	wantCodec := guardArchiveCodec(profile)
+	if srcAnchor.TargetMembership.ArchiveCodec != wantCodec {
+		return zero, fmt.Errorf("seed source archive codec %q differs from target profile %q", srcAnchor.TargetMembership.ArchiveCodec, wantCodec)
+	}
 	sourceMembers := make([]quepaxa.Member, 0, len(seed.SourceBootstrapMembers))
 	for _, m := range seed.SourceBootstrapMembers {
 		sourceMembers = append(sourceMembers, quepaxa.Member{ID: m.ID, PublicKey: m.PublicKey})
@@ -149,7 +212,7 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 	sourceBootstrap := quepaxa.Cluster{ConfigID: 1, Members: sourceMembers}
 	targetMembers := beforeAckMembers(bootstrap)
 	targetMembership := recovery.NewMembershipRecord(string(bootstrap.ClusterID), targetMembers, string(bootstrap.Durability))
-	targetMembership.ArchiveCodec = srcAnchor.TargetMembership.ArchiveCodec
+	targetMembership.ArchiveCodec = wantCodec
 	opID := seedOperationID(ref, assignment, seed)
 	reconfig := srcAnchor.Reconfiguration
 	graphIndexes := profile.Storage.LocalGraphNodePropertyIndexes
@@ -164,6 +227,7 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 		OperationID:                   opID,
 		ApplicationProtocol:           assignment.ApplicationProtocol,
 		Reconfiguration:               reconfig,
+		ReadOnlySealedSource:          true,
 	}
 
 	// Resume path: if this exact seed operation already materialized and fully
@@ -186,41 +250,30 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 		}
 		defer archive.Close()
 
-		open := func() (*recovery.ReadOnlyView, error) {
-			return recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, seed.SourcePrefix, 1, sourceBootstrap, policy, window, assignment.ApplicationProtocol, reconfig, graphIndexes...)
+		// Require sourcePrefix to ALREADY be sealed (retired/offline). Seed
+		// never seals or mutates sourcePrefix so an active serving cluster
+		// cannot be accidentally fenced, and retired DR prefixes can be seeded
+		// deterministically and safely.
+		if err := archive.CheckUnsealed(ctx); err == nil {
+			return zero, fmt.Errorf("seed source archive is not sealed; refuse to seed from an unsealed or active prefix")
+		} else if !errors.Is(err, recovery.ErrArchiveSealed) {
+			return zero, fmt.Errorf("check seed source seal: %w", err)
 		}
 
-		sealed := archive.VerifyRecoverySeal(ctx, opID) == nil
-		if !sealed {
-			if err := emptyBeforeAckTarget(ctx, bucket, targetPrefix); err != nil {
-				return zero, fmt.Errorf("seed target prefix not empty: %w", err)
-			}
-			view, err := open()
-			if err != nil {
-				return zero, fmt.Errorf("preflight seed source: %w", err)
-			}
-			if view.Tip() == 0 {
-				return zero, fmt.Errorf("empty seed source archive")
-			}
-			if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
-				return zero, fmt.Errorf("rehearse seed restore: %w", err)
-			}
-			if err := recovery.VerifyManagedForkSource(ctx, bucket, forkOpts); err != nil {
-				return zero, fmt.Errorf("recheck immutable seed source before sealing: %w", err)
-			}
-			if err := archive.SealForRecovery(ctx, opID); err != nil {
-				return zero, fmt.Errorf("seal seed source archive: %w", err)
-			}
-			if err := archive.VerifyRecoverySeal(ctx, opID); err != nil {
-				return zero, fmt.Errorf("verify seed source seal: %w", err)
-			}
+		if err := recovery.VerifyManagedForkSource(ctx, bucket, forkOpts); err != nil {
+			return zero, fmt.Errorf("verify immutable seed source: %w", err)
 		}
-
-		final, err := open()
+		view, err := recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, seed.SourcePrefix, 1, sourceBootstrap, policy, window, assignment.ApplicationProtocol, reconfig, graphIndexes...)
 		if err != nil {
 			return zero, fmt.Errorf("open sealed seed source: %w", err)
 		}
-		forkOpts.SealedSourceView = final
+		if view.Tip() == 0 {
+			return zero, fmt.Errorf("empty seed source archive")
+		}
+		if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
+			return zero, fmt.Errorf("rehearse seed restore: %w", err)
+		}
+		forkOpts.SealedSourceView = view
 		if _, err := recovery.Fork(ctx, bucket, forkOpts); err != nil {
 			return zero, fmt.Errorf("fork seed source: %w", err)
 		}
@@ -233,22 +286,15 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 		}
 		anchorHash = hash
 	}
-
-	target := V1Alpha2BeforeAckTarget{
-		Ref:         ref,
-		Assignment:  assignment,
-		Bootstrap:   bootstrap,
-		StorageRoot: profile.Storage.ObjStorePrefix,
-	}
-	if err := installSeedPin(ctx, kube, profile, target, anchorHash); err != nil {
-		return zero, err
-	}
 	return anchorHash, nil
 }
 
 func installSeedPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfile, t V1Alpha2BeforeAckTarget, hash [32]byte) error {
 	if hash == ([32]byte{}) {
 		return fmt.Errorf("missing verified seed anchor")
+	}
+	if !p.HasGuardProfile() {
+		return fmt.Errorf("genesisIntent Seed requires a guard-only runtime profile")
 	}
 	base := "/api/v1/namespaces/" + t.Ref.Namespace + "/configmaps"
 	owner := object{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": t.Ref.Name, "uid": t.Ref.UID, "controller": true}
@@ -264,11 +310,7 @@ func installSeedPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfile
 	if err != nil && (!errors.As(err, &api) || api.StatusCode != http.StatusConflict) {
 		return err
 	}
-	env := ""
-	if p.HasGuardProfile() {
-		env = p.GuardVersion()
-	}
-	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, env)
+	guarded, pin, err := ManagedGenerationGuard(ctx, k, t.Ref, p, t.Assignment, p.GuardVersion())
 	if err != nil {
 		return err
 	}

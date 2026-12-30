@@ -73,6 +73,7 @@ func managedForkIntent(ctx context.Context, bucket objstore.Bucket, o ForkOption
 	targetRecord := NewMembershipRecord(o.TargetMembership.Cluster, o.TargetMembers, o.TargetMembership.Durability)
 	targetRecord.ArchiveCodec = o.TargetMembership.ArchiveCodec
 	if bucket == nil || !supportsCAS(bucket) || !managedGenerationProtocol(o.ApplicationProtocol) ||
+		strings.TrimSpace(o.OperationID) == "" ||
 		o.SourceBootstrap.ConfigID != 1 || !validForkMemberIDs(forkMemberIDs(o.SourceBootstrap.Members)) ||
 		!validForkMemberIDs(forkMemberIDs(o.TargetMembers)) || len(o.Members) != 0 ||
 		!managedGenerationDurability(o.TargetMembership.Durability) || strings.TrimSpace(o.TargetMembership.Cluster) == "" ||
@@ -178,8 +179,17 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 		return zero, err
 	}
 	defer reader.Close()
-	if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
-		return zero, err
+	if o.ReadOnlySealedSource {
+		if err := reader.Load(ctx); err != nil {
+			return zero, fmt.Errorf("load sealed source archive: %w", err)
+		}
+		if !reader.head.Sealed || reader.head.SealOwner == ([32]byte{}) {
+			return zero, fmt.Errorf("read-only managed seed requires an already-sealed source archive")
+		}
+	} else {
+		if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
+			return zero, err
+		}
 	}
 	var view *ReadOnlyView
 	if o.SealedSourceView != nil {
@@ -191,7 +201,11 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 		}
 	}
 	head, err := decodeHead(view.CapturedHead())
-	if err != nil || !head.Sealed || head.SealOwner != sha256.Sum256([]byte(o.OperationID)) || !archiveHeadsEqual(head, reader.head) {
+	if o.ReadOnlySealedSource {
+		if err != nil || !head.Sealed || head.SealOwner == ([32]byte{}) || !archiveHeadsEqual(head, reader.head) {
+			return zero, fmt.Errorf("managed seed source differs from sealed archive head")
+		}
+	} else if err != nil || !head.Sealed || head.SealOwner != sha256.Sum256([]byte(o.OperationID)) || !archiveHeadsEqual(head, reader.head) {
 		return zero, fmt.Errorf("managed fork source differs from owned seal")
 	}
 	manifest, prefix := view.HeadHash(), view.PrefixHash()
@@ -232,8 +246,10 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 			return zero, err
 		}
 	}
-	if err := bindManagedRecoveryTarget(ctx, bucket, intent, !present); err != nil {
-		return zero, err
+	if !o.ReadOnlySealedSource {
+		if err := bindManagedRecoveryTarget(ctx, bucket, intent, !present); err != nil {
+			return zero, err
+		}
 	}
 	if err := acquireForkIntent(ctx, bucket, target, intent); err != nil {
 		return zero, err
@@ -271,7 +287,11 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 		if err := verifyManagedGenerationRoot(ctx, bucket, anchor, o.LocalGraphNodePropertyIndexes...); err != nil {
 			return zero, err
 		}
-		if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
+		if o.ReadOnlySealedSource {
+			if err := reader.Load(ctx); err != nil || !reader.head.Sealed || !archiveHeadsEqual(head, reader.head) {
+				return zero, fmt.Errorf("managed seed source changed during fork")
+			}
+		} else if err := reader.VerifyRecoverySeal(ctx, o.OperationID); err != nil {
 			return zero, err
 		}
 		base := archiveHead{ConfigID: 1, Generation: 1, Base: view.Tip(), Tip: view.Tip(), BasePrefix: prefix, BaseAnchor: &archiveAnchorRef{Hash: hash}}

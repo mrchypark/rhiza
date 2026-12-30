@@ -43,6 +43,11 @@ type ForkOptions struct {
 	// forkManagedGeneration still cryptographically verifies the view's head
 	// against the live sealed source head and OperationID.
 	SealedSourceView *ReadOnlyView
+	// ReadOnlySealedSource allows forkManagedGeneration to seed a fresh target
+	// cluster from an already-sealed source archive without owning the seal or
+	// mutating sourcePrefix (no SealForRecovery or managed-recovery-target.json).
+	// The source archive MUST already be sealed; unsealed sources fail closed.
+	ReadOnlySealedSource bool
 }
 
 type ForkResult struct {
@@ -73,6 +78,9 @@ var forkLease = 10 * time.Minute
 func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (ForkResult, error) {
 	if options.ApplicationProtocol != "" || options.Reconfiguration || len(options.LocalGraphNodePropertyIndexes) != 0 {
 		return forkManagedGeneration(ctx, bucket, options)
+	}
+	if options.ReadOnlySealedSource {
+		return ForkResult{}, fmt.Errorf("read-only sealed source fork requires a managed application protocol")
 	}
 	if len(options.SourceBootstrap.Members) != 0 || len(options.TargetMembers) != 0 {
 		return forkAnchoredGeneration(ctx, bucket, options)

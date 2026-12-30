@@ -265,3 +265,78 @@ func registerArchiveCodec(t testing.TB, m *Manager, members []quepaxa.Member, mo
 		}
 	}
 }
+
+func TestManagedReadOnlySealedSourceFork(t *testing.T) {
+	ctx := t.Context()
+	f := newGraphArchiveFixture(t, false, "before-ack", "")
+	registerArchiveCodec(t, f.archive, f.bootstrap.Members, "before-ack", "")
+	t1Members := []quepaxa.Member{{ID: "seed-a", PublicKey: testPublicKey("seed-a")}}
+	o1 := ForkOptions{
+		SourcePrefix:         "mixed",
+		TargetPrefix:         "seed-a",
+		SourceBootstrap:      f.bootstrap,
+		TargetMembers:        t1Members,
+		TargetMembership:     NewMembershipRecord("seed-a", t1Members, "before-ack"),
+		OperationID:          "seed-op-1",
+		ApplicationProtocol:  preparedGraphApplicationProtocol,
+		ReadOnlySealedSource: true,
+	}
+	// 1. Unsealed source must be rejected (ReadOnlySealedSource never seals source).
+	if _, err := Fork(ctx, f.bucket, o1); err == nil {
+		t.Fatal("ReadOnlySealedSource must reject unsealed source archive")
+	}
+	// 2. Seal source under an unrelated prior DR operation.
+	if err := f.archive.SealForRecovery(ctx, "prior-dr-op"); err != nil {
+		t.Fatalf("SealForRecovery(prior-dr-op): %v", err)
+	}
+	// 2b. Empty or whitespace OperationID must fail closed before writing anything to targetPrefix.
+	for _, badOp := range []string{"", "   "} {
+		bad := o1
+		bad.TargetPrefix = "seed-bad-op"
+		bad.OperationID = badOp
+		if _, err := Fork(ctx, f.bucket, bad); err == nil {
+			t.Fatalf("ReadOnlySealedSource must reject OperationID=%q", badOp)
+		}
+		if exists, err := f.bucket.Exists(ctx, "seed-bad-op/fork/intent.json"); err != nil || exists {
+			t.Fatalf("rejected empty OperationID polluted targetPrefix: exists=%v err=%v", exists, err)
+		}
+	}
+	// 2c. Non-managed Fork with ReadOnlySealedSource must fail closed.
+	if _, err := Fork(ctx, f.bucket, ForkOptions{
+		SourcePrefix:         "mixed",
+		TargetPrefix:         "seed-non-managed",
+		OperationID:          "non-managed-op",
+		ReadOnlySealedSource: true,
+	}); err == nil {
+		t.Fatal("non-managed Fork with ReadOnlySealedSource must fail closed")
+	}
+	// 3. ReadOnlySealedSource succeeds from the foreign-sealed source without mutating sourcePrefix.
+	res1, err := Fork(ctx, f.bucket, o1)
+	if err != nil {
+		t.Fatalf("Fork(ReadOnlySealedSource #1): %v", err)
+	}
+	if exists, err := f.bucket.Exists(ctx, "mixed/archive/managed-recovery-target.json"); err != nil || exists {
+		t.Fatalf("ReadOnlySealedSource must not write managed-recovery-target.json on source: exists=%v err=%v", exists, err)
+	}
+	// 4. Idempotent retry of the same seed operation succeeds with identical result.
+	res1Retry, err := Fork(ctx, f.bucket, o1)
+	if err != nil || res1Retry != res1 {
+		t.Fatalf("idempotent retry mismatch: got=%+v want=%+v err=%v", res1Retry, res1, err)
+	}
+	// 5. A second independent target can also seed from the same sealed source.
+	t2Members := []quepaxa.Member{{ID: "seed-b", PublicKey: testPublicKey("seed-b")}}
+	o2 := ForkOptions{
+		SourcePrefix:         "mixed",
+		TargetPrefix:         "seed-b",
+		SourceBootstrap:      f.bootstrap,
+		TargetMembers:        t2Members,
+		TargetMembership:     NewMembershipRecord("seed-b", t2Members, "before-ack"),
+		OperationID:          "seed-op-2",
+		ApplicationProtocol:  preparedGraphApplicationProtocol,
+		ReadOnlySealedSource: true,
+	}
+	res2, err := Fork(ctx, f.bucket, o2)
+	if err != nil || res2.Tip != res1.Tip || res2.PrefixHash != res1.PrefixHash {
+		t.Fatalf("second independent seed failed: res2=%+v res1=%+v err=%v", res2, res1, err)
+	}
+}

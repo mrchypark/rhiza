@@ -127,7 +127,7 @@ spec:
   runtimeProfileRef:
     name: my-app-runtime-profile
   seedSource:
-    sourcePrefix: "rhiza/<source-cluster-uid>/g0/<assignment-id>/<storage-id>"
+    sourcePrefix: "<objStorePrefix>/clusters/<hex(source-cluster-uid)>/generations/0/assignments/<hex(assignment-id)>/<cluster-id>"
     expectedAnchorHash: "<sha256-hex-of-source-recovery-anchor-json>"
     sourceBootstrapMembers:
       - id: "<source-node-id-1>"
@@ -144,7 +144,12 @@ spec:
             image: ghcr.io/example/my-app@sha256:...
 ```
 
+**사전 조건 및 안전 계약:**
+- `sourcePrefix`는 **이미 봉인(sealed)된 은퇴/오프라인 2세대 이상(DR·블루그린) 아카이브**여야 하며 `recovery/anchor.json`을 포함해야 합니다. 활성(미봉인) 클러스터의 prefix를 지정하면 오퍼레이터가 즉시 거부하며, `sourcePrefix`를 절대로 수정하거나 봉인하지 않습니다(읽기 전용 시드).
+- `sourceBootstrapMembers`는 `sourcePrefix`의 원래 부트스트랩 voter 목록이어야 하며, 해시가 `recovery/anchor.json`의 멤버십 해시와 일치해야 합니다.
+- 새 클러스터의 `applicationProtocol`, `durability`, `reconfiguration`, 아카이브 코덱(프로필 설정)이 소스와 정확히 일치해야 합니다.
+
 오퍼레이터는 초기화 시점에 다음을 자동으로 검증·실행합니다.
-1. `sourcePrefix/recovery/anchor.json`의 라이브 해시가 `expectedAnchorHash`와 정확히 일치하는지 검증하고, 프로토콜·멤버십을 확인합니다.
-2. 소스 아카이브를 리허설·봉인(`SealForRecovery`)한 뒤 새 클러스터의 격리된 prefix로 포크(`recovery.Fork`)하고 새 `recovery/anchor.json`을 검증합니다.
-3. 새 클러스터 소유의 불변 `rhiza-anchor-*` ConfigMap을 설치한 뒤 genesis authority를 커밋합니다. 새 클러스터는 일반 루트 `RhizaCluster`로 동작하므로 이후 1-Pod 복구·계획 블루-그린·자동 DR이 모두 정상 동작합니다.
+1. 오퍼레이터 RBAC 및 `rhiza-anchor-*` ConfigMap 충돌 여부를 선행 검증하고, `sourcePrefix/recovery/anchor.json`의 라이브 해시·프로토콜·코덱·내구성·멤버십 해시와 소스 아카이브의 기봉인(sealed) 상태를 확인합니다.
+2. 봉인된 소스 아카이브를 읽기 전용으로 리허설한 뒤 새 클러스터의 멤버 바운드 격리 prefix로 포크(`recovery.Fork` + `ReadOnlySealedSource`)하고 새 `recovery/anchor.json`을 검증합니다.
+3. 부트스트랩 멤버와 Deployment 상태를 재확인한 뒤 새 클러스터 소유의 불변 `rhiza-anchor-*` ConfigMap을 설치하고 genesis authority를 커밋합니다. 새 클러스터는 일반 루트 `RhizaCluster`로 동작하므로 이후 1-Pod 복구·계획 블루-그린·자동 DR이 모두 정상 동작합니다.

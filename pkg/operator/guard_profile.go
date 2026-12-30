@@ -225,12 +225,6 @@ func guardPinName(ref V1Alpha2ClusterRef) string { return "rhiza-anchor-" + hash
 func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, plan V1Alpha2ApplicationInitPlan, env string) (bool, [32]byte, error) {
 	var pin [32]byte
 	if !p.HasGuardProfile() {
-		if strings.HasPrefix(plan.AssignmentID, seedAssignmentPrefix) {
-			if env != "" || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != seedAssignmentID(ref, plan.DeploymentUID) {
-				return false, pin, fmt.Errorf("seed assignment differs from original deployment")
-			}
-			return readManagedAnchorPin(ctx, k, ref, plan)
-		}
 		if env != "" || strings.HasPrefix(plan.AssignmentID, guardAssignmentPrefix) || strings.HasPrefix(plan.AssignmentID, guardSeedAssignmentPrefix) {
 			return false, pin, fmt.Errorf("generation guard profile missing")
 		}
@@ -240,11 +234,11 @@ func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 		return false, pin, err
 	}
 	isSeed := strings.HasPrefix(plan.AssignmentID, guardSeedAssignmentPrefix)
-	expectedID := guardAssignmentID(ref, plan.DeploymentUID, p)
+	validID := plan.AssignmentID == guardAssignmentID(ref, plan.DeploymentUID, p)
 	if isSeed {
-		expectedID = guardSeedAssignmentID(ref, plan.DeploymentUID, p)
+		validID = validSeedAssignmentID(plan.AssignmentID, guardSeedAssignmentBase(ref, plan.DeploymentUID, p))
 	}
-	if env != p.GuardVersion() || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != expectedID {
+	if env != p.GuardVersion() || plan.ClusterUID != ref.UID || plan.Generation != 0 || !validID {
 		return false, pin, fmt.Errorf("guard-only process differs from original deployment")
 	}
 	if !strings.HasPrefix(ref.Name, guardTargetPrefix) && !isSeed {

@@ -137,6 +137,11 @@ func Open(ctx context.Context, cfg Config) (*Host, error) {
 			return nil, logManagedHostOpenFailure(openStage, errGuardBinding)
 		}
 	}
+	if strings.HasPrefix(cfg.Plan.AssignmentID, "guard-seed-v1-") {
+		if !cfg.ExperimentalGenerationGuard || cfg.RecoveryAnchorHash == ([32]byte{}) {
+			return nil, logManagedHostOpenFailure(openStage, errGuardBinding)
+		}
+	}
 	if cfg.ExperimentalGenerationGuard {
 		hasLearner, hasOrigin := cfg.Runtime.Learner != nil, len(cfg.RepairOrigin) != 0
 		if hasLearner != hasOrigin {
