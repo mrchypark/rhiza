@@ -206,7 +206,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		if e != nil || decodeV1Alpha2(committedStatus["applicationInit"], &installed) != nil {
 			return s, fmt.Errorf("invalid committed application profile")
 		}
-		assignment, expected, e := BuildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, installed.Plan.DeploymentUID, profile, bootstrap.Members)
+		assignment, expected, e := buildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, installed.Plan.DeploymentUID, profile, bootstrap.Members, c.Spec.SeedSource != nil)
 		if e != nil || assignment != installed.Plan || !reflect.DeepEqual(expected, bootstrap) {
 			return s, fmt.Errorf("runtime profile differs from committed storage or application policy")
 		}
@@ -218,7 +218,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if err := validateV1Alpha2ReplicaGenesis(c); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
-	if c.Spec.GenesisIntent == nil || *c.Spec.GenesisIntent != "Create" {
+	if c.Spec.GenesisIntent == nil || !validV1Alpha2GenesisIntent(*c.Spec.GenesisIntent) {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("cluster lacks creation intent")
 	}
 	for _, key := range []string{"authority", "applicationInit", "bootstrapPlan", "recoveryQueue", "pendingWrite", "transition", "receipt", "decision"} {
@@ -227,7 +227,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		}
 	}
 	// Validate installed storage inputs before creating any Kubernetes resource.
-	if _, _, err = BuildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, "validation", profile, nil); err != nil {
+	if _, _, err = buildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, "validation", profile, nil, c.Spec.SeedSource != nil); err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, c.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(c.Spec.RuntimeProfileRef))
@@ -321,7 +321,7 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %v", ErrV1Alpha2BootstrapPending, err)
 	}
-	assignment, bootstrap, err := BuildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, d.UID, profile, members)
+	assignment, bootstrap, err := buildV1Alpha2RuntimePlan(ref, c.Spec.LogicalID, d.UID, profile, members, c.Spec.SeedSource != nil)
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
@@ -339,6 +339,11 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 	if stage != nil {
 		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix, VoterIDs: guardBootstrapVoterIDs(bootstrap)}, Deployment: name, DeploymentRV: d.ResourceVersion, DeploymentGen: d.Generation, Spec: c.Spec}
 		return V1Alpha2StatusSnapshot{}, nil
+	}
+	if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Seed" {
+		if _, err := materializeV1Alpha2Seed(ctx, kube, ref, c.Spec, profile, assignment, bootstrap); err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
 	}
 	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, d.ResourceVersion, assignment, bootstrap)
 	if err != nil {
@@ -490,6 +495,10 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 // BuildV1Alpha2RuntimePlan derives the scoped storage binding and common
 // digest from the same concrete inputs that a managed runtime must consume.
 func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID string, profile V1Alpha2RuntimeProfile, members []V1Alpha2BootstrapMember) (V1Alpha2ApplicationInitPlan, V1Alpha2BootstrapPlan, error) {
+	return buildV1Alpha2RuntimePlan(ref, logicalID, deploymentUID, profile, members, false)
+}
+
+func buildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID string, profile V1Alpha2RuntimeProfile, members []V1Alpha2BootstrapMember, seeded bool) (V1Alpha2ApplicationInitPlan, V1Alpha2BootstrapPlan, error) {
 	var assignment V1Alpha2ApplicationInitPlan
 	var plan V1Alpha2BootstrapPlan
 	if err := ValidateV1Alpha2ApplicationProfile(profile.ApplicationProtocol, profile.EvidenceFormat); err != nil {
@@ -536,11 +545,18 @@ func BuildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	}
 	hash := sha256.Sum256([]byte("rhiza-assignment-v1\x00" + ref.UID + "\x00" + deploymentUID))
 	id := fmt.Sprintf("init-%x", hash)
+	if seeded {
+		id = seedAssignmentID(ref, deploymentUID)
+	}
 	if profile.HasGuardProfile() {
 		if err := validateGuardProfile(profile); err != nil {
 			return assignment, plan, err
 		}
-		id = guardAssignmentID(ref, deploymentUID, profile)
+		if seeded {
+			id = guardSeedAssignmentID(ref, deploymentUID, profile)
+		} else {
+			id = guardAssignmentID(ref, deploymentUID, profile)
+		}
 	}
 	configPrefix, _, err := opcontract.ManagedNamespacePrefixes(profile.Storage.ObjStorePrefix, ref.UID, 0, id, string(cluster))
 	if err != nil {
@@ -1140,7 +1156,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 				seen[key] = true
 				seenUID[ref.UID] = true
 				refRV[ref.UID] = rv
-				if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
+				if c.Spec.GenesisIntent != nil && validV1Alpha2GenesisIntent(*c.Spec.GenesisIntent) {
 					refs = append(refs, ref)
 				}
 			}

@@ -158,7 +158,7 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 		return V1Alpha2StatusSnapshot{}, err
 	}
 	var intent, logicalID string
-	if json.Unmarshal(spec["genesisIntent"], &intent) != nil || intent != "Create" || json.Unmarshal(spec["logicalID"], &logicalID) != nil || !v1alpha2NonBlank.MatchString(logicalID) || utf8.RuneCountInString(logicalID) > 256 {
+	if json.Unmarshal(spec["genesisIntent"], &intent) != nil || !validV1Alpha2GenesisIntent(intent) || json.Unmarshal(spec["logicalID"], &logicalID) != nil || !v1alpha2NonBlank.MatchString(logicalID) || utf8.RuneCountInString(logicalID) > 256 {
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("cluster lacks valid creation intent")
 	}
 	status := map[string]json.RawMessage{}

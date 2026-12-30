@@ -225,7 +225,13 @@ func guardPinName(ref V1Alpha2ClusterRef) string { return "rhiza-anchor-" + hash
 func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, plan V1Alpha2ApplicationInitPlan, env string) (bool, [32]byte, error) {
 	var pin [32]byte
 	if !p.HasGuardProfile() {
-		if env != "" || strings.HasPrefix(plan.AssignmentID, guardAssignmentPrefix) {
+		if strings.HasPrefix(plan.AssignmentID, seedAssignmentPrefix) {
+			if env != "" || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != seedAssignmentID(ref, plan.DeploymentUID) {
+				return false, pin, fmt.Errorf("seed assignment differs from original deployment")
+			}
+			return readManagedAnchorPin(ctx, k, ref, plan)
+		}
+		if env != "" || strings.HasPrefix(plan.AssignmentID, guardAssignmentPrefix) || strings.HasPrefix(plan.AssignmentID, guardSeedAssignmentPrefix) {
 			return false, pin, fmt.Errorf("generation guard profile missing")
 		}
 		return false, pin, nil
@@ -233,12 +239,22 @@ func ManagedGenerationGuard(ctx context.Context, k *Kubernetes, ref V1Alpha2Clus
 	if err := validateGuardProfile(p); err != nil {
 		return false, pin, err
 	}
-	if env != p.GuardVersion() || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != guardAssignmentID(ref, plan.DeploymentUID, p) {
+	isSeed := strings.HasPrefix(plan.AssignmentID, guardSeedAssignmentPrefix)
+	expectedID := guardAssignmentID(ref, plan.DeploymentUID, p)
+	if isSeed {
+		expectedID = guardSeedAssignmentID(ref, plan.DeploymentUID, p)
+	}
+	if env != p.GuardVersion() || plan.ClusterUID != ref.UID || plan.Generation != 0 || plan.AssignmentID != expectedID {
 		return false, pin, fmt.Errorf("guard-only process differs from original deployment")
 	}
-	if !strings.HasPrefix(ref.Name, guardTargetPrefix) {
+	if !strings.HasPrefix(ref.Name, guardTargetPrefix) && !isSeed {
 		return true, pin, nil
 	}
+	return readManagedAnchorPin(ctx, k, ref, plan)
+}
+
+func readManagedAnchorPin(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, plan V1Alpha2ApplicationInitPlan) (bool, [32]byte, error) {
+	var pin [32]byte
 	if k == nil || k.Namespace != ref.Namespace {
 		return false, pin, fmt.Errorf("missing recovery anchor client")
 	}
