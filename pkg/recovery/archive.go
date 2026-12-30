@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"path"
 	"reflect"
 	"slices"
@@ -33,10 +34,18 @@ const (
 	maxExtentPayload   = maxExtentSize - extentHeaderSize - archiveCRCSize - 8
 	maxHeadSize        = 64 << 10
 	maxArchiveHeadSize = headHeaderSize + 16 + maxExtentPayload + sha256.Size + archiveCRCSize
-	maxPublishRetries  = 8
-	maxCachedExtents   = 2
-	archivePinLease    = 2 * time.Minute
+	maxPublishRetries       = 8
+	maxOptimisticCASRetries = 3
+	maxCachedExtents        = 2
+	archivePinLease         = 2 * time.Minute
+	publicationLockLease    = 20 * time.Second
 )
+
+func optimisticCASBackoff(retry int) time.Duration {
+	base := time.Duration(10+retry*5) * time.Millisecond
+	jitter := time.Duration(mathrand.IntN(20+retry*5)) * time.Millisecond
+	return base + jitter
+}
 
 var archiveSyncTimeout = 5 * time.Minute
 
@@ -1259,16 +1268,30 @@ func (m *Manager) syncNowBatch(ctx context.Context, core source, through quepaxa
 		return publish(ctx, false)
 	}
 	if m.cas {
-		err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
-		if !errors.Is(err, errOptimisticCASConflict) {
-			return err
-		}
-		// A lost HEAD CAS suggests a new version. Only hint the first read;
-		// even a just-verified block collision is not proof of continued existence.
-		if covered, checkErr := recheckWithHint(ctx, through); checkErr != nil {
-			return checkErr
-		} else if covered {
-			return nil
+		for retry := 0; retry <= maxOptimisticCASRetries; retry++ {
+			err := m.withOptimisticPublicationRecheck(ctx, "archive-sync", recheck, work)
+			if !errors.Is(err, errOptimisticCASConflict) {
+				return err
+			}
+			// A lost HEAD CAS suggests a new version. Only hint the first read;
+			// even a just-verified block collision is not proof of continued existence.
+			if covered, checkErr := recheckWithHint(ctx, through); checkErr != nil {
+				return checkErr
+			} else if covered {
+				return nil
+			}
+			if retry < maxOptimisticCASRetries {
+				// Short jittered backoff lets concurrent pods desynchronize
+				// their optimistic HEAD CAS writes instead of immediately
+				// falling back to the global S3 PUBLISH_LOCK (5-6 S3 RTTs).
+				timer := time.NewTimer(optimisticCASBackoff(retry))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
 		}
 		lockedWork := func(ctx context.Context) error {
 			m.transitionMu.Lock()
@@ -2509,10 +2532,14 @@ func (m *Manager) ensurePublicationLockFree(ctx context.Context) (bool, error) {
 }
 
 func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrace bool, work func(context.Context) error) error {
+	lease := archivePinLease
+	if !gcTrace && key == m.publicationLockKey() {
+		lease = publicationLockLease
+	}
 	var lock *archiveGCLock
 	acquire := func() error {
 		var err error
-		lock, err = m.acquireArchiveLock(ctx, key, owner, archivePinLease)
+		lock, err = m.acquireArchiveLock(ctx, key, owner, lease)
 		return err
 	}
 	var err error
@@ -2535,7 +2562,7 @@ func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrac
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(archivePinLease / 3)
+		ticker := time.NewTicker(lease / 3)
 		defer ticker.Stop()
 		for {
 			select {
@@ -2543,7 +2570,7 @@ func (m *Manager) withArchiveLock(ctx context.Context, key, owner string, gcTrac
 				return
 			case <-ticker.C:
 				lockMu.Lock()
-				next, err := m.renewArchiveLock(workCtx, key, current, archivePinLease)
+				next, err := m.renewArchiveLock(workCtx, key, current, lease)
 				if err == nil {
 					current = next
 				}
