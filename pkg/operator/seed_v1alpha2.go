@@ -166,18 +166,20 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 		Reconfiguration:               reconfig,
 	}
 
-	// Resume path: if this exact seed operation already materialized and sealed
-	// its target generation anchor, verify it without re-replaying.
+	// Resume path: if this exact seed operation already materialized and fully
+	// verified its target generation anchor and archive, skip re-replaying.
+	// If the anchor exists for this opID but verification fails (e.g. a crash
+	// occurred after uploading anchor.json and before writing the target archive
+	// HEAD), fall through so recovery.Fork can finish its resumable publication.
 	var anchorHash [32]byte
 	if existing, existingHash, readErr := recovery.ReadGenerationAnchor(ctx, bucket, targetPrefix); readErr == nil && existing.OperationID == opID {
-		if _, err := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, targetPrefix, targetMembership, existingHash, policy, graphIndexes...); err != nil {
-			return zero, fmt.Errorf("verify resumed seed target anchor: %w", err)
+		if _, verifyErr := recovery.VerifyGenerationAnchorForPolicy(ctx, bucket, targetPrefix, targetMembership, existingHash, policy, graphIndexes...); verifyErr == nil {
+			anchorHash = existingHash
 		}
-		anchorHash = existingHash
-	} else {
-		if readErr != nil && !bucket.IsObjNotFoundErr(readErr) {
-			return zero, fmt.Errorf("inspect seed target prefix: %w", readErr)
-		}
+	} else if readErr != nil && !bucket.IsObjNotFoundErr(readErr) {
+		return zero, fmt.Errorf("inspect seed target prefix: %w", readErr)
+	}
+	if anchorHash == ([32]byte{}) {
 		archive, err := beforeAckArchive(bucket, seed.SourcePrefix, assignment.ApplicationProtocol)
 		if err != nil {
 			return zero, fmt.Errorf("open seed source archive: %w", err)
@@ -202,6 +204,9 @@ func materializeV1Alpha2Seed(ctx context.Context, kube *Kubernetes, ref V1Alpha2
 			}
 			if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
 				return zero, fmt.Errorf("rehearse seed restore: %w", err)
+			}
+			if err := recovery.VerifyManagedForkSource(ctx, bucket, forkOpts); err != nil {
+				return zero, fmt.Errorf("recheck immutable seed source before sealing: %w", err)
 			}
 			if err := archive.SealForRecovery(ctx, opID); err != nil {
 				return zero, fmt.Errorf("seal seed source archive: %w", err)

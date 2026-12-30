@@ -1156,7 +1156,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 				seen[key] = true
 				seenUID[ref.UID] = true
 				refRV[ref.UID] = rv
-				if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Create" {
+				if c.Spec.GenesisIntent != nil && validV1Alpha2GenesisIntent(*c.Spec.GenesisIntent) {
 					refs = append(refs, ref)
 				}
 			}

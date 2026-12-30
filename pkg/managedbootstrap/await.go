@@ -301,7 +301,7 @@ func ProbeBootstrap(ctx context.Context, kube *operator.Kubernetes, ref operator
 	_ = json.Unmarshal(c.Metadata["namespace"], &namespace)
 	_ = json.Unmarshal(c.Metadata["uid"], &uid)
 	_ = json.Unmarshal(c.Metadata["resourceVersion"], &rv)
-	if name != ref.Name || namespace != ref.Namespace || uid != ref.UID || rv == "" || c.Spec.GenesisIntent == nil || *c.Spec.GenesisIntent != "Create" {
+	if name != ref.Name || namespace != ref.Namespace || uid != ref.UID || rv == "" || c.Spec.GenesisIntent == nil || (*c.Spec.GenesisIntent != "Create" && *c.Spec.GenesisIntent != "Seed") {
 		return errors.New("invalid bootstrap cluster identity")
 	}
 	if deletion := c.Metadata["deletionTimestamp"]; len(deletion) != 0 && !bytes.Equal(bytes.TrimSpace(deletion), []byte("null")) {

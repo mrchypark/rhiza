@@ -258,7 +258,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 			return nil, fmt.Errorf("invalid certified voter roster")
 		}
 	}
-	plan, boot, err := BuildV1Alpha2RuntimePlan(ref, stage.Spec.LogicalID, t.Assignment.DeploymentUID, p, t.Bootstrap.Members)
+	plan, boot, err := buildV1Alpha2RuntimePlan(ref, stage.Spec.LogicalID, t.Assignment.DeploymentUID, p, t.Bootstrap.Members, stage.Spec.SeedSource != nil)
 	if err != nil || plan != t.Assignment || !reflect.DeepEqual(boot, t.Bootstrap) {
 		return nil, fmt.Errorf("unverified guard genesis")
 	}
