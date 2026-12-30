@@ -264,6 +264,9 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if apiNotFound(err) {
 		source, err = loadGuardHandoff(ctx, store.Kube, svc, parent, ref)
 		if apiNotFound(err) {
+			if str(asObject(nested(svc, "metadata", "annotations"))[guardPromoteOrphan]) == ref.UID {
+				return promoteBreakGlassOrphan(ctx, store, a, svc, parent, id, anchor, plan)
+			}
 			source, err = archivedGuardParent(ctx, store, parent, ref, svc, plan)
 		}
 	}
