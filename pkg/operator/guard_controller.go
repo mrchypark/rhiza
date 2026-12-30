@@ -752,6 +752,11 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 	ref := source.Target.Ref
 	base := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/" + ref.Namespace + "/rhizaclusters"
 	spec := source.Spec
+	if spec.SeedSource != nil || (spec.GenesisIntent != nil && *spec.GenesisIntent == "Seed") {
+		create := "Create"
+		spec.GenesisIntent = &create
+		spec.SeedSource = nil
+	}
 	// The target is a recovery generation at the currently certified roster
 	// size, not a pending /scale proposal that was never approved for a step.
 	if count := len(guardExpectedVoterIDs(source.Target)); count >= 3 && count <= 64 {

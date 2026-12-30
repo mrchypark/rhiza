@@ -106,3 +106,45 @@ kubectl -n "$ns" get rhizacluster "$child" -o jsonpath='{.metadata.uid}{"\n"}{.s
 kubectl -n "$ns" annotate service "$service" rhiza.mrchypark.dev/promote-orphan-uid-
 kubectl -n "$ns" annotate rhizacluster "$child" rhiza.mrchypark.dev/promote-orphan-uid-
 ```
+
+---
+
+### 기존 S3 체크포인트에서 새 `RhizaCluster` 직접 시드 (`genesisIntent: Seed`)
+
+기존 클러스터를 살리지 않고 S3/GCS/Azure의 검증된 아카이브 prefix에서 **완전히 새로운 루트 `RhizaCluster`**를 포크·시드할 때는 `spec.genesisIntent: Seed`와 `spec.seedSource`를 사용합니다.
+
+```yaml
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: my-app-seeded
+  namespace: operable
+spec:
+  logicalID: my-app
+  replicas: 3
+  genesisIntent: Seed
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: my-app-runtime-profile
+  seedSource:
+    sourcePrefix: "rhiza/<source-cluster-uid>/g0/<assignment-id>/<storage-id>"
+    expectedAnchorHash: "<sha256-hex-of-source-recovery-anchor-json>"
+    sourceBootstrapMembers:
+      - id: "<source-node-id-1>"
+        publicKey: "<base64-ed25519-pubkey-1>"
+      - id: "<source-node-id-2>"
+        publicKey: "<base64-ed25519-pubkey-2>"
+      - id: "<source-node-id-3>"
+        publicKey: "<base64-ed25519-pubkey-3>"
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: app
+            image: ghcr.io/example/my-app@sha256:...
+```
+
+오퍼레이터는 초기화 시점에 다음을 자동으로 검증·실행합니다.
+1. `sourcePrefix/recovery/anchor.json`의 라이브 해시가 `expectedAnchorHash`와 정확히 일치하는지 검증하고, 프로토콜·멤버십을 확인합니다.
+2. 소스 아카이브를 리허설·봉인(`SealForRecovery`)한 뒤 새 클러스터의 격리된 prefix로 포크(`recovery.Fork`)하고 새 `recovery/anchor.json`을 검증합니다.
+3. 새 클러스터 소유의 불변 `rhiza-anchor-*` ConfigMap을 설치한 뒤 genesis authority를 커밋합니다. 새 클러스터는 일반 루트 `RhizaCluster`로 동작하므로 이후 1-Pod 복구·계획 블루-그린·자동 DR이 모두 정상 동작합니다.

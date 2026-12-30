@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 const V1Alpha2APIVersion = "rhiza.mrchypark.dev/v1alpha2"
@@ -32,6 +33,7 @@ type V1Alpha2ClusterSpec struct {
 	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef    `json:"runtimeProfileRef,omitempty"`
 	ApplicationProtocol         string                        `json:"applicationProtocol,omitempty"`
 	GenesisIntent               *string                       `json:"genesisIntent,omitempty"`
+	SeedSource                  *V1Alpha2SeedSource           `json:"seedSource,omitempty"`
 	LogicalID                   string                        `json:"logicalID"`
 	Replicas                    *int32                        `json:"replicas"`
 	Workload                    V1Alpha2Workload              `json:"workload"`
@@ -63,6 +65,21 @@ type V1Alpha2PartitionReaderSpec struct {
 	CredentialsSecretName  string                       `json:"credentialsSecretName"`
 	AllowAsyncLossConsent  bool                         `json:"allowAsyncLossConsent,omitempty"`
 	Indexes                []V1Alpha2PartitionIndexSpec `json:"indexes,omitempty"`
+}
+
+// V1Alpha2SeedMember identifies one original source bootstrap voter whose
+// public identity is verified against the source archive's generation anchor.
+type V1Alpha2SeedMember struct {
+	ID        opcontract.NodeID `json:"id"`
+	PublicKey quepaxa.PublicKey `json:"publicKey"`
+}
+
+// V1Alpha2SeedSource identifies an existing verified object-store archive
+// prefix to fork/seed a brand-new RhizaCluster from when genesisIntent == "Seed".
+type V1Alpha2SeedSource struct {
+	SourcePrefix           string               `json:"sourcePrefix"`
+	ExpectedAnchorHash     string               `json:"expectedAnchorHash"`
+	SourceBootstrapMembers []V1Alpha2SeedMember `json:"sourceBootstrapMembers"`
 }
 
 // ManagedPVC pairs per-ordinal claims with a persistent voter cluster.
@@ -179,7 +196,7 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 		if !pvcSize.MatchString(v.Size) || v.StorageClassName != "" && !validV1Alpha2ProfileSecretName(v.StorageClassName) {
 			return fmt.Errorf("invalid persistent volume size or storage class")
 		}
-		if c.Spec.GenesisIntent == nil || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) == 0 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
+		if c.Spec.GenesisIntent == nil || *c.Spec.GenesisIntent != "Create" || c.Spec.RuntimeProfileRef == nil || c.Spec.ApplicationProtocol == "" || len(c.Spec.Workload.PodTemplate.Spec.Containers) == 0 || c.Spec.AutomaticRecovery != "" && c.Spec.AutomaticRecovery != "OFF" {
 			return fmt.Errorf("persistent voters require Create, runtime profile, application protocol, at least one container and automaticRecovery OFF")
 		}
 	}
@@ -195,7 +212,7 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 			return fmt.Errorf("unsupported application protocol")
 		}
 	}
-	if c.Spec.ApplicationProtocol != "" && (c.Spec.GenesisIntent == nil || *c.Spec.GenesisIntent != "Create") {
+	if c.Spec.ApplicationProtocol != "" && (c.Spec.GenesisIntent == nil || !validV1Alpha2GenesisIntent(*c.Spec.GenesisIntent)) {
 		return fmt.Errorf("mixed application protocol requires new genesis intent")
 	}
 	if c.APIVersion != V1Alpha2APIVersion || c.Kind != "RhizaCluster" {
@@ -204,8 +221,15 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	if !v1alpha2NonBlank.MatchString(c.Spec.LogicalID) || utf8.RuneCountInString(c.Spec.LogicalID) > 256 {
 		return fmt.Errorf("logicalID is required")
 	}
-	if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent != "Create" {
+	if c.Spec.GenesisIntent != nil && !validV1Alpha2GenesisIntent(*c.Spec.GenesisIntent) {
 		return fmt.Errorf("invalid genesisIntent")
+	}
+	if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Seed" {
+		if err := validateV1Alpha2SeedSpec(c.Spec); err != nil {
+			return err
+		}
+	} else if c.Spec.SeedSource != nil {
+		return fmt.Errorf("seedSource requires genesisIntent Seed")
 	}
 	if c.Spec.Replicas == nil || *c.Spec.Replicas < 3 || *c.Spec.Replicas > 64 {
 		return fmt.Errorf("replicas must be between 3 and 64")
@@ -521,7 +545,7 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 			}
 		}
 	}
-	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !validNoPVCImageUpdate(old.Spec.Workload, next.Spec.Workload) {
+	if !sameRuntimeProfileRef(old.Spec.RuntimeProfileRef, next.Spec.RuntimeProfileRef) || !reflect.DeepEqual(old.Spec.GenesisIntent, next.Spec.GenesisIntent) || !reflect.DeepEqual(old.Spec.SeedSource, next.Spec.SeedSource) || old.Spec.LogicalID != next.Spec.LogicalID || old.Spec.ApplicationProtocol != next.Spec.ApplicationProtocol || !compatibleWorkloadUpdate(old.Spec.Workload, next.Spec.Workload) || !validNoPVCImageUpdate(old.Spec.Workload, next.Spec.Workload) {
 		return fmt.Errorf("unsupported cluster identity or workload update")
 	}
 	return nil

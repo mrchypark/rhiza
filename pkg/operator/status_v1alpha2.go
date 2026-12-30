@@ -163,7 +163,7 @@ func (s *V1Alpha2StatusStore) snapshot(ref V1Alpha2ClusterRef, obj map[string]js
 	}
 	if _, intent := spec["genesisIntent"]; intent {
 		var value string
-		if json.Unmarshal(spec["genesisIntent"], &value) != nil || value != "Create" || validateGenesisReceipt(status["genesis"], ref, logicalID) != nil {
+		if json.Unmarshal(spec["genesisIntent"], &value) != nil || !validV1Alpha2GenesisIntent(value) || validateGenesisReceipt(status["genesis"], ref, logicalID) != nil {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("missing or invalid genesis receipt")
 		}
 		if _, ok := status["applicationInit"]; !ok {
