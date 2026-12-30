@@ -458,7 +458,7 @@ func TestAppendOnlyNonInlineCASConflictFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("peer_partial_advance_falls_back_to_lock_path", func(t *testing.T) {
+	t.Run("peer_partial_advance_retries_optimistically_without_lock", func(t *testing.T) {
 		ctx := t.Context()
 		srv := newS3TestServer(t)
 		b := srv.bucket(t, "ha")
@@ -490,10 +490,10 @@ func TestAppendOnlyNonInlineCASConflictFallback(t *testing.T) {
 		src.setTip(3)
 		srv.resetCounts()
 		if err := m.SyncThrough(ctx, src, 3); err != nil {
-			t.Fatalf("conflict fallback sync: %v", err)
+			t.Fatalf("optimistic conflict retry sync: %v", err)
 		}
-		if m.Tip() != 3 || srv.lockPuts.Load() == 0 {
-			t.Fatalf("tip=%d lockPuts=%d, want tip=3 and lock fallback", m.Tip(), srv.lockPuts.Load())
+		if m.Tip() != 3 || srv.lockPuts.Load() != 0 {
+			t.Fatalf("tip=%d lockPuts=%d, want tip=3 and 0 PUBLISH_LOCK puts on single CAS conflict", m.Tip(), srv.lockPuts.Load())
 		}
 		// Next steady-state flush returns to 2 PUTs, 0 GET/HEADs.
 		src.setTip(4)
@@ -502,7 +502,7 @@ func TestAppendOnlyNonInlineCASConflictFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		if srv.puts.Load() != 2 || srv.gets.Load() != 0 || srv.heads.Load() != 0 {
-			t.Fatalf("post-fallback PUT/GET/HEAD=%d/%d/%d, want 2/0/0", srv.puts.Load(), srv.gets.Load(), srv.heads.Load())
+			t.Fatalf("post-retry PUT/GET/HEAD=%d/%d/%d, want 2/0/0", srv.puts.Load(), srv.gets.Load(), srv.heads.Load())
 		}
 	})
 
