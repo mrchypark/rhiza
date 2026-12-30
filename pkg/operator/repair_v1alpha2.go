@@ -432,6 +432,22 @@ func parseV1Alpha2Repair(s V1Alpha2StatusSnapshot) (*V1Alpha2RepairRecord, error
 	return &r, nil
 }
 
+// isPreRegistrationRepairAbort reports whether r is an aborted ADD-first/add
+// repair whose bound replacement Pod disappeared before learner WAL
+// registration (so no consensus ConfigAbort slot was written, and the abort
+// completion records the prepared handoff cut).
+func isPreRegistrationRepairAbort(r V1Alpha2RepairRecord) bool {
+	return r.State == "Aborted" &&
+		r.AddCompletion == nil &&
+		r.PreparedHandoff != nil &&
+		r.Completion != nil &&
+		r.Completion.Kind == "Abort" &&
+		r.Completion.ConfigID == r.Plan.ExpectedConfigID &&
+		r.Completion.Slot == r.PreparedHandoff.PreparedSlot &&
+		r.Completion.Hash == r.PreparedHandoff.PreparedHash &&
+		r.PreparedHandoff.PreparedSlot > r.Plan.ExpectedAbortSlot
+}
+
 // BeginV1Alpha2Repair closes new reservations before a runtime may freeze its
 // membership. Existing pending/evidence is untouched. No membership is executed.
 // The trusted caller must verify current consensus configuration and the old
@@ -454,10 +470,15 @@ func BeginV1Alpha2Repair(ctx context.Context, store *V1Alpha2StatusStore, old V1
 	}
 	if previous, ok := old.Repair(); ok {
 		p := previous.Plan
-		if p.OperationID == plan.OperationID || !(plan.Generation > p.Generation || plan.Generation == p.Generation && (plan.ExpectedConfigID > p.ExpectedConfigID || plan.ExpectedConfigID == p.ExpectedConfigID && plan.ExpectedAbortSlot > p.ExpectedAbortSlot)) {
+		preRegAbort := isPreRegistrationRepairAbort(previous) &&
+			plan.Generation == p.Generation &&
+			plan.ExpectedConfigID == p.ExpectedConfigID &&
+			plan.ExpectedAbortSlot == p.ExpectedAbortSlot &&
+			plan.Replacement.PodUID != p.Replacement.PodUID
+		if p.OperationID == plan.OperationID || !(preRegAbort || plan.Generation > p.Generation || plan.Generation == p.Generation && (plan.ExpectedConfigID > p.ExpectedConfigID || plan.ExpectedConfigID == p.ExpectedConfigID && plan.ExpectedAbortSlot > p.ExpectedAbortSlot)) {
 			return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("repair operation position did not advance")
 		}
-		if plan.Generation == p.Generation && (plan.ExpectedConfigID < previous.Completion.ConfigID || previous.State == "Aborted" && plan.ExpectedConfigID == previous.Completion.ConfigID && plan.ExpectedAbortSlot < previous.Completion.Slot) {
+		if !preRegAbort && plan.Generation == p.Generation && (plan.ExpectedConfigID < previous.Completion.ConfigID || previous.State == "Aborted" && plan.ExpectedConfigID == previous.Completion.ConfigID && plan.ExpectedAbortSlot < previous.Completion.Slot) {
 			return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("repair operation regressed behind terminal")
 		}
 	}
