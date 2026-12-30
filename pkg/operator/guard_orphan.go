@@ -2,15 +2,25 @@ package operator
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
+
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
+	"github.com/mrchypark/rhiza/pkg/recovery"
+	"github.com/thanos-io/objstore"
 )
 
 const (
-	guardAdoptOrphan   = "rhiza.mrchypark.dev/adopt-orphan-uid"
-	guardPromoteOrphan = "rhiza.mrchypark.dev/promote-orphan-uid"
+	guardAdoptOrphan        = "rhiza.mrchypark.dev/adopt-orphan-uid"
+	guardPromoteOrphan      = "rhiza.mrchypark.dev/promote-orphan-uid"
+	guardBreakGlassOpPrefix = "break-glass-"
 )
+
+var openOrphanAnchorBucket = func(ctx context.Context, p V1Alpha2RuntimeProfile) (objstore.Bucket, error) {
+	return guardBucket(ctx, p)
+}
 
 // archivedGuardParent replaces only the missing GET. The caller still has
 // to verify the complete transition, source history and Service cutover digest.
@@ -111,7 +121,7 @@ func archivedGuardParent(ctx context.Context, store *V1Alpha2StatusStore, parent
 // cross-verifies the Service selector, optional recovery-source binding, child
 // Deployment ownership/UID, and Service stability before writing a conservative
 // (Planned=false) recoveryHistory entry on the child.
-func promoteBreakGlassOrphan(ctx context.Context, store *V1Alpha2StatusStore, a V1Alpha2AdmissionSnapshot, svc object, parent V1Alpha2ClusterRef, id, anchor string, plan V1Alpha2ApplicationInitPlan) (V1Alpha2StatusSnapshot, error) {
+func promoteBreakGlassOrphan(ctx context.Context, store *V1Alpha2StatusStore, a V1Alpha2AdmissionSnapshot, svc object, parent V1Alpha2ClusterRef, id, anchor string, plan V1Alpha2ApplicationInitPlan, p V1Alpha2RuntimeProfile) (V1Alpha2StatusSnapshot, error) {
 	var zero V1Alpha2StatusSnapshot
 	ref := a.status.ref
 	svcAnn := asObject(nested(svc, "metadata", "annotations"))
@@ -133,6 +143,31 @@ func promoteBreakGlassOrphan(ctx context.Context, store *V1Alpha2StatusStore, a 
 	}
 	if hasV1Alpha2Transition(a.Transition()) {
 		return zero, fmt.Errorf("break-glass orphan promotion rejected on transitioning successor")
+	}
+	// Verify the live external object-store anchor.json directly rather than
+	// relying solely on the Kubernetes anchor ConfigMap.
+	storageID := a.Authority().Binding.StorageID
+	if bootstrap, bErr := a.status.BootstrapPlan(); bErr == nil && string(bootstrap.ClusterID) != storageID {
+		return zero, fmt.Errorf("orphan bootstrap clusterID differs from authority storageID")
+	}
+	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, ref.UID, 0, plan.AssignmentID, storageID)
+	if err != nil {
+		return zero, fmt.Errorf("resolve orphan object-store prefix: %w", err)
+	}
+	bucket, err := openOrphanAnchorBucket(ctx, p)
+	if err != nil {
+		return zero, fmt.Errorf("open orphan external anchor storage: %w", err)
+	}
+	defer func() { _ = bucket.Close() }()
+	extAnchor, extHash, err := recovery.ReadGenerationAnchor(ctx, bucket, targetPrefix)
+	if err != nil {
+		return zero, fmt.Errorf("verify orphan external anchor: %w", err)
+	}
+	if err := recovery.ValidateGenerationAnchor(extAnchor); err != nil {
+		return zero, fmt.Errorf("invalid orphan external anchor: %w", err)
+	}
+	if hex.EncodeToString(extHash[:]) != anchor || extAnchor.TargetPrefix != targetPrefix {
+		return zero, fmt.Errorf("orphan external anchor differs from committed generation anchor")
 	}
 	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
 	if err != nil {
@@ -166,7 +201,7 @@ func promoteBreakGlassOrphan(ctx context.Context, store *V1Alpha2StatusStore, a 
 	history := guardLineage{{
 		SourceUID:   parent.UID,
 		TargetUID:   ref.UID,
-		OperationID: "break-glass-" + id[:40],
+		OperationID: guardBreakGlassOpPrefix + id[:40],
 		Anchor:      anchor,
 		CompletedAt: time.Now().UTC(),
 		Planned:     false,

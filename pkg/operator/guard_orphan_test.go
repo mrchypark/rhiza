@@ -1,11 +1,19 @@
 package operator
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
+	"github.com/mrchypark/rhiza/pkg/recovery"
+	"github.com/thanos-io/objstore"
 )
 
 func TestGuardOrphanCutover(t *testing.T) {
@@ -157,7 +165,42 @@ func TestGuardBreakGlassOrphanPromotion(t *testing.T) {
 	id := intent.requestID(parent)
 	child := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + id[:40], UID: "new"}
 	plan := V1Alpha2ApplicationInitPlan{DeploymentUID: "deployment", AssignmentID: "assignment"}
-	anchor := hashJSON("anchor")
+	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, child.UID, 0, plan.AssignmentID, fixture.status.Authority().Binding.StorageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extBucket := objstore.NewInMemBucket()
+	validExtAnchor := recovery.GenerationAnchor{
+		Version:          1,
+		OperationID:      "cutover",
+		SourcePrefix:     "root/source",
+		TargetPrefix:     targetPrefix,
+		SourceManifest:   hashJSON("manifest"),
+		SourceTip:        1,
+		SourcePrefixHash: hashJSON("prefix"),
+		SourceBootstrap:  hashJSON("bootstrap"),
+		TargetMembership: recovery.MembershipRecord{Version: recovery.MembershipRecordVersion},
+		Checkpoint: recovery.GenerationCheckpoint{
+			Index:     1,
+			RootHash:  hashJSON("root"),
+			StateHash: hashJSON("state"),
+		},
+	}
+	extAnchorRaw, err := json.Marshal(validExtAnchor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extAnchorSum := sha256.Sum256(extAnchorRaw)
+	anchor := hex.EncodeToString(extAnchorSum[:])
+	anchorKey := recovery.GenerationAnchorKey(targetPrefix)
+	if err := extBucket.Upload(t.Context(), anchorKey, bytes.NewReader(extAnchorRaw)); err != nil {
+		t.Fatal(err)
+	}
+	prevOpener := openOrphanAnchorBucket
+	openOrphanAnchorBucket = func(context.Context, V1Alpha2RuntimeProfile) (objstore.Bucket, error) {
+		return extBucket, nil
+	}
+	t.Cleanup(func() { openOrphanAnchorBucket = prevOpener })
 
 	makeChild := func(childAnn map[string]string) object {
 		var obj object
@@ -284,6 +327,22 @@ func TestGuardBreakGlassOrphanPromotion(t *testing.T) {
 	reject("changed service rv")
 	serviceChanged = false
 
+	// Missing or mismatched live external object-store anchor.json must fail closed.
+	if err := extBucket.Delete(t.Context(), anchorKey); err != nil {
+		t.Fatal(err)
+	}
+	reject("missing external anchor")
+	tampered := validExtAnchor
+	tampered.OperationID = "tampered"
+	tamperedRaw, _ := json.Marshal(tampered)
+	if err := extBucket.Upload(t.Context(), anchorKey, bytes.NewReader(tamperedRaw)); err != nil {
+		t.Fatal(err)
+	}
+	reject("mismatched external anchor")
+	if err := extBucket.Upload(t.Context(), anchorKey, bytes.NewReader(extAnchorRaw)); err != nil {
+		t.Fatal(err)
+	}
+
 	// Happy path: promotes orphan with conservative Planned=false history entry.
 	got, err := record()
 	if err != nil {
@@ -293,7 +352,21 @@ func TestGuardBreakGlassOrphanPromotion(t *testing.T) {
 	if err != nil || writes != 1 || len(history) != 1 ||
 		history[0].SourceUID != parent.UID || history[0].TargetUID != child.UID ||
 		history[0].Anchor != anchor || history[0].Planned ||
-		history[0].OperationID != "break-glass-"+id[:40] {
+		history[0].OperationID != guardBreakGlassOpPrefix+id[:40] {
 		t.Fatalf("unexpected history=%+v err=%v writes=%d", history, err, writes)
+	}
+
+	// Conservative 24h quota gate: even when MaxRecoveriesPerDay > 1, automatic
+	// recovery stays blocked until the 24h window passes, then unblocks.
+	pol := testGuardProfile().Policy
+	pol.MaxRecoveriesPerDay = 5
+	obs := AutoObservation{Known: true, StoreAvailable: true, Durability: "before-ack", Voters: 3}
+	within24h := history[0].CompletedAt.Add(time.Hour)
+	if decision, _ := DecideAutoRecovery(guardHistoryPolicy(pol), obs, within24h, within24h.Add(-time.Minute), history.completions()); decision != AutoBlocked {
+		t.Fatalf("expected automatic recovery blocked within 24h of break-glass promotion, got %v", decision)
+	}
+	after24h := history[0].CompletedAt.Add(25 * time.Hour)
+	if decision, reason := DecideAutoRecovery(guardHistoryPolicy(pol), obs, after24h, after24h.Add(-time.Minute), history.completions()); decision != AutoRecover {
+		t.Fatalf("expected automatic recovery allowed after 24h, got %v (%s)", decision, reason)
 	}
 }
