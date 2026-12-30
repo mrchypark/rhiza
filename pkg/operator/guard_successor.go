@@ -58,6 +58,18 @@ func (h guardLineage) completions() []time.Time {
 			times = append(times, h[0].CompletedAt)
 		}
 	}
+	// A break-glass orphan promotion has unknown predecessor history: any number
+	// of recoveries could have occurred in the preceding 24 hours. Conservatively
+	// saturate the bounded daily allowance at the promotion timestamp so
+	// automatic recovery stays gated for 24h while normal reconciliation, 1-Pod
+	// repair, and planned blue-green upgrades resume immediately.
+	for i := range h {
+		if strings.HasPrefix(h[i].OperationID, guardBreakGlassOpPrefix) {
+			for range guardHistoryLimit {
+				times = append(times, h[i].CompletedAt)
+			}
+		}
+	}
 	return times
 }
 
@@ -264,6 +276,9 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	if apiNotFound(err) {
 		source, err = loadGuardHandoff(ctx, store.Kube, svc, parent, ref)
 		if apiNotFound(err) {
+			if str(asObject(nested(svc, "metadata", "annotations"))[guardPromoteOrphan]) == ref.UID {
+				return promoteBreakGlassOrphan(ctx, store, a, svc, parent, id, anchor, plan, p)
+			}
 			source, err = archivedGuardParent(ctx, store, parent, ref, svc, plan)
 		}
 	}

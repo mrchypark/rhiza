@@ -71,3 +71,38 @@ kubectl -n "$ns" delete secret "rhiza-orphan-$uid"
 
 후속 CR을 다시 조회해 기록이 유지되는지, 앱의 정상 읽기와 오퍼레이터의
 조정이 재개됐는지 확인한 뒤 사이드카 변경 등 다음 작업을 진행합니다.
+
+---
+
+### `parent.json`과 `recovery-cutover` 주석이 모두 없는 경우 (Break-glass 승격)
+
+감사 로그가 꺼져 `parent.json` 백업을 복원할 수 없거나, 이전 전환 Service에
+`rhiza.mrchypark.dev/recovery-cutover` 주석마저 없는 경우에는 **이중 승인
+Break-glass 승격** 경로를 사용할 수 있습니다.
+
+이 경로 역시 **부모 CR과 `rhiza-handoff-*` ConfigMap이 모두 404인 경우**에만
+동작하며, 오퍼레이터가 다음 항목을 모두 교차 검증합니다.
+
+1. 후속 CR의 `status.applicationInit.state == "Consumed"` 및 S3 `anchor.json`·증거 해시 일치
+2. `Service` 셀렉터가 현재 후속 CR(`cluster-uid` + `generation: "0"`)을 단독 선택
+3. `Service`에 `rhiza.mrchypark.dev/recovery-source`가 남아 있으면 후속 CR의 `parent-uid`와 일치
+4. 후속 Deployment 신원(`UID`)·소유자 참조 일치 및 검증 중 `Service` 미변경
+5. `Service`와 후속 `RhizaCluster` **양쪽 모두**에 `rhiza.mrchypark.dev/promote-orphan-uid=<child-uid>` 주석 존재 (`adopt-orphan-uid`·`adopt-cutover-uid`와 동시 사용 불가)
+
+```sh
+set -eu
+: "${ns:?}" "${child:?}" "${service:?}"
+uid=$(kubectl -n "$ns" get rhizacluster "$child" -o jsonpath='{.metadata.uid}')
+test -n "$uid" || exit 1
+kubectl -n "$ns" annotate rhizacluster "$child" "rhiza.mrchypark.dev/promote-orphan-uid=$uid"
+kubectl -n "$ns" annotate service "$service" "rhiza.mrchypark.dev/promote-orphan-uid=$uid"
+```
+
+오퍼레이터가 `status.recoveryHistory`에 보수적 완료 항목(`planned: false`)을
+기록한 것을 확인한 뒤, 양쪽의 Break-glass 주석을 즉시 제거하세요.
+
+```sh
+kubectl -n "$ns" get rhizacluster "$child" -o jsonpath='{.metadata.uid}{"\n"}{.status.recoveryHistory[-1:]}{"\n"}'
+kubectl -n "$ns" annotate service "$service" rhiza.mrchypark.dev/promote-orphan-uid-
+kubectl -n "$ns" annotate rhizacluster "$child" rhiza.mrchypark.dev/promote-orphan-uid-
+```
