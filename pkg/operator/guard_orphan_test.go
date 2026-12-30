@@ -12,6 +12,7 @@ import (
 	"time"
 
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 	"github.com/mrchypark/rhiza/pkg/recovery"
 	"github.com/thanos-io/objstore"
 )
@@ -164,8 +165,26 @@ func TestGuardBreakGlassOrphanPromotion(t *testing.T) {
 	intent := guardIntent{version: p.GuardVersion(), originalUID: "original"}
 	id := intent.requestID(parent)
 	child := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + id[:40], UID: "new"}
-	plan := V1Alpha2ApplicationInitPlan{DeploymentUID: "deployment", AssignmentID: "assignment"}
-	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, child.UID, 0, plan.AssignmentID, fixture.status.Authority().Binding.StorageID)
+	n1, _ := opcontract.ManagedNodeID("p1")
+	n2, _ := opcontract.ManagedNodeID("p2")
+	n3, _ := opcontract.ManagedNodeID("p3")
+	bootMembers := []V1Alpha2BootstrapMember{
+		{PodUID: "p1", Member: quepaxa.Member{ID: n1, URL: "quic://10.0.0.1:4201", PeerURL: "quic://10.0.0.1:4201", LogURL: "quic://10.0.0.1:4201", PublicKey: quepaxa.PublicKey{1}}},
+		{PodUID: "p2", Member: quepaxa.Member{ID: n2, URL: "quic://10.0.0.2:4201", PeerURL: "quic://10.0.0.2:4201", LogURL: "quic://10.0.0.2:4201", PublicKey: quepaxa.PublicKey{2}}},
+		{PodUID: "p3", Member: quepaxa.Member{ID: n3, URL: "quic://10.0.0.3:4201", PeerURL: "quic://10.0.0.3:4201", LogURL: "quic://10.0.0.3:4201", PublicKey: quepaxa.PublicKey{3}}},
+	}
+	p.ApplicationProtocol = opcontract.ManagedRequestAppendOnlyApplicationProtocol
+	p.EvidenceFormat = opcontract.ManagedRequestAppendOnlyApplicationProtocol
+	var baseObj object
+	if err := json.Unmarshal(mustMarshal(fixture.status.object), &baseObj); err != nil {
+		t.Fatal(err)
+	}
+	logicalID := str(nested(baseObj, "spec", "logicalID"))
+	plan, realBoot, err := BuildV1Alpha2RuntimePlan(child, logicalID, "deployment", p, bootMembers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, child.UID, 0, plan.AssignmentID, string(realBoot.ClusterID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +233,32 @@ func TestGuardBreakGlassOrphanPromotion(t *testing.T) {
 		if len(childAnn) > 0 {
 			asObject(obj["metadata"])["annotations"] = childAnn
 		}
+		logicalID := str(nested(obj, "spec", "logicalID"))
+		storageID := genesisStorageID(child.UID)
 		asObject(nested(obj, "status", "authority"))["generation"] = 0
+		asObject(nested(obj, "status", "authority", "binding"))["deploymentUID"] = plan.DeploymentUID
+		asObject(nested(obj, "status", "authority", "binding"))["storageID"] = storageID
+		asObject(nested(obj, "status", "authority"))["evidence"] = object{"digest": hashJSON("evidence")}
+		asObject(obj["spec"])["genesisIntent"] = "Create"
+		asObject(obj["spec"])["applicationProtocol"] = opcontract.ManagedRequestAppendOnlyApplicationProtocol
+		asObject(obj["spec"])["replicas"] = 3
+		asObject(obj["status"])["genesis"] = object{
+			"ownerUID":      child.UID,
+			"logicalID":     logicalID,
+			"deploymentUID": plan.DeploymentUID,
+			"storageID":     storageID,
+			"intentHash":    genesisHash(child, logicalID, plan.DeploymentUID, storageID),
+		}
+		var bootObj object
+		_ = json.Unmarshal(mustMarshal(realBoot), &bootObj)
+		asObject(obj["status"])["bootstrapPlan"] = bootObj
+		var initObj object
+		_ = json.Unmarshal(mustMarshal(V1Alpha2ApplicationInitAssignment{
+			State:                 "Consumed",
+			Plan:                  plan,
+			InitialEvidenceDigest: hashJSON(object{"digest": hashJSON("evidence")}),
+		}), &initObj)
+		asObject(obj["status"])["applicationInit"] = initObj
 		return obj
 	}
 

@@ -340,12 +340,35 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		*stage = guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref, Assignment: assignment, Bootstrap: bootstrap, StorageRoot: profile.Storage.ObjStorePrefix, VoterIDs: guardBootstrapVoterIDs(bootstrap)}, Deployment: name, DeploymentRV: d.ResourceVersion, DeploymentGen: d.Generation, Spec: c.Spec}
 		return V1Alpha2StatusSnapshot{}, nil
 	}
+	deploymentRV := d.ResourceVersion
 	if c.Spec.GenesisIntent != nil && *c.Spec.GenesisIntent == "Seed" {
-		if _, err := materializeV1Alpha2Seed(ctx, kube, ref, c.Spec, profile, assignment, bootstrap); err != nil {
+		anchorHash, err := materializeV1Alpha2SeedArchive(ctx, kube, ref, c.Spec, profile, assignment, bootstrap)
+		if err != nil {
+			return V1Alpha2StatusSnapshot{}, err
+		}
+		// Re-verify bootstrap members and refresh Deployment RV after the slow
+		// S3 fork so Pod churn retries cleanly with a fresh member-bound
+		// targetPrefix before the immutable rhiza-anchor-* ConfigMap is created,
+		// and status-only Deployment RV bumps do not fail genesis commit.
+		postForkMembers, err := collect()
+		if err != nil || !reflect.DeepEqual(members, postForkMembers) {
+			return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: candidate members changed during seed fork", ErrV1Alpha2BootstrapPending)
+		}
+		deploymentRV, err = refreshGuardCandidateRV(ctx, kube, ref, name, d.UID, d.Generation, d.ResourceVersion)
+		if err != nil {
+			return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %v", ErrV1Alpha2BootstrapPending, err)
+		}
+		target := V1Alpha2BeforeAckTarget{
+			Ref:         ref,
+			Assignment:  assignment,
+			Bootstrap:   bootstrap,
+			StorageRoot: profile.Storage.ObjStorePrefix,
+		}
+		if err := installSeedPin(ctx, kube, profile, target, anchorHash); err != nil {
 			return V1Alpha2StatusSnapshot{}, err
 		}
 	}
-	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, d.ResourceVersion, assignment, bootstrap)
+	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, deploymentRV, assignment, bootstrap)
 	if err != nil {
 		return V1Alpha2StatusSnapshot{}, err
 	}
@@ -545,15 +568,15 @@ func buildV1Alpha2RuntimePlan(ref V1Alpha2ClusterRef, logicalID, deploymentUID s
 	}
 	hash := sha256.Sum256([]byte("rhiza-assignment-v1\x00" + ref.UID + "\x00" + deploymentUID))
 	id := fmt.Sprintf("init-%x", hash)
-	if seeded {
-		id = seedAssignmentID(ref, deploymentUID)
+	if seeded && !profile.HasGuardProfile() {
+		return assignment, plan, fmt.Errorf("genesisIntent Seed requires a guard-only runtime profile")
 	}
 	if profile.HasGuardProfile() {
 		if err := validateGuardProfile(profile); err != nil {
 			return assignment, plan, err
 		}
 		if seeded {
-			id = guardSeedAssignmentID(ref, deploymentUID, profile)
+			id = guardSeedAssignmentID(ref, deploymentUID, profile, members)
 		} else {
 			id = guardAssignmentID(ref, deploymentUID, profile)
 		}

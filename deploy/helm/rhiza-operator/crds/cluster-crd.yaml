@@ -89,6 +89,13 @@ spec:
                 seedSource:
                   type: object
                   required: [sourcePrefix, expectedAnchorHash, sourceBootstrapMembers]
+                  x-kubernetes-validations:
+                    - rule: '!self.sourcePrefix.startsWith("/") && !self.sourcePrefix.endsWith("/") && self.sourcePrefix != "." && !self.sourcePrefix.startsWith("./") && !self.sourcePrefix.endsWith("/.") && !self.sourcePrefix.contains("/./") && !self.sourcePrefix.contains("..") && !self.sourcePrefix.contains("//") && !self.sourcePrefix.matches("[\\s]")'
+                      message: seedSource.sourcePrefix must be a clean relative prefix without leading/trailing slashes, dot segments, double slashes, or whitespace
+                    - rule: 'self.sourceBootstrapMembers.all(m, self.sourceBootstrapMembers.filter(o, o.id == m.id).size() == 1)'
+                      message: seedSource.sourceBootstrapMembers ids must be unique
+                    - rule: 'self.sourceBootstrapMembers.all(m, self.sourceBootstrapMembers.filter(o, o.publicKey == m.publicKey).size() == 1)'
+                      message: seedSource.sourceBootstrapMembers publicKeys must be unique
                   properties:
                     sourcePrefix:
                       type: string
@@ -108,7 +115,7 @@ spec:
                         required: [id, publicKey]
                         properties:
                           id: {type: string, minLength: 1, maxLength: 256}
-                          publicKey: {type: string, minLength: 44, maxLength: 44}
+                          publicKey: {type: string, minLength: 44, maxLength: 44, pattern: '^[A-Za-z0-9+/]{43}=$'}
                 persistentVolume:
                   type: object
                   required: [size]

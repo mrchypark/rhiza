@@ -146,11 +146,15 @@ func promoteBreakGlassOrphan(ctx context.Context, store *V1Alpha2StatusStore, a 
 	}
 	// Verify the live external object-store anchor.json directly rather than
 	// relying solely on the Kubernetes anchor ConfigMap.
-	storageID := a.Authority().Binding.StorageID
-	if bootstrap, bErr := a.status.BootstrapPlan(); bErr == nil && string(bootstrap.ClusterID) != storageID {
-		return zero, fmt.Errorf("orphan bootstrap clusterID differs from authority storageID")
+	bootstrap, err := a.status.BootstrapPlan()
+	if err != nil {
+		return zero, fmt.Errorf("orphan bootstrap plan missing or invalid: %w", err)
 	}
-	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, ref.UID, 0, plan.AssignmentID, storageID)
+	expectedClusterID, err := opcontract.ManagedClusterID(ref.UID, 0)
+	if err != nil || bootstrap.ClusterID != expectedClusterID {
+		return zero, fmt.Errorf("orphan bootstrap clusterID does not match cluster UID")
+	}
+	_, targetPrefix, err := opcontract.ManagedNamespacePrefixes(p.Storage.ObjStorePrefix, ref.UID, 0, plan.AssignmentID, string(bootstrap.ClusterID))
 	if err != nil {
 		return zero, fmt.Errorf("resolve orphan object-store prefix: %w", err)
 	}
