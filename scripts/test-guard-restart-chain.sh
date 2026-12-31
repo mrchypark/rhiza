@@ -1,0 +1,133 @@
+#!/bin/sh
+# Synthetic receipts only. No Kubernetes, chaos injection, or timing samples.
+set -eu
+cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+logs=$(mktemp -d)
+trap 'rm -f "$logs"/*; rmdir "$logs"' EXIT
+private=$logs
+export writer=test namespace=ns nonce=test svc_uid=svc chaos_kind=podchaos query=test operator_pod=operator
+export uid=old source_name=source target=new hop=ab durability=before-ack
+# shellcheck source=/dev/null
+. scripts/guard-restart-chain.sh
+
+reject() {
+  reason=$1
+  shift
+  if "$@" >/dev/null; then
+    echo "accepted invalid evidence: $reason" >&2
+    exit 1
+  fi
+}
+
+digest=$(printf '%064d' 1)
+reservation() {
+  jq -n --arg mode "$durability" --arg digest "$digest" '
+    {replicas:4,transition:{serviceUID:"svc",expectedGeneration:0,targetClusterUID:"new",
+      targetAssignment:("guard-v1-"+$digest),operationID:("managed-"+$mode+"/v1/"+$digest)}} |
+    if $mode=="async" then .transition+={guardVersion:"async-v1",durability:"async",
+      acceptedUnpublishedTailLoss:true} else . end' | jq "$1" > "$private/source"
+  chain_reservation
+}
+reservation . > "$logs/ab-reserved.json"
+reject wrong-service reservation '.transition.serviceUID="other"'
+reject manual reservation '.transition.manual=true'
+reject not-scaled reservation '.replicas=3'
+reject wrong-version reservation '.transition.guardVersion="async-v1"'
+durability=async
+reject no-consent reservation 'del(.transition.acceptedUnpublishedTailLoss)'
+reject wrong-mode reservation '.transition.durability="before-ack"'
+reservation . > "$logs/ab-reserved.json"
+op=$(jq -r .transition.operationID "$logs/ab-reserved.json")
+printf '%s\n' '[{"uid":"a"},{"uid":"b"},{"uid":"c"}]' > "$logs/ab-new.json"
+
+# shellcheck disable=SC2329 # Called by the sourced receipt checks.
+k() {
+  case "$1 $2" in
+    "get rhizaclusters") jq "$filter" "$logs/clusters" ;;
+    "get svc") jq "$filter" "$logs/service" ;;
+    "logs pod/operator") sed "$edit" "$logs/events" ;;
+    *) return 1 ;;
+  esac
+}
+jq -n --arg digest "$digest" --arg op "$op" '
+  {items:[{}, {metadata:{uid:"new",name:"replacement"},spec:{replicas:3,automaticRecovery:"A"},
+    status:{applicationInit:{plan:{assignmentID:("guard-v1-"+$digest)}},
+      bootstrapPlan:{durability:"async",members:["a","b","c"]|map({podUID:.})},
+      authority:{evidence:{Anchor:$digest}},
+      recoveryHistory:[{sourceUID:"old",targetUID:"new",anchor:$digest,operationID:$op}]}}]}' > "$logs/clusters"
+jq -n --arg digest "$digest" '
+  {metadata:{uid:"svc",annotations:{"rhiza.mrchypark.dev/recovery-cutover":$digest}},
+   spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":"new","rhiza.mrchypark.dev/generation":"0"}}}' > "$logs/service"
+filter='.spec.selector["rhiza.mrchypark.dev/generation"]="1"'
+reject wrong-generation chain_switched
+filter='.items[1].spec.replicas=4'
+reject applied-proposal chain_target
+filter='.items[1].status.recoveryHistory[0].operationID="unrelated"'
+reject wrong-history chain_target
+filter='.items[1].status.authority.evidence={anchor:"incorrect"}'
+reject missing-anchor chain_target
+filter=.
+chain_switched
+chain_target
+
+clock=2026-12-31T11:56:49.133666158Z
+printf '"%s"\n' "$clock" > "$logs/ab-suspect.json"
+src="namespace=ns cluster=source uid=old"
+incident="$src since=$clock grace_seconds=12 grace_source=profile"
+success="$src target=replacement outcome=ok operation_id=$op anchor=$digest"
+printf 'GUARD_RECOVERY_PHASE ts=%s phase=%s\n' "$clock" "quorum_suspect_started $incident" \
+  "$clock" "grace_expired $incident" "$clock" "fenced $success tip=6" \
+  "$clock" "cutover $success" "$clock" "manual_recovery_requested namespace=ns cluster=source uid=other" > "$logs/events"
+edit='5s/uid=other/uid=old/'
+reject manual-attempt chain_phases
+edit='2d'
+reject no-grace chain_phases
+edit='2s/since=/previous_since=/'
+reject stale-clock chain_phases
+edit='3s/uid=old/uid=other/'
+reject foreign-seal chain_phases
+edit='4s/operation_id=/other=/'
+reject foreign-cutover chain_phases
+edit='4s/anchor=/other=/'
+reject foreign-anchor chain_phases
+edit=''
+chain_phases
+
+ack() {
+  printf '{"status":"committed","slot":%s}\n' "$2" > "$logs/$1.json"
+}
+ack ack-create 3
+ack ack-1 4
+ack graph-ack-a 5
+ack graph-ack-b 6
+ack graph-ack-c 7
+export graph='[["a"],["b"]]'
+durability=before-ack
+reject lost-before-ack chain_published 2>/dev/null
+edit='3s/tip=6/tip=7/'
+chain_phases
+chain_published > "$logs/cut"
+jq -e '.graph==[["a"],["b"],["c"]] and (.unpublished_tail|not)' "$logs/cut" >/dev/null
+durability=async
+edit='3s/tip=6/tip=5/'
+chain_phases
+reject missing-index-prerequisite chain_published 2>/dev/null
+edit=''
+chain_phases
+chain_published > "$logs/cut"
+jq -e '.graph==[["a"],["b"]] and .unpublished_tail' "$logs/cut" >/dev/null
+graph=$(jq -c .graph "$logs/cut")
+hop='bc'
+ack ack-2 7
+ack graph-ack-d 8
+printf '%s\n' '{"tip":8}' > "$logs/bc-phases.json"
+chain_published > "$logs/cut"
+jq -e '.graph==[["a"],["b"],["d"]]' "$logs/cut" >/dev/null
+printf '%s\n' '{"tip":7}' > "$logs/bc-phases.json"
+chain_published > "$logs/cut"
+jq -e '.graph==[["a"],["b"]] and .unpublished_tail' "$logs/cut" >/dev/null
+ack ack-2 6
+reject stale-slot chain_published
+ack ack-2 8
+reject duplicate-slot chain_published
+echo "Guard restart chain oracles passed"
