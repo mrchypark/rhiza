@@ -69,4 +69,17 @@ printf '%s\n' "$containers" |
                   "--listen","0.0.0.0:8080"] and
         .readinessProbe.httpGet == {path:"/readyz",port:8080})' >/dev/null
 
+# 8. Replica control must reuse the installed example, not define another workload.
+example=deploy/operator/automatic-example.yaml
+name=$(yq -er '.metadata.name' "$example")
+namespace=$(yq -er '.metadata.namespace' "$example")
+replica_docs=$(sed -n '/^### Replica control$/,/^##/p' deploy/operator/README.md)
+printf '%s\n' "$replica_docs" | grep -Fq '(automatic-example.yaml)'
+printf '%s\n' "$replica_docs" | grep -Fxq "  name: $name"
+printf '%s\n' "$replica_docs" | grep -Fxq "kubectl scale rhizacluster/$name --replicas=5 -n $namespace"
+if printf '%s\n' "$replica_docs" | grep -Eq '^[[:space:]]*image:'; then
+    echo "FAIL replica control must reuse automatic-example.yaml, not supply a workload image" >&2
+    exit 1
+fi
+
 echo "OK release-sync separation, managed workload and compatibility matrix tests passed"

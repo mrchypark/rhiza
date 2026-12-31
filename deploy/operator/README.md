@@ -134,28 +134,10 @@ Recovery annotations on the guarded Service take precedence over new scale
 proposals; an already-active step pauses recovery without clearing those
 annotations, and arming resumes against the certified roster after completion.
 
-```yaml
-apiVersion: rhiza.mrchypark.dev/v1alpha2
-kind: RhizaCluster
-metadata:
-  name: sql
-  namespace: rhiza
-spec:
-  logicalID: application-db
-  genesisIntent: Create
-  applicationProtocol: rhiza-managed-request-append-only/v1
-  runtimeProfileRef: {name: runtime, key: runtime.json}
-  replicas: 3
-  automaticRecovery: "OFF"
-  provisionalRetentionSeconds: 172800
-  deletionPolicy: Orphan
-  workload:
-    podTemplate:
-      spec:
-        containers:
-          - name: app
-            image: ghcr.io/mrchypark/rhiza-operator:v0.1.6
-```
+The examples below target the three-voter [reference cluster](automatic-example.yaml)
+named `rhiza` in namespace `rhiza`. First [install the reference host](#installing-the-managed-reference-host)
+with the verified `managed-reference` workload digest. Scale the existing CR;
+do not create a second cluster or replace its workload with the operator image.
 
 For autoscaling, HPA or KEDA uses the `RhizaCluster` scale
 subresource. Keep the operator loop running so it can write approved steps to
@@ -165,7 +147,7 @@ Deployment `/scale`. Never target the generated Deployment.
 scaleTargetRef:
   apiVersion: rhiza.mrchypark.dev/v1alpha2
   kind: RhizaCluster
-  name: sql
+  name: rhiza
 minReplicas: 3
 maxReplicas: 10
 ```
@@ -173,8 +155,8 @@ maxReplicas: 10
 The same proposal can be made directly:
 
 ```sh
-kubectl scale rhizacluster/sql --replicas=5 -n rhiza
-kubectl get rhizacluster/sql -n rhiza \
+kubectl scale rhizacluster/rhiza --replicas=5 -n rhiza
+kubectl get rhizacluster/rhiza -n rhiza \
   -o jsonpath='{.status.replicas}{"\t"}{.status.appliedVoterCount}{"\n"}'
 ```
 
