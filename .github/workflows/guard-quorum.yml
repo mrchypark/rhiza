@@ -6,6 +6,7 @@ on:
       - .github/workflows/guard-quorum.yml
       - scripts/guard-*.sh
       - scripts/test-guard-async-timing.sh
+      - scripts/test-guard-restart-chain.sh
       - pkg/operator/guard*.go
 permissions:
   contents: read
@@ -20,8 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test handoff evidence without a cluster
-        run: sh scripts/test-guard-async-timing.sh
+      - name: Test handoff and restart evidence without a cluster
+        run: |
+          sh scripts/test-guard-async-timing.sh
+          sh scripts/test-guard-restart-chain.sh
   quorum:
     if: github.event_name == 'workflow_dispatch'
     needs: timing-oracles
