@@ -135,6 +135,17 @@ yq -N -o=json -I=0 '.' deploy/operator/rbac.yaml deploy/operator/guarded-recover
       if .kind=="ClusterRoleBinding" then .subjects[].namespace=$ns else . end)
     | select(length==4) | {apiVersion:"v1",kind:"List",items:.}' > "$private/cluster.json"
 k create -f "$private/cluster.json"
+# Install the shipped scale guard only in this disposable cluster and scope
+# both the admission binding and its operator exception to the test namespace.
+yq -N -o=json -I=0 '.' deploy/operator/replica-protection.yaml |
+  jq -se --arg ns "$cluster" '
+    select(map(.kind)|sort==["ValidatingAdmissionPolicy","ValidatingAdmissionPolicyBinding"]) |
+    map(if .kind=="ValidatingAdmissionPolicyBinding" then
+      .spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=$ns
+    else
+      .spec.validations[].expression |= gsub("system:serviceaccount:rhiza:rhiza-operator";"system:serviceaccount:"+$ns+":rhiza-operator")
+    end) | {apiVersion:"v1",kind:"List",items:.}' > "$private/replica-protection.json"
+k create -f "$private/replica-protection.json"
 stage chaos-install
 curl -fsS --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$private/chart.tgz"
 printf '%s  %s\n' c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38 "$private/chart.tgz" | sha256sum --check

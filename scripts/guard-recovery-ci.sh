@@ -292,7 +292,9 @@ kctl kustomize deploy/operator-managed > "$private/install.yaml"
 yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guarded-recovery-rbac.yaml > "$private/install.jsonl"
 managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false > "$private/rendered"
 jq -e --arg ns "$namespace" --arg scenario "$scenario" '
- .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding")) |
+ .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding" and
+    ((.metadata.name=="rhiza-protect-writer-replicas" and
+      (.kind|IN("ValidatingAdmissionPolicy","ValidatingAdmissionPolicyBinding")))|not))) |
  if all(.items[]; .metadata.namespace==$ns and (.kind|IN("ServiceAccount","Role","RoleBinding","Deployment"))) then .
  else error("unexpected install scope") end |
  (.items[]|select(.kind=="Deployment" and .metadata.name=="rhiza-operator")|.spec.template.spec.containers[]|select(.name=="operator")|.args)+=
