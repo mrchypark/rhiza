@@ -358,6 +358,8 @@ jq -n --slurpfile ref "$private/reference.json" --slurpfile profile "$logs/profi
  runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[($ref[0][0]+{name:"sql",image:$writer})]}}}}}
  | if $scenario=="handoff-async" or ($scenario|startswith("restart-")) then
      .spec.failureGraceSeconds=$profile[0].policy.failureGraceSeconds
+   elif $scenario=="bluegreen" then
+     .spec.workload.podTemplate.spec.containers[0].readinessProbe={httpGet:{path:"/readyz",port:8080},periodSeconds:1}
    else . end
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},

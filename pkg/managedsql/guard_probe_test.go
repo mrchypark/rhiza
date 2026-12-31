@@ -52,15 +52,19 @@ func TestGuardProbeBindsCurrentMembership(t *testing.T) {
 		return QueryResponse{ConsensusTip: 5, AppliedSlot: 5}, nil
 	}
 	members := []network.VoterRecoveryMember{{NodeID: "node-a", PeerURL: "quic://127.0.0.10:9090"}, {NodeID: "node-b", PeerURL: "quic://127.0.0.11:9090"}, {NodeID: "node-c", PeerURL: "quic://127.0.0.12:9090"}}
+	var flushedTip uint64
 	probe, err := guardProbeWithMembership(t.Context(), cfg, query, func(context.Context) (uint64, []network.VoterRecoveryMember, error) {
 		return 7, members, nil
+	}, func(_ context.Context, tip uint64) error {
+		flushedTip = tip
+		return nil
 	}, "Bearer test", nonce)
-	if err != nil || !network.VerifyRecoveryProbe(probe, nonce, cfg.Runtime.AdminToken) || probe.Status.ConfigID != 7 || !reflect.DeepEqual(probe.Status.Members, members) {
-		t.Fatalf("membership not bound into signed probe: %+v err=%v", probe.Status, err)
+	if err != nil || flushedTip != 5 || !network.VerifyRecoveryProbe(probe, nonce, cfg.Runtime.AdminToken) || probe.Status.ConfigID != 7 || !reflect.DeepEqual(probe.Status.Members, members) {
+		t.Fatalf("membership or flush not bound into signed probe: tip=%d %+v err=%v", flushedTip, probe.Status, err)
 	}
 	if _, err := guardProbeWithMembership(t.Context(), cfg, query, func(context.Context) (uint64, []network.VoterRecoveryMember, error) {
 		return 0, nil, nil
-	}, "Bearer test", nonce); err == nil {
+	}, nil, "Bearer test", nonce); err == nil {
 		t.Fatal("missing guard membership was accepted")
 	}
 }

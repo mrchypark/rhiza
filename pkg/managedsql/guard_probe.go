@@ -13,19 +13,43 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 // ErrGuardProbeForbidden rejects malformed or unauthorized operator challenges.
 var ErrGuardProbeForbidden = errors.New("guard probe forbidden")
 
+type guardProbeFlushKey struct{}
+
+// WithGuardProbeFlush requests that GuardProbe synchronously flush the node's
+// object-store archive through the verified linearizable ConsensusTip before
+// signing the probe response.
+func WithGuardProbeFlush(ctx context.Context) context.Context {
+	return context.WithValue(ctx, guardProbeFlushKey{}, true)
+}
+
+func guardProbeFlushRequested(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(guardProbeFlushKey{}).(bool)
+	return v
+}
+
 // GuardProbe answers a fresh operator challenge using the guarded linearizable
 // path, never local readiness. Authorization is the entire Bearer header.
 func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (network.RecoveryProbe, error) {
-	return guardProbeWithMembership(ctx, h.cfg, h.Query, h.guardMembership, authorization, nonce)
+	var flush func(context.Context, uint64) error
+	if guardProbeFlushRequested(ctx) && h.node != nil {
+		flush = func(flushCtx context.Context, tip uint64) error {
+			return h.node.SyncManagedArchiveThrough(flushCtx, quepaxa.Slot(tip))
+		}
+	}
+	return guardProbeWithMembership(ctx, h.cfg, h.Query, h.guardMembership, flush, authorization, nonce)
 }
 
 func guardProbe(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), authorization, nonce string) (network.RecoveryProbe, error) {
-	return guardProbeWithMembership(ctx, cfg, query, nil, authorization, nonce)
+	return guardProbeWithMembership(ctx, cfg, query, nil, nil, authorization, nonce)
 }
 
 func (h *Host) guardMembership(ctx context.Context) (uint64, []network.VoterRecoveryMember, error) {
@@ -49,7 +73,7 @@ func (h *Host) guardMembership(ctx context.Context) (uint64, []network.VoterReco
 	return uint64(current.ConfigID), members, nil
 }
 
-func guardProbeWithMembership(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), membership func(context.Context) (uint64, []network.VoterRecoveryMember, error), authorization, nonce string) (network.RecoveryProbe, error) {
+func guardProbeWithMembership(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), membership func(context.Context) (uint64, []network.VoterRecoveryMember, error), flush func(context.Context, uint64) error, authorization, nonce string) (network.RecoveryProbe, error) {
 	token := cfg.Runtime.AdminToken
 	if !cfg.ExperimentalGenerationGuard || token == "" || len(nonce) != 64 ||
 		subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+token)) != 1 {
@@ -58,11 +82,20 @@ func guardProbeWithMembership(ctx context.Context, cfg Config, query func(contex
 	if _, err := hex.DecodeString(nonce); err != nil {
 		return network.RecoveryProbe{}, ErrGuardProbeForbidden
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	timeout := 2 * time.Second
+	if flush != nil {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := query(ctx, QueryRequest{SQL: "SELECT 1", Consistency: "linearizable"})
 	if err != nil {
 		return network.RecoveryProbe{}, err
+	}
+	if flush != nil {
+		if err := flush(ctx, res.ConsensusTip); err != nil {
+			return network.RecoveryProbe{}, err
+		}
 	}
 	probe := network.RecoveryProbe{Nonce: nonce, Status: network.VoterRecoveryStatus{
 		ClusterID: string(cfg.Runtime.ClusterID), NodeID: string(cfg.Runtime.NodeID),

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"time"
 
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
@@ -335,8 +336,8 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	if strategy == guardLiveBlueGreen && (p.GuardVersion() != BeforeAckVersion || managedHTTPPort(sourceSpecRaw.Workload.PodTemplate.Spec.Containers[0]) != managedHTTPPort(spec.Workload.PodTemplate.Spec.Containers[0])) {
-		return fmt.Errorf("live blue-green requires BeforeAck and an unchanged client port")
+	if strategy == guardLiveBlueGreen && ((p.GuardVersion() != BeforeAckVersion && p.GuardVersion() != AsyncVersion) || managedHTTPPort(sourceSpecRaw.Workload.PodTemplate.Spec.Containers[0]) != managedHTTPPort(spec.Workload.PodTemplate.Spec.Containers[0])) {
+		return fmt.Errorf("live blue-green requires BeforeAck or Async and an unchanged client port")
 	}
 	sourcePods, err := sourceWriters.verifySourceWriters(ctx, source)
 	if err != nil {
@@ -412,6 +413,11 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		req.liveDrain = func(ctx context.Context) error {
 			return drainLiveGateway(ctx, k, p.Service, intent.uid, ref.UID, t.Ref.UID, requestID)
 		}
+		if p.GuardVersion() == AsyncVersion {
+			req.liveFlush = func(ctx context.Context) (uint64, error) {
+				return flushLiveSourceArchive(ctx, guardHTTPClient(), sourcePods, source.Target, p.Storage.AdminToken)
+			}
+		}
 	}
 	bucket, err := guardBucket(ctx, p)
 	if err != nil {
@@ -444,21 +450,47 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if err != nil {
 			return err
 		}
-		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap)
-		return err
-	}
-	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
-		return err
-	}
-	pods, err := targetWriters.verifyWriters(ctx, stage)
-	if err != nil {
-		return err
-	}
-	if !embeddedGuardPodsReady(pods) {
-		return ErrV1Alpha2BootstrapPending
-	}
-	if err := guardTargetReady(ctx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err != nil {
-		return err
+		if _, err := InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap); err != nil {
+			return err
+		}
+		if !intent.liveUpgrade {
+			return nil
+		}
+		// For planned LiveBlueGreen, avoid sleeping for the next operator poll
+		// cycle: reconcile production and poll tightly until Green is Ready so
+		// Service cutover completes in the same reconcile pass.
+		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+			return err
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, 60*time.Second)
+		defer cancelWait()
+		for {
+			pods, err := targetWriters.verifyWriters(waitCtx, stage)
+			if err == nil && embeddedGuardPodsReady(pods) {
+				if err := guardTargetReady(waitCtx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err == nil {
+					break
+				}
+			}
+			select {
+			case <-waitCtx.Done():
+				return ErrV1Alpha2BootstrapPending
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+	} else {
+		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+			return err
+		}
+		pods, err := targetWriters.verifyWriters(ctx, stage)
+		if err != nil {
+			return err
+		}
+		if !embeddedGuardPodsReady(pods) {
+			return ErrV1Alpha2BootstrapPending
+		}
+		if err := guardTargetReady(ctx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err != nil {
+			return err
+		}
 	}
 	target, err := LoadV1Alpha2Admission(ctx, store, t.Ref)
 	if err != nil {

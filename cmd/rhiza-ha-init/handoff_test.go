@@ -94,6 +94,7 @@ func TestHandoffDrainBeforeCutover(t *testing.T) {
 		api, c := newGateFixture()
 		g := c.gateway
 		entered, release := make(chan struct{}), make(chan struct{})
+		blueSealed := false
 		g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
 			body, _ := io.ReadAll(r.Body)
 			if string(body) != "payload" || r.Header.Get("Authorization") != "Bearer test-client" {
@@ -103,23 +104,32 @@ func TestHandoffDrainBeforeCutover(t *testing.T) {
 			case "10.1.1.1:8080/execute":
 				close(entered)
 				<-release
-			case "10.1.1.2:8080/query":
+			case "10.1.1.1:8080/query":
+				if blueSealed {
+					return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("sealed"))}, nil
+				}
+			case "10.1.1.2:8080/execute", "10.1.1.2:8080/query":
 			default:
-				t.Error("wrong upstream")
+				t.Errorf("wrong upstream: %s%s", r.URL.Host, r.URL.Path)
 			}
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
 		})
 		if err := c.sync(ctx); err != nil {
 			t.Fatal(err)
 		}
-		written, read := make(chan int, 1), make(chan int, 1)
+		written, queuedWrite, sealedRead := make(chan int, 1), make(chan int, 1), make(chan int, 1)
 		go func() { written <- gateCall(ctx, g, "/execute") }()
 		<-entered
 		api.drain()
 		if err := c.sync(ctx); err != nil || api.acks != 0 {
 			t.Fatalf("premature drain: %v", err)
 		}
-		go func() { read <- gateCall(ctx, g, "/query") }()
+		// Reads keep serving immediately on Blue with 0ms stall while writes drain!
+		if gateCall(ctx, g, "/query") != 200 {
+			t.Fatal("read stalled or failed during Blue write drain")
+		}
+		// New writes queue behind the drain gate (limit=1), while a second write rejects 503.
+		go func() { queuedWrite <- gateCall(ctx, g, "/execute") }()
 		synctest.Wait()
 		if gateCall(ctx, g, "/readyz") != 204 || gateCall(ctx, g, "/execute") != 503 || g.status.Pending != 1 {
 			t.Fatal("unbounded queue or ready lost")
@@ -136,6 +146,14 @@ func TestHandoffDrainBeforeCutover(t *testing.T) {
 		if err := c.sync(ctx); err != nil || api.acks != 1 || api.control["ack"] != api.control["operation"] || g.status.Phase != "drained" {
 			t.Fatalf("invalid drain: %v", err)
 		}
+		// Once Blue seals its archive (503 on linearizable /query), read waits for Green transparently.
+		g.limit = 2
+		blueSealed = true
+		go func() { sealedRead <- gateCall(ctx, g, "/query") }()
+		synctest.Wait()
+		if g.status.Pending != 2 {
+			t.Fatalf("expected queued write + sealed linearizable read pending=2, got %d", g.status.Pending)
+		}
 		api.selected = "green"
 		if c.sync(ctx) == nil {
 			t.Fatal("unproven cutover")
@@ -149,11 +167,11 @@ func TestHandoffDrainBeforeCutover(t *testing.T) {
 		if err := c.sync(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if <-read != 200 || g.status != (handoffStatus{Phase: "green", Queued: 1, Forwarded: 2}) {
+		if <-queuedWrite != 200 || <-sealedRead != 200 || g.status.Phase != "green" || g.status.Pending != 0 || g.status.Queued != 2 {
 			t.Fatalf("unexpected delivery: %+v", g.status)
 		}
 		api.selected = "blue"
-		if c.sync(ctx) == nil || len(g.hosts) > 0 {
+		if c.sync(ctx) == nil || len(g.hosts) > 0 || len(g.readHosts) > 0 {
 			t.Fatal("reopened Blue")
 		}
 	})

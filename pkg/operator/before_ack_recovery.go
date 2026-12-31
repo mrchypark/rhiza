@@ -312,6 +312,7 @@ type V1Alpha2BeforeAckRequest struct {
 	// Only planned live deployments can drain client admission. Automatic
 	// disaster recovery must not depend on a reachable source quorum.
 	liveDrain                           func(context.Context) error
+	liveFlush                           func(context.Context) (uint64, error)
 	Source                              V1Alpha2ClusterRef
 	RequestID, SourceRoot, SourcePrefix string
 	Target                              V1Alpha2BeforeAckTarget
@@ -493,9 +494,6 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			if err := r.verifyMembership(standby.View().CertifiedMembership()); err != nil {
 				return zero, fmt.Errorf("live standby membership: %w", err)
 			}
-			if err := req.liveDrain(ctx); err != nil {
-				return zero, fmt.Errorf("drain planned source: %w", err)
-			}
 		}
 		if !reserved {
 			if err := recovery.VerifyManagedForkSource(ctx, bucket, r.forkOptions(owner)); err != nil {
@@ -503,6 +501,23 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			}
 			if err := req.authorize(ctx, store, a, probe); err != nil {
 				return zero, err
+			}
+			if standby != nil {
+				if err := req.liveDrain(ctx); err != nil {
+					return zero, fmt.Errorf("drain planned source: %w", err)
+				}
+				if req.liveFlush != nil {
+					flushedTip, err := req.liveFlush(ctx)
+					if err != nil {
+						return zero, fmt.Errorf("flush live async source archive: %w", err)
+					}
+					if err := standby.CatchUp(ctx, false); err != nil {
+						return zero, fmt.Errorf("live async standby catch-up: %w", err)
+					}
+					if standby.View().Tip() < quepaxa.Slot(flushedTip) {
+						return zero, fmt.Errorf("live async archive tip %d is behind flushed consensus tip %d", standby.View().Tip(), flushedTip)
+					}
+				}
 			}
 			if intent, ok := req.Guards.(*guardIntent); ok {
 				live, err := store.Load(ctx, req.Source)
@@ -551,6 +566,23 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			}
 			if err := intent.verifyTargetHostLiveAccess(ctx); err != nil {
 				return zero, err
+			}
+		}
+		if reserved && standby != nil {
+			if err := req.liveDrain(ctx); err != nil {
+				return zero, fmt.Errorf("drain planned source: %w", err)
+			}
+			if req.liveFlush != nil {
+				flushedTip, err := req.liveFlush(ctx)
+				if err != nil {
+					return zero, fmt.Errorf("flush live async source archive: %w", err)
+				}
+				if err := standby.CatchUp(ctx, false); err != nil {
+					return zero, fmt.Errorf("live async standby catch-up: %w", err)
+				}
+				if standby.View().Tip() < quepaxa.Slot(flushedTip) {
+					return zero, fmt.Errorf("live async archive tip %d is behind flushed consensus tip %d", standby.View().Tip(), flushedTip)
+				}
 			}
 		}
 		if err := sealBeforeAckSource(ctx, bucket, r); err != nil {

@@ -37,6 +37,7 @@ type handoffController struct {
 	api                                   handoffAPI
 	ns, service, serviceUID, source       string
 	recordUID, operation, target, cutover string
+	blueHosts                             []string
 	observedBlue, acknowledged            bool
 }
 
@@ -63,7 +64,13 @@ type handoffService struct {
 func (c *handoffController) sync(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
-			c.gateway.update("draining", nil)
+			// On control/verification error, close write admission immediately.
+			// Keep Blue readHosts only if cutover has not happened yet.
+			var readHosts []string
+			if c.cutover == "" {
+				readHosts = c.blueHosts
+			}
+			c.gateway.updateRoutes("draining", nil, readHosts)
 		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -94,7 +101,7 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 			return errors.New("invalid handoff intent")
 		}
 		c.operation, c.target = op, target
-		if c.cutover == "" && !c.gateway.update("draining", nil) {
+		if c.cutover == "" && !c.gateway.updateRoutes("draining", nil, c.blueHosts) {
 			return nil
 		}
 	default:
@@ -137,7 +144,7 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		}
 		c.acknowledged = true
 		if uid == c.source && c.cutover == "" {
-			c.gateway.update("drained", nil)
+			c.gateway.updateRoutes("drained", nil, c.blueHosts)
 			return nil
 		}
 		digest := m.Annotations[cutoverMarker]
@@ -151,6 +158,9 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 	hosts, err := c.backends(ctx, base, uid)
 	if err != nil {
 		return err
+	}
+	if phase == "blue" {
+		c.blueHosts = hosts
 	}
 	c.gateway.update(phase, hosts)
 	return nil

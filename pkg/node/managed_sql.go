@@ -1092,6 +1092,19 @@ func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slo
 	return err
 }
 
+// SyncManagedArchiveThrough synchronously flushes committed slots through slot
+// to the managed object-store archive. Used by planned LiveBlueGreen upgrades
+// on Async clusters to guarantee zero unarchived ACK loss prior to sealing.
+func (n *Node) SyncManagedArchiveThrough(ctx context.Context, slot quepaxa.Slot) error {
+	if n == nil || n.archive == nil || n.core == nil {
+		return network.ErrDurabilityUnavailable
+	}
+	if slot == 0 {
+		return nil
+	}
+	return n.syncBeforeAckArchive(ctx, n.core, slot)
+}
+
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {
 	if n.managedApplicationStartDone.Load() && !n.canWaitForPeerInitialArchiveHead() {
 		if n.config != nil && n.config.ObjStoreDurability == types.ObjectStoreDurabilityAsync &&

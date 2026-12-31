@@ -34,8 +34,10 @@ type ManagedStandby struct {
 // PrepareManagedStandby retains the observer WAL and materialized databases
 // together. An operator restart loses only this optimization, not the source.
 func PrepareManagedStandby(ctx context.Context, bucket objstore.Bucket, opts ForkOptions) (*ManagedStandby, error) {
-	if opts.TargetMembership.Durability != string(types.ObjectStoreDurabilityBeforeAck) || opts.ReadOnlySealedSource || opts.SealedSourceView != nil {
-		return nil, fmt.Errorf("standby requires a live BeforeAck source")
+	if (opts.TargetMembership.Durability != string(types.ObjectStoreDurabilityBeforeAck) &&
+		opts.TargetMembership.Durability != string(types.ObjectStoreDurabilityAsync)) ||
+		opts.ReadOnlySealedSource || opts.SealedSourceView != nil {
+		return nil, fmt.Errorf("standby requires a live BeforeAck or Async source")
 	}
 	if err := VerifyManagedForkSource(ctx, bucket, opts); err != nil {
 		return nil, err
