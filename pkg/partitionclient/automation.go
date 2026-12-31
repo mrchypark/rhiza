@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -257,7 +256,7 @@ func (l *Learner) RunRefresh(ctx context.Context, interval time.Duration) error 
 	}
 	_ = l.Sync(ctx)
 	if l.closed.Load() {
-		return network.ErrNotReady
+		return ErrNotReady
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -268,7 +267,7 @@ func (l *Learner) RunRefresh(ctx context.Context, interval time.Duration) error 
 		case <-ticker.C:
 			_ = l.Sync(ctx)
 			if l.closed.Load() {
-				return network.ErrNotReady
+				return ErrNotReady
 			}
 		}
 	}

@@ -2,39 +2,17 @@ package materializer
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/mrchypark/rhiza/internal/partitionread"
 	"github.com/mrchypark/rhiza/internal/types"
 )
 
-// The separator is outside the raw URL alphabet, so neither nested partition
-// names nor separators in user keys can overlap a different partition.
-func nativePrefix(partition string) (string, error) {
-	if partition == "" || len(partition) > 1024 || !utf8.ValidString(partition) || strings.ContainsRune(partition, 0) {
-		return "", errors.New("invalid native KV partition")
-	}
-	prefix := "rhiza:kv1:" + base64.RawURLEncoding.EncodeToString([]byte(partition)) + ":"
-	if len(prefix) >= 1024 {
-		return "", errors.New("native KV partition too long")
-	}
-	return prefix, nil
-}
-
-// NativePartitionKey encodes a partition and a nonempty application key
-// within the existing KV protocol's 1024-byte physical key limit.
+// NativePartitionKey encodes a partition and application key within the KV key limit.
 func NativePartitionKey(partition, key string) (string, error) {
-	prefix, err := nativePrefix(partition)
-	if err != nil {
-		return "", err
-	}
-	if key == "" || len(key) > 1024-len(prefix) {
-		return "", errors.New("invalid native KV key length")
-	}
-	return prefix + key, nil
+	return partitionread.NativePartitionKey(partition, key)
 }
 
 // ManagedKVPartitionAt reads only the selected physical key range. The slot
@@ -43,7 +21,7 @@ func (m *Materializer) ManagedKVPartitionAt(ctx context.Context, partition strin
 	if m.managedProtocol == "" {
 		return types.SQLStatementResult{}, 0, errors.New("managed KV profile required")
 	}
-	prefix, err := nativePrefix(partition)
+	prefix, err := partitionread.NativePrefix(partition)
 	if err != nil {
 		return types.SQLStatementResult{}, 0, err
 	}

@@ -50,13 +50,16 @@ chaos_kind=networkchaos
 durability=before-ack
 case "$scenario" in
   operator) ;;
-  quorum|restart-before-ack|restart-async)
+  quorum|restart-before-ack|restart-async|handoff-async)
     [ "${RHIZA_GUARD_MODE:-ci}" = ci ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] &&
       [ "$protocol" = rhiza-managed-request-graph-append-only/v1 ] &&
       [ "$writer" = "$image" ] && [ "$namespace" = "rhiza-guard-$run_id" ] &&
       [ "$RHIZA_HOST_KUBECONFIG" = "$RUNNER_TEMP/$namespace/kubeconfig" ] || exit 2
     fault_count=2
-    if [ "$scenario" != quorum ]; then
+    if [ "$scenario" = handoff-async ]; then
+      durability=async
+      gateway=floci/floci:2.3.0@sha256:e0b292df4dc9559b7b1bf4f51bdda4bb8e269276236438cd03cae661260ea8a9
+    elif [ "$scenario" != quorum ]; then
       chaos_kind=podchaos
       durability=${scenario#restart-}
     fi
@@ -119,22 +122,45 @@ summarize_guard_log() {
      "recovery anchor","checkpoint","node property index","graph index","digest mismatch",
      "hash mismatch","corrupt","database is locked","context deadline exceeded","context canceled",
      "kubernetes API returned HTTP 403","kubernetes API returned HTTP 404",
-     "kubernetes API returned HTTP 409","kubernetes API returned HTTP 422"] as $known |
+     "kubernetes API returned HTTP 409","kubernetes API returned HTTP 422",
+     "guarded writers require original membership","guarded assignment requires matching generation guard",
+     "guarded Async","guard-only writers","managed writer guard","live bootstrap","identity file",
+     "managed profile","unsupported","invalid","required","mismatch","bootstrap","authority",
+     "guard","archive","pin","object store","object storage","bucket","AccessDenied","NoSuchKey",
+     "S3","PreconditionFailed","not found","permission denied","read-only file system",
+     "no such host","connection refused","panic:","fatal error:"] as $known |
     [inputs | . as $line |
       {scope:(if contains("/rhiza-dr-") then "target" elif contains("/source-") then "source" else "other" end),
        matches:[$known[] as $label | select($line|contains($label)) | $label]}] |
     {lines:length,last:.[-1],groups:(group_by([.scope,.matches])|map(.[0]+{count:length}))}'
 }
 guard_diagnostics() {
+  if [ "$scenario" = handoff-async ]; then
+    k --request-timeout=5s get pod floci -o json 2>/dev/null | jq '
+      {phase:.status.phase, containers:[.status.containerStatuses[]? |
+       {ready,restartCount,exit:.state.terminated.exitCode,reason:(.state.terminated.reason//.state.waiting.reason)}]}' > "$logs/gateway-state.json"
+    k --request-timeout=5s logs pod/floci --tail=80 --limit-bytes=32768 2>/dev/null |
+      jq -Rn '["Permission denied","AccessDeniedException","Read-only file system","No such file or directory",
+        "OutOfMemoryError","Address already in use","Application run failed","Failed to bind",
+        "Unable to create","UnsupportedOperationException","ExceptionInInitializerError"] as $known |
+        [inputs|. as $line|$known[] as $msg|select($line|contains($msg))|$msg] |
+        group_by(.)|map({hint:.[0],lines:length})' > "$logs/gateway-hints.json"
+  fi
   k --request-timeout=5s logs deployment/rhiza-operator -c operator --tail=300 --limit-bytes=131072 2>/dev/null |
     summarize_guard_log > "$logs/operator-summary.json"
   k get pods -l rhiza.mrchypark.dev/cluster-uid -o json | jq --arg old "${uid:-}" '
     [.items[] | {pod:.metadata.name,uid:.metadata.uid,node:.spec.nodeName,
       source:(.metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$old),
       phase:.status.phase,conditions:[.status.conditions[]?|{type,status,reason}],
+      writer:[.status.containerStatuses[]?|{name,restartCount,exit:(.state.terminated.exitCode//.lastState.terminated.exitCode)}],
       init:[.status.initContainerStatuses[]?|{name,restartCount,running:.state.running.startedAt,
         waiting:.state.waiting.reason,reason:.state.terminated.reason,exit:.state.terminated.exitCode,
         previousExit:.lastState.terminated.exitCode}]}]' > "$logs/voter-init.json"
+  jq -r '.[]|.pod as $pod|.writer[]|select(.name=="sql")|[$pod,(.restartCount>0)]|@tsv' "$logs/voter-init.json" |
+  while read -r pod previous; do
+    k --request-timeout=3s logs "$pod" -c sql --previous="$previous" --tail=60 --limit-bytes=32768 2>/dev/null |
+      summarize_guard_log > "$logs/$pod-writer.json"
+  done
   k get events -o json | jq --slurpfile pods "$logs/voter-init.json" '
     [.items[] | .involvedObject.uid as $uid | select(any($pods[0][]; .uid==$uid and (.source|not))) |
       {pod:.involvedObject.name,reason,count,firstTimestamp,lastTimestamp,
@@ -154,6 +180,7 @@ cleanup() {
   rc=$?
   trap - EXIT INT TERM HUP
   set +e
+  if [ "${watch_pids:-}" ]; then stop_handoff_watches; fi
   if [ "$rc" != 0 ] && guard; then
     printf 'guard failed at %s\n' "$phase" >&2
     k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,conditions:[.status.conditions[]?|{type,status}],
@@ -163,7 +190,7 @@ cleanup() {
       transition:(.status.authority.transition!=null),anchor:(.status.authority.evidence.Anchor!=null)}]' > "$logs/clusters.json"
     guard_diagnostics
   fi
-  for fault in $faults; do
+  for fault in $faults ${short_fault:-}; do
   if [ -f "$private/$fault.owned" ]; then
     if guard && k get "$chaos_kind" "$fault" -o json | jq -e --arg id "$nonce" --rawfile owned "$private/$fault.owned" '.metadata.uid==$owned and .metadata.labels["rhiza-ci-run"]==$id' >/dev/null; then
       k --request-timeout=85s delete "$chaos_kind" "$fault" --wait=true --timeout=75s || rc=1
@@ -187,23 +214,31 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 create() { guard && k create --validate=strict -f - -o name; }
 random() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
-random > "$private/access"
-random > "$private/secret"
+endpoint=versity:9000
+gateway_pod=versity
+if [ "$scenario" = handoff-async ]; then
+  endpoint=floci:4566
+  gateway_pod=floci
+  printf %s rhiza-local-test > "$private/access"
+  printf %s rhiza-local-test > "$private/secret"
+else
+  random > "$private/access"
+  random > "$private/secret"
+fi
 random > "$private/admin"
 printf 'header = "Authorization: Bearer %s"\n' "$(cat "$private/admin")" > "$private/http"
 printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$(cat "$private/access")" "$(cat "$private/secret")" > "$private/s3"
 secret() {
   k create secret generic "$@" --dry-run=client -o json | jq '.immutable=true' | create
 }
-secret gateway-auth --from-file="$private/access" --from-file="$private/secret"
+if [ "$scenario" != handoff-async ]; then secret gateway-auth --from-file="$private/access" --from-file="$private/secret"; fi
 secret guard-client --from-file="$private/http" --from-file="$private/s3"
 random > "$private/token"
 secret rhiza-sql-client-credential --from-file="$private/token"
 sql_uid=$(k get secret rhiza-sql-client-credential -o jsonpath='{.metadata.uid}')
 test -n "$sql_uid"
-sql_hash=$(shasum -a 256 "$private/token" | cut -d' ' -f1)
 # Same isolated POSIX gateway and S3 SigV4 setup as test-operator-multins.sh.
-jq -n --arg gw "$gateway" --arg client "$client" '
+jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
   def cred($key): {valueFrom:{secretKeyRef:{name:"gateway-auth",key:$key}}};
   def pod($name;$container;$volume): {apiVersion:"v1",kind:"Pod",metadata:{name:$name,labels:{app:$name}},spec:{
     automountServiceAccountToken:false,restartPolicy:"Never",activeDeadlineSeconds:1200,
@@ -216,26 +251,48 @@ jq -n --arg gw "$gateway" --arg client "$client" '
     {apiVersion:"v1",kind:"Service",metadata:{name:"versity"},spec:{selector:{app:"versity"},ports:[{port:9000}]}},
     pod("guard-client";{image:$client,command:["sleep","1200"],volumeMounts:[{name:"auth",mountPath:"/auth",readOnly:true}]};
       {name:"auth",secret:{secretName:"guard-client",defaultMode:288}})
-  ]}' | create
+  ]} |
+  if $scenario=="handoff-async" then
+    # Same Floci image defaults, port and service-link policy as the managed
+    # bootstrap fixture. Do not inherit the Versity POSIX volume or numeric UID.
+    .items=[
+      {apiVersion:"v1",kind:"Service",metadata:{name:"floci"},spec:{selector:{app:"floci"},ports:[{port:4566,targetPort:4566}]}},
+      {apiVersion:"v1",kind:"Pod",metadata:{name:"floci",labels:{app:"floci"}},spec:{
+        automountServiceAccountToken:false,enableServiceLinks:false,restartPolicy:"Never",activeDeadlineSeconds:1200,
+        containers:[{name:"floci",image:$gw,ports:[{containerPort:4566}],readinessProbe:{tcpSocket:{port:4566},periodSeconds:1}}]}},
+      .items[2]]
+  else . end' | create
 stage gateway
-k --request-timeout=160s wait --for=condition=Ready pod/versity pod/guard-client --timeout=150s
+k --request-timeout=160s wait --for=condition=Ready "pod/$gateway_pod" pod/guard-client --timeout=150s
 client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
-client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
-[ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$bucket")" = 200 ]
+if [ "$scenario" = handoff-async ]; then
+  # Kubelet readiness probes hit the Pod IP, not the Service. Prove the
+  # client can reach the S3 API through its actual route before the sole PUT.
+  stage s3-service-ready
+  client_curl --retry 6 --retry-connrefused --retry-delay 1 --config /auth/s3 \
+    -f "http://$endpoint/" | grep -q 'ListAllMyBucketsResult'
+  stage create-bucket
+else
+  client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
+fi
+[ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://$endpoint/$bucket")" = 200 ]
 jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
- --arg scenario "$scenario" \
+ --arg scenario "$scenario" --arg endpoint "$endpoint" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
  {InitImage:$init,WriterImage:$writer,Service:"rhiza-sql",
  Policy:{failureGraceSeconds:(if $scenario=="quorum" then 20 else 8 end),cooldownSeconds:60,maxRecoveriesPerDay:1},
  ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
- Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
+ Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:$endpoint,
  objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
  objstore_secret_key:$secret,objstore_durability:"before-ack"}}
  | if $scenario!="operator" then .Storage.local_graph_node_property_indexes=[{label:"Item",property:"key"}] else . end
  | if $scenario|startswith("restart-") then
      .Policy={failureGraceSeconds:12,cooldownSeconds:5,maxRecoveriesPerDay:2,allowDataLoss:($scenario=="restart-async")}
    else . end
- | if $scenario=="restart-async" then
+ | if $scenario=="handoff-async" then
+     .Policy.failureGraceSeconds=15 | .Policy.allowDataLoss=true
+   else . end
+ | if $scenario=="restart-async" or $scenario=="handoff-async" then
      .Storage.objstore_durability="async"
    else . end' > "$private/runtime.json"
 stage profile
@@ -246,11 +303,14 @@ stage operator
 kctl kustomize deploy/operator-managed > "$private/install.yaml"
 yq -N -o=json -I=0 '.' "$private/install.yaml" deploy/operator/guarded-recovery-rbac.yaml > "$private/install.jsonl"
 managed_fixture_render_install "$private/install.jsonl" "$namespace" "$image" false > "$private/rendered"
-jq -e --arg ns "$namespace" '
- .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding")) |
+jq -e --arg ns "$namespace" --arg scenario "$scenario" '
+ .items |= map(select(.kind!="ClusterRole" and .kind!="ClusterRoleBinding" and
+    ((.metadata.name=="rhiza-protect-writer-replicas" and
+      (.kind|IN("ValidatingAdmissionPolicy","ValidatingAdmissionPolicyBinding")))|not))) |
  if all(.items[]; .metadata.namespace==$ns and (.kind|IN("ServiceAccount","Role","RoleBinding","Deployment"))) then .
  else error("unexpected install scope") end |
- (.items[]|select(.kind=="Deployment" and .metadata.name=="rhiza-operator")|.spec.template.spec.containers[]|select(.name=="operator")|.args)+=["--poll-interval=1s"]' "$private/rendered" | create
+ (.items[]|select(.kind=="Deployment" and .metadata.name=="rhiza-operator")|.spec.template.spec.containers[]|select(.name=="operator")|.args)+=
+   (if $scenario=="handoff-async" then ["--poll-interval=3s","--concurrency=2"] else ["--poll-interval=1s"] end)' "$private/rendered" | create
 k --request-timeout=160s rollout status deployment/rhiza-operator --timeout=150s
 stage source
 jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
@@ -261,12 +321,18 @@ jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol
    args:["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json","--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json","--listen","0.0.0.0:8080"],
    ports:[{name:"http",containerPort:8080,protocol:"TCP"}],
    readinessProbe:{httpGet:{path:"/readyz",port:8080}}}]}}}}}
+ | if $scenario=="handoff-async" then .spec.failureGraceSeconds=15 else . end
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},
    affinity:{podAntiAffinity:{requiredDuringSchedulingIgnoredDuringExecution:[
     {topologyKey:"kubernetes.io/hostname",labelSelector:{},matchLabelKeys:["rhiza.mrchypark.dev/cluster-uid"]}
    ]}}} else . end' | create
 uid=$(k get rhizaclusters "$source_name" -o json | jq -er '.metadata.uid|select(length>0)')
+# Guarded reconciliation looks up the stable Service during startup. It
+# selects this generation immediately, but only Ready endpoints get traffic.
+jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
+ spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
+svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
 
 wait_for() {
   deadline=$(($(date +%s)+$1))
@@ -278,7 +344,12 @@ wait_for() {
 }
 snapshot() {
   k get pods -l "rhiza.mrchypark.dev/cluster-uid=$1" -o json > "$private/pods" || return 1
-  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-guard-v1" '
+  if jq -e 'any(.items[].status.containerStatuses[]?;.name=="sql" and .restartCount>0)' "$private/pods" >/dev/null; then
+    # A restarted Pod cannot satisfy the zero-restart identity check below.
+    echo "writer restarted during $phase" >&2
+    exit 1
+  fi
+  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
     select($workers==[] or ([.items[].spec.nodeName]|sort)==$workers) |
     .items | select(length==3 and all(.[];
       .metadata.deletionTimestamp==null and .spec.hostNetwork!=true and .status.phase=="Running" and
@@ -340,10 +411,6 @@ for ip in $old_ips; do
   http "$ip" query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
   jq -e '.rows==[[1]]' "$private/body" >/dev/null
 done
-jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
- spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
-
-svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
 stage preflight
 wait_for 45 http rhiza-sql query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
 http rhiza-sql execute '{"request_id":"guard-create","sql":"CREATE TABLE guard_ci(id INTEGER PRIMARY KEY)"}' 200
@@ -405,12 +472,16 @@ inject() {
      metadata:{name:$name,namespace:$ns,labels:{"rhiza-ci-run":$id}},
      spec:{action:"partition",direction:"both",duration:"50s",mode:"all",
        selector:scope([$op]),target:{mode:"all",selector:scope($p)}}}
-    | if $scenario=="quorum" then .spec.duration="90s" |
+    | if $scenario=="handoff-async" and ($name|startswith("short-")) then .spec.duration="8s"
+      elif $scenario=="quorum" or $scenario=="handoff-async" then .spec.duration="90s" |
         .spec.selector=scope([$p[$i]]) | .spec.target.selector=scope([$op]+$p[$i+1:])
       else . end' > "$private/$fault.json"
   guard
   same_old
   same_operator
+  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ] && [ "$fault" != "$short_fault" ]; then
+    date +%s.%N > "$logs/injection-start"
+  fi
   k create -f "$private/$fault.json" -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
   test -s "$private/$fault.owned"
   index=$((index+1))
@@ -441,6 +512,13 @@ check_fault() {
 reserved() {
   source_status && jq -e '(.transition.operationID|length)>0 and (.transition.targetClusterUID|length)>0' "$private/source" >/dev/null
 }
+if [ "$scenario" = handoff-async ]; then
+  # shellcheck source=/dev/null
+  . scripts/guard-async-timing.sh
+  handoff_baseline
+  stage sustained-partition
+  start_handoff_watches
+fi
 inject
 wait_for 25 check_fault AllInjected
 same_old
@@ -469,6 +547,9 @@ same_old
 target=$(jq -er '.transition.targetClusterUID' "$logs/reserved.json")
 [ "$target" != "$uid" ]
 stage recovery
+if [ "$scenario" = handoff-async ]; then
+  measure_handoff
+fi
 wait_for 90 check_fault AllRecovered
 same_operator
 same_old
@@ -494,7 +575,7 @@ for ip in $new_ips; do rows "$ip" '[[1]]'; done
 write_row "$(jq -r '.[0].ip' "$logs/new.json")" 2
 rows rhiza-sql '[[1],[2]]'
 write_row rhiza-sql 3
-if [ "$scenario" = quorum ]; then
+if [ "$scenario" = quorum ] || [ "$scenario" = handoff-async ]; then
   graph_rows rhiza-sql '[["a"],["b"],["c"]]'
   for ip in $new_ips; do
     graph_rows "$ip" '[["a"],["b"],["c"]]'
@@ -511,7 +592,7 @@ for ip in $old_ips; do
   http "$ip" execute "{\"request_id\":\"stale-$n\",\"sql\":\"INSERT INTO guard_ci VALUES (10$n)\"}" 503
   [ "$(cat "$private/body")" = "operation unavailable" ]
   printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
-  if [ "$scenario" = quorum ]; then
+  if [ "$scenario" = quorum ] || [ "$scenario" = handoff-async ]; then
     http "$ip" graph/query "$graph_query" 503
     [ "$(cat "$private/body")" = "operation unavailable" ]
     http "$ip" graph/execute "{\"request_id\":\"stale-graph-$n\",\"cypher\":\"CREATE (:Item {key:'stale'})\"}" 503
@@ -524,7 +605,7 @@ for ip in $new_ips; do
   printf 'new=%s query=200 rows=1,2,3\n' "$ip" >> "$logs/direct.txt"
 done
 rows rhiza-sql '[[1],[2],[3]]'
-if [ "$scenario" = quorum ]; then
+if [ "$scenario" = quorum ] || [ "$scenario" = handoff-async ]; then
   for ip in $new_ips rhiza-sql; do
     graph_rows "$ip" '[["a"],["b"],["c"],["d"]]'
     printf 'new=%s graph_query=200 exact=a,b,c,d\n' "$ip" >> "$logs/direct.txt"
@@ -532,6 +613,12 @@ if [ "$scenario" = quorum ]; then
 fi
 same_old
 snapshot "$target" ready "$private/current"
+if [ "$scenario" = handoff-async ]; then
+  for ip in $new_ips rhiza-sql; do
+    check_kv "$ip" "${final_value:?}"
+  done
+  handoff_summary
+fi
 cmp "$private/current" "$logs/new.json"
 reserved
 cmp "$private/source" "$logs/reserved.json"

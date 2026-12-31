@@ -6,13 +6,14 @@ umask 077
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] || exit 2
 case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
   workflow_dispatch:*|push:refs/heads/feature/graph-managed-040) ;;
+  push:refs/heads/feature/async-handoff-tls) [ "${RHIZA_GUARD_SCENARIO:-}" = handoff-async ] || exit 2 ;;
   *) exit 2 ;;
 esac
 [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
 git diff --quiet HEAD --
 export RHIZA_GUARD_SCENARIO="${RHIZA_GUARD_SCENARIO:-quorum}"
 case "$RHIZA_GUARD_SCENARIO" in
-  quorum) chaos_kind=networkchaos ;;
+  quorum|handoff-async) chaos_kind=networkchaos ;;
   restart-before-ack|restart-async) chaos_kind=podchaos ;;
   *) exit 2 ;;
 esac
@@ -81,7 +82,7 @@ docker image ls -q "$image" > "$private/check"
 test ! -s "$private/check"
 stage build
 docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-  -t "$image" -f Dockerfile.operator .
+  -t "$image" -f Dockerfile.managed-ffi-contract --target guard-reference .
 built=$(docker image inspect -f '{{.Id}}' "$image")
 test -n "$built"
 docker save "$image" -o "$private/image.tar"
@@ -134,6 +135,17 @@ yq -N -o=json -I=0 '.' deploy/operator/rbac.yaml deploy/operator/guarded-recover
       if .kind=="ClusterRoleBinding" then .subjects[].namespace=$ns else . end)
     | select(length==4) | {apiVersion:"v1",kind:"List",items:.}' > "$private/cluster.json"
 k create -f "$private/cluster.json"
+# Install the shipped scale guard only in this disposable cluster and scope
+# both the admission binding and its operator exception to the test namespace.
+yq -N -o=json -I=0 '.' deploy/operator/replica-protection.yaml |
+  jq -se --arg ns "$cluster" '
+    select(map(.kind)|sort==["ValidatingAdmissionPolicy","ValidatingAdmissionPolicyBinding"]) |
+    map(if .kind=="ValidatingAdmissionPolicyBinding" then
+      .spec.matchResources.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=$ns
+    else
+      .spec.validations[].expression |= gsub("system:serviceaccount:rhiza:rhiza-operator";"system:serviceaccount:"+$ns+":rhiza-operator")
+    end) | {apiVersion:"v1",kind:"List",items:.}' > "$private/replica-protection.json"
+k create -f "$private/replica-protection.json"
 stage chaos-install
 curl -fsS --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$private/chart.tgz"
 printf '%s  %s\n' c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38 "$private/chart.tgz" | sha256sum --check

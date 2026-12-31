@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/queryapi"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/materializer"
@@ -395,19 +396,10 @@ func (s *Server) proposeMigration(ctx context.Context, value []byte, command typ
 }
 
 // QueryRequest is the request body for query.
-type QueryRequest struct {
-	SQL         string `json:"sql"`
-	Args        []any  `json:"args,omitempty"`
-	Consistency string `json:"consistency,omitempty"`
-}
+type QueryRequest = queryapi.QueryRequest
 
 // QueryResponse is the response body for query.
-type QueryResponse struct {
-	Columns      []string        `json:"columns"`
-	Rows         [][]interface{} `json:"rows"`
-	AppliedSlot  uint64          `json:"applied_slot"`
-	ConsensusTip uint64          `json:"consensus_tip"`
-}
+type QueryResponse = queryapi.QueryResponse
 
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
