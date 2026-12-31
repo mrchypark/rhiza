@@ -81,6 +81,7 @@ func TestPartitionClientExcludesCloudAndOperatorDeps(t *testing.T) {
 		"cloud.google.com/go",
 		"azure-sdk-for-go",
 		"google.golang.org/grpc",
+		"github.com/quic-go/quic-go",
 		"apache/arrow-go",
 	}
 	deps := string(out)

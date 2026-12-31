@@ -598,6 +598,10 @@ func writeSignedPayload(w http.ResponseWriter, r *http.Request, key, nonce, base
 // RemoteFeedSource connects to a FeedHandler endpoint using cursor-based pull
 // + long-poll (since=<slot>&wait=<ms>), ETag/304, and incremental RHF1 feeds.
 func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error) {
+	return remoteFeedSource(endpoint, token, wait, nil)
+}
+
+func remoteFeedSource(endpoint, token string, wait time.Duration, pinned *http.Transport) (Source, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") || token == "" || strings.ContainsAny(token, " \r\n\t") {
 		return nil, errors.New("invalid partition feed endpoint or token")
@@ -609,6 +613,12 @@ func RemoteFeedSource(endpoint, token string, wait time.Duration) (Source, error
 		wait = defaultMaxWait
 	}
 	client := &http.Client{Timeout: 10*time.Second + wait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if pinned != nil {
+		if u.Scheme != "https" {
+			return nil, errors.New("pinned partition feed requires HTTPS")
+		}
+		client.Transport = pinned
+	}
 
 	var mu sync.Mutex
 	var lastSnap *Snapshot
