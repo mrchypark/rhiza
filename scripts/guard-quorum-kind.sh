@@ -6,13 +6,14 @@ umask 077
 [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] || exit 2
 case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
   workflow_dispatch:*|push:refs/heads/feature/graph-managed-040) ;;
+  push:refs/heads/feature/async-handoff-tls) [ "${RHIZA_GUARD_SCENARIO:-}" = handoff-async ] || exit 2 ;;
   *) exit 2 ;;
 esac
 [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
 git diff --quiet HEAD --
 export RHIZA_GUARD_SCENARIO="${RHIZA_GUARD_SCENARIO:-quorum}"
 case "$RHIZA_GUARD_SCENARIO" in
-  quorum) chaos_kind=networkchaos ;;
+  quorum|handoff-async) chaos_kind=networkchaos ;;
   restart-before-ack|restart-async) chaos_kind=podchaos ;;
   *) exit 2 ;;
 esac

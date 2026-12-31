@@ -575,8 +575,10 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			since.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, now.Sub(since).Milliseconds(), h.Reason)
 		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
+	stageStart := time.Now()
 	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
 	if err != nil {
+		logGuardCohort(ref, name, "stage_target", stageStart, err)
 		return err
 	}
 	writers.target = stage
@@ -633,18 +635,23 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 		return err
 	}
+	cohortStart := time.Now()
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+		logGuardCohort(ref, t.Ref.Name, "managed_production", cohortStart, err)
 		return err
 	}
 	pods, err := writers.verifyWriters(ctx, stage)
 	if err != nil {
+		logGuardCohort(ref, t.Ref.Name, "writer_verification", cohortStart, err)
 		scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
 		return err
 	}
 	if !embeddedGuardPodsReady(pods) {
+		logGuardCohort(ref, t.Ref.Name, "pod_readiness", cohortStart, ErrV1Alpha2BootstrapPending)
 		scheduleV1Alpha2Requeue(v1alpha2ActiveTransitionDelay)
 		return ErrV1Alpha2BootstrapPending
 	}
+	logGuardCohort(ref, t.Ref.Name, "ready", cohortStart, nil)
 	readyStart := time.Now().UTC()
 	if err := guardTargetReady(ctx, pods, t, p.Storage.AdminToken, result.Cut.Tip); err != nil {
 		logGuardPhase("target_ready", ref, t.Ref.Name, "outcome=error tip=%d elapsed_ms=%d", result.Cut.Tip, time.Since(readyStart).Milliseconds())
@@ -717,6 +724,18 @@ func refreshGuardCandidateRV(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return "", fmt.Errorf("candidate changed")
 	}
 	return dep.Metadata.ResourceVersion, nil
+}
+
+// elapsed_ms covers one attempt, not time across requeues. Correlate timestamps
+// by target to separate waiting for Pods from target_ready's voter probes.
+func logGuardCohort(ref V1Alpha2ClusterRef, target, reason string, start time.Time, err error) {
+	outcome := "ok"
+	if errors.Is(err, ErrV1Alpha2BootstrapPending) || errors.Is(err, ErrV1Alpha2ApplicationInitPending) {
+		outcome = "pending"
+	} else if err != nil {
+		outcome = "error"
+	}
+	logGuardPhase("target_cohort", ref, target, "outcome=%s reason=%s elapsed_ms=%d", outcome, reason, time.Since(start).Milliseconds())
 }
 
 func logGuardPhase(phase string, ref V1Alpha2ClusterRef, target, format string, args ...any) {
