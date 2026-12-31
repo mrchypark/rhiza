@@ -85,6 +85,11 @@ jq -n --arg image "$image" --arg ns "$TEST_NAMESPACE" --arg gate "$gate" --argjs
         readinessProbe:{httpGet:{port:8080,path:"/readyz"},periodSeconds:1}}]}}
   ]}' | k create --validate=strict -f -
 kubectl --context "$TEST_CONTEXT" -n "$TEST_NAMESPACE" wait --for=condition=Ready "pod/$gate" --timeout=90s
+ready_deadline=$(($(date +%s)+15))
+until client curl -qfsS --noproxy '*' --connect-timeout 1 --max-time 2 "http://$gate:8080/readyz" >/dev/null 2>&1; do
+  [ "$(date +%s)" -lt "$ready_deadline" ] || { echo "handoff Service $gate not reachable" >&2; exit 1; }
+  sleep 0.25
+done
 gateway() {
   k get pod "$gate" -o json | jq -ce '
     select(.status.containerStatuses[0].restartCount==0 and .status.containerStatuses[0].ready) |
