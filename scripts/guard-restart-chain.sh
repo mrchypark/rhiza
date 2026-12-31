@@ -98,7 +98,7 @@ lose_pair() {
     if jq -e '.transition!=null' "$private/source" >/dev/null; then
       stage "$hop-reservation"
       jq --arg svc "$svc_uid" --argjson rounds "$round" --argjson scaled "$scaled" '
-        {rounds:$round,scaled:$scaled,replicas,service_matches:(.transition.serviceUID==$svc),
+        {rounds:$rounds,scaled:$scaled,replicas,service_matches:(.transition.serviceUID==$svc),
          transition_fields:(.transition|keys)}' "$private/source" > "$logs/$hop-admission.json"
       [ "$round" -ge 2 ]
       [ "$scaled" = true ]

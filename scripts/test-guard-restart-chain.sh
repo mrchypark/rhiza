@@ -28,7 +28,41 @@ reservation() {
       acceptedUnpublishedTailLoss:true} else . end' | jq "$1" > "$private/source"
   chain_reservation
 }
-reservation . > "$logs/ab-reserved.json"
+reservation . > "$logs/expected-reservation.json"
+clock=2026-12-31T11:56:49.133666158Z
+# Exercise lose_pair itself, including its diagnostic jq invocation. Stub
+# only cluster operations, faults and delays; keep both admission gates.
+# shellcheck disable=SC2329
+(
+  export baseline="$logs/old.json"
+  printf '%s\n' '[{"uid":"x"},{"uid":"y"},{"uid":"z"}]' > "$baseline"
+  stage() { [ "$1" = ab-reservation ]; }
+  restart_roster() { printf '%s\n' '[{"running":true},{"running":true},{"running":true}]' > "$private/roster"; }
+  kill_pair() { [ "${round:?}" -le 2 ]; }
+  guard() { [ "$round" -eq 2 ]; }
+  sleep() { [ "$1" = 1 ]; }
+  k() {
+    case "$*" in
+      "get rhizacluster source -o json")
+        jq --argjson scaled "${scaled:?}" '
+          {metadata:{uid:"old"},spec:{replicas:(if $scaled then 4 else 3 end),automaticRecovery:"A"},
+           status:{bootstrapPlan:{members:["x","y","z"]|map({podUID:.})},
+             authority:{transition:(if $scaled then .transition else null end)}}}' "$logs/expected-reservation.json" ;;
+      "get svc rhiza-sql -o json")
+        jq -n --arg clock "$clock" '
+          {metadata:{uid:"svc",annotations:{"rhiza.mrchypark.dev/recovery-source":"old",
+            "rhiza.mrchypark.dev/quorum-lost-since":$clock}},
+           spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":"old","rhiza.mrchypark.dev/generation":"0"}}}' ;;
+      "scale rhizacluster/source --current-replicas=3 --replicas=4") [ "$round" -eq 2 ] ;;
+      *) return 1 ;;
+    esac
+  }
+  lose_pair
+  jq -se --arg clock "$clock" '
+    length==4 and .[0]==.[1] and .[2]==$clock and
+    .[3]=={rounds:2,scaled:true,replicas:4,service_matches:true,transition_fields:(.[0].transition|keys)}' \
+    "$logs/expected-reservation.json" "$logs/ab-reserved.json" "$logs/ab-suspect.json" "$logs/ab-admission.json" >/dev/null
+)
 reject wrong-service reservation '.transition.serviceUID="other"'
 reject manual reservation '.transition.manual=true'
 reject not-scaled reservation '.replicas=3'
@@ -84,8 +118,6 @@ chain_target
   reject rewritten-prefix chain_target
 )
 
-clock=2026-12-31T11:56:49.133666158Z
-printf '"%s"\n' "$clock" > "$logs/ab-suspect.json"
 src="namespace=ns cluster=source uid=old"
 incident="$src since=$clock grace_seconds=12 grace_source=profile"
 success="$src target=replacement outcome=ok operation_id=$op anchor=$digest"
