@@ -125,8 +125,14 @@ lose_pair() {
        chain_suspect > "$logs/$hop-suspect.json"; then
       # Bracket the successful scale proposal with the same live clock. It
       # can later reset as the victims restart, before sustained quorum loss.
-      guard
-      k scale "rhizacluster/$source_name" --current-replicas=3 --replicas=4
+      guard || return 1
+      # A reservation may have landed during kill_pair. Re-read after it
+      # and fence the scale against any intervening status or spec change.
+      rv=$(k get rhizacluster "$source_name" -o json | jq -er --arg uid "$uid" '
+        select(.metadata.uid==$uid and .metadata.deletionTimestamp==null and .spec.replicas==3 and
+          .status.authority!=null and .status.authority.transition==null and .status.replicaStep==null) |
+        .metadata.resourceVersion | select(type=="string" and length>0)') || return 1
+      k scale "rhizacluster/$source_name" --current-replicas=3 --resource-version="$rv" --replicas=4 || return 1
       chain_suspect > "$logs/$hop-after-scale.json" || return 1
       cmp "$logs/$hop-suspect.json" "$logs/$hop-after-scale.json" || return 1
       scaled=true

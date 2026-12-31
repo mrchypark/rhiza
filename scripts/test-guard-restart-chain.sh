@@ -43,28 +43,43 @@ clock=2026-12-31T11:56:49.133666158Z
   guard() { [ "$round" -eq 2 ]; }
   sleep() { [ "$1" = 1 ]; }
   observed=$prior
-  after=$clock
+  after=$prior
+  scale_calls=0
+  race=reserved
   k() {
     case "$*" in
       "get rhizacluster source -o json")
-        jq --argjson scaled "${scaled:?}" '
-          {metadata:{uid:"old"},spec:{replicas:(if $scaled then 4 else 3 end),automaticRecovery:"A",failureGraceSeconds:12},
+        jq --argjson scaled "${scaled:?}" --argjson round "$round" --arg race "$race" '
+          {metadata:{uid:"old",resourceVersion:(if $round==2 then "104" else "103" end)},
+           spec:{replicas:(if $scaled then 4 else 3 end),automaticRecovery:"A",failureGraceSeconds:12},
            status:{bootstrapPlan:{durability:"before-ack",members:["x","y","z"]|map({podUID:.})},
-             authority:{transition:(if $scaled then .transition else null end)}}}' "$logs/expected-reservation.json" ;;
+             authority:{transition:(if $scaled or ($round==2 and $race=="reserved") then .transition else null end)}}}' \
+          "$logs/expected-reservation.json" ;;
       "get svc rhiza-sql -o json")
         jq -n --arg clock "$observed" '
           {metadata:{uid:"svc",annotations:{"rhiza.mrchypark.dev/recovery-source":"old",
             "rhiza.mrchypark.dev/quorum-lost-since":$clock}},
            spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":"old","rhiza.mrchypark.dev/generation":"0"}}}' ;;
-      "scale rhizacluster/source --current-replicas=3 --replicas=4")
-        [ "$round" -eq 2 ] && observed=$after ;;
+      "scale rhizacluster/source "*)
+        scale_calls=$((scale_calls+1))
+        [ "$*" = "scale rhizacluster/source --current-replicas=3 --resource-version=104 --replicas=4" ] &&
+          [ "$round" -eq 2 ] && [ "$race" != conflict ] && observed=$after ;;
       *) return 1 ;;
     esac
   }
+  reject reserved-during-kill lose_pair
+  [ "$scale_calls" -eq 0 ]
+  race=conflict
+  reject scale-conflict lose_pair
+  [ "$scale_calls" -eq 1 ]
+  [ "$scaled" = false ]
+  race=none
+  after=$clock
   reject changed-during-scale lose_pair
   observed=$prior
   after=$prior
   lose_pair
+  [ "$scale_calls" -eq 3 ]
   jq -se --arg clock "$prior" '
     length==4 and .[0]==.[1] and .[2]==$clock and
     .[3]=={rounds:2,scaled:true,replicas:4,service_matches:true,transition_fields:(.[0].transition|keys)}' \
