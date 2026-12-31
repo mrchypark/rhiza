@@ -58,8 +58,19 @@ func bindBeforeAckTarget(a V1Alpha2AdmissionSnapshot, requestID, prefix, sourceR
 // The exported BeforeAck verifier contract cannot authorize losing ACKs.
 // Only the controller's versioned intent can request an Async cut.
 func (req V1Alpha2BeforeAckRequest) bindTarget(a V1Alpha2AdmissionSnapshot) (beforeAckSealRequest, error) {
-	if guardRolloutPending(a.status) {
-		return beforeAckSealRequest{}, fmt.Errorf("pending workload rollout blocks recovery")
+	state, err := readGuardRollout(a.status)
+	if err != nil {
+		return beforeAckSealRequest{}, err
+	}
+	if state.pending != "" {
+		intent, ok := req.Guards.(*guardIntent)
+		if !ok || intent.rollout != state {
+			return beforeAckSealRequest{}, fmt.Errorf("unverified pending rollout blocks recovery")
+		}
+		writers, ok := intent.guardChecks.(*guardWriters)
+		if !ok || writers.source.rollingTarget == nil || writers.source.rollingTarget.CommittedPodTemplate == nil || a.status.rolloutDigest(*writers.source.rollingTarget.CommittedPodTemplate) != state.pending {
+			return beforeAckSealRequest{}, fmt.Errorf("pending rollout template not verified")
+		}
 	}
 	if intent, ok := req.Guards.(*guardIntent); ok {
 		if intent.version == AsyncVersion && (req.RequestID != intent.requestID(req.Source) || req.Automatic != nil && !req.Automatic.Policy.AllowDataLoss) {

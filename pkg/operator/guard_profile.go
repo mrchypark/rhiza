@@ -36,14 +36,27 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		if reflect.DeepEqual(repair.Plan, saved) {
 			return true, nil
 		}
-		// Status retains only the last repair. A later ADD-first handoff must
-		// already have this voter in its source, and its terminal must retain it.
+		// Status retains only the last repair. Its handoff must identify this
+		// voter, and its terminal must retain it. The saved plan validator
+		// bounds ExpectedConfigID before the two-step ADD/REMOVE calculation.
 		if saved.Sequence != V1Alpha2RepairAddThenRemove || repair.Plan.ExpectedConfigID < saved.ExpectedConfigID+2 ||
 			!repairMatchesAuthority(repair.Plan, a.Authority()) || !slices.Equal(applied, repair.Completion.FinalVoterIDs) ||
-			repair.PreparedHandoff == nil || repair.PreparedHandoff.PreparedConfig == nil {
+			repair.PreparedHandoff == nil {
 			return false, nil
 		}
-		member, ok := repair.PreparedHandoff.PreparedConfig.MemberSet()[nodeID]
+		h := repair.PreparedHandoff
+		roster := h.PreparedConfig
+		if repair.Plan.Sequence == V1Alpha2RepairLeave {
+			if h.RemoveTerminalSlot != repair.Completion.Slot || h.RemoveTerminalHash != repair.Completion.Hash ||
+				uint64(h.Survivors.ConfigID) != repair.Completion.ConfigID {
+				return false, nil
+			}
+			roster = &h.Survivors
+		}
+		if roster == nil {
+			return false, nil
+		}
+		member, ok := roster.MemberSet()[nodeID]
 		return ok && member.WALIdentity != "" && member.PublicKey == saved.Replacement.PublicKey &&
 			member.PeerURL == saved.Replacement.PeerURL, nil
 	}

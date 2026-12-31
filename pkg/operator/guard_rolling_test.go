@@ -2,9 +2,13 @@ package operator
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
 func rollingFixture(t *testing.T) (V1Alpha2StatusSnapshot, V1Alpha2RuntimeProfile, V1Alpha2ClusterSpec, object) {
@@ -26,6 +30,96 @@ func rollingFixture(t *testing.T) (V1Alpha2StatusSnapshot, V1Alpha2RuntimeProfil
 		t.Fatal(err)
 	}
 	return s, p, spec, dep
+}
+
+// Recovery may start with a lost quorum while the Deployment still has
+// two active revisions. Neither the Pod's label nor its image is sufficient
+// on its own: the owner chain must bind it to the corresponding revision.
+func TestGuardRollingRecoveryRechecksBothReplicaSetsAndOriginalAssignment(t *testing.T) {
+	s, p, spec, dep := rollingFixture(t)
+	count := int32(3)
+	spec.Replicas = &count
+	var members []V1Alpha2BootstrapMember
+	for i := 1; i <= 3; i++ {
+		uid := fmt.Sprintf("voter%d", i)
+		members = append(members, V1Alpha2BootstrapMember{PodUID: uid, Member: quepaxa.Member{ID: mustManagedNodeID(t, uid), PeerURL: fmt.Sprintf("quic://10.1.0.%d:9443", i), PublicKey: quepaxa.PublicKey{byte(i)}}})
+	}
+	slices.SortFunc(members, func(a, b V1Alpha2BootstrapMember) int {
+		return strings.Compare(string(a.Member.ID), string(b.Member.ID))
+	})
+	plan, boot, err := BuildV1Alpha2RuntimePlan(s.ref, spec.LogicalID, "dep", p, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSpec := spec
+	newSpec.Workload.PodTemplate.Spec.Containers = sidecarContainers("example.com/new@sha256:" + strings.Repeat("a", 64))[:1]
+	next := p
+	next.WriterImage = newSpec.Workload.PodTemplate.Spec.Containers[0].Image
+	next.CommittedPodTemplate = &newSpec.Workload.PodTemplate
+	stage := guardStage{Deployment: str(nested(dep, "metadata", "name")), Spec: spec, installedProfile: &p, rollingTarget: &next, Target: V1Alpha2BeforeAckTarget{Ref: s.ref, Assignment: plan, Bootstrap: boot}}
+	oldPod, err := guardWriterTemplate(s.ref, p, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPod, err := guardWriterTemplate(s.ref, next, newSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := func(rev string) object { return object{"deployment.kubernetes.io/revision": rev} }
+	owner := func(kind, uid string) []any { return []any{object{"kind": kind, "uid": uid, "controller": true}} }
+	rs := func(uid, rev string, pod object) object {
+		return object{"metadata": object{"uid": uid, "annotations": revision(rev), "ownerReferences": owner("Deployment", "dep")}, "spec": object{"replicas": 1, "template": object{"spec": pod}}}
+	}
+	asObject(dep["metadata"])["annotations"] = revision("2")
+	asObject(nested(dep, "spec", "template"))["spec"] = newPod
+	sets := []object{rs("old", "1", oldPod), rs("new", "2", newPod)}
+	pod := guardRosterPod("voter1", "10.1.0.1")
+	asObject(pod["metadata"])["labels"] = object{guardClusterLabel: s.ref.UID, guardGenerationLabel: "0"}
+	asObject(pod["metadata"])["ownerReferences"] = owner("ReplicaSet", "old")
+	pod["spec"] = oldPod
+	k := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+		var value any
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/secrets/"+p.ProfileSecretName):
+			value = object{"immutable": true, "metadata": object{"name": p.ProfileSecretName, "uid": "original", "namespace": s.ref.Namespace}, "data": map[string][]byte{runtimeProfileKey(spec.RuntimeProfileRef): mustMarshal(p)}}
+		case strings.HasSuffix(r.URL.Path, "/deployments/"+stage.Deployment):
+			value = dep
+		case strings.HasSuffix(r.URL.Path, "/replicasets"):
+			value = object{"items": sets}
+		case strings.HasSuffix(r.URL.Path, "/pods"):
+			value = object{"items": []object{pod}}
+		default:
+			t.Fatalf("unexpected request %s", r.URL.Path)
+		}
+		return phase2Response(200, string(mustMarshal(value))), nil
+	}).Kube
+	w := guardWriters{kube: k, profile: p}
+	if got, err := w.verifySourceWriters(t.Context(), stage); err != nil || len(got) != 1 {
+		t.Fatalf("verified mixed rollout should admit DR inventory, got %d: %v", len(got), err)
+	}
+	pod["spec"] = newPod
+	if _, err := w.verifySourceWriters(t.Context(), stage); err == nil {
+		t.Fatal("new writer under old ReplicaSet accepted")
+	}
+	asObject(pod["metadata"])["ownerReferences"] = owner("ReplicaSet", "new")
+	if _, err := w.verifySourceWriters(t.Context(), stage); err != nil {
+		t.Fatal(err)
+	}
+	sets = append(sets, rs("another", "1", oldPod))
+	if _, err := w.verifySourceWriters(t.Context(), stage); err == nil {
+		t.Fatal("third active ReplicaSet accepted")
+	}
+	sets = sets[1:2]
+	w.profile = next
+	stage.Spec = newSpec
+	stage.rollingTarget = nil
+	if _, err := w.verifySourceWriters(t.Context(), stage); err != nil {
+		t.Fatalf("post-rollout DR lost original assignment: %v", err)
+	}
+	stage.installedProfile = nil
+	if _, err := w.verifySourceWriters(t.Context(), stage); err == nil {
+		t.Fatal("recomputed genesis assignment accepted")
+	}
 }
 
 func TestGuardRollingRequiresExplicitStrategyAndExclusiveAdmission(t *testing.T) {

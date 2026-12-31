@@ -20,6 +20,7 @@ type guardStage struct {
 	// A compatible rollout changes the expected Pod image, not the original
 	// Secret or the assignment that voters already opened.
 	installedProfile         *V1Alpha2RuntimeProfile
+	rollingTarget            *V1Alpha2RuntimeProfile
 	scale                    *guardScale
 	repairPreemption         *guardRepairPreemption
 	Target                   V1Alpha2BeforeAckTarget
@@ -296,16 +297,24 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		!depRevOK || !replicasOK {
 		return nil, fmt.Errorf("unverified writer deployment history")
 	}
-	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, stage.Spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(stage.Spec.RuntimeProfileRef))
+	template, err := guardWriterTemplate(ref, p, stage.Spec)
 	if err != nil {
 		return nil, err
 	}
-	if err := ApplyV1Alpha2PodTemplate(expected, stage.Spec.Workload.PodTemplate); err != nil {
-		return nil, err
-	}
-	var template object
-	if err := decodeV1Alpha2(mustMarshal(expected), &template); err != nil {
-		return nil, err
+	var previous object
+	if allowSourceReplacements && stage.rollingTarget != nil {
+		next := stage.Spec
+		next.Workload.PodTemplate = *stage.rollingTarget.CommittedPodTemplate
+		candidate, err := guardWriterTemplate(ref, *stage.rollingTarget, next)
+		if err != nil {
+			return nil, err
+		}
+		// During an authorized rollout the current revision may already
+		// contain the new application. A second active ReplicaSet must
+		// still match the previously committed revision, never a third.
+		if checkGuardPod(asObject(nested(dep, "spec", "template", "spec")), candidate) == nil {
+			previous, template = template, candidate
+		}
 	}
 	if err := checkGuardPod(asObject(nested(dep, "spec", "template", "spec")), template); err != nil {
 		return nil, err
@@ -321,7 +330,11 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	if sets.Metadata.Continue != "" || len(sets.Items) == 0 {
 		return nil, fmt.Errorf("ambiguous writer ReplicaSet")
 	}
-	rs, rsUID, err := activeGuardReplicaSet(sets.Items, plan.DeploymentUID, depRevision, depRev)
+	items, previousUID, err := separateRollingReplicaSet(sets.Items, plan.DeploymentUID, depRev, previous)
+	if err != nil {
+		return nil, err
+	}
+	rs, rsUID, err := activeGuardReplicaSet(items, plan.DeploymentUID, depRevision, depRev)
 	if err != nil {
 		return nil, err
 	}
@@ -351,6 +364,10 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	seenLearner := false
 	livePods := 0
 	for _, pod := range pods.Items {
+		expectedOwner, expectedTemplate := rsUID, template
+		if previousUID != "" && guardOwnerRefsOnly(pod, "ReplicaSet", previousUID) {
+			expectedOwner, expectedTemplate = previousUID, previous
+		}
 		uid := str(nested(pod, "metadata", "uid"))
 		ip := net.ParseIP(str(nested(pod, "status", "podIP")))
 		nodeID, idErr := opcontract.ManagedNodeID(uid)
@@ -358,13 +375,13 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		isVoter := roster[id]
 		isLearner := hasLearner && id == learnerID && !seenLearner
 		labelsOK := str(nested(pod, "metadata", "labels", guardGenerationLabel)) == "0" && str(nested(pod, "metadata", "labels", guardClusterLabel)) == ref.UID
-		ownerRefsOK := guardOwnerRefsOnly(pod, "ReplicaSet", rsUID) && labelsOK
-		ownerOK := guardOwner(pod, "ReplicaSet", rsUID) && labelsOK
+		ownerRefsOK := guardOwnerRefsOnly(pod, "ReplicaSet", expectedOwner) && labelsOK
+		ownerOK := guardOwner(pod, "ReplicaSet", expectedOwner) && labelsOK
 		isClosedReplacement := stage.repairPreemption != nil && idErr == nil && uid == stage.repairPreemption.replacementUID && id == stage.repairPreemption.replacementNode
 		phase := str(nested(pod, "status", "phase"))
 		terminatingOrTerminal := nested(pod, "metadata", "deletionTimestamp") != nil || phase == "Failed" || phase == "Succeeded"
 		if allowSourceReplacements && idErr == nil && ownerRefsOK && terminatingOrTerminal && (isVoter || isLearner || isClosedReplacement || !guardMainContainerStarted(pod)) {
-			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
+			if err := checkGuardPod(asObject(pod["spec"]), expectedTemplate); err != nil {
 				return nil, err
 			}
 			if isVoter {
@@ -379,7 +396,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 			return nil, fmt.Errorf("writer inventory incomplete")
 		}
 		if allowSourceReplacements && idErr == nil && ownerOK && ((!isVoter && !isLearner && (!guardMainContainerStarted(pod) || isClosedReplacement)) || isLearner) {
-			if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
+			if err := checkGuardPod(asObject(pod["spec"]), expectedTemplate); err != nil {
 				return nil, err
 			}
 			if isLearner {
@@ -393,7 +410,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		if idErr != nil || ip == nil || !ip.IsGlobalUnicast() || (!isVoter && !isLearner) || !ownerOK {
 			return nil, fmt.Errorf("unknown or replaced writer")
 		}
-		if err := checkGuardPod(asObject(pod["spec"]), template); err != nil {
+		if err := checkGuardPod(asObject(pod["spec"]), expectedTemplate); err != nil {
 			return nil, err
 		}
 		if isVoter {
@@ -407,6 +424,21 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		return nil, fmt.Errorf("certified writer inventory incomplete")
 	}
 	return voters, nil
+}
+
+func guardWriterTemplate(ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, spec V1Alpha2ClusterSpec) (object, error) {
+	expected, err := V1Alpha2ManagedSQLPodSpec(ref, p, spec.Workload.PodTemplate.Spec.Containers, runtimeProfileKey(spec.RuntimeProfileRef))
+	if err != nil {
+		return nil, err
+	}
+	if err := ApplyV1Alpha2PodTemplate(expected, spec.Workload.PodTemplate); err != nil {
+		return nil, err
+	}
+	var template object
+	if err := decodeV1Alpha2(mustMarshal(expected), &template); err != nil {
+		return nil, err
+	}
+	return template, nil
 }
 
 func guardMainContainerStarted(pod object) bool {

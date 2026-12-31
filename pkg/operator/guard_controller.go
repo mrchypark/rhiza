@@ -239,6 +239,7 @@ type guardChecks interface {
 // The reservation retains the original Service identity across reconciliation.
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
+	rollout      guardRollout
 	graphIndexes []opcontract.GraphNodePropertyIndex
 	archiveCodec string
 	sourcePods   []object
@@ -296,7 +297,8 @@ func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
 // These are point-in-time checks. Service, status and archive CAS operations
 // do not form one transaction. Never erase a reservation on a failed check.
 func (g *guardIntent) check(ctx context.Context, a V1Alpha2AdmissionSnapshot) error {
-	if g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
+	rollout, err := readGuardRollout(a.status)
+	if err != nil || rollout != g.rollout || g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
 		return fmt.Errorf("source or Service replaced before seal")
 	}
 	live, err := guardedService(ctx, g.kube, g.path)
@@ -391,7 +393,7 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
 	installed := p
-	if len(spec.Workload.PodTemplate.Spec.Containers)==0 {
+	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
 		return fmt.Errorf("missing guarded application container")
 	}
 	rollout, err := readGuardRollout(s)
@@ -407,9 +409,6 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
-		return err
-	}
 	if !guardSelector(svc, ref.UID) {
 		return fmt.Errorf("unexpected recovery Service selector")
 	}
@@ -422,11 +421,25 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
-	if rollout.pending != "" {
-		return reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
-	}
+	var rollingTarget *V1Alpha2RuntimeProfile
 	rolling, err := guardRollingOptIn(s)
-	if err != nil {
+	if rollout.pending != "" {
+		target, loadErr := loadRollingTemplate(ctx, k, s, installed, spec, rollout.pending)
+		if loadErr != nil {
+			return loadErr
+		}
+		if p.CommittedPodTemplate == nil || s.rolloutDigest(*p.CommittedPodTemplate) == rollout.pending {
+			return fmt.Errorf("missing or ambiguous rolling source template")
+		}
+		// A later CR edit is a separate request, not a replacement for the
+		// revision already admitted by CAS.
+		rollingTarget = &target
+		spec.Workload.PodTemplate = *target.CommittedPodTemplate
+		rolling = true
+	} else if err != nil {
+		return err
+	}
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return err
 	}
 	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
@@ -444,7 +457,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	manualRecover := str(annotations[guardManualRecover]) == ref.UID
 	if upgrade && rolling {
 		if !deferBlueGreen && !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && annotations[guardSuspect] == nil {
-			return reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
+			err := reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
+			if !errors.Is(err, errGuardRollingUnavailable) {
+				return err
+			}
+			if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+				return ErrV1Alpha2BootstrapPending
+			}
 		}
 		// Continue the in-flight recovery or membership action on the
 		// committed source. Never turn a rolling request into a DR request.
@@ -475,6 +494,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	source.installedProfile = &installed
+	source.rollingTarget = rollingTarget
 	if !hasV1Alpha2Transition(admission.Transition()) && !source.isClosedAddThenRemove() {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
@@ -510,6 +530,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	var auto *V1Alpha2AutomaticAttempt
 	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), manualRecover: manualRecover, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent.rollout = rollout
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {

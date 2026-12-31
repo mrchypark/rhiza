@@ -410,7 +410,13 @@ func installGuardServiceTransport(t *testing.T, store *operator.V1Alpha2StatusSt
 			if active != nil && *active {
 				annotations["rhiza.mrchypark.dev/quorum-lost-since"] = "2026-01-01T00:00:00Z"
 			}
-			return repairGateJSON(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "guard-service", "namespace": ref.Namespace, "uid": "guard-service-uid", "annotations": annotations}}), nil
+			return repairGateJSON(map[string]any{
+				"apiVersion": "v1", "kind": "Service",
+				"metadata": map[string]any{"name": "guard-service", "namespace": ref.Namespace, "uid": "guard-service-uid", "annotations": annotations},
+				"spec": map[string]any{"selector": map[string]string{
+					"rhiza.mrchypark.dev/cluster-uid": ref.UID, "rhiza.mrchypark.dev/generation": "0",
+				}},
+			}), nil
 		}
 		return base.RoundTrip(req)
 	})

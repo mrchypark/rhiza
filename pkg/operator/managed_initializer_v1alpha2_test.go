@@ -224,6 +224,7 @@ func testManagedCapturedKubeletObjectsReconcile(t *testing.T, nativeList bool, f
 		_ = json.Unmarshal(rawPod, &p)
 		p["securityContext"] = V1Alpha2ManagedPodSecurity()
 		p["topologySpreadConstraints"] = V1Alpha2ManagedTopology(meta.UID)
+		p["containers"].([]any)[0].(map[string]any)["lifecycle"] = guardDrainHook()
 		for _, c := range p["containers"].([]any) {
 			cm := c.(map[string]any)
 			delete(cm, "command")

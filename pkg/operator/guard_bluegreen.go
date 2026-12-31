@@ -346,6 +346,10 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		sourceAuthority: s.Authority(),
 	}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
+	intent.rollout, err = readGuardRollout(s)
+	if err != nil {
+		return err
+	}
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err

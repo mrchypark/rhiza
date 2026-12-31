@@ -107,7 +107,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return err
 	}
 	repair, hasRepair := admission.Repair()
-	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling || (hasRepair && repair.State == "Closed") {
+	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling || (hasRepair && repair.State == "Closed") || guardRolloutPending(admission.status) {
 		return nil
 	}
 	rawCluster, err := json.Marshal(snapshot.object)

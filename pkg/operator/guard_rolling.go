@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -12,8 +13,34 @@ import (
 const guardUpgradeStrategy = "rhiza.mrchypark.dev/upgrade-strategy"
 const guardRolling = "Rolling"
 
+var errGuardRollingUnavailable = errors.New("rolling deployment waiting for a healthy voter cohort")
+
 func guardDrainHook() object {
 	return object{"preStop": object{"sleep": object{"seconds": 5}}}
+}
+
+// Return only the one directly preceding, approved ReplicaSet separately.
+// All other sets still go through activeGuardReplicaSet, including the
+// single-current-revision and no-other-active-sets checks.
+func separateRollingReplicaSet(items []object, uid string, rev int, previous object) ([]object, string, error) {
+	if previous == nil {
+		return items, "", nil
+	}
+	var previousUID string
+	current := make([]object, 0, len(items))
+	for _, rs := range items {
+		revision, ok := parseGuardRevision(str(nested(rs, "metadata", "annotations", "deployment.kubernetes.io/revision")))
+		if !ok || revision != rev-1 || checkGuardPod(asObject(nested(rs, "spec", "template", "spec")), previous) != nil {
+			current = append(current, rs)
+			continue
+		}
+		owner := str(nested(rs, "metadata", "uid"))
+		if previousUID != "" || owner == "" || !guardOwner(rs, "Deployment", uid) || nested(rs, "spec", "replicas") == nil {
+			return nil, "", fmt.Errorf("ambiguous previous writer revision")
+		}
+		previousUID = owner
+	}
+	return current, previousUID, nil
 }
 
 // Only digests enter the status CAS. The immutable target profile retains
@@ -91,7 +118,7 @@ func stableRollingDeployment(dep object, s V1Alpha2StatusSnapshot, voters int) b
 	want := int64(voters)
 	name, err := V1Alpha2GenesisDeploymentName(s.ref.UID)
 	return err == nil && voters >= 3 && voters <= 64 && guardOwner(dep, "RhizaCluster", s.ref.UID) &&
-		dep["kind"]=="Deployment" && dep["apiVersion"]=="apps/v1" && meta["namespace"]==s.ref.Namespace && meta["name"]==name &&
+		dep["kind"] == "Deployment" && dep["apiVersion"] == "apps/v1" && meta["namespace"] == s.ref.Namespace && meta["name"] == name &&
 		meta["uid"] == s.Authority().Binding.DeploymentUID && str(meta["resourceVersion"]) != "" &&
 		number(meta["generation"]) > 0 && number(status["observedGeneration"]) == number(meta["generation"]) &&
 		spec["paused"] != true && managedRolloutStrategyMatches(mustMarshal(spec["strategy"])) &&
@@ -125,12 +152,12 @@ func verifyRollingVoters(ctx context.Context, k *Kubernetes, stage guardStage, p
 }
 
 // A successful reservation is not an application transition. Writes and
-// replacement repairs remain enabled; scaling and recovery wait for the CAS
-// recording the final certified, healthy roster.
+// replacement repairs remain enabled. An emergency can still preempt the
+// rollout using the two verified templates; scaling must wait.
 func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2AdmissionSnapshot, installed, current V1Alpha2RuntimeProfile, spec V1Alpha2ClusterSpec, state guardRollout, svc object) error {
 	s := a.status
-	if _,pending:=a.Pending(); pending || s.replicaStep != nil || s.replicaCheck != nil || hasV1Alpha2Transition(a.Transition()) || a.SQLReservationsClosed() {
-		return ErrV1Alpha2BootstrapPending
+	if _, pending := a.Pending(); pending || s.replicaStep != nil || s.replicaCheck != nil || hasV1Alpha2Transition(a.Transition()) || a.SQLReservationsClosed() {
+		return errGuardRollingUnavailable
 	}
 	stage, err := guardSourceStage(s, spec, installed)
 	if err != nil {
@@ -145,14 +172,15 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 	voters := len(guardExpectedVoterIDs(stage.Target))
 	if !stableRollingDeployment(dep, s, voters) {
 		scheduleV1Alpha2Requeue(time.Second)
-		return ErrV1Alpha2BootstrapPending
+		return errGuardRollingUnavailable
 	}
 	if state.pending != "" {
-		next, err := loadRollingTemplate(ctx, k, s, installed, spec, state.pending)
-		if err != nil {
-			return err
+		if len(spec.Workload.PodTemplate.Spec.Containers) == 0 || s.rolloutDigest(spec.Workload.PodTemplate) != state.pending {
+			return fmt.Errorf("guarded rolling revision changed")
 		}
-		spec.Workload.PodTemplate = *next.CommittedPodTemplate
+		next := current
+		next.WriterImage = spec.Workload.PodTemplate.Spec.Containers[0].Image
+		next.CommittedPodTemplate = &spec.Workload.PodTemplate
 		var live managedDeploymentTemplate
 		if json.Unmarshal(mustMarshal(nested(dep, "spec", "template")), &live) != nil {
 			return fmt.Errorf("invalid rolling Deployment template")
@@ -164,6 +192,9 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 		if !changed {
 			stage.Spec = spec
 			if err := verifyRollingVoters(ctx, k, stage, next); err != nil {
+				if errors.Is(err, ErrV1Alpha2BootstrapPending) {
+					return errGuardRollingUnavailable
+				}
 				return err
 			}
 			_, _, err = updateV1Alpha2Admission(ctx, s.store, a, func(auth map[string]json.RawMessage) {
@@ -182,6 +213,9 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 	}
 	stage.Spec = old
 	if err := verifyRollingVoters(ctx, k, stage, current); err != nil {
+		if errors.Is(err, ErrV1Alpha2BootstrapPending) {
+			return errGuardRollingUnavailable
+		}
 		return err
 	}
 	digest := s.rolloutDigest(spec.Workload.PodTemplate)
@@ -190,10 +224,28 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 		return err
 	}
 	if state.pending == "" {
-		if err := ensureNoPVCTargetProfileSecret(ctx, k, s.ref, runtimeProfileKey(spec.RuntimeProfileRef), next); err != nil {
+		key := runtimeProfileKey(spec.RuntimeProfileRef)
+		// Genesis has no retained template. Persist its independently verified
+		// baseline before a mixed ReplicaSet can obscure the old revision.
+		if current.CommittedPodTemplate == nil {
+			state.committed = s.rolloutDigest(old.Workload.PodTemplate)
+			_, baseline, _, err := plannedNoPVCBlueGreenTarget(old, old, current, state.committed)
+			if err != nil {
+				return err
+			}
+			if err := ensureNoPVCTargetProfileSecret(ctx, k, s.ref, key, baseline); err != nil {
+				return err
+			}
+		}
+		if err := ensureNoPVCTargetProfileSecret(ctx, k, s.ref, key, next); err != nil {
 			return err
 		}
-		_, _, err = updateV1Alpha2Admission(ctx, s.store, a, func(auth map[string]json.RawMessage) { auth["guardRolloutPending"] = mustMarshal(digest) })
+		_, _, err = updateV1Alpha2Admission(ctx, s.store, a, func(auth map[string]json.RawMessage) {
+			if state.committed != "" {
+				auth["guardRollout"] = mustMarshal(state.committed)
+			}
+			auth["guardRolloutPending"] = mustMarshal(digest)
+		})
 		if err == nil {
 			scheduleV1Alpha2Requeue(v1alpha2ImmediateRequeueDelay)
 			return ErrV1Alpha2BootstrapPending
@@ -208,9 +260,13 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 	if nested(live, "metadata", "uid") != nested(svc, "metadata", "uid") || nested(live, "metadata", "resourceVersion") != nested(svc, "metadata", "resourceVersion") || !guardSelector(live, s.ref.UID) {
 		return fmt.Errorf("Service changed before rolling deployment")
 	}
-	latest, err := s.store.Load(ctx,s.ref)
-	if err!=nil { return err }
-	if latest.ResourceVersion()!=s.ResourceVersion() { return ErrV1Alpha2StatusConflict }
+	latest, err := s.store.Load(ctx, s.ref)
+	if err != nil {
+		return err
+	}
+	if latest.ResourceVersion() != s.ResourceVersion() {
+		return ErrV1Alpha2StatusConflict
+	}
 	next.ProfileSecretName = installed.ProfileSecretName
 	workload := asObject(dep["spec"])
 	if err := setManagedUpgradeTemplate(s.ref, next, spec, workload); err != nil {
