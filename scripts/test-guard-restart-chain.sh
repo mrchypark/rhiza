@@ -54,7 +54,8 @@ jq -n --arg digest "$digest" --arg op "$op" '
     status:{applicationInit:{plan:{assignmentID:("guard-v1-"+$digest)}},
       bootstrapPlan:{durability:"async",members:["a","b","c"]|map({podUID:.})},
       authority:{evidence:{Anchor:$digest}},
-      recoveryHistory:[{sourceUID:"old",targetUID:"new",anchor:$digest,operationID:$op}]}}]}' > "$logs/clusters"
+      recoveryHistory:[{sourceUID:"old",targetUID:"new",anchor:$digest,operationID:$op,
+        completedAt:"2026-12-31T11:57:04Z"}]}}]}' > "$logs/clusters"
 jq -n --arg digest "$digest" '
   {metadata:{uid:"svc",annotations:{"rhiza.mrchypark.dev/recovery-cutover":$digest}},
    spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":"new","rhiza.mrchypark.dev/generation":"0"}}}' > "$logs/service"
@@ -69,26 +70,55 @@ reject missing-anchor chain_target
 filter=.
 chain_switched
 chain_target
+(
+  hop='bc' uid=new target=third
+  cp "$logs/ab-new.json" "$logs/bc-new.json"
+  jq '.transition.targetClusterUID="third" | .transition.operationID|=sub("1$";"2")' \
+    "$logs/ab-reserved.json" > "$logs/bc-reserved.json"
+  successor='.items+=[.items[1]] | .items[2].metadata.uid="third" |
+    .items[2].status.recoveryHistory |= .+[ (.[0] | .sourceUID="new" | .targetUID="third" |
+      .operationID|=sub("1$";"2") | .completedAt="2026-12-31T11:58:04Z") ]'
+  filter="$successor"
+  chain_target
+  filter="$successor | .items[2].status.recoveryHistory[0].completedAt=\"2026-12-31T11:57:05Z\""
+  reject rewritten-prefix chain_target
+)
 
 clock=2026-12-31T11:56:49.133666158Z
 printf '"%s"\n' "$clock" > "$logs/ab-suspect.json"
 src="namespace=ns cluster=source uid=old"
 incident="$src since=$clock grace_seconds=12 grace_source=profile"
 success="$src target=replacement outcome=ok operation_id=$op anchor=$digest"
-printf 'GUARD_RECOVERY_PHASE ts=%s phase=%s\n' "$clock" "quorum_suspect_started $incident" \
-  "$clock" "grace_expired $incident" "$clock" "fenced $success tip=6" \
-  "$clock" "cutover $success" "$clock" "manual_recovery_requested namespace=ns cluster=source uid=other" > "$logs/events"
-edit='5s/uid=other/uid=old/'
+prior=2026-12-31T11:56:30Z
+printf 'GUARD_RECOVERY_PHASE ts=%s phase=%s\n' \
+  "$prior" "quorum_suspect_started $src since=$prior grace_seconds=12" \
+  2026-12-31T11:56:31Z "quorum_suspect_reset $src previous_since=$prior" \
+  "$clock" "quorum_suspect_started $incident" \
+  2026-12-31T11:57:01.133666158Z "grace_expired $incident elapsed_ms=12000" \
+  2026-12-31T11:57:02Z "fenced $success tip=6" \
+  2026-12-31T11:57:03Z "cutover $success" \
+  2026-12-31T11:57:04Z "manual_recovery_requested namespace=ns cluster=source uid=other" > "$logs/events"
+edit='7s/uid=other/uid=old/'
 reject manual-attempt chain_phases
-edit='2d'
+edit="2s/previous_since=$prior/previous_since=$clock/"
+reject current-reset chain_phases
+edit='2s/previous_since=/unknown=/'
+reject missing-reset-clock chain_phases
+edit='2s/previous_since=/unknown=/;2s/uid=old/uid=other/'
+chain_phases
+edit='4d'
 reject no-grace chain_phases
-edit='2s/since=/previous_since=/'
+edit="4s/since=$clock/since=$prior/"
 reject stale-clock chain_phases
-edit='3s/uid=old/uid=other/'
+edit='4s/elapsed_ms=12000/elapsed_ms=11999/'
+reject short-grace chain_phases
+edit='4s/elapsed_ms=12000//'
+reject missing-elapsed chain_phases
+edit='5s/uid=old/uid=other/'
 reject foreign-seal chain_phases
-edit='4s/operation_id=/other=/'
+edit='6s/operation_id=/other=/'
 reject foreign-cutover chain_phases
-edit='4s/anchor=/other=/'
+edit='6s/anchor=/other=/'
 reject foreign-anchor chain_phases
 edit=''
 chain_phases
@@ -104,12 +134,12 @@ ack graph-ack-c 7
 export graph='[["a"],["b"]]'
 durability=before-ack
 reject lost-before-ack chain_published 2>/dev/null
-edit='3s/tip=6/tip=7/'
+edit='5s/tip=6/tip=7/'
 chain_phases
 chain_published > "$logs/cut"
 jq -e '.graph==[["a"],["b"],["c"]] and (.unpublished_tail|not)' "$logs/cut" >/dev/null
 durability=async
-edit='3s/tip=6/tip=5/'
+edit='5s/tip=6/tip=5/'
 chain_phases
 reject missing-index-prerequisite chain_published 2>/dev/null
 edit=''

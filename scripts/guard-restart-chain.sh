@@ -140,7 +140,12 @@ chain_switched() {
 chain_target() {
   # The successor records recoveryHistory on its first selected scan, not
   # atomically with the Service PUT. Wait for the exact reserved handoff.
+  prior_history='[]'
+  if [ "$hop" = bc ]; then
+    prior_history=$(jq -cer '.history|select(length==1)' "$logs/ab-target.json") || return 1
+  fi
   k get rhizaclusters -o json | jq -e --arg target "$target" --arg source "$uid" --arg hop "$hop" \
+    --argjson prior "$prior_history" \
     --arg mode "$durability" --slurpfile new "$logs/$hop-new.json" --slurpfile reserved "$logs/$hop-reserved.json" '
     $reserved[0].transition as $t | (if $hop=="ab" then 1 else 2 end) as $n |
     .items | select(length==($n+1)) | .[] |
@@ -148,9 +153,9 @@ chain_target() {
       .status.replicaStep==null and .status.authority.transition==null and
       .status.applicationInit.plan.assignmentID==$t.targetAssignment and .status.bootstrapPlan.durability==$mode and
       ([.status.bootstrapPlan.members[].podUID]|sort)==($new[0]|map(.uid)|sort) and
-      (.status.recoveryHistory|length)==$n) |
+      (.status.recoveryHistory|length)==$n and .status.recoveryHistory[:-1]==$prior) |
     .status.recoveryHistory[-1] as $last |
-    {name:.metadata.name,uid:.metadata.uid,anchor:.status.authority.evidence.Anchor} |
+    {name:.metadata.name,uid:.metadata.uid,anchor:.status.authority.evidence.Anchor,history:.status.recoveryHistory} |
     select((.anchor//""|test("^[a-f0-9]{64}$")) and .anchor==$last.anchor and
       $last.sourceUID==$source and $last.targetUID==$target and $last.operationID==$t.operationID and
       $last.planned!=true)' > "$logs/$hop-target.json"
@@ -165,15 +170,17 @@ chain_phases() {
     --slurpfile new "$logs/$hop-target.json" '
     $reserved[0].transition.operationID as $id |
     [inputs|select(contains("GUARD_RECOVERY_PHASE ")) |
-      [scan(" (phase|namespace|cluster|uid|target|since|grace_seconds|operation_id|outcome|anchor|tip)=([^ ]+)") |
+      [scan(" (phase|namespace|cluster|uid|target|since|previous_since|grace_seconds|elapsed_ms|operation_id|outcome|anchor|tip)=([^ ]+)") |
        {key:.[0],value:.[1]}] | from_entries |
       select(.uid==$uid and .namespace==$ns and .cluster==$source)] |
-    def incident: .since==$clock[0] and .grace_seconds=="12";
+    def incident: .since!=null and .since==$clock[0] and .grace_seconds=="12";
+    def elapsed: (.elapsed_ms//"") | test("^[0-9]+$") and tonumber>=12000;
     def success: .outcome=="ok" and .target==$new[0].name and .operation_id==$id and .anchor==$new[0].anchor;
     (map(select(.phase=="fenced" and success)|.tip)|unique) as $tips |
-    map(if .phase=="manual_recovery_requested" or .phase=="quorum_suspect_reset" then "reject"
+    map(if .phase=="manual_recovery_requested" then "reject"
+        elif .phase=="quorum_suspect_reset" and (.previous_since==null or .previous_since==$clock[0]) then "reject"
         elif .phase=="quorum_suspect_started" and incident then "start"
-        elif .phase=="grace_expired" and incident then "expired"
+        elif .phase=="grace_expired" and incident then (if elapsed then "expired" else "reject" end)
         elif .phase=="fenced" and success then "seal"
         elif .phase=="cutover" and success then "switch" else empty end) |
     {events:.[-16:], rejected:(index("reject")!=null), ordered:(index("start")!=null and
