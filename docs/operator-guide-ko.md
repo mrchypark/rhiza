@@ -202,6 +202,7 @@ spec:
 
 **Rolling 전제 조건**
 
+- Rolling은 현재 합의에 참여하는 voter가 3~63개일 때만 시작합니다. 교체 중 새 voter를 먼저 추가한 뒤 이전 voter를 제외하므로 한 자리가 필요합니다. 64개 구성에서는 BlueGreen을 선택하거나 먼저 63개로 축소하고 실제 멤버십 변경이 끝난 뒤 배포하세요. `spec.replicas`를 바꾸는 것만으로는 축소가 완료되지 않습니다.
 - 새 운영자가 만든 NoPVC GuardOnly 클러스터에서 프로필의 `Storage.enable_reconfiguration`을 켭니다. 기존 모든 voter가 Ready이고, 인증된 복구 프로브가 동일한 쿼럼 구성과 Pod별 피어 주소를 보고해야 합니다. 첫 앱 이름, 피어 포트와 앱 HTTP 포트를 유지합니다.
 - 운영자가 앱 컨테이너에 넣는 `lifecycle.preStop.sleep.seconds: 5`를 Kubernetes가 지원해야 합니다. 이전 버전에서 생성한 Pod에 이 훅이 없으면 먼저 BlueGreen으로 새 세대를 만드세요. 사용자가 직접 수명 주기 훅을 추가하지 않습니다.
 - 앱의 준비 검사는 새 Pod가 쿼럼에 정식 편입되고 실제 요청을 처리할 수 있을 때만 성공해야 합니다. 단순히 HTTP 서버가 켜진 것만 확인하는 검사는 사용할 수 없습니다. `maxSurge: 0`, `maxUnavailable: 1`, `minReadySeconds: 5`를 사용합니다. 5초는 엔드포인트 변경 전파를 기다리는 여유 시간이지 합의 완료 증거가 아닙니다.

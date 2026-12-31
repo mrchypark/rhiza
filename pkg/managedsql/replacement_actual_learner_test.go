@@ -605,6 +605,13 @@ func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context
 		// endpoint at the committed ADD configuration; ReplaceVoter below still
 		// performs its own excluded-old quorum check before REMOVE.
 		waitConfig2ReadIndex(committed.Current)
+		assertAdmissionClosed := func(stage string) {
+			t.Helper()
+			if err := learner.Ready(ctx); err == nil || !strings.Contains(err.Error(), "initial admission has pending control or closed repair") {
+				t.Fatalf("%s: replacement Host.Ready = %v, want closed repair rejection", stage, err)
+			}
+		}
+		assertAdmissionClosed("C+1 after ADD")
 		if err := hosts[0].ReplaceVoter(ctx, plan); err == nil || rejectFinish.Load() {
 			t.Fatalf("expected injected final completion failure after resume from actual ADD terminal: %v", err)
 		}
@@ -617,6 +624,7 @@ func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context
 		if !ok || closedRecord.State != "Closed" || closedRecord.AddCompletion == nil || closedRecord.AddCompletion.ConfigID != plan.ExpectedConfigID+1 || snapshotErr != nil || uint64(committed.Current.ConfigID) != plan.ExpectedConfigID+2 {
 			t.Fatalf("injection did not preserve Closed after actual ADD: state=%s config=%d err=%v", closedRecord.State, committed.Current.ConfigID, snapshotErr)
 		}
+		assertAdmissionClosed("C+2 before completion CAS")
 		if err := hosts[0].ReplaceVoter(ctx, plan); err != nil {
 			t.Fatalf("resume exact committed ADD without repeating REMOVE: %v", err)
 		}
@@ -628,6 +636,9 @@ func runReplaceVoterWithStartup(t *testing.T, beforeRetainedRestart func(context
 	record, ok := after.Repair()
 	if !ok || record.State != "Completed" || !reflect.DeepEqual(record.Plan, plan) || record.AddCompletion == nil || record.AddCompletion.ConfigID != plan.ExpectedConfigID+1 || record.Completion == nil || record.Completion.ConfigID != plan.ExpectedConfigID+2 || record.Completion.Slot <= record.AddCompletion.Slot {
 		t.Fatalf("actual repair not completed: %+v", record)
+	}
+	if !freshCall {
+		awaitPublicInternalReady(t, ctx, learner)
 	}
 	if verifyStartup != nil {
 		verifyStartup(learner)

@@ -14,6 +14,7 @@ const guardUpgradeStrategy = "rhiza.mrchypark.dev/upgrade-strategy"
 const guardRolling = "Rolling"
 
 var errGuardRollingUnavailable = errors.New("rolling deployment waiting for a healthy voter cohort")
+var errGuardRollingCapacity = errors.New("ADD-first rolling requires at most 63 voters; scale down first or select BlueGreen")
 
 func guardDrainHook() object {
 	return object{"preStop": object{"sleep": object{"seconds": 5}}}
@@ -117,7 +118,7 @@ func stableRollingDeployment(dep object, s V1Alpha2StatusSnapshot, voters int) b
 	meta, spec, status := asObject(dep["metadata"]), asObject(dep["spec"]), asObject(dep["status"])
 	want := int64(voters)
 	name, err := V1Alpha2GenesisDeploymentName(s.ref.UID)
-	return err == nil && voters >= 3 && voters <= 64 && guardOwner(dep, "RhizaCluster", s.ref.UID) &&
+	return err == nil && voters >= 3 && voters < 64 && guardOwner(dep, "RhizaCluster", s.ref.UID) &&
 		dep["kind"] == "Deployment" && dep["apiVersion"] == "apps/v1" && meta["namespace"] == s.ref.Namespace && meta["name"] == name &&
 		meta["uid"] == s.Authority().Binding.DeploymentUID && str(meta["resourceVersion"]) != "" &&
 		number(meta["generation"]) > 0 && number(status["observedGeneration"]) == number(meta["generation"]) &&
@@ -158,6 +159,16 @@ func reconcileGuardRollout(ctx context.Context, k *Kubernetes, a V1Alpha2Admissi
 	s := a.status
 	if _, pending := a.Pending(); pending || s.replicaStep != nil || s.replicaCheck != nil || hasV1Alpha2Transition(a.Transition()) || a.SQLReservationsClosed() {
 		return errGuardRollingUnavailable
+	}
+	// ADD-first temporarily certifies one extra voter. Both the repair
+	// handoff and addCompletion.finalVoterIDs are bounded to 64. Check the
+	// actual roster, not an unapproved /scale proposal, before any writes.
+	ids, err := s.AppliedVoterIDs()
+	if err != nil {
+		return err
+	}
+	if len(ids) >= 64 {
+		return errGuardRollingCapacity
 	}
 	stage, err := guardSourceStage(s, spec, installed)
 	if err != nil {

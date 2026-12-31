@@ -2,12 +2,14 @@ package operator
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -169,6 +171,90 @@ func TestGuardRollingRequiresStableDeployment(t *testing.T) {
 			t.Errorf("accepted %s.%s=%v", change.field, change.key, change.value)
 		}
 		obj[change.key] = previous
+	}
+}
+
+func TestGuardRollingRefuses64VoterAddFirst(t *testing.T) {
+	s, p, spec, dep := rollingFixture(t)
+	proposed := int32(63)
+	spec.Replicas = &proposed
+	for i := 0; i < 64; i++ {
+		s.appliedVoterIDs = append(s.appliedVoterIDs, types.NodeID(fmt.Sprintf("m%02d", i)))
+	}
+	// No Kubernetes client: the refusal must happen before reserving the
+	// rollout or changing even a single Pod of the 64-voter cohort.
+	if err := reconcileGuardRollout(t.Context(), nil, V1Alpha2AdmissionSnapshot{status: s}, p, p, spec, guardRollout{}, nil); !errors.Is(err, errGuardRollingCapacity) {
+		t.Fatalf("64 applied voters with 63 proposed: %v", err)
+	}
+	for _, size := range []int{63, 64} {
+		asObject(dep["spec"])["replicas"] = float64(size)
+		for _, key := range []string{"replicas", "updatedReplicas", "readyReplicas", "availableReplicas"} {
+			asObject(dep["status"])[key] = float64(size)
+		}
+		if stableRollingDeployment(dep, s, size) != (size == 63) {
+			t.Fatalf("%d voters: incorrect rolling capacity", size)
+		}
+	}
+	// At 63, the intermediate 64-voter roster remains valid for DR.
+	s.appliedVoterIDs = s.appliedVoterIDs[:63]
+	final := append(slices.Clone(s.appliedVoterIDs[1:]), "new")
+	s.repair = &V1Alpha2RepairRecord{State: "Closed", Plan: V1Alpha2RepairPlan{
+		Sequence: V1Alpha2RepairAddThenRemove, OldNodeID: s.appliedVoterIDs[0],
+		Replacement: V1Alpha2RepairMember{PodUID: "new", NodeID: "new"}, FinalVoterIDs: final,
+	}}
+	rp, err := guardRepairPreemptionState(s)
+	if err != nil || len(rp.mid) != 64 || len(rp.final) != 63 {
+		t.Fatalf("63→64→63 recovery preemption: %v", err)
+	}
+}
+
+func TestGuardRollingAdmissionReadback(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prune=%t", prune), func(t *testing.T) {
+			p := testGuardProfile()
+			live := seededManagedClusterJSON(t, "", p.WriterImage)
+			store := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/rhizaclusters/"+phase2Ref.Name):
+				case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/status"):
+					var obj object
+					if err := json.NewDecoder(r.Body).Decode(&obj); err != nil {
+						t.Fatal(err)
+					}
+					asObject(obj["metadata"])["resourceVersion"] = "next"
+					if prune {
+						delete(asObject(nested(obj, "status", "authority")), "guardRolloutPending")
+					}
+					live = mustMarshal(obj)
+				default:
+					t.Fatalf("unreserved Deployment access %s %s", r.Method, r.URL.Path)
+				}
+				return phase2Response(200, string(live)), nil
+			})
+			a, err := LoadV1Alpha2Admission(t.Context(), store, phase2Ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := hashJSON("revision")
+			next, obs, err := updateV1Alpha2Admission(t.Context(), store, a, func(auth map[string]json.RawMessage) {
+				auth["guardRolloutPending"] = mustMarshal(digest)
+			})
+			if prune {
+				if !errors.Is(err, ErrV1Alpha2StatusOutcomeUnknown) || obs == V1Alpha2CASApplied {
+					t.Fatal("pruned approval accepted")
+				}
+				return
+			}
+			if err != nil || obs != V1Alpha2CASApplied || !guardRolloutPending(next.status) {
+				t.Fatalf("missing readback: %v, %v", obs, err)
+			}
+			if err := ReconcileV1Alpha2ManagedImageUpgrade(t.Context(), store.Kube, phase2Ref, p); err != nil {
+				t.Fatal(err)
+			}
+			if err := (&guardIntent{sourceAuthority: a.Authority(), sourceSpec: a.status.object["spec"]}).check(t.Context(), next); err == nil {
+				t.Fatal("stale DR approval accepted")
+			}
+		})
 	}
 }
 

@@ -458,10 +458,13 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if upgrade && rolling {
 		if !deferBlueGreen && !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && annotations[guardSuspect] == nil {
 			err := reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
-			if !errors.Is(err, errGuardRollingUnavailable) {
+			switch {
+			case errors.Is(err, errGuardRollingCapacity):
+				// Refuse this rollout, but keep DR and an explicit scale-down live.
+				log.Printf("guarded rollout blocked for %s/%s: %v", ref.Namespace, ref.Name, err)
+			case !errors.Is(err, errGuardRollingUnavailable):
 				return err
-			}
-			if spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
+			case spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B":
 				return ErrV1Alpha2BootstrapPending
 			}
 		}

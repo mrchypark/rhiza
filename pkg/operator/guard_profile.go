@@ -28,37 +28,15 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 			return true, nil
 		}
 		repair, ok := a.Repair()
-		if !ok || repair.State != "Completed" || repair.Completion == nil || repair.Completion.Kind != "Terminal" ||
+		if !ok || !repairMatchesAuthority(repair.Plan, a.Authority()) ||
 			saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) ||
 			!repairMatchesAuthority(saved, a.Authority()) || validateV1Alpha2RepairPlan(a.status, saved, false) != nil {
 			return false, nil
 		}
 		if reflect.DeepEqual(repair.Plan, saved) {
-			return true, nil
+			return repair.State == "Completed" && repair.Completion != nil && repair.Completion.Kind == "Terminal", nil
 		}
-		// Status retains only the last repair. Its handoff must identify this
-		// voter, and its terminal must retain it. The saved plan validator
-		// bounds ExpectedConfigID before the two-step ADD/REMOVE calculation.
-		if saved.Sequence != V1Alpha2RepairAddThenRemove || repair.Plan.ExpectedConfigID < saved.ExpectedConfigID+2 ||
-			!repairMatchesAuthority(repair.Plan, a.Authority()) || !slices.Equal(applied, repair.Completion.FinalVoterIDs) ||
-			repair.PreparedHandoff == nil {
-			return false, nil
-		}
-		h := repair.PreparedHandoff
-		roster := h.PreparedConfig
-		if repair.Plan.Sequence == V1Alpha2RepairLeave {
-			if h.RemoveTerminalSlot != repair.Completion.Slot || h.RemoveTerminalHash != repair.Completion.Hash ||
-				uint64(h.Survivors.ConfigID) != repair.Completion.ConfigID {
-				return false, nil
-			}
-			roster = &h.Survivors
-		}
-		if roster == nil {
-			return false, nil
-		}
-		member, ok := roster.MemberSet()[nodeID]
-		return ok && member.WALIdentity != "" && member.PublicKey == saved.Replacement.PublicKey &&
-			member.PeerURL == saved.Replacement.PeerURL, nil
+		return guardRetainedVoterRestart(a.status.appliedVoterIDs, repair, saved), nil
 	}
 	step, active, err := a.ReplicaStep()
 	if err != nil {
@@ -66,6 +44,64 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 	}
 	repair, repairOK := a.Repair()
 	return guardScaleRepairAuthorizedState(applied, step, active, repair, repairOK, saved, nodeID), nil
+}
+
+// A later repair replaces the status record, not the immutable local adoption.
+// Require an explicit certified roster (not bootstrap fallback) and a voter
+// retained by the later plan. Both plans passed the bounded config ID check.
+func guardRetainedVoterRestart(applied []opcontract.NodeID, r V1Alpha2RepairRecord, saved V1Alpha2RepairPlan) bool {
+	id := saved.Replacement.NodeID
+	if saved.Sequence != V1Alpha2RepairAddThenRemove || r.Plan.ExpectedConfigID < saved.ExpectedConfigID+2 ||
+		!slices.Contains(applied, id) || !slices.Contains(r.Plan.FinalVoterIDs, id) || r.Plan.Replacement.NodeID == id {
+		return false
+	}
+	h := r.PreparedHandoff
+	switch r.State {
+	case "Completed":
+		if r.Completion == nil || r.Completion.Kind != "Terminal" || !slices.Equal(applied, r.Completion.FinalVoterIDs) {
+			return false
+		}
+	case "Closed", "Aborted":
+		if r.State == "Aborted" && (r.Completion == nil || r.Completion.Kind != "Abort" ||
+			r.Completion.ConfigID != r.Plan.ExpectedConfigID || r.AddCompletion != nil) {
+			return false
+		}
+		// Before the handoff the surviving peer can be required to form the
+		// quorum that publishes it. Verify the exact pre-operation roster.
+		source := slices.Clone(r.Plan.FinalVoterIDs)
+		if r.Plan.Sequence != V1Alpha2RepairLeave {
+			source = slices.DeleteFunc(source, func(v opcontract.NodeID) bool { return v == r.Plan.Replacement.NodeID })
+		}
+		if r.Plan.Sequence != V1Alpha2RepairAdd {
+			source = append(source, r.Plan.OldNodeID)
+			slices.Sort(source)
+		}
+		if !slices.Equal(applied, source) {
+			return false
+		}
+		if h == nil {
+			return r.State == "Closed" && r.Completion == nil && r.AddCompletion == nil
+		}
+	default:
+		return false
+	}
+	if h == nil {
+		return false
+	}
+	roster := h.PreparedConfig
+	if r.Plan.Sequence == V1Alpha2RepairLeave {
+		if r.Completion != nil && (h.RemoveTerminalSlot != r.Completion.Slot || h.RemoveTerminalHash != r.Completion.Hash ||
+			uint64(h.Survivors.ConfigID) != r.Completion.ConfigID) {
+			return false
+		}
+		roster = &h.Survivors
+	}
+	if roster == nil {
+		return false
+	}
+	member, ok := roster.MemberSet()[id]
+	return ok && member.WALIdentity != "" && member.PublicKey == saved.Replacement.PublicKey &&
+		member.PeerURL == saved.Replacement.PeerURL
 }
 
 func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) bool {
