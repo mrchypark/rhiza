@@ -1,8 +1,8 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.55.2과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+이 안내서는 운영자 `0.1.x`와 `rhiza.mrchypark.dev/v1alpha2` API를 기준으로 합니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.55.2으로 맞추세요.
+운영자와 코어는 따로 릴리스합니다. [Chart.yaml](../deploy/helm/rhiza-operator/Chart.yaml)의 `version`은 Helm 차트 버전이고 `appVersion`은 같은 버전에 `v`를 붙인 운영자 이미지 태그입니다. [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment`에 사용할 코어 버전은 [호환성 표](../deploy/operator/compatibility.json)에서 확인하세요. 운영자 `0.1.x`는 코어 `0.55.x`와 `0.56.x`를 지원합니다.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
