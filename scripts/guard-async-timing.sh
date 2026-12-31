@@ -107,7 +107,7 @@ observed_switch() {
 }
 
 measure_handoff() {
-  jq -e '.transition.manual==false and .transition.guardVersion=="async-v1" and
+  jq -e --arg svc "$svc_uid" '.transition.serviceUID==$svc and .transition.guardVersion=="async-v1" and
     .transition.durability=="async" and .transition.acceptedUnpublishedTailLoss==true' "$logs/reserved.json" >/dev/null
   stage observed-cutover
   wait_for 170 observed_switch
@@ -123,13 +123,20 @@ measure_handoff() {
 guard_phases() {
   k logs deployment/rhiza-operator -c operator |
     jq -Rn --arg uid "$uid" '[inputs|select(contains("GUARD_RECOVERY_PHASE ") and contains("uid="+$uid+" ")) |
-      [scan(" (ts|phase|elapsed_ms|grace_seconds|grace_source|outcome|reason|since|previous_since|deadline)=([a-zA-Z0-9.:_-]+)") |
+      [scan(" (ts|phase|operation_id|elapsed_ms|grace_seconds|grace_source|outcome|reason|since|previous_since|deadline)=([a-zA-Z0-9.:_/-]+)") |
        {key:.[0],value:.[1]}] | from_entries]'
 }
 
 handoff_summary() {
   guard_phases > "$logs/guard-phases.json"
-  jq -e 'any(.[];.phase=="cutover" and .outcome=="ok") and any(.[];.phase=="fenced")' "$logs/guard-phases.json" >/dev/null
+  # The reservation has no manual flag. Prove automatic admission from
+  # source logs, then bind both the seal and the cutover to this reservation.
+  jq -e --slurpfile reserved "$logs/reserved.json" '
+    $reserved[0].transition.operationID as $id |
+    all(.[];.phase!="manual_recovery_requested") and
+    any(.[];.phase=="grace_expired" and .grace_seconds=="15") and
+    any(.[];.phase=="fenced" and .operation_id==$id and .outcome=="ok") and
+    any(.[];.phase=="cutover" and .operation_id==$id and .outcome=="ok")' "$logs/guard-phases.json" >/dev/null
   jq -Rn '[inputs|split(" ")|{phase:.[0],op:.[1],ms:(.[2]|tonumber*1000)}] |
     group_by([.phase,.op])|map(sort_by(.ms)|{phase:.[0].phase,op:.[0].op,n:length,
       p50_ms:.[14].ms,p95_ms:.[28].ms,max_ms:.[29].ms})' "$logs/kv-seconds.txt" > "$logs/kv-summary.json"
