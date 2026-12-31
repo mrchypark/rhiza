@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/mrchypark/rhiza/pkg/network"
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
@@ -602,11 +603,26 @@ func checkGuardVoters(ctx context.Context, pods []object, t V1Alpha2BeforeAckTar
 		}
 		podURLs[string(id)] = "quic://" + net.JoinHostPort(ip.String(), strconv.Itoa(peerPort))
 	}
+	type voterProbeResult struct {
+		status network.VoterRecoveryStatus
+		ok     bool
+	}
+	results := make([]voterProbeResult, len(pods))
+	var wg sync.WaitGroup
+	for i, pod := range pods {
+		wg.Add(1)
+		go func(idx int, p object) {
+			defer wg.Done()
+			id, _ := opcontract.ManagedNodeID(str(nested(p, "metadata", "uid")))
+			st, ok := probe(ctx, p, t.Bootstrap.ClusterID, id, token)
+			results[idx] = voterProbeResult{status: st, ok: ok}
+		}(i, pod)
+	}
+	wg.Wait()
 	var confirmedConfig uint64
 	var confirmedMembers []network.VoterRecoveryMember
-	for _, pod := range pods {
-		id, _ := opcontract.ManagedNodeID(str(nested(pod, "metadata", "uid")))
-		status, ok := probe(ctx, pod, t.Bootstrap.ClusterID, id, token)
+	for _, r := range results {
+		status, ok := r.status, r.ok
 		if !ok || !status.Ready || !status.Quorum || status.Durability != string(t.Bootstrap.Durability) || status.AppliedTip < tip || status.CertifiedTip < tip {
 			return ErrV1Alpha2BootstrapPending
 		}

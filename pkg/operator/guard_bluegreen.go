@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"time"
@@ -426,6 +427,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
 	var result V1Alpha2BeforeAckResult
 	resumed := false
+	liveStarted := time.Now()
 	if stage.DeploymentRV == "" {
 		result, resumed, err = resumeVerifiedBeforeAckCut(ctx, store, bucket, req)
 		if err != nil {
@@ -438,9 +440,12 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 			return err
 		}
 	}
+	forkDone := time.Now()
 	if err := installGuardPin(ctx, k, targetProfile, t, result.AnchorHash); err != nil {
 		return err
 	}
+	samePassLive := false
+	var initDone, readyDone time.Time
 	if stage.DeploymentRV != "" {
 		members, err := CollectV1Alpha2BootstrapMembers(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, targetProfile.InitImage, len(t.Bootstrap.Members), targetProfile.PeerPort, targetProfile)
 		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
@@ -453,9 +458,11 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if _, err := InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap); err != nil {
 			return err
 		}
+		initDone = time.Now()
 		if !intent.liveUpgrade {
 			return nil
 		}
+		samePassLive = true
 		// For planned LiveBlueGreen, avoid sleeping for the next operator poll
 		// cycle: reconcile production and poll tightly until Green is Ready so
 		// Service cutover completes in the same reconcile pass.
@@ -474,9 +481,10 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 			select {
 			case <-waitCtx.Done():
 				return ErrV1Alpha2BootstrapPending
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(50 * time.Millisecond):
 			}
 		}
+		readyDone = time.Now()
 	} else {
 		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
 			return err
@@ -504,12 +512,25 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
-		return err
+	if !samePassLive {
+		if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
+			return err
+		}
 	}
 	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
 		return err
 	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
-	return k.Put(ctx, path, svc, nil)
+	if err := k.Put(ctx, path, svc, nil); err != nil {
+		return err
+	}
+	if samePassLive {
+		log.Printf("guard_live_timing fork_ms=%d init_ms=%d ready_ms=%d cutover_ms=%d total_ms=%d",
+			forkDone.Sub(liveStarted).Milliseconds(),
+			initDone.Sub(forkDone).Milliseconds(),
+			readyDone.Sub(initDone).Milliseconds(),
+			time.Since(readyDone).Milliseconds(),
+			time.Since(liveStarted).Milliseconds())
+	}
+	return nil
 }

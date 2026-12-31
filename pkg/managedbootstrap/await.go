@@ -246,7 +246,7 @@ func AwaitBootstrapWithRepair(ctx context.Context, kube *operator.Kubernetes, re
 		if !errors.Is(err, ErrBootstrapPending) && !errors.Is(err, ErrLearnerAdmissionPending) {
 			return err
 		}
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
