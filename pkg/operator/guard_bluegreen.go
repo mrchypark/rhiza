@@ -293,7 +293,7 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 // @sha256-pinned digest) or any mutable podTemplate field (env, volumeMounts,
 // probes, resources, etc.). It reuses the existing verified generation-transition
 // and Service-cutover path with Automatic == nil so there is no failure-grace delay.
-func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec, sourceSpecRaw V1Alpha2ClusterSpec, svc object) (resultErr error) {
+func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p, installed V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec, sourceSpecRaw V1Alpha2ClusterSpec, svc object) (resultErr error) {
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
 		return fmt.Errorf("NoPVC blue-green upgrade requires at least one container")
@@ -329,6 +329,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
+	source.installedProfile = &installed
 	sourceWriters := &guardWriters{kube: k, profile: p, source: source}
 	sourcePods, err := sourceWriters.verifySourceWriters(ctx, source)
 	if err != nil {

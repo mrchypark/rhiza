@@ -12,10 +12,9 @@ import (
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
-// GuardScaleRepairAuthorized permits a guarded repair startup only when the
-// exact identity is already in the certified roster (a same-Pod restart), or
-// when an active, approved scale-up step owns the identical closed/terminal
-// add-only enrollment. Ordinary replacements are never authorized here.
+// GuardScaleRepairAuthorized checks the certified roster for a restart or
+// the exact repair intent for a new enrollment. A restart still requires the
+// runtime to verify the live Pod binding, immutable origin and adopted WAL.
 func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) (bool, error) {
 	if hasV1Alpha2Transition(a.Transition()) {
 		return false, nil
@@ -28,19 +27,25 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		if guardScaleRestartPlanMatches(saved, nodeID) {
 			return true, nil
 		}
-		// Allow an in-place restart of a voter enrolled by the exact certified
-		// terminal 1-Pod repair recorded on the cluster status.
-		if repair, ok := a.Repair(); ok && repair.State == "Completed" && repair.Completion != nil &&
-			repair.Completion.Kind == "Terminal" && saved.Replacement.NodeID == nodeID &&
-			slices.Contains(saved.FinalVoterIDs, nodeID) &&
-			(saved.Replacement.PodUID == "" || func() bool {
-				podID, err := opcontract.ManagedNodeID(saved.Replacement.PodUID)
-				return err == nil && opcontract.NodeID(podID) == nodeID
-			}()) &&
-			reflect.DeepEqual(repair.Plan, saved) {
+		repair, ok := a.Repair()
+		if !ok || repair.State != "Completed" || repair.Completion == nil || repair.Completion.Kind != "Terminal" ||
+			saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) ||
+			!repairMatchesAuthority(saved, a.Authority()) || validateV1Alpha2RepairPlan(a.status, saved, false) != nil {
+			return false, nil
+		}
+		if reflect.DeepEqual(repair.Plan, saved) {
 			return true, nil
 		}
-		return false, nil
+		// Status retains only the last repair. A later ADD-first handoff must
+		// already have this voter in its source, and its terminal must retain it.
+		if saved.Sequence != V1Alpha2RepairAddThenRemove || repair.Plan.ExpectedConfigID < saved.ExpectedConfigID+2 ||
+			!repairMatchesAuthority(repair.Plan, a.Authority()) || !slices.Equal(applied, repair.Completion.FinalVoterIDs) ||
+			repair.PreparedHandoff == nil || repair.PreparedHandoff.PreparedConfig == nil {
+			return false, nil
+		}
+		member, ok := repair.PreparedHandoff.PreparedConfig.MemberSet()[nodeID]
+		return ok && member.WALIdentity != "" && member.PublicKey == saved.Replacement.PublicKey &&
+			member.PeerURL == saved.Replacement.PeerURL, nil
 	}
 	step, active, err := a.ReplicaStep()
 	if err != nil {

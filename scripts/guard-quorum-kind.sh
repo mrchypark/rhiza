@@ -13,6 +13,7 @@ esac
 git diff --quiet HEAD --
 export RHIZA_GUARD_SCENARIO="${RHIZA_GUARD_SCENARIO:-quorum}"
 case "$RHIZA_GUARD_SCENARIO" in
+  rolling) chaos_kind= ;;
   quorum|handoff-async) chaos_kind=networkchaos ;;
   restart-before-ack|restart-async) chaos_kind=podchaos ;;
   *) exit 2 ;;
@@ -29,6 +30,8 @@ created=false
 uid=
 image="localhost/$cluster:ci"
 reference="localhost/$cluster-reference:ci"
+next="localhost/$cluster-next:ci"
+next_built=
 built=
 reference_built=
 stage() {
@@ -52,7 +55,9 @@ cleanup() {
   if [ -n "$uid" ]; then
     if [ "$(k get namespace "$cluster" -o jsonpath='{.metadata.uid}')" = "$uid" ]; then
       k -n "$cluster" get pods -o wide > "$logs/pods.txt" || rc=1
-      k -n "$cluster" get "$chaos_kind" -o json | jq -e '.items==[]' >/dev/null || rc=1
+      if [ -n "$chaos_kind" ]; then
+        k -n "$cluster" get "$chaos_kind" -o json | jq -e '.items==[]' >/dev/null || rc=1
+      fi
       jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' |
         k delete --raw "/api/v1/namespaces/$cluster" -f - >/dev/null || rc=1
       k wait --for=delete "namespace/$cluster" --timeout=100s || rc=1
@@ -72,6 +77,7 @@ cleanup() {
     [ "$(docker image inspect -f '{{.Id}}' "$1")" = "$2" ] && docker image rm "$1" || rc=1
     docker image ls -q "$1" > "$private/check" && [ ! -s "$private/check" ] || rc=1
   }
+  remove_image "$next" "$next_built"
   remove_image "$reference" "$reference_built"
   remove_image "$image" "$built"
   case "$private" in "$RUNNER_TEMP"/rhiza-guard-*) rm -rf "$private" || rc=1 ;; *) rc=1 ;; esac
@@ -83,7 +89,7 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 kind get clusters > "$logs/before.txt"
 if grep -Fxq "$cluster" "$logs/before.txt"; then exit 1; fi
-for ref in "$image" "$reference"; do
+for ref in "$image" "$reference" "$next"; do
   docker image ls -q "$ref" > "$private/check"
   test ! -s "$private/check"
 done
@@ -97,7 +103,21 @@ docker build --platform linux/amd64 --provenance=false --label "org.opencontaine
 reference_built=$(docker image inspect -f '{{.Id}}' "$reference")
 test -n "$reference_built"
 test "$reference_built" != "$built"
-docker save "$image" "$reference" -o "$private/image.tar"
+set -- "$image" "$reference"
+if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+  # Build a different executable with a startup marker. Never edit the
+  # checkout or ship the test marker in either production image.
+  awk '{print} $0=="FROM builder AS reference-builder" {
+    print "COPY scripts/testdata/guard-rolling/revision.go ./cmd/rhiza-ha-init/rolling_revision.go"; n++
+  } END {if (n!=1) exit 1}' Dockerfile.operator > "$private/next.Dockerfile"
+  docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+    -t "$next" -f "$private/next.Dockerfile" --target managed-reference .
+  next_built=$(docker image inspect -f '{{.Id}}' "$next")
+  test -n "$next_built"
+  test "$next_built" != "$reference_built"
+  set -- "$@" "$next"
+fi
+docker save "$@" -o "$private/image.tar"
 stage create-kind
 created=true
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 180s --config=- <<'KIND'
@@ -132,6 +152,7 @@ verify_import() {
 }
 operator_pin=
 reference_pin=
+next_pin=
 stage image-import
 for node in "$cluster-worker" "$cluster-worker2" "$cluster-worker3" "$cluster-control-plane"; do
   docker exec "$node" test -S /run/containerd/containerd.sock
@@ -140,6 +161,10 @@ for node in "$cluster-worker" "$cluster-worker2" "$cluster-worker3" "$cluster-co
   operator_pin=$pin
   verify_import "$reference" "$reference_built" "$reference_pin"
   reference_pin=$pin
+  if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+    verify_import "$next" "$next_built" "$next_pin"
+    next_pin=$pin
+  fi
 done
 stage crds-rbac
 k create -f deploy/operator/cluster-crd.yaml
@@ -165,6 +190,9 @@ yq -N -o=json -I=0 '.' deploy/operator/replica-protection.yaml |
       .spec.validations[].expression |= gsub("system:serviceaccount:rhiza:rhiza-operator";"system:serviceaccount:"+$ns+":rhiza-operator")
     end) | {apiVersion:"v1",kind:"List",items:.}' > "$private/replica-protection.json"
 k create -f "$private/replica-protection.json"
+if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+  export RHIZA_GUARD_NEXT_IMAGE="$next_pin"
+else
 stage chaos-install
 curl -fsS --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$private/chart.tgz"
 printf '%s  %s\n' c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38 "$private/chart.tgz" | sha256sum --check
@@ -219,6 +247,7 @@ fi
 k -n guard-chaos rollout status deployment/chaos-controller-manager --timeout=180s
 k -n guard-chaos rollout status daemonset/chaos-daemon --timeout=180s
 k -n guard-chaos get daemonset chaos-daemon -o json | jq -e '.status.numberReady>=3 and .status.numberReady==.status.desiredNumberScheduled' >/dev/null
+fi
 export RHIZA_HOST_KUBECONFIG="$KUBECONFIG" RHIZA_HOST_NAMESPACE="$cluster" RHIZA_HOST_NAMESPACE_UID="$uid"
 export RHIZA_RELEASE_IMAGE="$operator_pin" RHIZA_GUARD_WRITER_IMAGE="$reference_pin" RHIZA_GUARD_NAMESPACE_FINALIZER=caller-verified
 export RHIZA_GUARD_MODE=ci RHIZA_MANAGED_FIXTURE_CASE=graph

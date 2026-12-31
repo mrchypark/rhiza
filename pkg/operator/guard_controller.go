@@ -390,14 +390,17 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
-	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	installed := p
+	if len(spec.Workload.PodTemplate.Spec.Containers)==0 {
+		return fmt.Errorf("missing guarded application container")
+	}
+	rollout, err := readGuardRollout(s)
 	if err != nil {
 		return err
 	}
-	if !upgrade {
-		if err := validateGuardWorkload(spec, p); err != nil {
-			return err
-		}
+	p, err = loadRollingTemplate(ctx, k, s, installed, spec, rollout.committed)
+	if err != nil {
+		return err
 	}
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	svc, err := guardedService(ctx, k, path)
@@ -419,10 +422,34 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	if rollout.pending != "" {
+		return reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
+	}
+	rolling, err := guardRollingOptIn(s)
+	if err != nil {
+		return err
+	}
+	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	if err != nil {
+		return err
+	}
+	if !upgrade {
+		if err := validateGuardWorkload(spec, p); err != nil {
+			return err
+		}
+	}
 	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
 	deferBlueGreen := closedReplacement || s.replicaStep != nil
 	manualRecover := str(annotations[guardManualRecover]) == ref.UID
+	if upgrade && rolling {
+		if !deferBlueGreen && !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && annotations[guardSuspect] == nil {
+			return reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
+		}
+		// Continue the in-flight recovery or membership action on the
+		// committed source. Never turn a rolling request into a DR request.
+		deferBlueGreen = true
+	}
 	if !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
@@ -432,7 +459,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 	}
 	if upgrade && !deferBlueGreen {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, sourceSpec, svc)
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, installed, s, spec, sourceSpec, svc)
 	}
 	if upgrade && deferBlueGreen {
 		if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
@@ -447,6 +474,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	source.installedProfile = &installed
 	if !hasV1Alpha2Transition(admission.Transition()) && !source.isClosedAddThenRemove() {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
@@ -576,7 +604,17 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
 	stageStart := time.Now()
-	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
+	stageInput := source
+	if rollout.committed != "" {
+		// A new generation must bind its own genesis to the rolled writer,
+		// not the initial image still pinned by the old generation's voters.
+		sourceProfile := p
+		writers.sourceProfile = &sourceProfile
+		p.ProfileSecretName = noPVCTargetSecretName(rollout.committed)
+		stageInput.Spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName, Key: runtimeProfileKey(source.Spec.RuntimeProfileRef)}
+		writers.profile = p
+	}
+	stage, err := stageGuardTarget(ctx, k, stageInput, p, name, requestID, intent.reservedTarget)
 	if err != nil {
 		logGuardCohort(ref, name, "stage_target", stageStart, err)
 		return err

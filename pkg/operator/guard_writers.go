@@ -17,6 +17,9 @@ import (
 )
 
 type guardStage struct {
+	// A compatible rollout changes the expected Pod image, not the original
+	// Secret or the assignment that voters already opened.
+	installedProfile         *V1Alpha2RuntimeProfile
 	scale                    *guardScale
 	repairPreemption         *guardRepairPreemption
 	Target                   V1Alpha2BeforeAckTarget
@@ -258,7 +261,11 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 			return nil, fmt.Errorf("invalid certified voter roster")
 		}
 	}
-	plan, boot, err := buildV1Alpha2RuntimePlan(ref, stage.Spec.LogicalID, t.Assignment.DeploymentUID, p, t.Bootstrap.Members, stage.Spec.SeedSource != nil)
+	installedProfile := p
+	if allowSourceReplacements && stage.installedProfile != nil {
+		installedProfile = *stage.installedProfile
+	}
+	plan, boot, err := buildV1Alpha2RuntimePlan(ref, stage.Spec.LogicalID, t.Assignment.DeploymentUID, installedProfile, t.Bootstrap.Members, stage.Spec.SeedSource != nil)
 	if err != nil || plan != t.Assignment || !reflect.DeepEqual(boot, t.Bootstrap) {
 		return nil, fmt.Errorf("unverified guard genesis")
 	}
@@ -271,7 +278,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		return nil, err
 	}
 	installed, err := DecodeV1Alpha2RuntimeProfile(bytes.NewReader(secret.Data[runtimeProfileKey(stage.Spec.RuntimeProfileRef)]))
-	if err != nil || !secret.Immutable || secret.Metadata.Name != p.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(installed, p) {
+	if err != nil || !secret.Immutable || secret.Metadata.Name != p.ProfileSecretName || secret.Metadata.Namespace != ref.Namespace || secret.Metadata.UID == "" || secret.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(installed, installedProfile) {
 		return nil, fmt.Errorf("writer profile Secret changed")
 	}
 	var dep object
@@ -473,7 +480,10 @@ func checkGuardPod(live, expected object) error {
 		}
 		for i, entry := range got {
 			c, w := asObject(entry), asObject(want[i])
-			if len(list(c["envFrom"])) != 0 || c["workingDir"] != nil || c["lifecycle"] != nil {
+			// Legacy writers without a hook remain eligible for DR, never a
+			// rolling upgrade. No application-defined hook is accepted.
+			if len(list(c["envFrom"])) != 0 || c["workingDir"] != nil || c["lifecycle"] != nil &&
+				(key != "containers" || i != 0 || w["lifecycle"] == nil || !sameJSON(mustMarshal(c["lifecycle"]), mustMarshal(guardDrainHook()))) {
 				return fmt.Errorf("unverified writer environment")
 			}
 			var mounts []any
