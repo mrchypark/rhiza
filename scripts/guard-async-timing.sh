@@ -49,19 +49,26 @@ transient_summary() {
   # Kind and the runner share the host clock. Bound the start of suspicion
   # to this injection, not any earlier pair in this operator's lifetime.
   jq -e --slurpfile start "$logs/transient-start" --slurpfile healed "$logs/transient-recovered" \
+    --slurpfile injected "$logs/transient-injected.json" --rawfile owned "$private/$short_fault.owned" \
+    --slurpfile recovery "$logs/$short_fault-AllRecovered.json" \
     --slurpfile endtime "$logs/transient-end" '
     def epoch:
       (capture("^(?<utc>[^.Z]+)(?<fraction>[.][0-9]{1,9})?Z$") // error("invalid phase time")) |
       (.utc+"Z"|fromdateiso8601) + ("0"+(.fraction//"")|tonumber);
-    select(all([$start,$healed,$endtime][]; length==1 and (.[0]|type=="number" and .>0))
-      and $start[0]<$healed[0] and $healed[0]<=$endtime[0]) |
+    select($owned!="" and ($injected|length)==1 and $injected[0].uid==$owned and
+      ($recovery|length)==1 and $recovery[0].uid==$owned) |
+    $injected[0].at as $active |
+    select(all([$start,[$active],$healed,$endtime][]; length==1 and (.[0]|type=="number" and .>0))
+      and $start[0]<=$active and $active<$healed[0] and $healed[0]<=$endtime[0]) |
     map(select(.phase=="quorum_suspect_started" or .phase=="quorum_suspect_reset" or
       .phase=="grace_expired" or .phase=="manual_recovery_requested")) |
     map(select((.ts|epoch)>=$start[0])) |
     select(map(.phase)==["quorum_suspect_started","quorum_suspect_reset"] and (.[0].since|type=="string")) |
     (.[0].since|epoch) as $since | (.[0].ts|epoch) as $began | (.[1].ts|epoch) as $reset |
+    # The operator may notice the partition before our first successful
+    # AllInjected poll, but the suspect interval must overlap the fault.
     select(.[0].since==.[1].previous_since and .[0].grace_seconds=="15" and
-      $start[0]<=$since and $since<=$healed[0] and $since<=$began and
+      $start[0]<=$since and $since<=$began and $began<$healed[0] and $active<$reset and
       $began<$reset and $reset<=$endtime[0]) |
     {started:1,reset:1,since:.[0].since,reset_at:.[1].ts}' "$logs/transient-phases.json"
 }
@@ -78,6 +85,7 @@ handoff_baseline() {
   unchanged_source
   inject
   wait_for 15 check_fault AllInjected
+  jq -e --argjson at "$(date +%s.%N)" '{uid,at:$at}' "$logs/$short_fault-AllInjected.json" > "$logs/transient-injected.json"
   check_kv rhiza-sql "$final_value"
   wait_for 45 check_fault AllRecovered
   date +%s.%N > "$logs/transient-recovered"
@@ -134,10 +142,10 @@ observed_switch() {
     "$logs/services.jsonl" >/dev/null
 }
 
-available_kv() {
-  http rhiza-sql kv/get "$kv_query" 200 &&
-    jq -e '(.found|type=="boolean") and
-      (if .found then (.value|type=="string") else .value==null end)' "$private/body" >/dev/null
+first_kv_response() {
+  # Stop at the first HTTP 200, even for malformed JSON or an empty value
+  # (found:true with value omitted). Only verify_first_kv judges the body.
+  wait_for 30 http rhiza-sql kv/get "$kv_query" 200
 }
 
 published_kv() {
@@ -160,7 +168,8 @@ published_kv() {
 }
 
 verify_first_kv() {
-  jq -e --slurpfile cut "$logs/published-kv.json" '
+  jq -se --slurpfile cut "$logs/published-kv.json" '
+    select(length==1) | .[0] |
     $cut[0].published_puts as $n |
     if $n==0 then .found==false and .value==null
     else .found==true and .value==(("before-"+($n|tostring))|@base64) end' "$private/body" >/dev/null
@@ -173,7 +182,7 @@ measure_handoff() {
   wait_for 170 observed_switch
   # EndpointSlice propagation is distinct from selector CAS. Keep this
   # interval in the first-success metric, including unavailable reads.
-  wait_for 30 available_kv
+  first_kv_response
   date +%s.%N > "$logs/first-kv-success"
   for pid in $watch_pids; do kill -0 "$pid"; done
   stop_handoff_watches

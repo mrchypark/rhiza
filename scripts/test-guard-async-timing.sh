@@ -29,6 +29,10 @@ k() {
     'GUARD_RECOVERY_PHASE ts=1970-01-01T00:00:19.5Z phase=quorum_suspect_reset uid=old previous_since=1970-01-01T00:00:12.123456789Z'
 }
 printf '10\n' > "$logs/transient-start"
+short_fault=short-test
+printf %s fault-uid > "$private/$short_fault.owned"
+printf '%s\n' '{"uid":"fault-uid","at":14}' > "$logs/transient-injected.json"
+printf '%s\n' '{"uid":"fault-uid"}' > "$logs/$short_fault-AllRecovered.json"
 printf '18\n' > "$logs/transient-recovered"
 printf '35\n' > "$logs/transient-end"
 guard_phases > "$logs/parsed"
@@ -45,6 +49,14 @@ reject reversed transient 'reverse'
 reject missing-reset transient '.[:3]'
 reject stale-clock transient '.[2].since=.[0].since | .[3].previous_since=.[0].since'
 reject missing-clock transient 'del(.[2].since)'
+reject completed-before-injection transient '.[3].ts="1970-01-01T00:00:13.5Z"'
+reject started-after-healing transient '.[2].ts="1970-01-01T00:00:19Z"'
+printf '%s\n' '{"uid":"fault-uid","at":11}' > "$logs/transient-injected.json"
+transient . >/dev/null
+printf '%s\n' '{"uid":"other","at":11}' > "$logs/transient-injected.json"
+reject foreign-injection transient .
+printf '%s\n' '{"uid":"fault-uid"}' > "$logs/transient-injected.json"
+reject missing-injection-time transient .
 
 printf '100\n' > "$logs/injection-start"
 printf '115\n' > "$logs/first-kv-success"
@@ -78,16 +90,29 @@ reject negative-latency pods .
 : > "$logs/first-kv-success"
 reject missing-success pods .
 
-# SQL/Graph occupy slots 1..5. KV ACKs at 7,9,...,65 are not a publication oracle.
-http() {
-  printf '%s\n' "$reply" > "$private/body"
+# Retry one unavailable response. A bad first 200 must fail even though
+# another attempt would return exactly the expected published value.
+wait_for() {
+  shift
+  "$@" || "$@" || "$@"
 }
-reply='{"found":false}'
-available_kv
-reply='{"found":true,"value":"b2xk"}'
-available_kv
-reply='{}'
-reject malformed-read available_kv
+http() {
+  attempts=$((attempts+1))
+  case "$attempts" in
+    1) return 1 ;;
+    2) printf '%s\n' "$first_reply" > "$private/body" ;;
+    *) printf '%s\n' "$correct" > "$private/body" ;;
+  esac
+}
+exercise_response() {
+  attempts=0
+  first_reply=$1
+  first_kv_response || exit 1
+  [ "$attempts" = 2 ] || exit 1
+  verify_first_kv
+}
+
+# SQL/Graph occupy slots 1..5. KV ACKs at 7,9,...,65 are not a publication oracle.
 printf '%s\n' '{"transition":{"operationID":"managed-async/v1/test"}}' > "$logs/reserved.json"
 jq -cn 'range(1;6)|{slot:.}' > "$private/baseline-acks.jsonl"
 jq -cn 'range(1;31)|{i:.,slot:(5+2*.)}' > "$logs/kv-acks.jsonl"
@@ -103,6 +128,13 @@ get_value() {
 }
 cut 65 > "$logs/published-kv.json"
 get_value 30
+correct=$(cat "$private/body")
+exercise_response "$correct"
+reject empty-value exercise_response '{"found":true}'
+reject malformed-response exercise_response '{}'
+reject empty-body exercise_response ''
+reject multiple-responses exercise_response "{} $correct"
+reject broken-json exercise_response '{' 2>"$logs/parse-error"
 reject lost-published get_value 29
 cut 62 > "$logs/published-kv.json"
 get_value 28
