@@ -31,7 +31,26 @@ k() {
 printf '10\n' > "$logs/transient-start"
 short_fault=short-test
 printf %s fault-uid > "$private/$short_fault.owned"
-printf '%s\n' '{"uid":"fault-uid","at":14}' > "$logs/transient-injected.json"
+jq -n '{uid:"fault-uid",conditions:[{type:"AllInjected",status:"True"}],
+  records:[range(4)|{phase:"Injected",injectedCount:1,recoveredCount:0}]}' > "$logs/sample"
+# shellcheck disable=SC2329 # The sourced sample_injected calls these doubles.
+(
+  # Verify both timestamps enclose the checked call, and a failed read
+  # cannot reuse the previous successful receipt.
+  date() {
+    if [ -f "$logs/$short_fault-AllInjected.json" ]; then echo 14.1; else echo 14; fi
+  }
+  check_fault() {
+    [ "$1" = AllInjected ] && cp "$logs/sample" "$logs/$short_fault-AllInjected.json"
+  }
+  sample_injected
+  check_fault() { return 1; }
+  reject failed-sample sample_injected
+)
+jq -se 'length==1 and .[0].before==14 and .[0].after==14.1' "$logs/transient-injected.jsonl" >/dev/null
+samples() {
+  jq -c "$1" "$logs/sample" > "$logs/transient-injected.jsonl"
+}
 printf '%s\n' '{"uid":"fault-uid"}' > "$logs/$short_fault-AllRecovered.json"
 printf '18\n' > "$logs/transient-recovered"
 printf '35\n' > "$logs/transient-end"
@@ -51,12 +70,31 @@ reject stale-clock transient '.[2].since=.[0].since | .[3].previous_since=.[0].s
 reject missing-clock transient 'del(.[2].since)'
 reject completed-before-injection transient '.[3].ts="1970-01-01T00:00:13.5Z"'
 reject started-after-healing transient '.[2].ts="1970-01-01T00:00:19Z"'
-printf '%s\n' '{"uid":"fault-uid","at":11}' > "$logs/transient-injected.json"
-transient . >/dev/null
-printf '%s\n' '{"uid":"other","at":11}' > "$logs/transient-injected.json"
+samples '.+{before:11,after:11.1}, .+{before:13,after:13.1}'
+transient . > "$logs/result"
+jq -e '.injected.before==13 and .injected.after==13.1' "$logs/result" >/dev/null
+samples '.+{before:12.9,after:13.2}'
+reject straddles-start transient .
+samples '.+{before:14,after:14.1}'
+reject reaches-reset transient '.[3].ts="1970-01-01T00:00:14.1Z"'
+samples '.+{before:14,after:13.9}'
+reject reversed-observation transient .
+samples '.+{before:14,after:14.1} | .conditions+=[{type:"AllRecovered",status:"True"}]'
+reject already-recovered transient .
+samples '.+{before:14,after:14.1} | .records[0].recoveredCount=1'
+reject container-recovered transient .
+samples '.+{uid:"other",before:14,after:14.1}'
 reject foreign-injection transient .
-printf '%s\n' '{"uid":"fault-uid"}' > "$logs/transient-injected.json"
+samples '.+{before:14}'
 reject missing-injection-time transient .
+samples 'empty'
+reject missing-injection transient .
+# Actual injection ends at t+8; unrelated suspicion starts at t+8.2,
+# before a delayed AllRecovered poll at t+9.
+printf '19\n' > "$logs/transient-recovered"
+samples '.+{before:11,after:11.1}, .+{before:17.8,after:17.9}'
+reject delayed-recovery transient '.[2].since="1970-01-01T00:00:18.2Z" |
+  .[2].ts=.[2].since | .[3].previous_since=.[2].since'
 
 printf '100\n' > "$logs/injection-start"
 printf '115\n' > "$logs/first-kv-success"

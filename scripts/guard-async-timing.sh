@@ -45,32 +45,49 @@ unchanged_source() {
       .metadata.annotations["rhiza.mrchypark.dev/quorum-lost-since"]==null' >/dev/null
 }
 
+sample_injected() {
+  # check_fault binds the UID and exact targets, requires AllInjected,
+  # excludes AllRecovered, and checks every container is still injected.
+  sample_before=$(date +%s.%N) || return 1
+  check_fault AllInjected || return 1
+  sample_after=$(date +%s.%N) || return 1
+  jq -ec --argjson before "$sample_before" --argjson after "$sample_after" \
+    '{uid,before:$before,after:$after,conditions,records}' \
+    "$logs/$short_fault-AllInjected.json" >> "$logs/transient-injected.jsonl" || exit 1
+}
+
 transient_summary() {
   # Kind and the runner share the host clock. Bound the start of suspicion
   # to this injection, not any earlier pair in this operator's lifetime.
   jq -e --slurpfile start "$logs/transient-start" --slurpfile healed "$logs/transient-recovered" \
-    --slurpfile injected "$logs/transient-injected.json" --rawfile owned "$private/$short_fault.owned" \
+    --slurpfile injected "$logs/transient-injected.jsonl" --rawfile owned "$private/$short_fault.owned" \
     --slurpfile recovery "$logs/$short_fault-AllRecovered.json" \
     --slurpfile endtime "$logs/transient-end" '
     def epoch:
       (capture("^(?<utc>[^.Z]+)(?<fraction>[.][0-9]{1,9})?Z$") // error("invalid phase time")) |
       (.utc+"Z"|fromdateiso8601) + ("0"+(.fraction//"")|tonumber);
-    select($owned!="" and ($injected|length)==1 and $injected[0].uid==$owned and
-      ($recovery|length)==1 and $recovery[0].uid==$owned) |
-    $injected[0].at as $active |
-    select(all([$start,[$active],$healed,$endtime][]; length==1 and (.[0]|type=="number" and .>0))
-      and $start[0]<=$active and $active<$healed[0] and $healed[0]<=$endtime[0]) |
+    def timestamp: type=="number" and .>0 and isfinite;
+    def condition($name): any(.conditions[]; .type==$name and .status=="True");
+    select($owned!="" and ($recovery|length)==1 and $recovery[0].uid==$owned) |
+    select(all([$start,$healed,$endtime][]; length==1 and (.[0]|timestamp)) and $healed[0]<=$endtime[0]) |
+    select(all($injected[]; .uid==$owned and (.before|timestamp) and (.after|timestamp) and
+      $start[0]<=.before and .before<=.after and .after<$healed[0] and
+      condition("AllInjected") and (condition("AllRecovered")|not) and
+      (.records|length)==4 and all(.records[];.phase=="Injected" and .injectedCount==1 and .recoveredCount==0))) |
     map(select(.phase=="quorum_suspect_started" or .phase=="quorum_suspect_reset" or
       .phase=="grace_expired" or .phase=="manual_recovery_requested")) |
     map(select((.ts|epoch)>=$start[0])) |
     select(map(.phase)==["quorum_suspect_started","quorum_suspect_reset"] and (.[0].since|type=="string")) |
     (.[0].since|epoch) as $since | (.[0].ts|epoch) as $began | (.[1].ts|epoch) as $reset |
-    # The operator may notice the partition before our first successful
-    # AllInjected poll, but the suspect interval must overlap the fault.
+    # A late AllRecovered observation does not establish when injection ended.
+    # Require an entire successful AllInjected call inside this suspect pair.
     select(.[0].since==.[1].previous_since and .[0].grace_seconds=="15" and
-      $start[0]<=$since and $since<=$began and $began<$healed[0] and $active<$reset and
+      $start[0]<=$since and $since<=$began and
       $began<$reset and $reset<=$endtime[0]) |
-    {started:1,reset:1,since:.[0].since,reset_at:.[1].ts}' "$logs/transient-phases.json"
+    ($injected|map(select($began<=.before and .after<$reset))|first) as $proof |
+    select($proof!=null) |
+    {started:1,reset:1,since:.[0].since,started_at:.[0].ts,reset_at:.[1].ts,
+      injected:($proof|{uid,before,after})}' "$logs/transient-phases.json"
 }
 
 handoff_baseline() {
@@ -84,9 +101,12 @@ handoff_baseline() {
   faults=$short_fault
   unchanged_source
   inject
-  wait_for 15 check_fault AllInjected
-  jq -e --argjson at "$(date +%s.%N)" '{uid,at:$at}' "$logs/$short_fault-AllInjected.json" > "$logs/transient-injected.json"
+  wait_for 15 sample_injected
   check_kv rhiza-sql "$final_value"
+  # Keep sampling through the short fault so a later 3s operator poll can
+  # be witnessed even when the first sample precedes suspicion.
+  sample_deadline=$(($(date +%s)+10))
+  while [ "$(date +%s)" -lt "$sample_deadline" ] && sample_injected; do sleep 0.2; done
   wait_for 45 check_fault AllRecovered
   date +%s.%N > "$logs/transient-recovered"
   faults=$long_faults
