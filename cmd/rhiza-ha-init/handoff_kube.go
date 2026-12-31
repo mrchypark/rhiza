@@ -65,12 +65,17 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			// On control/verification error, close write admission immediately.
-			// Keep Blue readHosts only if cutover has not happened yet.
+			// Keep Blue readHosts only if cutover has not happened yet, and
+			// never regress an already-acknowledged "drained" phase back to "draining".
+			phase := "draining"
+			if c.acknowledged && c.cutover == "" {
+				phase = "drained"
+			}
 			var readHosts []string
 			if c.cutover == "" {
 				readHosts = c.blueHosts
 			}
-			c.gateway.updateRoutes("draining", nil, readHosts)
+			c.gateway.updateRoutes(phase, nil, readHosts)
 		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
