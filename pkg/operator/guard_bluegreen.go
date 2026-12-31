@@ -331,6 +331,13 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	}
 	source.installedProfile = &installed
 	sourceWriters := &guardWriters{kube: k, profile: p, source: source}
+	strategy, err := guardDeploymentStrategy(s)
+	if err != nil {
+		return err
+	}
+	if strategy == guardLiveBlueGreen && (p.GuardVersion() != BeforeAckVersion || managedHTTPPort(sourceSpecRaw.Workload.PodTemplate.Spec.Containers[0]) != managedHTTPPort(spec.Workload.PodTemplate.Spec.Containers[0])) {
+		return fmt.Errorf("live blue-green requires BeforeAck and an unchanged client port")
+	}
 	sourcePods, err := sourceWriters.verifySourceWriters(ctx, source)
 	if err != nil {
 		return err
@@ -339,6 +346,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		sourcePods:      sourcePods,
 		version:         p.GuardVersion(),
 		upgradeDigest:   noPVCBlueGreenDigest(spec.Workload.PodTemplate),
+		liveUpgrade:     strategy == guardLiveBlueGreen,
 		guardChecks:     sourceWriters,
 		kube:            k,
 		path:            path,
@@ -399,6 +407,11 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		Target:       t,
 		Guards:       intent,
 		Automatic:    nil, // Planned blue-green upgrade: no failure-grace delay.
+	}
+	if intent.liveUpgrade {
+		req.liveDrain = func(ctx context.Context) error {
+			return drainLiveGateway(ctx, k, p.Service, intent.uid, ref.UID, t.Ref.UID, requestID)
+		}
 	}
 	bucket, err := guardBucket(ctx, p)
 	if err != nil {

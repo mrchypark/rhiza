@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -308,6 +309,9 @@ type V1Alpha2GuardVerifier interface {
 }
 
 type V1Alpha2BeforeAckRequest struct {
+	// Only planned live deployments can drain client admission. Automatic
+	// disaster recovery must not depend on a reachable source quorum.
+	liveDrain                           func(context.Context) error
 	Source                              V1Alpha2ClusterRef
 	RequestID, SourceRoot, SourcePrefix string
 	Target                              V1Alpha2BeforeAckTarget
@@ -361,7 +365,7 @@ func (req V1Alpha2BeforeAckRequest) authorize(ctx context.Context, store *V1Alph
 	return nil
 }
 
-func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, probe V1Alpha2ProbeFunc) (V1Alpha2BeforeAckResult, error) {
+func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, probe V1Alpha2ProbeFunc) (_ V1Alpha2BeforeAckResult, resultErr error) {
 	var zero V1Alpha2BeforeAckResult
 	if store == nil || store.Kube == nil || bucket == nil || !validInitString(req.RequestID) || req.SourcePrefix == "" {
 		return zero, fmt.Errorf("incomplete managed recovery request")
@@ -432,6 +436,8 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		return zero, err
 	}
 	source := quepaxa.Cluster{ConfigID: 1, Members: beforeAckMembers(r.SourceBootstrap)}
+	var standby *recovery.ManagedStandby
+	var baseTip quepaxa.Slot
 	open := func() (*recovery.ReadOnlyView, error) {
 		return recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, source, policy, window, protocol, r.SourceBootstrap.Reconfiguration, r.graphIndexes...)
 	}
@@ -439,7 +445,20 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		if err := emptyBeforeAckTarget(ctx, bucket, r.TargetPrefix); err != nil {
 			return zero, err
 		}
-		view, err := open()
+		var view *recovery.ReadOnlyView
+		if req.liveDrain != nil {
+			if req.Automatic != nil {
+				return zero, fmt.Errorf("live deployment cannot run as automatic recovery")
+			}
+			standby, err = recovery.PrepareManagedStandby(ctx, bucket, r.forkOptions(owner))
+			if err == nil {
+				defer func() { resultErr = errors.Join(resultErr, standby.Close()) }()
+				view = standby.View()
+				baseTip = view.Tip()
+			}
+		} else {
+			view, err = open()
+		}
 		if err != nil {
 			return zero, fmt.Errorf("preflight managed source: %w", err)
 		}
@@ -449,8 +468,10 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		if err := r.verifyMembership(view.CertifiedMembership()); err != nil {
 			return zero, fmt.Errorf("preflight: %w", err)
 		}
-		if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
-			return zero, fmt.Errorf("rehearse managed restore: %w", err)
+		if standby == nil {
+			if err := rehearseBeforeAck(ctx, view, policy, window); err != nil {
+				return zero, fmt.Errorf("rehearse managed restore: %w", err)
+			}
 		}
 		if err := req.Guards.VerifyBeforeAckGuards(ctx, scope); err != nil {
 			return zero, err
@@ -464,6 +485,17 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 		}
 		if err := emptyBeforeAckTarget(ctx, bucket, r.TargetPrefix); err != nil {
 			return zero, err
+		}
+		if standby != nil {
+			if err := standby.CatchUp(ctx, false); err != nil {
+				return zero, fmt.Errorf("live standby catch-up: %w", err)
+			}
+			if err := r.verifyMembership(standby.View().CertifiedMembership()); err != nil {
+				return zero, fmt.Errorf("live standby membership: %w", err)
+			}
+			if err := req.liveDrain(ctx); err != nil {
+				return zero, fmt.Errorf("drain planned source: %w", err)
+			}
 		}
 		if !reserved {
 			if err := recovery.VerifyManagedForkSource(ctx, bucket, r.forkOptions(owner)); err != nil {
@@ -525,11 +557,20 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			return zero, err
 		}
 	}
-	// Concurrent publications are legal until the winning seal CAS. Never
-	// materialize the rehearsal view or use it as the final manifest.
-	final, err := open()
-	if err != nil {
-		return zero, err
+	// Concurrent publications are legal until the winning seal CAS.
+	// Only the final owned HEAD (never a rehearsal) can authorize the fork.
+	var final *recovery.ReadOnlyView
+	if standby != nil {
+		if err := standby.CatchUp(ctx, true); err != nil {
+			return zero, fmt.Errorf("sealed standby catch-up: %w", err)
+		}
+		final = standby.View()
+		log.Printf("guard_live_delta base_tip=%d final_tip=%d applied=%d", baseTip, final.Tip(), final.Tip()-baseTip)
+	} else {
+		final, err = open()
+		if err != nil {
+			return zero, err
+		}
 	}
 	if err := r.verifyMembership(final.CertifiedMembership()); err != nil {
 		return zero, fmt.Errorf("sealed cut: %w", err)
@@ -540,9 +581,14 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	if err := verifyBeforeAckReservation(ctx, store, a, transition); err != nil {
 		return zero, err
 	}
-	forkOpts := r.forkOptions(owner)
-	forkOpts.SealedSourceView = final
-	cut, err := recovery.Fork(ctx, bucket, forkOpts)
+	var cut recovery.ForkResult
+	if standby != nil {
+		cut, err = standby.Fork(ctx)
+	} else {
+		forkOpts := r.forkOptions(owner)
+		forkOpts.SealedSourceView = final
+		cut, err = recovery.Fork(ctx, bucket, forkOpts)
+	}
 	if err != nil {
 		return zero, fmt.Errorf("restore sealed source: %w", err)
 	}

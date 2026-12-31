@@ -51,7 +51,7 @@ chaos_kind=networkchaos
 durability=before-ack
 case "$scenario" in
   operator) ;;
-  quorum|restart-before-ack|restart-async|handoff-async|rolling)
+  quorum|restart-before-ack|restart-async|handoff-async|rolling|bluegreen)
     [ "${RHIZA_GUARD_MODE:-ci}" = ci ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] &&
       [ "$protocol" = rhiza-managed-request-graph-append-only/v1 ] &&
       [ "$namespace" = "rhiza-guard-$run_id" ] &&
@@ -59,8 +59,8 @@ case "$scenario" in
       [ "${image#*@}" != "${writer#*@}" ] &&
       [ "$RHIZA_HOST_KUBECONFIG" = "$RUNNER_TEMP/$namespace/kubeconfig" ] || exit 2
     fault_count=2
-    if [ "$scenario" = handoff-async ] || [ "$scenario" = rolling ]; then
-      if [ "$scenario" = rolling ]; then
+    if [ "$scenario" = handoff-async ] || [ "$scenario" = rolling ] || [ "$scenario" = bluegreen ]; then
+      if [ "$scenario" != handoff-async ]; then
         chaos_kind=
         [ "${RHIZA_GUARD_NEXT_IMAGE%@*}" = "localhost/$namespace-next" ] || exit 2
         [ "${RHIZA_GUARD_NEXT_IMAGE#*@}" != "${writer#*@}" ] || exit 2
@@ -248,7 +248,7 @@ create() { guard && k create --validate=strict -f - -o name; }
 random() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 endpoint=versity:9000
 gateway_pod=versity
-if [ "$scenario" = handoff-async ] || [ "$scenario" = rolling ]; then
+if [ "$scenario" = handoff-async ] || [ -z "$chaos_kind" ]; then
   endpoint=floci:4566
   gateway_pod=floci
   printf %s rhiza-local-test > "$private/access"
@@ -284,7 +284,7 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
     pod("guard-client";{image:$client,command:["sleep","1200"],volumeMounts:[{name:"auth",mountPath:"/auth",readOnly:true}]};
       {name:"auth",secret:{secretName:"guard-client",defaultMode:288}})
   ]} |
-  if $scenario=="handoff-async" or $scenario=="rolling" then
+  if $scenario=="handoff-async" or $scenario=="rolling" or $scenario=="bluegreen" then
     # Same Floci image defaults, port and service-link policy as the managed
     # bootstrap fixture. Do not inherit the Versity POSIX volume or numeric UID.
     .items=[
@@ -386,7 +386,7 @@ snapshot() {
     echo "writer restarted during $phase" >&2
     exit 1
   fi
-  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
+  jq -e --arg writer "${4:-$writer}" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
     select($workers==[] or ([.items[].spec.nodeName]|sort)==$workers) |
     .items | select(length==3 and all(.[];
       .metadata.deletionTimestamp==null and .spec.hostNetwork!=true and .status.phase=="Running" and
@@ -473,6 +473,37 @@ same_old() {
 source_status
 jq -e '.transition==null' "$private/source" >/dev/null
 same_old
+if [ "$scenario" = bluegreen ]; then
+  stage live-bluegreen
+  TEST_CONTEXT="kind-$namespace" TEST_NAMESPACE="$namespace" TEST_NAMESPACE_UID="$RHIZA_HOST_NAMESPACE_UID" \
+    NEW_WRITER="$RHIZA_GUARD_NEXT_IMAGE" TMPDIR="$logs" sh scripts/test-guard-livebluegreen.sh
+  target=$(k get svc rhiza-sql -o json | jq -er --arg old "$uid" --arg svc "$svc_uid" '
+    select(.metadata.uid==$svc and .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$old and
+      (.metadata.annotations["rhiza.mrchypark.dev/recovery-cutover"]|test("^[0-9a-f]{64}$"))) |
+    .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(.!=$old and length>0)')
+  same_old
+  snapshot "$target" ready "$logs/new.json" "$RHIZA_GUARD_NEXT_IMAGE"
+  stage bluegreen-stale-writers
+  # Blue's exact original containers must still be alive. Explicit HTTP
+  # rejection is evidence; a timeout or DNS failure must not count.
+  for ip in $old_ips; do
+    http "$ip" query "$query" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    http "$ip" execute "{\"request_id\":\"stale-$ip\",\"sql\":\"INSERT INTO guard_ci VALUES (99)\"}" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
+  done
+  write_row rhiza-sql 2
+  graph_write rhiza-sql d
+  for ip in $(jq -r '.[].ip' "$logs/new.json") rhiza-sql; do
+    rows "$ip" '[[1],[2]]'
+    graph_rows "$ip" '[["a"],["b"],["c"],["d"]]'
+    printf 'green=%s rows=1,2 graph=a,b,c,d\n' "$ip" >> "$logs/direct.txt"
+  done
+  same_old
+  stage verified
+  exit 0
+fi
 if [ "$scenario" = rolling ]; then
   stage rolling
   TEST_CONTEXT="kind-$namespace" TEST_NAMESPACE="$namespace" TEST_NAMESPACE_UID="$RHIZA_HOST_NAMESPACE_UID" \

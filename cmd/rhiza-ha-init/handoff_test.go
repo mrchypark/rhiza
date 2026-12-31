@@ -1,0 +1,210 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type gateAPI struct {
+	control                                        map[string]string
+	recordUID, selected, serviceUID, digest, ready string
+	conflict                                       bool
+	acks                                           int
+}
+
+func (a *gateAPI) Get(_ context.Context, path string, out any) error {
+	var value any
+	meta := map[string]any{"namespace": "ns", "resourceVersion": "79"}
+	labels := map[string]string{clusterLabel: a.selected, generationLabel: "0"}
+	switch {
+	case path == "/api/v1/namespaces/ns/configmaps/sql-handoff":
+		meta["name"], meta["uid"] = "sql-handoff", a.recordUID
+		value = map[string]any{"metadata": meta, "data": a.control}
+	case path == "/api/v1/namespaces/ns/services/sql":
+		meta["name"], meta["uid"] = "sql", a.serviceUID
+		meta["annotations"] = map[string]string{cutoverMarker: a.digest, sourceMarker: "blue"}
+		value = map[string]any{"metadata": meta, "spec": map[string]any{"selector": labels, "ports": []any{map[string]any{"port": 8080, "targetPort": 8080, "protocol": "TCP"}}}}
+	case strings.HasPrefix(path, "/api/v1/namespaces/ns/pods?labelSelector="):
+		meta["uid"], meta["labels"] = "pod", labels
+		ip := "10.1.1.1"
+		if a.selected == "green" {
+			ip = "10.1.1.2"
+		}
+		port := map[string]any{"name": "http", "protocol": "TCP", "containerPort": 8080}
+		pod := map[string]any{"metadata": meta,
+			"spec":   map[string]any{"containers": []any{map[string]any{"ports": []any{port}}}},
+			"status": map[string]any{"podIP": ip, "phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": a.ready}}}}
+		value = map[string]any{"items": []any{pod}}
+	default:
+		return errors.New("unexpected Kubernetes read")
+	}
+	b, _ := json.Marshal(value)
+	return json.Unmarshal(b, out)
+}
+
+func (a *gateAPI) Put(_ context.Context, path string, value, out any) error {
+	m := value.(map[string]json.RawMessage)
+	var meta handoffMeta
+	if path != "/api/v1/namespaces/ns/configmaps/sql-handoff" || json.Unmarshal(m["metadata"], &meta) != nil || meta.UID != a.recordUID || meta.ResourceVersion != "79" || a.conflict {
+		return errors.New("CAS failed")
+	}
+	a.acks++
+	return json.Unmarshal(m["data"], &a.control)
+}
+
+func newGateFixture() (*gateAPI, *handoffController) {
+	api := &gateAPI{control: map[string]string{"serviceUID": "svc", "sourceUID": "blue"}, recordUID: "control", selected: "blue", serviceUID: "svc", ready: "True"}
+	c := &handoffController{api: api, ns: "ns", service: "sql", serviceUID: "svc", source: "blue", gateway: newHandoffGateway(time.Second, 1)}
+	return api, c
+}
+
+func (a *gateAPI) drain() {
+	a.control["phase"] = "drain"
+	a.control["targetUID"] = "green"
+	a.control["operation"] = strings.Repeat("a", 64)
+}
+
+type gateTransport func(*http.Request) (*http.Response, error)
+
+func (fn gateTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func gateCall(ctx context.Context, g *handoffGateway, path string) int {
+	method := "POST"
+	if path == "/readyz" || path == "/handoff/status" {
+		method = "GET"
+	}
+	r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader("payload"))
+	r.Header.Set("Authorization", "Bearer test-client")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w.Code
+}
+
+func TestHandoffDrainBeforeCutover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		api, c := newGateFixture()
+		g := c.gateway
+		entered, release := make(chan struct{}), make(chan struct{})
+		g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			if string(body) != "payload" || r.Header.Get("Authorization") != "Bearer test-client" {
+				t.Error("request changed")
+			}
+			switch r.URL.Host + r.URL.Path {
+			case "10.1.1.1:8080/execute":
+				close(entered)
+				<-release
+			case "10.1.1.2:8080/query":
+			default:
+				t.Error("wrong upstream")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		})
+		if err := c.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		written, read := make(chan int, 1), make(chan int, 1)
+		go func() { written <- gateCall(ctx, g, "/execute") }()
+		<-entered
+		api.drain()
+		if err := c.sync(ctx); err != nil || api.acks != 0 {
+			t.Fatalf("premature drain: %v", err)
+		}
+		go func() { read <- gateCall(ctx, g, "/query") }()
+		synctest.Wait()
+		if gateCall(ctx, g, "/readyz") != 204 || gateCall(ctx, g, "/execute") != 503 || g.status.Pending != 1 {
+			t.Fatal("unbounded queue or ready lost")
+		}
+		close(release)
+		if <-written != 200 {
+			t.Fatal("lost Blue result")
+		}
+		api.conflict = true
+		if c.sync(ctx) == nil || api.acks != 0 {
+			t.Fatal("CAS conflict ignored")
+		}
+		api.conflict = false
+		if err := c.sync(ctx); err != nil || api.acks != 1 || api.control["ack"] != api.control["operation"] || g.status.Phase != "drained" {
+			t.Fatalf("invalid drain: %v", err)
+		}
+		api.selected = "green"
+		if c.sync(ctx) == nil {
+			t.Fatal("unproven cutover")
+		}
+		api.digest = strings.Repeat("c", 64)
+		api.ready = "False"
+		if c.sync(ctx) == nil {
+			t.Fatal("unready target")
+		}
+		api.ready = "True"
+		if err := c.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if <-read != 200 || g.status != (handoffStatus{Phase: "green", Queued: 1, Forwarded: 2}) {
+			t.Fatalf("unexpected delivery: %+v", g.status)
+		}
+		api.selected = "blue"
+		if c.sync(ctx) == nil || len(g.hosts) > 0 {
+			t.Fatal("reopened Blue")
+		}
+	})
+}
+
+func TestHandoffRejectsAmbiguousDrainAndRebinding(t *testing.T) {
+	ctx := t.Context()
+	api, c := newGateFixture()
+	if err := c.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c.gateway.transport = gateTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, io.ErrUnexpectedEOF
+	})
+	if gateCall(ctx, c.gateway, "/execute") != 502 || calls != 1 {
+		t.Fatal("ambiguous write retried or hidden")
+	}
+	api.drain()
+	if err := c.sync(ctx); err != nil || api.acks != 0 {
+		t.Fatalf("uncertain writer acknowledged: %v", err)
+	}
+	_, restarted := newGateFixture()
+	restarted.api = api
+	if restarted.sync(ctx) == nil || api.acks != 0 {
+		t.Fatal("restart inherited ambiguous drain")
+	}
+	api.control["ack"] = api.control["operation"]
+	api.selected = "green"
+	api.digest = strings.Repeat("a", 64)
+	if err := restarted.sync(ctx); err != nil || restarted.gateway.status.Phase != "green" {
+		t.Fatalf("recorded drain ignored: %v", err)
+	}
+	api.recordUID = "other"
+	if restarted.sync(ctx) == nil || len(restarted.gateway.hosts) != 0 {
+		t.Fatal("control replacement accepted")
+	}
+}
+
+func TestHandoffBoundsAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newHandoffGateway(time.Second, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan int, 1)
+		go func() { done <- gateCall(ctx, g, "/execute") }()
+		synctest.Wait()
+		cancel()
+		if <-done != 503 || gateCall(t.Context(), g, "/query") != 503 || g.status.Forwarded != 0 || g.status.Pending != 0 {
+			t.Fatal("expired or canceled request forwarded")
+		}
+	})
+}

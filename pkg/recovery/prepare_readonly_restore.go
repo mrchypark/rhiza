@@ -106,20 +106,8 @@ func PrepareReadOnlyRestoreForPolicy(ctx context.Context, view *ReadOnlyView, ta
 	if mat.Tip() != uint64(view.base) {
 		return result, fmt.Errorf("checkpoint tip %d does not match base %d", mat.Tip(), view.base)
 	}
-	const batchSize = 256
-	for start := 0; start < len(view.decisions); start += batchSize {
-		end := min(start+batchSize, len(view.decisions))
-		if err := mat.ApplyBatch(ctx, view.decisions[start:end]); err != nil {
-			return result, fmt.Errorf("apply certified suffix: %w", err)
-		}
-	}
-	if mat.Tip() != uint64(view.tip) {
-		return result, fmt.Errorf("materialized tip %d does not match captured tip %d", mat.Tip(), view.tip)
-	}
-	if expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
-		if _, err := mat.ManagedGraphHistory(ctx); err != nil {
-			return result, err
-		}
+	if err := applyReadOnlySuffix(ctx, mat, view, view.decisions); err != nil {
+		return result, err
 	}
 	if err := mat.Close(); err != nil {
 		mat = nil
@@ -138,6 +126,24 @@ func PrepareReadOnlyRestoreForPolicy(ctx context.Context, view *ReadOnlyView, ta
 		return result, fmt.Errorf("write certified suffix: %w", err)
 	}
 	return PreparedReadOnlyRestore{TargetDir: targetDir, SQLitePath: sqlitePath, SuffixPath: suffixPath, HeadHash: view.headHash, Base: view.base, Tip: view.tip, PrefixHash: view.prefixHash}, nil
+}
+
+func applyReadOnlySuffix(ctx context.Context, mat *materializer.Materializer, view *ReadOnlyView, suffix []quepaxa.DecidedValue) error {
+	const batchSize = 256
+	for start := 0; start < len(suffix); start += batchSize {
+		end := min(start+batchSize, len(suffix))
+		if err := mat.ApplyBatch(ctx, suffix[start:end]); err != nil {
+			return fmt.Errorf("apply certified suffix: %w", err)
+		}
+	}
+	if mat.Tip() != uint64(view.tip) {
+		return fmt.Errorf("materialized tip %d does not match captured tip %d", mat.Tip(), view.tip)
+	}
+	if view.expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
+		_, err := mat.ManagedGraphHistory(ctx)
+		return err
+	}
+	return ctx.Err()
 }
 
 func validateReadOnlyPolicy(expected sqlpolicy.MaterializationPolicy, window uint64) error {

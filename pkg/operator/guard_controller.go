@@ -246,6 +246,7 @@ type guardIntent struct {
 	guardChecks
 	version                    string
 	upgradeDigest              string
+	liveUpgrade                bool
 	manualRecover              bool
 	kube                       *Kubernetes
 	reservedTarget             string
@@ -288,6 +289,9 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 }
 
 func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
+	if g.liveUpgrade {
+		return hashJSON([]string{g.version, g.originalUID, ref.UID, guardLiveBlueGreen, g.upgradeDigest})
+	}
 	if g.upgradeDigest != "" {
 		return hashJSON([]string{g.version, g.originalUID, ref.UID, "bluegreen", g.upgradeDigest})
 	}
@@ -297,6 +301,12 @@ func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
 // These are point-in-time checks. Service, status and archive CAS operations
 // do not form one transaction. Never erase a reservation on a failed check.
 func (g *guardIntent) check(ctx context.Context, a V1Alpha2AdmissionSnapshot) error {
+	if g.upgradeDigest != "" {
+		strategy, err := guardDeploymentStrategy(a.status)
+		if err != nil || strategy == guardRolling || (strategy == guardLiveBlueGreen) != g.liveUpgrade {
+			return fmt.Errorf("upgrade strategy changed before seal")
+		}
+	}
 	rollout, err := readGuardRollout(a.status)
 	if err != nil || rollout != g.rollout || g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
 		return fmt.Errorf("source or Service replaced before seal")
@@ -422,7 +432,8 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		return err
 	}
 	var rollingTarget *V1Alpha2RuntimeProfile
-	rolling, err := guardRollingOptIn(s)
+	strategy, err := guardDeploymentStrategy(s)
+	rolling := strategy == guardRolling
 	if rollout.pending != "" {
 		target, loadErr := loadRollingTemplate(ctx, k, s, installed, spec, rollout.pending)
 		if loadErr != nil {

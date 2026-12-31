@@ -73,18 +73,18 @@ func guardRolloutPending(s V1Alpha2StatusSnapshot) bool {
 	return err != nil || state.pending != ""
 }
 
-func guardRollingOptIn(s V1Alpha2StatusSnapshot) (bool, error) {
+func guardDeploymentStrategy(s V1Alpha2StatusSnapshot) (string, error) {
 	var meta struct{ Annotations map[string]string }
 	if len(s.object["metadata"]) != 0 && json.Unmarshal(s.object["metadata"], &meta) != nil {
-		return false, fmt.Errorf("invalid upgrade annotations")
+		return "", fmt.Errorf("invalid upgrade annotations")
 	}
-	switch meta.Annotations[guardUpgradeStrategy] {
-	case "", "BlueGreen":
-		return false, nil
-	case guardRolling:
-		return true, nil
+	switch strategy := meta.Annotations[guardUpgradeStrategy]; strategy {
+	case "":
+		return "BlueGreen", nil
+	case "BlueGreen", guardRolling, guardLiveBlueGreen:
+		return strategy, nil
 	default:
-		return false, fmt.Errorf("unknown guarded upgrade strategy")
+		return "", fmt.Errorf("unknown guarded upgrade strategy")
 	}
 }
 

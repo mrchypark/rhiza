@@ -126,11 +126,11 @@ func TestGuardRollingRecoveryRechecksBothReplicaSetsAndOriginalAssignment(t *tes
 
 func TestGuardRollingRequiresExplicitStrategyAndExclusiveAdmission(t *testing.T) {
 	s, _, spec, _ := rollingFixture(t)
-	for _, value := range []string{"", "BlueGreen", "Rolling", "Unsupported"} {
+	for _, value := range []string{"", "BlueGreen", "LiveBlueGreen", "Rolling", "Unsupported"} {
 		s.object["metadata"] = mustMarshal(object{"annotations": object{guardUpgradeStrategy: value}})
-		rolling, err := guardRollingOptIn(s)
-		if rolling != (value == "Rolling") || (err != nil) != (value == "Unsupported") {
-			t.Fatalf("strategy %q: rolling=%t err=%v", value, rolling, err)
+		got, err := guardDeploymentStrategy(s)
+		if (err != nil) != (value == "Unsupported") || err == nil && got != value && !(value == "" && got == "BlueGreen") {
+			t.Fatalf("strategy %q: got=%q err=%v", value, got, err)
 		}
 	}
 	digest := s.rolloutDigest(spec.Workload.PodTemplate)

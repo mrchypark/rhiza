@@ -13,7 +13,7 @@ esac
 git diff --quiet HEAD --
 export RHIZA_GUARD_SCENARIO="${RHIZA_GUARD_SCENARIO:-quorum}"
 case "$RHIZA_GUARD_SCENARIO" in
-  rolling) chaos_kind= ;;
+  rolling|bluegreen) chaos_kind= ;;
   quorum|handoff-async) chaos_kind=networkchaos ;;
   restart-before-ack|restart-async) chaos_kind=podchaos ;;
   *) exit 2 ;;
@@ -104,10 +104,14 @@ reference_built=$(docker image inspect -f '{{.Id}}' "$reference")
 test -n "$reference_built"
 test "$reference_built" != "$built"
 set -- "$image" "$reference"
-if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+if [ -z "$chaos_kind" ]; then
   # Build a different executable with a startup marker. Never edit the
   # checkout or ship the test marker in either production image.
-  awk '{print} $0=="FROM builder AS reference-builder" {
+  awk -v scenario="$RHIZA_GUARD_SCENARIO" '{print} $0=="FROM builder AS reference-builder" {
+    if (scenario=="bluegreen") {
+      while ((getline line < "scripts/testdata/guard-bluegreen/incompatible.Dockerfile")>0) {print line; extra++}
+      if (!extra) exit 1
+    }
     print "COPY scripts/testdata/guard-rolling/revision.go ./cmd/rhiza-ha-init/rolling_revision.go"; n++
   } END {if (n!=1) exit 1}' Dockerfile.operator > "$private/next.Dockerfile"
   docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
@@ -161,7 +165,7 @@ for node in "$cluster-worker" "$cluster-worker2" "$cluster-worker3" "$cluster-co
   operator_pin=$pin
   verify_import "$reference" "$reference_built" "$reference_pin"
   reference_pin=$pin
-  if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+  if [ -z "$chaos_kind" ]; then
     verify_import "$next" "$next_built" "$next_pin"
     next_pin=$pin
   fi
@@ -190,7 +194,7 @@ yq -N -o=json -I=0 '.' deploy/operator/replica-protection.yaml |
       .spec.validations[].expression |= gsub("system:serviceaccount:rhiza:rhiza-operator";"system:serviceaccount:"+$ns+":rhiza-operator")
     end) | {apiVersion:"v1",kind:"List",items:.}' > "$private/replica-protection.json"
 k create -f "$private/replica-protection.json"
-if [ "$RHIZA_GUARD_SCENARIO" = rolling ]; then
+if [ -z "$chaos_kind" ]; then
   export RHIZA_GUARD_NEXT_IMAGE="$next_pin"
 else
 stage chaos-install

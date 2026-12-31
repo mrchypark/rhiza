@@ -100,7 +100,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if profile.HasGuardProfile() {
 		// Guarded Rolling owns even same-image template changes. Never let
 		// this generic path bypass a deferred or refused admission.
-		if rolling, err := guardRollingOptIn(snapshot); err != nil || rolling {
+		if strategy, err := guardDeploymentStrategy(snapshot); err != nil || strategy != "BlueGreen" {
 			return err
 		}
 	}

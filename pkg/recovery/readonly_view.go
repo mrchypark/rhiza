@@ -36,6 +36,7 @@ type ReadOnlyView struct {
 	baseDecision         []byte
 	base, tip            quepaxa.Slot
 	decisions            []quepaxa.DecidedValue
+	payloadBytes         int
 	checkpointManager    *checkpoint.Manager
 	root                 *checkpoint.Checkpoint
 	verified             bool
@@ -53,13 +54,13 @@ func OpenReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 }
 
 func OpenReadOnlyViewForPolicy(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expected sqlpolicy.MaterializationPolicy, window uint64) (*ReadOnlyView, error) {
-	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, nil, "", true)
+	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, nil, "", true, nil)
 }
 
 // The membership mode is trusted startup configuration, never inferred from a
 // locator, seal, or checkpoint payload. Protocol-free legacy APIs are unchanged.
 func OpenReadOnlyViewForPolicyWithReconfiguration(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expected sqlpolicy.MaterializationPolicy, window uint64, reconfiguration bool) (*ReadOnlyView, error) {
-	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, "", true)
+	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, "", true, nil)
 }
 
 // OpenReadOnlyViewForApplicationProtocol verifies final append-only profiles
@@ -69,7 +70,7 @@ func OpenReadOnlyViewForApplicationProtocol(ctx context.Context, bucket objstore
 	if err := validateReadOnlyProfile(expected, window, applicationProtocol); err != nil {
 		return nil, err
 	}
-	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, applicationProtocol, true, indexes...)
+	return openReadOnlyView(ctx, bucket, prefix, configID, bootstrap, expected, window, nil, &reconfiguration, applicationProtocol, true, nil, indexes...)
 }
 
 // OpenReadOnlyViewAtHead verifies the captured head and its immutable source
@@ -106,7 +107,7 @@ func openReadOnlyViewAtHeadForPolicy(ctx context.Context, bucket objstore.Bucket
 	// Discovery is bounded by capturedHead.Tip. A later CURRENT cannot move the
 	// selected base, while an older verified QCKP may still bound replay.
 	discoverLocator := expected == sqlpolicy.ManagedRequestMaterializationPolicy || expected == sqlpolicy.ManagedGraphRequestMaterializationPolicy
-	return openReadOnlyView(ctx, &capturedHeadBucket{Bucket: bucket, name: path.Join(prefix, "archive/head.bin"), head: bytes.Clone(capturedHead)}, prefix, configID, bootstrap, expected, window, selected, trustedReconfiguration, applicationProtocol, discoverLocator, indexes...)
+	return openReadOnlyView(ctx, &capturedHeadBucket{Bucket: bucket, name: path.Join(prefix, "archive/head.bin"), head: bytes.Clone(capturedHead)}, prefix, configID, bootstrap, expected, window, selected, trustedReconfiguration, applicationProtocol, discoverLocator, nil, indexes...)
 }
 
 // Only the mutable HEAD is substituted. Every immutable object is fetched from
@@ -137,7 +138,7 @@ func (b *capturedHeadBucket) Get(ctx context.Context, name string) (io.ReadClose
 	return io.NopCloser(bytes.NewReader(b.head)), nil
 }
 
-func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expectedPolicy sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string, discoverLocator bool, indexes ...types.GraphNodePropertyIndex) (result *ReadOnlyView, resultErr error) {
+func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string, configID uint, bootstrap quepaxa.Cluster, expectedPolicy sqlpolicy.MaterializationPolicy, window uint64, selected *checkpoint.ManagedGraphLocator, trustedReconfiguration *bool, applicationProtocol string, discoverLocator bool, standby *ManagedStandby, indexes ...types.GraphNodePropertyIndex) (result *ReadOnlyView, resultErr error) {
 	if err := types.ValidateManagedGraphIndexes(applicationProtocol, indexes); err != nil {
 		return nil, err
 	}
@@ -157,7 +158,11 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 	if expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 		m.validateValue = types.ValidateManagedGraphExecutionPolicy
 	}
-	defer m.Close()
+	defer func() {
+		if standby == nil || result == nil {
+			m.Close()
+		}
+	}()
 	if err := m.loadHead(ctx, make(map[extentObject]Extent), true); err != nil {
 		return nil, err
 	}
@@ -264,6 +269,9 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 		return nil, err
 	}
 	defer func() {
+		if standby != nil && result != nil {
+			return
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			result = nil
 			resultErr = errors.Join(resultErr, fmt.Errorf("remove verification directory %s: %w", dir, err))
@@ -279,6 +287,9 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 		return nil, err
 	}
 	defer func() {
+		if standby != nil && result != nil {
+			return
+		}
 		if err := wal.Close(); err != nil {
 			result = nil
 			resultErr = errors.Join(resultErr, fmt.Errorf("close verification WAL: %w", err))
@@ -349,52 +360,66 @@ func openReadOnlyView(ctx context.Context, bucket objstore.Bucket, prefix string
 			return nil, err
 		}
 	}
-	bytes, decisions := 0, 0
+	if err := v.verifyTail(ctx, snapshot, core); err != nil {
+		return nil, err
+	}
+	if standby != nil {
+		standby.manager, standby.core, standby.wal, standby.dir = m, core, wal, dir
+	}
+	return v, nil
+}
+
+// verifyTail authenticates each new decision using the same observer and
+// cumulative limits, whether this is a full restore or a standby refresh.
+func (v *ReadOnlyView) verifyTail(ctx context.Context, snapshot *RecoverySnapshot, core *quepaxa.Core) error {
+	head, expectedPolicy := snapshot.head, v.expectedPolicy
+	decisions := len(v.decisions)
 	for core.Tip() < head.Tip {
 		values, _, err := snapshot.DecisionsFrom(ctx, core.Tip()+1, 256)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if len(values) == 0 {
-			return nil, fmt.Errorf("archive suffix ends before head")
+			return fmt.Errorf("archive suffix ends before head")
 		}
 		for _, value := range values {
 			decisions++
 			if decisions > maxReadOnlyDecisions {
-				return nil, fmt.Errorf("read-only archive suffix exceeds decision limit")
+				return fmt.Errorf("read-only archive suffix exceeds decision limit")
 			}
 			if expectedPolicy == sqlpolicy.ManagedGraphRequestMaterializationPolicy {
 				if err := types.ValidateManagedGraphExecutionPolicy(value.Value); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			if managedSQLKVPolicy(expectedPolicy) {
 				if err := types.ValidateManagedKVExecutionPolicy(value.Value); err != nil {
-					return nil, err
+					return err
 				}
 			}
-			bytes += len(value.Value) + len(value.Certificate)
-			if bytes > maxReadOnlyPayloadBytes {
-				return nil, fmt.Errorf("read-only archive suffix exceeds byte limit")
+			v.payloadBytes += len(value.Value) + len(value.Certificate)
+			if v.payloadBytes > maxReadOnlyPayloadBytes {
+				return fmt.Errorf("read-only archive suffix exceeds byte limit")
 			}
 		}
 		if err := core.AcceptCertifiedValues(values); err != nil {
-			return nil, err
+			return err
 		}
 		v.decisions = append(v.decisions, values...)
 	}
-	v.prefixHash, _ = core.PrefixHash(core.Tip())
+	var ok bool
+	v.prefixHash, ok = core.PrefixHash(head.Tip)
 	expected := head.BasePrefix
-	if len(m.extents) != 0 {
-		expected = m.extents[len(m.extents)-1].EndPrefix
+	if len(snapshot.refs) != 0 {
+		expected = snapshot.refs[len(snapshot.refs)-1].EndPrefix
 	}
-	if v.prefixHash != expected {
-		return nil, fmt.Errorf("verified archive prefix mismatch")
+	if !ok || core.Tip() != head.Tip || v.prefixHash != expected {
+		return fmt.Errorf("verified archive prefix mismatch")
 	}
 	v.current = core.CurrentCluster()
 	v.frozen, _ = core.PendingReconfiguration()
 	v.verified = true
-	return v, nil
+	return nil
 }
 
 func verifyMixedReadOnlyCheckpoint(ctx context.Context, cp *checkpoint.Manager, root *checkpoint.Checkpoint, base quepaxa.Slot, window uint64, dir string) error {

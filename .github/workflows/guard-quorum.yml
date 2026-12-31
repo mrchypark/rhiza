@@ -6,6 +6,10 @@ on:
         description: Only run the compatible rolling deployment check (no fault injection)
         type: boolean
         default: false
+      bluegreen_only:
+        description: Only run the incompatible live BlueGreen deployment (no fault injection)
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/guard-quorum.yml
@@ -13,6 +17,9 @@ on:
       - scripts/test-guard-async-timing.sh
       - scripts/test-guard-restart-chain.sh
       - scripts/test-guard-rolling.sh
+      - scripts/test-guard-livebluegreen.sh
+      - scripts/test-guard-traffic.sh
+      - scripts/testdata/guard-bluegreen/**
       - scripts/testdata/guard-rolling/revision.go
       - pkg/operator/guard*.go
 permissions:
@@ -33,6 +40,7 @@ jobs:
           sh scripts/test-guard-async-timing.sh
           sh scripts/test-guard-restart-chain.sh
           sh scripts/test-guard-rolling.sh --self-test
+          sh scripts/test-guard-livebluegreen.sh --self-test
   quorum:
     if: github.event_name == 'workflow_dispatch'
     needs: timing-oracles
@@ -40,7 +48,7 @@ jobs:
       # Each job owns an isolated Kind cluster and independent failure receipts.
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.rolling_only && '["rolling"]' || '["rolling","quorum","restart-before-ack","restart-async","handoff-async"]') }}
+        scenario: ${{ fromJSON(inputs.bluegreen_only && '["bluegreen"]' || inputs.rolling_only && '["rolling"]' || '["rolling","bluegreen","quorum","restart-before-ack","restart-async","handoff-async"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
