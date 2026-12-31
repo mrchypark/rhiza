@@ -11,6 +11,14 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -tags s3,gcs,azure -trimpath -ldflags='-s -w' -o rhiza-ha-init ./cmd/rhiza-ha-init
 
+# The GuardOnly drill needs the reference data server, not the init-only
+# operator symlink. No FFI test binaries or alternate init wrapper are needed.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS guard-reference
+COPY --from=builder /app/rhiza-operator /usr/local/bin/rhiza-operator
+COPY --from=builder /app/rhiza-ha-init /usr/local/bin/rhiza-ha-init
+USER 65532:65532
+ENTRYPOINT ["rhiza-operator"]
+
 # SDK build.rs accepts linux-gnu, not musl. Digest verified at the official
 # registry library/rust manifest endpoint (1.98.0-bookworm).
 FROM mirror.gcr.io/library/rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922 AS rust-builder

@@ -82,7 +82,7 @@ docker image ls -q "$image" > "$private/check"
 test ! -s "$private/check"
 stage build
 docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-  -t "$image" -f Dockerfile.operator .
+  -t "$image" -f Dockerfile.managed-ffi-contract --target guard-reference .
 built=$(docker image inspect -f '{{.Id}}' "$image")
 test -n "$built"
 docker save "$image" -o "$private/image.tar"
