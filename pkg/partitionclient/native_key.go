@@ -7,13 +7,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mrchypark/rhiza/pkg/materializer"
+	"github.com/mrchypark/rhiza/internal/partitionread"
 )
 
 // NativeKey encodes the key to use for native KV put, CAS, delete and get.
 // Reserve the rhiza:kv1: namespace exclusively for keys built here.
 func NativeKey(partition, key string) (string, error) {
-	return materializer.NativePartitionKey(partition, key)
+	return partitionread.NativePartitionKey(partition, key)
 }
 
 // A source clock can lag the learner even when its slot has advanced.

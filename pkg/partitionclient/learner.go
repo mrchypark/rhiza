@@ -16,8 +16,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/internal/queryapi"
 	"github.com/ncruces/go-sqlite3"
+)
+
+// QueryRequest and QueryResponse are aliases of the same SQL types as
+// pkg/network, so callers need not import the peer transport for local reads.
+type QueryRequest = queryapi.QueryRequest
+type QueryResponse = queryapi.QueryResponse
+
+// These sentinel errors match their pkg/network counterparts.
+var (
+	ErrNotReady       = queryapi.ErrNotReady
+	ErrInvalidRequest = queryapi.ErrInvalidRequest
 )
 
 // Snapshot is a complete, deterministically ordered projection at Slot.
@@ -101,7 +112,7 @@ type Learner struct {
 // still reside in process memory.
 func (l *Learner) SetDataDir(dir string) error {
 	if l.closed.Load() {
-		return network.ErrNotReady
+		return ErrNotReady
 	}
 	if dir != "" && strings.TrimSpace(dir) == "" {
 		return errors.New("invalid partition data directory")
@@ -129,7 +140,7 @@ func (l *Learner) SetDataDir(dir string) error {
 	l.sqlGate <- struct{}{}
 	defer func() { <-l.sqlGate }()
 	if l.closed.Load() {
-		return network.ErrNotReady
+		return ErrNotReady
 	}
 	l.dataDir.Store(absPtr)
 	if v := l.current.Load(); v != nil {
@@ -172,7 +183,7 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 		return err
 	}
 	if l.closed.Load() {
-		return network.ErrNotReady
+		return ErrNotReady
 	}
 	var before selection
 	var err error
@@ -212,7 +223,7 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 				return errors.New("conflicting partition snapshot")
 			}
 			if l.closed.Load() {
-				return network.ErrNotReady
+				return ErrNotReady
 			}
 			if err := checkNativeRefresh(s, time.Now()); err != nil {
 				return err
@@ -234,7 +245,7 @@ func (l *Learner) Sync(ctx context.Context) (syncErr error) {
 		return ctx.Err()
 	}
 	if l.closed.Load() {
-		return network.ErrNotReady
+		return ErrNotReady
 	}
 	if ptr := l.indexes.Load(); ptr != nil {
 		next.indexes = cloneIndexSpecs(*ptr)
@@ -337,14 +348,14 @@ func (l *Learner) read(ctx context.Context, consistency string) (*view, error) {
 			return nil, err
 		}
 	default:
-		return nil, fmt.Errorf("%w: explicit local or linearizable required", network.ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: explicit local or linearizable required", ErrInvalidRequest)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	v := l.readableView()
 	if v == nil {
-		return nil, network.ErrNotReady
+		return nil, ErrNotReady
 	}
 	return v, nil
 }
@@ -469,10 +480,10 @@ func (v *view) authorize(action sqlite3.AuthorizerActionCode, object, name, data
 // SQLite storage classes are retained, but the source's declared affinities,
 // rowids and column collations are not. Use explicit casts, keys and COLLATE
 // clauses when the result depends on them.
-func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.QueryResponse, error) {
-	var zero network.QueryResponse
+func (l *Learner) Query(ctx context.Context, req QueryRequest) (QueryResponse, error) {
+	var zero QueryResponse
 	if len(req.SQL) > 256<<10 || strings.ContainsRune(req.SQL, 0) {
-		return zero, network.ErrInvalidRequest
+		return zero, ErrInvalidRequest
 	}
 	_, err := l.read(ctx, req.Consistency)
 	if err != nil {
@@ -487,7 +498,7 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 	}
 	v := l.readableView()
 	if v == nil {
-		return zero, network.ErrNotReady
+		return zero, ErrNotReady
 	}
 	if v.db == nil {
 		if v.dbPath != "" {
@@ -536,16 +547,16 @@ func (l *Learner) Query(ctx context.Context, req network.QueryRequest) (network.
 		return zero, err
 	}
 	if stmt == nil {
-		return zero, network.ErrInvalidRequest
+		return zero, ErrInvalidRequest
 	}
 	defer stmt.Close()
 	if !stmt.ReadOnly() || strings.TrimSpace(tail) != "" || stmt.ColumnCount() == 0 {
-		return zero, network.ErrInvalidRequest
+		return zero, ErrInvalidRequest
 	}
 	if err := bind(stmt, req.Args); err != nil {
 		return zero, err
 	}
-	out := network.QueryResponse{Columns: make([]string, stmt.ColumnCount()), AppliedSlot: v.Slot, ConsensusTip: v.Slot}
+	out := QueryResponse{Columns: make([]string, stmt.ColumnCount()), AppliedSlot: v.Slot, ConsensusTip: v.Slot}
 	for i := range out.Columns {
 		out.Columns[i] = stmt.ColumnName(i)
 	}

@@ -32,7 +32,7 @@ func startFeedTLS(t *testing.T, h http.Handler) (*httptest.Server, ed25519.Publi
 }
 
 func TestPinnedFeedSnapshotNotModifiedAndChange(t *testing.T) {
-	store := NewFeedStore(FeedConfig{})
+	store := NewFeedStore(FeedConfig{TrustHints: true})
 	scope := Scope{SourceID: "src", Partition: "A", Table: "items"}
 	h := FeedHandler(func(r *http.Request) (ResolvedSource, error) {
 		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.Header.Get("Authorization") != "Bearer tok" || r.URL.Query().Get("partition") != "A" {

@@ -36,8 +36,8 @@ func TestNewLearnerAndNativeKey(t *testing.T) {
 		t.Fatal("expected error for nil source")
 	}
 	k, err := NativeKey("tenant-a", "user-1")
-	if err != nil || !strings.HasPrefix(k, "rhiza:kv1:") {
-		t.Fatalf("NativeKey = (%q, %v), want rhiza:kv1: prefix", k, err)
+	if err != nil || k != "rhiza:kv1:dGVuYW50LWE:user-1" {
+		t.Fatalf("NativeKey encoding changed: (%q, %v)", k, err)
 	}
 }
 
@@ -67,12 +67,22 @@ func TestNewGuardedLearnerValidation(t *testing.T) {
 	}
 }
 
+func TestLearnerSharesNetworkQueryContract(t *testing.T) {
+	var _ func(*Learner, context.Context, network.QueryRequest) (network.QueryResponse, error) = (*Learner).Query
+	if ErrNotReady != network.ErrNotReady || ErrInvalidRequest != network.ErrInvalidRequest {
+		t.Fatal("learner and server must share query errors")
+	}
+}
+
 func TestPartitionClientExcludesCloudAndOperatorDeps(t *testing.T) {
 	out, err := exec.Command("go", "list", "-deps", ".").Output()
 	if err != nil {
 		t.Fatalf("go list -deps: %v", err)
 	}
 	forbidden := []string{
+		"github.com/quic-go/",
+		"pkg/network",
+		"pkg/materializer",
 		"internal/objstore",
 		"pkg/operator",
 		"pkg/managedsql",
@@ -81,7 +91,6 @@ func TestPartitionClientExcludesCloudAndOperatorDeps(t *testing.T) {
 		"cloud.google.com/go",
 		"azure-sdk-for-go",
 		"google.golang.org/grpc",
-		"github.com/quic-go/quic-go",
 		"apache/arrow-go",
 	}
 	deps := string(out)

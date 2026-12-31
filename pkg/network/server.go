@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/internal/localtesthooks"
+	"github.com/mrchypark/rhiza/internal/queryapi"
 	"github.com/mrchypark/rhiza/internal/safeapply"
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/internal/types"
@@ -26,9 +27,9 @@ import (
 const MaxRequestBodyBytes = 1 << 20
 
 var (
-	ErrNotReady                = errors.New("node is not ready")
+	ErrNotReady                = queryapi.ErrNotReady
 	ErrRequestConflict         = errors.New("request ID conflict")
-	ErrInvalidRequest          = errors.New("invalid request")
+	ErrInvalidRequest          = queryapi.ErrInvalidRequest
 	ErrOverloaded              = errors.New("mutation queue overloaded")
 	ErrDurabilityUnavailable   = errors.New("object-store durability unavailable")
 	ErrCommitUnknown           = errors.New("commit outcome unknown")
