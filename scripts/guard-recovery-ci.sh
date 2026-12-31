@@ -479,8 +479,12 @@ inject() {
   guard
   same_old
   same_operator
-  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ] && [ "$fault" != "$short_fault" ]; then
-    date +%s.%N > "$logs/injection-start"
+  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ]; then
+    if [ "$fault" = "$short_fault" ]; then
+      date +%s.%N > "$logs/transient-start"
+    else
+      date +%s.%N > "$logs/injection-start"
+    fi
   fi
   k create -f "$private/$fault.json" -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
   test -s "$private/$fault.owned"

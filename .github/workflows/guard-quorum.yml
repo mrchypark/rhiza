@@ -1,8 +1,12 @@
 name: Guarded Graph quorum loss
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/async-handoff-tls]
+  pull_request:
+    paths:
+      - .github/workflows/guard-quorum.yml
+      - scripts/guard-*.sh
+      - scripts/test-guard-async-timing.sh
+      - pkg/operator/guard*.go
 permissions:
   contents: read
 
@@ -10,11 +14,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  timing-oracles:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test handoff evidence without a cluster
+        run: sh scripts/test-guard-async-timing.sh
   quorum:
+    if: github.event_name == 'workflow_dispatch'
+    needs: timing-oracles
     strategy:
       fail-fast: true
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'push' && '["handoff-async"]' || '["quorum","restart-before-ack","restart-async","handoff-async"]') }}
+        scenario: [quorum, restart-before-ack, restart-async, handoff-async]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
