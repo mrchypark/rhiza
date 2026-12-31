@@ -253,7 +253,14 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
 stage gateway
 k --request-timeout=160s wait --for=condition=Ready "pod/$gateway_pod" pod/guard-client --timeout=150s
 client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
-if [ "$scenario" != handoff-async ]; then
+if [ "$scenario" = handoff-async ]; then
+  # Kubelet readiness probes hit the Pod IP, not the Service. Prove the
+  # client can reach the S3 API through its actual route before the sole PUT.
+  stage s3-service-ready
+  client_curl --retry 6 --retry-connrefused --retry-delay 1 --config /auth/s3 \
+    -f "http://$endpoint/" | grep -q 'ListAllMyBucketsResult'
+  stage create-bucket
+else
   client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
 fi
 [ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://$endpoint/$bucket")" = 200 ]
