@@ -327,7 +327,7 @@ wait_for() {
 }
 snapshot() {
   k get pods -l "rhiza.mrchypark.dev/cluster-uid=$1" -o json > "$private/pods" || return 1
-  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-guard-v1" '
+  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
     select($workers==[] or ([.items[].spec.nodeName]|sort)==$workers) |
     .items | select(length==3 and all(.[];
       .metadata.deletionTimestamp==null and .spec.hostNetwork!=true and .status.phase=="Running" and
