@@ -3,7 +3,7 @@
 # scripts/check-release-sync.sh tag prefix separation.
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
@@ -58,4 +58,15 @@ if jq -e --arg op "$op_minor" \
     exit 1
 fi
 
-echo "OK release-sync separation and compatibility matrix tests passed"
+# 7. A version-matched operator still lacks the reference host's serve command.
+containers=$(yq -o=json '.spec.workload.podTemplate.spec.containers' deploy/operator/automatic-example.yaml)
+printf '%s\n' "$containers" |
+    jq -e 'length == 1 and (.[0] |
+        .image == "registry.invalid/rhiza-managed-reference:replace-me" and
+        .command == ["/usr/local/bin/rhiza-ha-init"] and
+        .args == ["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json",
+                  "--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json",
+                  "--listen","0.0.0.0:8080"] and
+        .readinessProbe.httpGet == {path:"/readyz",port:8080})' >/dev/null
+
+echo "OK release-sync separation, managed workload and compatibility matrix tests passed"

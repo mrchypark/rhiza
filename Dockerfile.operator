@@ -6,23 +6,36 @@ ARG TARGETARCH
 WORKDIR /app
 
 COPY go.mod go.sum ./
-COPY operator/go.mod operator/go.sum ./operator/
-RUN --mount=type=cache,target=/go/pkg/mod go mod download && (cd operator && go mod download)
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY *.go ./
 COPY cmd ./cmd
 COPY internal ./internal
 COPY pkg ./pkg
+
+# The reference server belongs to Core. Build this target explicitly for the
+# workload; the default operator image below only dispatches init commands.
+FROM builder AS reference-builder
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags s3,gcs,azure -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /app/rhiza-ha-init ./cmd/rhiza-ha-init
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS managed-reference
+COPY --from=reference-builder /app/rhiza-ha-init /usr/local/bin/rhiza-ha-init
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/rhiza-ha-init"]
+
+FROM builder AS operator-builder
 COPY operator ./operator
+RUN --mount=type=cache,target=/go/pkg/mod cd operator && go mod download
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     (cd operator && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags s3,gcs,azure -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /app/rhiza-operator ./cmd/rhiza-operator) && \
     mkdir -p /out/usr/local/bin && \
     cp rhiza-operator /out/usr/local/bin/rhiza-operator && \
     ln -s rhiza-operator /out/usr/local/bin/rhiza-ha-init
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS operator
 
-COPY --from=builder /out/usr/local/bin/ /usr/local/bin/
+COPY --from=operator-builder /out/usr/local/bin/ /usr/local/bin/
 
 USER 65532:65532
 

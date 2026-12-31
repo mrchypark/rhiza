@@ -22,6 +22,10 @@ For a Go app that opens the managed runtime in its own process, see the
 [Korean operator guide](../../docs/operator-guide-ko.md).
 `rhiza-ha-init serve-managed-sql` can also be run explicitly as a standalone
 reference application container via `command`/`args` in `podTemplate`.
+The released operator's `rhiza-ha-init` link handles initialization only.
+[Build the separate workload](../operator-managed/README.md#build-the-reference-workload)
+using `Dockerfile.operator --target managed-reference`. This Core binary is
+not a second image published by the operator release.
 
 | Component | Current responsibility |
 | --- | --- |
@@ -75,7 +79,8 @@ instead of applying the overlay in step 4.
    overlay's explicit multi-namespace and all-namespace RBAC instructions.
 5. Create a status-free `RhizaCluster` from the
    [managed example](automatic-example.yaml), with `genesisIntent: Create`,
-   matching application protocol and reference-host image. Do not pre-create
+   matching application protocol and the verified reference-host digest in
+   place of the `registry.invalid` placeholder. Do not pre-create
    its managed Deployment or write genesis/bootstrap authority into status.
 6. Observe the operator-created Deployment and its owner UID, completed identity
    init containers, committed bootstrap plan and the exact cluster-labelled
@@ -87,11 +92,12 @@ The existing six-lane Kind qualification covers this managed bootstrap and
 healthy-quorum repair path with isolated provider emulators. It does not grant
 live-cloud parity, install credentials for consumers, or implement automatic DR.
 
-The same CI driver has a separate installation-only scope selected by
+The same CI driver has a historical installation-only scope selected by
 `RHIZA_MANAGED_PUBLISHED_INSTALL_ONLY=true`. It uses the pinned published image
 `ghcr.io/mrchypark/rhiza-operator@sha256:2f7752353aa8796a074cf8cf3d91102f206d30cc0628cfd5fff4fcd37e555f40`
 for the operator, init containers and host, without building a CI application
-image. It stops after a status-free CR produces an owned Deployment, three
+image. This legacy single-image check is not a deployment recipe for the
+independently versioned operator. It stops after a status-free CR produces an owned Deployment, three
 Ready NoPVC Pods and committed SQL ACK/exact readback. Its distinct
 `ha-managed-published-install/published-install-result.txt` artifact is not
 evidence for Rust/C ABI, Pod replacement, C3/C5 or Chaos. Without this explicit
@@ -219,7 +225,7 @@ limit toward Kubernetes' default 1 MiB object bound, deleting evidence, or
 replacing the single object is not a recovery action and requires a separately
 tested fencing contract.
 
-Normal images contain `rhiza-operator` and `rhiza-ha-init`. A separate fencer
+The operator image provides the controller and init commands. A separate fencer
 Deployment or external lease service is not required for normal quorum repair.
 The reference-host loop adds a fresh voter ID/WAL, verifies certified admission,
 then removes the failed identity. Lost WALs never reuse voter IDs;

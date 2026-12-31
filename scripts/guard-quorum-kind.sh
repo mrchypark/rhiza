@@ -28,7 +28,9 @@ k() { kubectl --kubeconfig "$KUBECONFIG" --context "kind-$cluster" --request-tim
 created=false
 uid=
 image="localhost/$cluster:ci"
+reference="localhost/$cluster-reference:ci"
 built=
+reference_built=
 stage() {
   phase=$1
   printf 'kind phase=%s\n' "$phase" | tee -a "$logs/phases.txt"
@@ -65,10 +67,13 @@ cleanup() {
     if grep -Fxq "$cluster" "$logs/after.txt"; then rc=1; fi
     docker ps -aq --filter "label=io.x-k8s.kind.cluster=$cluster" > "$private/check" && [ ! -s "$private/check" ] || rc=1
   fi
-  if [ -n "$built" ]; then
-    [ "$(docker image inspect -f '{{.Id}}' "$image")" = "$built" ] && docker image rm "$image" || rc=1
-    docker image ls -q "$image" > "$private/check" && [ ! -s "$private/check" ] || rc=1
-  fi
+  remove_image() {
+    [ -n "$2" ] || return 0
+    [ "$(docker image inspect -f '{{.Id}}' "$1")" = "$2" ] && docker image rm "$1" || rc=1
+    docker image ls -q "$1" > "$private/check" && [ ! -s "$private/check" ] || rc=1
+  }
+  remove_image "$reference" "$reference_built"
+  remove_image "$image" "$built"
   case "$private" in "$RUNNER_TEMP"/rhiza-guard-*) rm -rf "$private" || rc=1 ;; *) rc=1 ;; esac
   [ ! -e "$private" ] || rc=1
   printf 'phase=%s\nnamespace_uid=%s\nfinal_exit=%s\n' "$phase" "$uid" "$rc" > "$logs/final.txt" || rc=1
@@ -78,14 +83,21 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 kind get clusters > "$logs/before.txt"
 if grep -Fxq "$cluster" "$logs/before.txt"; then exit 1; fi
-docker image ls -q "$image" > "$private/check"
-test ! -s "$private/check"
+for ref in "$image" "$reference"; do
+  docker image ls -q "$ref" > "$private/check"
+  test ! -s "$private/check"
+done
 stage build
 docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-  -t "$image" -f Dockerfile.managed-ffi-contract --target guard-reference .
+  -t "$image" -f Dockerfile.operator .
 built=$(docker image inspect -f '{{.Id}}' "$image")
 test -n "$built"
-docker save "$image" -o "$private/image.tar"
+docker build --platform linux/amd64 --provenance=false --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+  -t "$reference" -f Dockerfile.operator --target managed-reference .
+reference_built=$(docker image inspect -f '{{.Id}}' "$reference")
+test -n "$reference_built"
+test "$reference_built" != "$built"
+docker save "$image" "$reference" -o "$private/image.tar"
 stage create-kind
 created=true
 kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 180s --config=- <<'KIND'
@@ -107,20 +119,27 @@ ctr() { docker exec -i "$node" ctr -n k8s.io "$@"; }
 digest_of() {
   ctr images ls </dev/null | awk -v ref="$1" '$1==ref {print $3}' | grep -E '^sha256:[a-f0-9]{64}$'
 }
-pin=
+verify_import() {
+  digest=$(digest_of "$1")
+  pin="${1%:ci}@$digest"
+  [ -z "$3" ] || [ "$3" = "$pin" ]
+  ctr images ls -q </dev/null > "$private/list"
+  if ! grep -Fxq "$pin" "$private/list"; then ctr images tag "$1" "$pin" </dev/null; fi
+  [ "$(digest_of "$pin")" = "$digest" ]
+  docker exec "$node" crictl inspecti "$pin" | jq -e --arg pin "$pin" --arg built "$2" '
+    .status.id==$built and (.status.repoDigests|index($pin)!=null)' >/dev/null
+  printf '%s %s %s %s\n' "$node" "$GITHUB_SHA" "$pin" "$2" >> "$logs/images.txt"
+}
+operator_pin=
+reference_pin=
 stage image-import
 for node in "$cluster-worker" "$cluster-worker2" "$cluster-worker3" "$cluster-control-plane"; do
   docker exec "$node" test -S /run/containerd/containerd.sock
   ctr images import - < "$private/image.tar"
-  digest=$(digest_of "$image")
-  [ -z "$pin" ] || [ "$pin" = "localhost/$cluster@$digest" ]
-  pin="localhost/$cluster@$digest"
-  ctr images ls -q </dev/null > "$private/list"
-  if ! grep -Fxq "$pin" "$private/list"; then ctr images tag "$image" "$pin" </dev/null; fi
-  [ "$(digest_of "$pin")" = "$digest" ]
-  docker exec "$node" crictl inspecti "$pin" | jq -e --arg pin "$pin" --arg built "$built" '
-    .status.id==$built and (.status.repoDigests|index($pin)!=null)' >/dev/null
-  printf '%s %s %s %s\n' "$node" "$GITHUB_SHA" "$pin" "$built" >> "$logs/images.txt"
+  verify_import "$image" "$built" "$operator_pin"
+  operator_pin=$pin
+  verify_import "$reference" "$reference_built" "$reference_pin"
+  reference_pin=$pin
 done
 stage crds-rbac
 k create -f deploy/operator/cluster-crd.yaml
@@ -191,7 +210,7 @@ k -n guard-chaos rollout status deployment/chaos-controller-manager --timeout=18
 k -n guard-chaos rollout status daemonset/chaos-daemon --timeout=180s
 k -n guard-chaos get daemonset chaos-daemon -o json | jq -e '.status.numberReady>=3 and .status.numberReady==.status.desiredNumberScheduled' >/dev/null
 export RHIZA_HOST_KUBECONFIG="$KUBECONFIG" RHIZA_HOST_NAMESPACE="$cluster" RHIZA_HOST_NAMESPACE_UID="$uid"
-export RHIZA_RELEASE_IMAGE="$pin" RHIZA_GUARD_WRITER_IMAGE="$pin" RHIZA_GUARD_NAMESPACE_FINALIZER=caller-verified
+export RHIZA_RELEASE_IMAGE="$operator_pin" RHIZA_GUARD_WRITER_IMAGE="$reference_pin" RHIZA_GUARD_NAMESPACE_FINALIZER=caller-verified
 export RHIZA_GUARD_MODE=ci RHIZA_MANAGED_FIXTURE_CASE=graph
 stage recovery-test
 sh scripts/guard-recovery-ci.sh

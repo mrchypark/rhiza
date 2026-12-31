@@ -15,7 +15,7 @@
 | 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
 
-실제 경로는 [operator 진입점](../cmd/rhiza-operator/main.go),
+실제 경로는 [operator 진입점](../operator/cmd/rhiza-operator/main.go),
 [초기화 reconciler](../pkg/operator/initializer_v1alpha2.go),
 [공통 managed runtime과 교체 loop](../pkg/managedruntime/runtime.go),
 [교체 coordinator](../pkg/managedsql/replacement.go)에서 확인할 수 있다.
@@ -32,6 +32,9 @@ managed Pod는 [고정 Pod/init 계약](../pkg/operator/bootstrap_members_v1alph
 3. main runtime이 profile·identity·인증된 자료를 검증하고 startup/adoption과 catch-up을 수행한다.
 
 현재 참조 profile은 main container에서 `rhiza-ha-init serve-managed-sql`을 실행한다.
+운영자 이미지의 초기화용 링크는 이 명령을 지원하지 않는다.
+[참조 서버 빌드 절차](../deploy/operator-managed/README.md#build-the-reference-workload)에 따라
+`Dockerfile.operator --target managed-reference`로 빌드한 별도 이미지의 다이제스트를 CR에 지정한다.
 이미지에는 필요한 실행 파일이 있어야 하고 private runtime profile, 일치하는 Secret,
 ServiceAccount/RBAC, 공유 object store와 peer 네트워크가 준비되어야 한다.
 profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 가능한 managed DB가 아니다.
@@ -42,12 +45,13 @@ profile을 설치하지 않은 기본 initializer의 inert candidate는 실행 �
 v0.37.0에서 도입한 `managedruntime.OpenAppFromEnvironment`를 사용하면 같은 앱에서
 직접 실행과 관리형 실행을 선택할 수 있다. 애플리케이션과 Rhiza는 같은
 프로세스에서 실행되며 사이드카나 HTTP 데이터베이스 서버는 추가하지 않는다.
-앱의 Rhiza 의존성, 운영자 이미지와 프로필의 `InitImage`를 모두 v0.55.2으로 맞춘다.
+[호환성 표](../deploy/operator/compatibility.json)에 따라 앱의 Rhiza 의존성과 운영자 버전을 선택하고,
+프로필의 `InitImage`에는 운영자 이미지의 다이제스트를 지정한다.
 자체 앱의 Kubernetes 복구 절차는 별도로 검증해야 한다. 독립 Go 모듈로 구성한
 [예제 앱과 빌드 안내](../examples/managed-embedded-app/README.md)를 참고한다.
 
-배포자는 각 `RhizaCluster`의 같은 namespace에 있는 private runtime profile에
-`EmbeddedRuntime: true`를 설정한다. operator는 앱 이미지와 command를 유지하고
+배포자는 각 `RhizaCluster`와 같은 namespace에 private runtime profile을 설치한다.
+현재 프로필은 `EmbeddedRuntime` 필드를 받지 않는다. operator는 앱 이미지와 command를 유지하고
 init container, `emptyDir`, identity 환경 변수와 profile mount를 준비한다.
 예제는 [직접 임베딩 CR](../deploy/operator-managed/embedded-application.example.yaml)이다.
 이미지와 Secret은 설치 환경에 맞게 준비해야 한다. 클러스터별로 별도의 버킷 또는
