@@ -106,7 +106,11 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 			return errors.New("invalid handoff intent")
 		}
 		c.operation, c.target = op, target
-		if c.cutover == "" && !c.gateway.updateRoutes("draining", nil, c.blueHosts) {
+		drainPhase := "draining"
+		if c.acknowledged {
+			drainPhase = "drained"
+		}
+		if c.cutover == "" && !c.gateway.updateRoutes(drainPhase, nil, c.blueHosts) {
 			return nil
 		}
 	default:
