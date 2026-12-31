@@ -122,7 +122,13 @@ summarize_guard_log() {
      "recovery anchor","checkpoint","node property index","graph index","digest mismatch",
      "hash mismatch","corrupt","database is locked","context deadline exceeded","context canceled",
      "kubernetes API returned HTTP 403","kubernetes API returned HTTP 404",
-     "kubernetes API returned HTTP 409","kubernetes API returned HTTP 422"] as $known |
+     "kubernetes API returned HTTP 409","kubernetes API returned HTTP 422",
+     "guarded writers require original membership","guarded assignment requires matching generation guard",
+     "guarded Async","guard-only writers","managed writer guard","live bootstrap","identity file",
+     "managed profile","unsupported","invalid","required","mismatch","bootstrap","authority",
+     "guard","archive","pin","object store","object storage","bucket","AccessDenied","NoSuchKey",
+     "S3","PreconditionFailed","not found","permission denied","read-only file system",
+     "no such host","connection refused","panic:","fatal error:"] as $known |
     [inputs | . as $line |
       {scope:(if contains("/rhiza-dr-") then "target" elif contains("/source-") then "source" else "other" end),
        matches:[$known[] as $label | select($line|contains($label)) | $label]}] |
@@ -146,9 +152,15 @@ guard_diagnostics() {
     [.items[] | {pod:.metadata.name,uid:.metadata.uid,node:.spec.nodeName,
       source:(.metadata.labels["rhiza.mrchypark.dev/cluster-uid"]==$old),
       phase:.status.phase,conditions:[.status.conditions[]?|{type,status,reason}],
+      writer:[.status.containerStatuses[]?|{name,restartCount,exit:(.state.terminated.exitCode//.lastState.terminated.exitCode)}],
       init:[.status.initContainerStatuses[]?|{name,restartCount,running:.state.running.startedAt,
         waiting:.state.waiting.reason,reason:.state.terminated.reason,exit:.state.terminated.exitCode,
         previousExit:.lastState.terminated.exitCode}]}]' > "$logs/voter-init.json"
+  jq -r '.[]|.pod as $pod|.writer[]|select(.name=="sql")|[$pod,(.restartCount>0)]|@tsv' "$logs/voter-init.json" |
+  while read -r pod previous; do
+    k --request-timeout=3s logs "$pod" -c sql --previous="$previous" --tail=60 --limit-bytes=32768 2>/dev/null |
+      summarize_guard_log > "$logs/$pod-writer.json"
+  done
   k get events -o json | jq --slurpfile pods "$logs/voter-init.json" '
     [.items[] | .involvedObject.uid as $uid | select(any($pods[0][]; .uid==$uid and (.source|not))) |
       {pod:.involvedObject.name,reason,count,firstTimestamp,lastTimestamp,
@@ -316,6 +328,11 @@ jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol
     {topologyKey:"kubernetes.io/hostname",labelSelector:{},matchLabelKeys:["rhiza.mrchypark.dev/cluster-uid"]}
    ]}}} else . end' | create
 uid=$(k get rhizaclusters "$source_name" -o json | jq -er '.metadata.uid|select(length>0)')
+# Guarded reconciliation looks up the stable Service during startup. It
+# selects this generation immediately, but only Ready endpoints get traffic.
+jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
+ spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
+svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
 
 wait_for() {
   deadline=$(($(date +%s)+$1))
@@ -327,6 +344,11 @@ wait_for() {
 }
 snapshot() {
   k get pods -l "rhiza.mrchypark.dev/cluster-uid=$1" -o json > "$private/pods" || return 1
+  if jq -e 'any(.items[].status.containerStatuses[]?;.name=="sql" and .restartCount>0)' "$private/pods" >/dev/null; then
+    # A restarted Pod cannot satisfy the zero-restart identity check below.
+    echo "writer restarted during $phase" >&2
+    exit 1
+  fi
   jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
     select($workers==[] or ([.items[].spec.nodeName]|sort)==$workers) |
     .items | select(length==3 and all(.[];
@@ -389,10 +411,6 @@ for ip in $old_ips; do
   http "$ip" query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
   jq -e '.rows==[[1]]' "$private/body" >/dev/null
 done
-jq -n --arg uid "$uid" '{apiVersion:"v1",kind:"Service",metadata:{name:"rhiza-sql"},
- spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"},ports:[{port:8080}]}}' | create
-
-svc_uid=$(k get svc rhiza-sql -o json | jq -er '.metadata.uid')
 stage preflight
 wait_for 45 http rhiza-sql query '{"sql":"SELECT 1","consistency":"linearizable"}' 200
 http rhiza-sql execute '{"request_id":"guard-create","sql":"CREATE TABLE guard_ci(id INTEGER PRIMARY KEY)"}' 200
