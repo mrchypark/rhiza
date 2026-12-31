@@ -340,13 +340,17 @@ stage source
 # Exercise the shipped workload, including its command, arguments and readiness
 # probe. Only the test container name and the verified image pin differ.
 yq -o=json '.spec.workload.podTemplate.spec.containers' deploy/operator/automatic-example.yaml > "$private/reference.json"
-jq -n --slurpfile ref "$private/reference.json" --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
+# The CRD defaults failureGraceSeconds to 30, which overrides the profile.
+jq -n --slurpfile ref "$private/reference.json" --slurpfile profile "$logs/profile.json" \
+ --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
  if ($ref|length)!=1 or ($ref[0]|length)!=1 or $ref[0][0].image!="registry.invalid/rhiza-managed-reference:replace-me"
  then error("expected the managed-reference workload template") else . end |
  {apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},
  spec:{logicalID:$name,genesisIntent:"Create",replicas:3,automaticRecovery:"A",applicationProtocol:$protocol,
  runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[($ref[0][0]+{name:"sql",image:$writer})]}}}}}
- | if $scenario=="handoff-async" then .spec.failureGraceSeconds=15 else . end
+ | if $scenario=="handoff-async" or ($scenario|startswith("restart-")) then
+     .spec.failureGraceSeconds=$profile[0].policy.failureGraceSeconds
+   else . end
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},
    affinity:{podAntiAffinity:{requiredDuringSchedulingIgnoredDuringExecution:[

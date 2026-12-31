@@ -29,6 +29,7 @@ reservation() {
   chain_reservation
 }
 reservation . > "$logs/expected-reservation.json"
+prior=2026-12-31T11:56:30Z
 clock=2026-12-31T11:56:49.133666158Z
 # Exercise lose_pair itself, including its diagnostic jq invocation. Stub
 # only cluster operations, faults and delays; keep both admission gates.
@@ -41,24 +42,30 @@ clock=2026-12-31T11:56:49.133666158Z
   kill_pair() { [ "${round:?}" -le 2 ]; }
   guard() { [ "$round" -eq 2 ]; }
   sleep() { [ "$1" = 1 ]; }
+  observed=$prior
+  after=$clock
   k() {
     case "$*" in
       "get rhizacluster source -o json")
         jq --argjson scaled "${scaled:?}" '
-          {metadata:{uid:"old"},spec:{replicas:(if $scaled then 4 else 3 end),automaticRecovery:"A"},
-           status:{bootstrapPlan:{members:["x","y","z"]|map({podUID:.})},
+          {metadata:{uid:"old"},spec:{replicas:(if $scaled then 4 else 3 end),automaticRecovery:"A",failureGraceSeconds:12},
+           status:{bootstrapPlan:{durability:"before-ack",members:["x","y","z"]|map({podUID:.})},
              authority:{transition:(if $scaled then .transition else null end)}}}' "$logs/expected-reservation.json" ;;
       "get svc rhiza-sql -o json")
-        jq -n --arg clock "$clock" '
+        jq -n --arg clock "$observed" '
           {metadata:{uid:"svc",annotations:{"rhiza.mrchypark.dev/recovery-source":"old",
             "rhiza.mrchypark.dev/quorum-lost-since":$clock}},
            spec:{selector:{"rhiza.mrchypark.dev/cluster-uid":"old","rhiza.mrchypark.dev/generation":"0"}}}' ;;
-      "scale rhizacluster/source --current-replicas=3 --replicas=4") [ "$round" -eq 2 ] ;;
+      "scale rhizacluster/source --current-replicas=3 --replicas=4")
+        [ "$round" -eq 2 ] && observed=$after ;;
       *) return 1 ;;
     esac
   }
+  reject changed-during-scale lose_pair
+  observed=$prior
+  after=$prior
   lose_pair
-  jq -se --arg clock "$clock" '
+  jq -se --arg clock "$prior" '
     length==4 and .[0]==.[1] and .[2]==$clock and
     .[3]=={rounds:2,scaled:true,replicas:4,service_matches:true,transition_fields:(.[0].transition|keys)}' \
     "$logs/expected-reservation.json" "$logs/ab-reserved.json" "$logs/ab-suspect.json" "$logs/ab-admission.json" >/dev/null
@@ -84,7 +91,7 @@ k() {
   esac
 }
 jq -n --arg digest "$digest" --arg op "$op" '
-  {items:[{}, {metadata:{uid:"new",name:"replacement"},spec:{replicas:3,automaticRecovery:"A"},
+  {items:[{}, {metadata:{uid:"new",name:"replacement"},spec:{replicas:3,automaticRecovery:"A",failureGraceSeconds:12},
     status:{applicationInit:{plan:{assignmentID:("guard-v1-"+$digest)}},
       bootstrapPlan:{durability:"async",members:["a","b","c"]|map({podUID:.})},
       authority:{evidence:{Anchor:$digest}},
@@ -97,6 +104,8 @@ filter='.spec.selector["rhiza.mrchypark.dev/generation"]="1"'
 reject wrong-generation chain_switched
 filter='.items[1].spec.replicas=4'
 reject applied-proposal chain_target
+filter='.items[1].spec.failureGraceSeconds=30'
+reject default-grace chain_target
 filter='.items[1].status.recoveryHistory[0].operationID="unrelated"'
 reject wrong-history chain_target
 filter='.items[1].status.authority.evidence={anchor:"incorrect"}'
@@ -114,29 +123,54 @@ chain_target
       .operationID|=sub("1$";"2") | .completedAt="2026-12-31T11:58:04Z") ]'
   filter="$successor"
   chain_target
+  filter="$successor | .items[2].spec.failureGraceSeconds=30"
+  reject second-default-grace chain_target
   filter="$successor | .items[2].status.recoveryHistory[0].completedAt=\"2026-12-31T11:57:05Z\""
   reject rewritten-prefix chain_target
 )
 
 src="namespace=ns cluster=source uid=old"
-incident="$src since=$clock grace_seconds=12 grace_source=profile"
+incident="$src since=$clock grace_seconds=12 grace_source=cr"
 success="$src target=replacement outcome=ok operation_id=$op anchor=$digest"
-prior=2026-12-31T11:56:30Z
 printf 'GUARD_RECOVERY_PHASE ts=%s phase=%s\n' \
-  "$prior" "quorum_suspect_started $src since=$prior grace_seconds=12" \
+  "$prior" "quorum_suspect_started $src since=$prior grace_seconds=12 grace_source=cr" \
   2026-12-31T11:56:31Z "quorum_suspect_reset $src previous_since=$prior" \
   "$clock" "quorum_suspect_started $incident" \
   2026-12-31T11:57:01.133666158Z "grace_expired $incident elapsed_ms=12000" \
   2026-12-31T11:57:02Z "fenced $success tip=6" \
   2026-12-31T11:57:03Z "cutover $success" \
   2026-12-31T11:57:04Z "manual_recovery_requested namespace=ns cluster=source uid=other" > "$logs/events"
+# The first clock bracketed the scale proposal. Only the second, fresh
+# incident reached grace after both victims restarted.
+edit=''
+chain_phases
+jq -e '.observed and .resets==1 and (.original_clock|not) and .tip==6' "$logs/ab-phases.json" >/dev/null
+edit='1,2d'
+reject missing-scale-clock chain_phases
+edit='2d'
+reject unpaired-restart chain_phases
+edit='3d'
+reject reset-without-restart chain_phases
+edit="3s/since=$clock/since=$prior/"
+reject reused-clock chain_phases
+edit='4s/01.133666158/01.133666157/'
+reject early-expiry chain_phases
+edit='3,4s/grace_seconds=12/grace_seconds=30/'
+reject wrong-grace chain_phases
+jq -e '.error=="invalid_start" and .events[2].grace==30 and .events[4].tip==6 and
+  .events[4].bound_success and .events[5].bound_success' "$logs/ab-phases.json" >/dev/null
+edit='3,4s/grace_source=cr/grace_source=profile/'
+reject wrong-grace-source chain_phases
+# Also qualify the single uninterrupted clock path and unrelated earlier resets.
+printf '"%s"\n' "$clock" > "$logs/ab-suspect.json"
+printf '"%s"\n' "$clock" > "$logs/ab-after-scale.json"
 edit='7s/uid=other/uid=old/'
 reject manual-attempt chain_phases
 edit="2s/previous_since=$prior/previous_since=$clock/"
 reject current-reset chain_phases
 edit='2s/previous_since=/unknown=/'
 reject missing-reset-clock chain_phases
-edit='2s/previous_since=/unknown=/;2s/uid=old/uid=other/'
+edit='2s/previous_since=/unknown=/;1,2s/uid=old/uid=other/'
 chain_phases
 edit='4d'
 reject no-grace chain_phases

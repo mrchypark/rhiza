@@ -84,6 +84,15 @@ chain_reservation() {
          $t.durability==null and $t.acceptedUnpublishedTailLoss==null end))' "$private/source"
 }
 
+chain_suspect() {
+  k get svc rhiza-sql -o json | jq -e --arg uid "$uid" --arg svc "$svc_uid" '
+    select(.metadata.uid==$svc and .metadata.deletionTimestamp==null and
+      .spec.selector=={"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"} and
+      .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$uid and
+      .metadata.annotations["rhiza.mrchypark.dev/recover-source-uid"]==null) |
+    .metadata.annotations["rhiza.mrchypark.dev/quorum-lost-since"]|select(type=="string" and length>0)'
+}
+
 # Keep killing only the same pair as they restart. At least two independent
 # injections must be proven; a timeout or an earlier reservation is a failure.
 lose_pair() {
@@ -91,8 +100,9 @@ lose_pair() {
   scaled=false
   stop_at=$(($(date +%s)+180))
   while [ "$(date +%s)" -lt "$stop_at" ]; do
-    k get rhizacluster "$source_name" -o json | jq -e --arg uid "$uid" --slurpfile old "$baseline" '
+    k get rhizacluster "$source_name" -o json | jq -e --arg uid "$uid" --arg mode "$durability" --slurpfile old "$baseline" '
       select(.metadata.uid==$uid and .status.replicaStep==null and .spec.automaticRecovery=="A" and
+        .spec.failureGraceSeconds==12 and .status.bootstrapPlan.durability==$mode and
         ([.status.bootstrapPlan.members[].podUID]|sort)==($old[0]|map(.uid)|sort)) |
       {replicas:.spec.replicas,transition:.status.authority.transition}' > "$private/source"
     if jq -e '.transition!=null' "$private/source" >/dev/null; then
@@ -112,15 +122,13 @@ lose_pair() {
       kill_pair
     fi
     if [ "$round" -ge 2 ] && [ "$scaled" = false ] &&
-       k get svc rhiza-sql -o json | jq -e --arg uid "$uid" --arg svc "$svc_uid" '
-         select(.metadata.uid==$svc and
-           .spec.selector=={"rhiza.mrchypark.dev/cluster-uid":$uid,"rhiza.mrchypark.dev/generation":"0"} and
-           .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$uid and
-           .metadata.annotations["rhiza.mrchypark.dev/recover-source-uid"]==null) |
-         .metadata.annotations["rhiza.mrchypark.dev/quorum-lost-since"]|select(length>0)' > "$logs/$hop-suspect.json"; then
-      # A proposal while recovery holds priority must not change membership.
+       chain_suspect > "$logs/$hop-suspect.json"; then
+      # Bracket the successful scale proposal with the same live clock. It
+      # can later reset as the victims restart, before sustained quorum loss.
       guard
       k scale "rhizacluster/$source_name" --current-replicas=3 --replicas=4
+      chain_suspect > "$logs/$hop-after-scale.json" || return 1
+      cmp "$logs/$hop-suspect.json" "$logs/$hop-after-scale.json" || return 1
       scaled=true
     fi
     sleep 1
@@ -150,6 +158,7 @@ chain_target() {
     $reserved[0].transition as $t | (if $hop=="ab" then 1 else 2 end) as $n |
     .items | select(length==($n+1)) | .[] |
     select(.metadata.uid==$target and .spec.replicas==3 and .spec.automaticRecovery=="A" and
+      .spec.failureGraceSeconds==12 and
       .status.replicaStep==null and .status.authority.transition==null and
       .status.applicationInit.plan.assignmentID==$t.targetAssignment and .status.bootstrapPlan.durability==$mode and
       ([.status.bootstrapPlan.members[].podUID]|sort)==($new[0]|map(.uid)|sort) and
@@ -161,33 +170,56 @@ chain_target() {
       $last.planned!=true)' > "$logs/$hop-target.json"
 }
 
-# Scope to the unchanged operator and this exact source incident. Keep only
-# fixed event names and the verified tip, never raw logs. Seals may repeat.
+# Scope to the unchanged operator and this exact source. Repeated kills can
+# cause several complete suspect/reset cycles. Only the final uninterrupted
+# clock may qualify the seal. Never publish raw log lines.
 chain_phases() {
   k logs "pod/$operator_pod" -c operator --tail=2000 --limit-bytes=1048576 > "$private/chain-log" || return 1
   jq -Rn --arg uid "$uid" --arg ns "$namespace" --arg source "$source_name" \
     --slurpfile clock "$logs/$hop-suspect.json" --slurpfile reserved "$logs/$hop-reserved.json" \
     --slurpfile new "$logs/$hop-target.json" '
     $reserved[0].transition.operationID as $id |
-    [inputs|select(contains("GUARD_RECOVERY_PHASE ")) |
-      [scan(" (phase|namespace|cluster|uid|target|since|previous_since|grace_seconds|elapsed_ms|operation_id|outcome|anchor|tip)=([^ ]+)") |
-       {key:.[0],value:.[1]}] | from_entries |
-      select(.uid==$uid and .namespace==$ns and .cluster==$source)] |
-    def incident: .since!=null and .since==$clock[0] and .grace_seconds=="12";
-    def elapsed: (.elapsed_ms//"") | test("^[0-9]+$") and tonumber>=12000;
+    def number: if (.//""|test("^[0-9]{1,16}$")) then tonumber else null end;
+    # RFC3339Nano omits trailing zeros. Keep nanoseconds separate for ordering.
+    def stamp: (try (capture("^(?<utc>[^.Z]+)([.](?<ns>[0-9]{1,9}))?Z$") |
+      [(.utc+"Z"|fromdateiso8601), (.ns+"000000000")[:9]]) catch null) // null;
+    def policy: .grace_seconds=="12" and .grace_source=="cr";
     def success: .outcome=="ok" and .target==$new[0].name and .operation_id==$id and .anchor==$new[0].anchor;
-    (map(select(.phase=="fenced" and success)|.tip)|unique) as $tips |
-    map(if .phase=="manual_recovery_requested" then "reject"
-        elif .phase=="quorum_suspect_reset" and (.previous_since==null or .previous_since==$clock[0]) then "reject"
-        elif .phase=="quorum_suspect_started" and incident then "start"
-        elif .phase=="grace_expired" and incident then (if elapsed then "expired" else "reject" end)
-        elif .phase=="fenced" and success then "seal"
-        elif .phase=="cutover" and success then "switch" else empty end) |
-    {events:.[-16:], rejected:(index("reject")!=null), ordered:(index("start")!=null and
-       index("start")<index("expired") and index("expired")<index("seal") and index("seal")<index("switch")),
-     tip:(if ($tips|length)==1 and ($tips[0]|test("^[1-9][0-9]{0,15}$")) then ($tips[0]|tonumber) else null end)}' \
+    [inputs|select(contains("GUARD_RECOVERY_PHASE ")) |
+      [scan(" (ts|phase|namespace|cluster|uid|target|since|previous_since|grace_seconds|grace_source|elapsed_ms|operation_id|outcome|anchor|tip)=([^ ]+)") |
+       {key:.[0],value:.[1]}] | from_entries |
+      select(.uid==$uid and .namespace==$ns and .cluster==$source) |
+      select(.phase|IN("quorum_suspect_started","quorum_suspect_reset","grace_expired",
+        "manual_recovery_requested","fenced","cutover"))] as $events |
+    reduce $events[] as $e ({state:"idle",observed:false,resets:0};
+      ($e.ts|stamp) as $at | ($e.since|stamp) as $start |
+      if .error then .
+      elif $at==null or $at<.last then .error="event_time"
+      elif $e.phase=="manual_recovery_requested" then .error="manual"
+      elif $e.phase=="quorum_suspect_started" then
+        if .state!="idle" or $start==null or $start>$at or $start<=.last or ($e|policy|not)
+        then .error="invalid_start"
+        else .state="active" | .since=$e.since | .observed=(.observed or $e.since==$clock[0]) end
+      elif $e.phase=="quorum_suspect_reset" then
+        if (.state!="active" and .state!="expired") or $e.previous_since!=.since then .error="invalid_reset"
+        else .state="idle" | .since=null | .resets+=1 end
+      elif $e.phase=="grace_expired" then
+        if (.state!="active" and .state!="expired") or $e.since!=.since or ($e|policy|not) or
+           ($e.elapsed_ms|number)<12000 or $at<[$start[0]+12,$start[1]] then .error="invalid_grace"
+        else .state="expired" end
+      elif $e.phase=="fenced" then
+        if (.state!="expired" and .state!="sealed") or (.observed|not) or ($e|success|not) or
+           ($e.tip|number)<=0 or (.tip!=null and .tip!=($e.tip|number)) then .error="invalid_seal"
+        else .state="sealed" | .tip=($e.tip|number) end
+      elif $e.phase=="cutover" and $e.outcome=="ok" then
+        if .state!="sealed" or ($e|success|not) then .error="invalid_switch" else .state="switched" end
+      else . end | .last=$at) |
+    {state,error,observed,resets,tip,original_clock:(.since==$clock[0]),
+     events:($events[-16:]|map({phase,grace:(.grace_seconds|number),cr:(.grace_source=="cr"),
+       elapsed_ms:(.elapsed_ms|number),scale_clock:((.since//.previous_since)==$clock[0]),
+       tip:(.tip|number),bound_success:success}))}' \
     "$private/chain-log" > "$logs/$hop-phases.json" &&
-    jq -e '.ordered and (.rejected|not) and .tip>0 and .tip<=9007199254740991' "$logs/$hop-phases.json" >/dev/null
+    jq -e '.state=="switched" and .error==null and .tip>0 and .tip<=9007199254740991' "$logs/$hop-phases.json" >/dev/null
 }
 
 # The indexed lookup requires b, and the second incident must exercise data
