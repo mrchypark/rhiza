@@ -138,6 +138,26 @@ summarize_guard_log() {
     {lines:length,last:.[-1],groups:(group_by([.scope,.matches])|map(.[0]+{count:length}))}'
 }
 guard_diagnostics() {
+  if [ "$chaos_kind" = podchaos ]; then
+    # The rollout can be Ready even when the PodChaos pipeline never registered.
+    # Count fixed signals only: never persist log lines or event messages.
+    kctl --request-timeout=5s -n guard-chaos logs deployment/chaos-controller-manager -c chaos-mesh \
+      --tail=500 --limit-bytes=131072 2>/dev/null |
+      jq -Rn '["podchaos-pipeline","podchaos-initFinalizers","podchaos-desiredphase","podchaos-condition",
+        "podchaos-cleanFinalizers","unable to get chaos","modify desiredPhase","fail to update",
+        "fail to select","no target has been selected","iterating record","fail to apply chaos",
+        "kill container error","forbidden","permission denied","connection refused","context deadline exceeded",
+        "failed to list","failed to watch","panic:"] as $known |
+        [inputs | . as $line | [$known[] as $hint | select($line|contains($hint)) | $hint]] |
+        {lines:length,hints:(add // [] | group_by(.) | map({hint:.[0],lines:length}))}' > "$logs/chaos-controller.json"
+    k --request-timeout=5s get events --field-selector=involvedObject.kind=PodChaos -o json 2>/dev/null |
+      jq --arg prefix "kill-$nonce-" '[.items[] | select(.involvedObject.name|startswith($prefix)) |
+        {warning:(.type=="Warning"),count,
+         hints:[.message as $m | ["select targets","apply chaos","update records","update finalizer",
+           "update desiredphase","update conditions","forbidden","permission denied","connection refused",
+           "context deadline exceeded"][] as $hint | select(($m//"")|contains($hint)) | $hint]}][-32:]' \
+      > "$logs/podchaos-events.json"
+  fi
   if [ "$scenario" = handoff-async ]; then
     k --request-timeout=5s get pod floci -o json 2>/dev/null | jq '
       {phase:.status.phase, containers:[.status.containerStatuses[]? |
@@ -186,7 +206,8 @@ cleanup() {
   if [ "${watch_pids:-}" ]; then stop_handoff_watches; fi
   if [ "$rc" != 0 ] && guard; then
     printf 'guard failed at %s\n' "$phase" >&2
-    k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,conditions:[.status.conditions[]?|{type,status}],
+    k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,finalizers:(.metadata.finalizers|length),
+      desiredRunning:(.status.experiment.desiredPhase=="Run"),conditions:[.status.conditions[]?|{type,status}],
       records:[.status.experiment.containerRecords[]?|{id,selectorKey,phase,injectedCount,recoveredCount}]}]' > "$logs/fault-state.json"
     k get rhizaclusters -o json | jq '[.items[]|{name:.metadata.name,uid:.metadata.uid,
       init:.status.applicationInit.phase,bootstrap:(.status.bootstrapPlan.members|length),

@@ -26,7 +26,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: timing-oracles
     strategy:
-      fail-fast: true
+      # Each job owns an isolated Kind cluster and independent failure receipts.
+      fail-fast: false
       matrix:
         scenario: [quorum, restart-before-ack, restart-async, handoff-async]
     runs-on: ubuntu-24.04

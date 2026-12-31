@@ -169,10 +169,15 @@ stage chaos-install
 curl -fsS --max-time 60 https://charts.chaos-mesh.org/chaos-mesh-2.8.7.tgz -o "$private/chart.tgz"
 printf '%s  %s\n' c963e0f4ed2e30c1c7e236477f1c31fcf988b171991801bbe392546948436d38 "$private/chart.tgz" | sha256sum --check
 k create namespace guard-chaos
-controllers='["awschaos-records","azurechaos-records","blockchaos-records","dnschaos-records","gcpchaos-records","httpchaos-records","iochaos-records","jvmchaos-records","kernelchaos-records","networkchaos-records","physicalmachinechaos-records","podchaos-records","stresschaos-records","timechaos-records","networkchaos-initFinalizers","networkchaos-desiredphase","networkchaos-condition","networkchaos-cleanFinalizers","podnetworkchaos"]'
-if [ "$chaos_kind" = podchaos ]; then
-  controllers=$(printf '%s' "$controllers" | jq -c 'map(select(.!="podnetworkchaos") | sub("^networkchaos-";"podchaos-"))|unique')
-fi
+# In Chaos Mesh 2.8.7 controllers/common/fx.go, Bootstrap returns on the
+# first disabled *-records entry in an unordered group. Keep all 14 for both
+# scenarios. Only the selected kind gets the steps leading to records.Step.
+controllers=$(jq -cn --arg kind "$chaos_kind" '
+  (["awschaos","azurechaos","blockchaos","dnschaos","gcpchaos","httpchaos","iochaos",
+    "jvmchaos","kernelchaos","networkchaos","physicalmachinechaos","podchaos","stresschaos","timechaos"]
+   | map(.+"-records")) +
+  (["initFinalizers","desiredphase","condition","cleanFinalizers"] | map($kind+"-"+.)) +
+  (if $kind=="networkchaos" then ["podnetworkchaos"] else [] end)')
 webhooks=$(jq -cn --arg kind "$chaos_kind" '[$kind]')
 helm template guard "$private/chart.tgz" --namespace guard-chaos --include-crds --no-hooks \
   --set clusterScoped=false --set-string controllerManager.targetNamespace="$cluster" \
@@ -182,7 +187,7 @@ helm template guard "$private/chart.tgz" --namespace guard-chaos --include-crds 
   --set dashboard.create=false,dnsServer.create=false,prometheus.create=false,bpfki.create=false,enableProfiling=false \
   --set chaosDaemon.runtime=containerd,chaosDaemon.socketPath=/run/containerd/containerd.sock,chaosDaemon.privileged=true > "$private/chart.yaml"
 yq -o=json -I=0 'select(.kind != null)' "$private/chart.yaml" > "$private/chart.jsonl"
-jq -se --arg ns "$cluster" --arg kind "$chaos_kind" '
+jq -se --arg ns "$cluster" --arg kind "$chaos_kind" --argjson controllers "$controllers" '
   map(select(.metadata.labels["app.kubernetes.io/component"]!="chaos-dashboard" and .metadata.name!="chaos-mesh-validation-auth") |
     if (.kind|endswith("WebhookConfiguration")) then
       .webhooks[].namespaceSelector={matchLabels:{"kubernetes.io/metadata.name":$ns}}
@@ -198,6 +203,11 @@ jq -se --arg ns "$cluster" --arg kind "$chaos_kind" '
         {apiGroups:["chaos-mesh.org"],resources:(if $kind=="podchaos" then ["podchaos","podchaos/status","podchaos/finalizers"] else ["networkchaos","networkchaos/status","networkchaos/finalizers","podnetworkchaos","podnetworkchaos/status","podnetworkchaos/finalizers"] end),verbs:["get","list","watch","create","update","patch","delete"]}
       ]
     else . end) |
+  select([.[]|select(.kind=="Deployment" and .metadata.name=="chaos-controller-manager") |
+          .spec.template.spec.containers[].env[]? | select(.name=="ENABLED_CONTROLLERS") | .value]
+         == [($controllers|join(","))]) |
+  select(($controllers|map(select(endswith("-records")))|unique|length)==14 and
+         ($controllers|index("networkchaos-records"))!=null and ($controllers|index("podchaos-records"))!=null) |
   select([.[]|select(.kind|endswith("WebhookConfiguration"))]|length==2 and all(.[].webhooks[].rules[];.resources==[$kind])) |
   select(any(.[];.kind=="RoleBinding" and .metadata.namespace==$ns and (.metadata.name|endswith("-target-namespace")))) |
   {apiVersion:"v1",kind:"List",items:.}' "$private/chart.jsonl" > "$private/chaos.json"
