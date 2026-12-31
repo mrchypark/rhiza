@@ -53,13 +53,35 @@ These retained-bootstrap-client canaries do not qualify arbitrary client-Pod
 loss or continuous Service availability. They do not wait for extra repair
 stabilization or reuse past repair completion certificates.
 
-The profile-reference and multi-namespace options below require v0.30.4 or
-later. The previously published v0.28.0 image predates these options.
-The manifests select v0.1.6 for the operator, profile `InitImage` and workload
-image. For an unreleased candidate, override all three with the same tested
-image.
+## Build the reference workload
 
-For example, create a private Kustomize overlay next to the checkout (`rhiza`
+The overlay and `profile.example.json` select the operator for the controller
+and `InitImage`. Its `rhiza-ha-init` is an init-only link, **not** the SQL
+server. For [automatic-example.yaml](../operator/automatic-example.yaml),
+build the separate `managed-reference` target from a reviewed Rhiza checkout
+that includes this target and satisfies the [compatibility matrix](../operator/compatibility.json).
+The operator release does not publish this workload. For your own embedded app,
+use its image and [application CR](embedded-application.example.yaml) instead.
+
+From the repository root, set `REFERENCE_REPO` to your authorized registry
+repository (no tag), then build and publish for your nodes' platform(s):
+
+```sh
+docker buildx build -f Dockerfile.operator --target managed-reference \
+  --platform linux/amd64,linux/arm64 --push \
+  -t "${REFERENCE_REPO:?}:$(git rev-parse HEAD)" .
+docker buildx imagetools inspect "$REFERENCE_REPO:$(git rev-parse HEAD)"
+```
+
+Verify the published digest and platforms. In a private copy of
+`deploy/operator/automatic-example.yaml` replace
+`registry.invalid/rhiza-managed-reference:replace-me` with
+`<your-reference-repository>@sha256:<verified-digest>`. Keep the command,
+arguments and HTTP probe. Do not apply the unrendered template.
+
+## Install the managed overlay
+
+To override the operator, create a private Kustomize overlay next to the checkout (`rhiza`
 and `rhiza-candidate` are sibling directories):
 
 ```yaml
@@ -74,17 +96,17 @@ images:
 Build and publish that candidate from the reviewed source using your existing
 image workflow, then render and apply the private overlay with `kubectl
 kustomize /path/to/private-overlay` and `kubectl apply -k
-/path/to/private-overlay`. Set the private runtime profile's `InitImage` and
-the CR workload image to that same candidate separately; the Kustomize override
-does not rewrite Secret contents.
+/path/to/private-overlay`. Set the private runtime profile's `InitImage` to
+that operator separately. Kustomize does not rewrite the Secret or the
+separate workload template.
 
 This overlay selects the existing generation-zero managed initialization path.
 Each managed CR selects its own same-namespace profile Secret; the
 operator no longer needs a copy of all profiles mounted in its Pod. Neither overlay nor base creates a
 RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
 
-1. Copy `profile.example.json` (or `profile.nopvc.example.json` for NoPVC
-   clusters with pinned digests, `Service`, and recovery `Policy`) to a private
+1. Copy `profile.example.json` (for guarded recovery follow the
+   [separate instructions](../../docs/guarded-before-ack-recovery.md)) to a private
    file outside the repository. Replace
    every `REPLACE_WITH_` value with your existing storage configuration and a
    private admin token; do not commit the resulting file. The example is a
@@ -108,7 +130,8 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    kubectl kustomize deploy/operator-managed
    kubectl apply --validate=strict -k deploy/operator-managed
    kubectl rollout status deployment/rhiza-operator -n rhiza
-   kubectl apply --validate=strict -f deploy/operator/automatic-example.yaml
+   kubectl apply --dry-run=server --validate=strict -f /absolute/path/to/private/cluster.yaml
+   kubectl apply --validate=strict -f /absolute/path/to/private/cluster.yaml
    ```
 
 Each CR sets `spec.runtimeProfileRef.name` and optionally `.key` (default
@@ -129,9 +152,8 @@ resources (including RoleBinding subjects), Secret and CR together. For an
 image override, review the operator image, profile `InitImage` and CR workload
 image separately; changing one does not replace the others.
 
-The example CR selects policy 9 and the v0.1.6 reference-host image.
-Both paths require exactly one workload container, even though the CRD
-permits up to 64. Allow UDP traffic on the profile's `PeerPort`. If
+The example CR selects policy 9. Both examples use a single workload
+container. Allow UDP traffic on the profile's `PeerPort`. If
 specified, `peer-quic` must match that port and differ from the HTTP port.
 
 - **Embedded application (default):** use the [application CR](embedded-application.example.yaml).

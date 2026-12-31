@@ -12,7 +12,7 @@ if [ "${1:-}" = "--allow-untagged" ]; then
     shift
 fi
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 tag=${1:-}
@@ -98,6 +98,18 @@ if ! jq -e --arg op "$op_minor" --arg core "$op_core_req_minor" \
     '.matrix[] | select(.operatorMinor == $op) | .supportedCoreMinors | index($core) != null' \
     "$compat" >/dev/null; then
     echo "FAIL $operator_gomod requires rhiza v$op_core_req (minor $op_core_req_minor), which is not in $compat for operator minor $op_minor" >&2
+    exit 1
+fi
+
+# The controller and init image follow the chart. The reference server is
+# built separately from Core and must never be rewritten to the operator tag.
+if ! jq -e --arg image "ghcr.io/mrchypark/rhiza-operator:v$tag_version" '.InitImage == $image' deploy/operator-managed/profile.example.json >/dev/null; then
+    echo "FAIL managed profile InitImage must use rhiza-operator:v$tag_version" >&2
+    exit 1
+fi
+workload_image=$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' deploy/operator/automatic-example.yaml)
+if [ "$workload_image" != registry.invalid/rhiza-managed-reference:replace-me ]; then
+    echo "FAIL automatic-example.yaml must use the separate managed-reference workload placeholder" >&2
     exit 1
 fi
 

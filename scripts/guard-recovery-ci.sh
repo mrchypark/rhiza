@@ -5,7 +5,8 @@
 # Invoke with sh scripts/guard-recovery-ci.sh. Provide RHIZA_HOST_KUBECONFIG,
 # RHIZA_GUARD_CONTEXT (mandatory locally; no current-context required),
 # RHIZA_HOST_NAMESPACE, RHIZA_HOST_NAMESPACE_UID, RHIZA_RELEASE_IMAGE (operator
-# including rhiza-ha-init), and optionally RHIZA_GUARD_WRITER_IMAGE, all pinned.
+# including init commands), and RHIZA_GUARD_WRITER_IMAGE (managed-reference),
+# both pinned.
 set -eu
 set +x
 umask 077
@@ -34,7 +35,7 @@ case "$scratch" in /*) test -d "$scratch" ;; *) exit 2 ;; esac
 [ "$RHIZA_GUARD_NAMESPACE_FINALIZER" = caller-verified ] || exit 2
 namespace=$RHIZA_HOST_NAMESPACE
 image=$RHIZA_RELEASE_IMAGE
-writer=${RHIZA_GUARD_WRITER_IMAGE:-$image}
+writer=${RHIZA_GUARD_WRITER_IMAGE:?}
 gateway=ghcr.io/versity/versitygw@sha256:30292fc2eeacc67a36993b01f7a7a5e3361a19cced0e80c1d71cfa2a4b0a2499
 client=curlimages/curl:8.12.1@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
 for ref in "$image" "$writer"; do
@@ -53,7 +54,9 @@ case "$scenario" in
   quorum|restart-before-ack|restart-async|handoff-async)
     [ "${RHIZA_GUARD_MODE:-ci}" = ci ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] &&
       [ "$protocol" = rhiza-managed-request-graph-append-only/v1 ] &&
-      [ "$writer" = "$image" ] && [ "$namespace" = "rhiza-guard-$run_id" ] &&
+      [ "$namespace" = "rhiza-guard-$run_id" ] &&
+      [ "${image%@*}" = "localhost/$namespace" ] && [ "${writer%@*}" = "localhost/$namespace-reference" ] &&
+      [ "${image#*@}" != "${writer#*@}" ] &&
       [ "$RHIZA_HOST_KUBECONFIG" = "$RUNNER_TEMP/$namespace/kubeconfig" ] || exit 2
     fault_count=2
     if [ "$scenario" = handoff-async ]; then
@@ -135,6 +138,26 @@ summarize_guard_log() {
     {lines:length,last:.[-1],groups:(group_by([.scope,.matches])|map(.[0]+{count:length}))}'
 }
 guard_diagnostics() {
+  if [ "$chaos_kind" = podchaos ]; then
+    # The rollout can be Ready even when the PodChaos pipeline never registered.
+    # Count fixed signals only: never persist log lines or event messages.
+    kctl --request-timeout=5s -n guard-chaos logs deployment/chaos-controller-manager -c chaos-mesh \
+      --tail=500 --limit-bytes=131072 2>/dev/null |
+      jq -Rn '["podchaos-pipeline","podchaos-initFinalizers","podchaos-desiredphase","podchaos-condition",
+        "podchaos-cleanFinalizers","unable to get chaos","modify desiredPhase","fail to update",
+        "fail to select","no target has been selected","iterating record","fail to apply chaos",
+        "kill container error","forbidden","permission denied","connection refused","context deadline exceeded",
+        "failed to list","failed to watch","panic:"] as $known |
+        [inputs | . as $line | [$known[] as $hint | select($line|contains($hint)) | $hint]] |
+        {lines:length,hints:(add // [] | group_by(.) | map({hint:.[0],lines:length}))}' > "$logs/chaos-controller.json"
+    k --request-timeout=5s get events --field-selector=involvedObject.kind=PodChaos -o json 2>/dev/null |
+      jq --arg prefix "kill-$nonce-" '[.items[] | select(.involvedObject.name|startswith($prefix)) |
+        {warning:(.type=="Warning"),count,
+         hints:[.message as $m | ["select targets","apply chaos","update records","update finalizer",
+           "update desiredphase","update conditions","forbidden","permission denied","connection refused",
+           "context deadline exceeded"][] as $hint | select(($m//"")|contains($hint)) | $hint]}][-32:]' \
+      > "$logs/podchaos-events.json"
+  fi
   if [ "$scenario" = handoff-async ]; then
     k --request-timeout=5s get pod floci -o json 2>/dev/null | jq '
       {phase:.status.phase, containers:[.status.containerStatuses[]? |
@@ -183,7 +206,8 @@ cleanup() {
   if [ "${watch_pids:-}" ]; then stop_handoff_watches; fi
   if [ "$rc" != 0 ] && guard; then
     printf 'guard failed at %s\n' "$phase" >&2
-    k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,conditions:[.status.conditions[]?|{type,status}],
+    k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,finalizers:(.metadata.finalizers|length),
+      desiredRunning:(.status.experiment.desiredPhase=="Run"),conditions:[.status.conditions[]?|{type,status}],
       records:[.status.experiment.containerRecords[]?|{id,selectorKey,phase,injectedCount,recoveredCount}]}]' > "$logs/fault-state.json"
     k get rhizaclusters -o json | jq '[.items[]|{name:.metadata.name,uid:.metadata.uid,
       init:.status.applicationInit.phase,bootstrap:(.status.bootstrapPlan.members|length),
@@ -296,7 +320,7 @@ jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg pr
      .Storage.objstore_durability="async"
    else . end' > "$private/runtime.json"
 stage profile
-jq '{ApplicationProtocol,EvidenceFormat,InitImage,durability:.Storage.objstore_durability,
+jq '{ApplicationProtocol,EvidenceFormat,InitImage,WriterImage,durability:.Storage.objstore_durability,
   indexes:.Storage.local_graph_node_property_indexes,guard:(if .Storage.objstore_durability=="async" then "async-v1" else "before-ack-v1" end),policy:.Policy}' "$private/runtime.json" > "$logs/profile.json"
 secret runtime --from-file="$private/runtime.json"
 stage operator
@@ -313,15 +337,20 @@ jq -e --arg ns "$namespace" --arg scenario "$scenario" '
    (if $scenario=="handoff-async" then ["--poll-interval=3s","--concurrency=2"] else ["--poll-interval=1s"] end)' "$private/rendered" | create
 k --request-timeout=160s rollout status deployment/rhiza-operator --timeout=150s
 stage source
-jq -n --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
+# Exercise the shipped workload, including its command, arguments and readiness
+# probe. Only the test container name and the verified image pin differ.
+yq -o=json '.spec.workload.podTemplate.spec.containers' deploy/operator/automatic-example.yaml > "$private/reference.json"
+# The CRD defaults failureGraceSeconds to 30, which overrides the profile.
+jq -n --slurpfile ref "$private/reference.json" --slurpfile profile "$logs/profile.json" \
+ --arg name "$source_name" --arg writer "$writer" --arg protocol "$protocol" --arg scenario "$scenario" '
+ if ($ref|length)!=1 or ($ref[0]|length)!=1 or $ref[0][0].image!="registry.invalid/rhiza-managed-reference:replace-me"
+ then error("expected the managed-reference workload template") else . end |
  {apiVersion:"rhiza.mrchypark.dev/v1alpha2",kind:"RhizaCluster",metadata:{name:$name},
  spec:{logicalID:$name,genesisIntent:"Create",replicas:3,automaticRecovery:"A",applicationProtocol:$protocol,
- runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[{name:"sql",image:$writer,
-   command:["/usr/local/bin/rhiza-ha-init"],
-   args:["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json","--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json","--listen","0.0.0.0:8080"],
-   ports:[{name:"http",containerPort:8080,protocol:"TCP"}],
-   readinessProbe:{httpGet:{path:"/readyz",port:8080}}}]}}}}}
- | if $scenario=="handoff-async" then .spec.failureGraceSeconds=15 else . end
+ runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[($ref[0][0]+{name:"sql",image:$writer})]}}}}}
+ | if $scenario=="handoff-async" or ($scenario|startswith("restart-")) then
+     .spec.failureGraceSeconds=$profile[0].policy.failureGraceSeconds
+   else . end
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},
    affinity:{podAntiAffinity:{requiredDuringSchedulingIgnoredDuringExecution:[
@@ -479,8 +508,12 @@ inject() {
   guard
   same_old
   same_operator
-  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ] && [ "$fault" != "$short_fault" ]; then
-    date +%s.%N > "$logs/injection-start"
+  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ]; then
+    if [ "$fault" = "$short_fault" ]; then
+      date +%s.%N > "$logs/transient-start"
+    else
+      date +%s.%N > "$logs/injection-start"
+    fi
   fi
   k create -f "$private/$fault.json" -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
   test -s "$private/$fault.owned"

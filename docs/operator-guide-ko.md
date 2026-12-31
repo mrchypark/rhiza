@@ -1,8 +1,8 @@
 # Rhiza 운영자 안내서: Kubernetes에서 설치하고 관리하기
 
-대상은 운영자 이미지 v0.55.2과 `rhiza.mrchypark.dev/v1alpha2` API입니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
+이 안내서는 운영자 `0.1.x`와 `rhiza.mrchypark.dev/v1alpha2` API를 기준으로 합니다. [RhizaCluster](../deploy/operator/cluster-crd.yaml)는 네임스페이스 단위로 생성하며 v1alpha2만 제공합니다. 이전 버전의 리소스를 자동으로 변환하거나 기존 클러스터를 인수하지 않습니다.
 
-v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment` API를 사용합니다. 차트와 운영자 이미지는 모두 v0.55.2으로 맞추세요.
+운영자와 코어는 따로 릴리스합니다. [Chart.yaml](../deploy/helm/rhiza-operator/Chart.yaml)의 `version`은 Helm 차트 버전이고 `appVersion`은 같은 버전에 `v`를 붙인 운영자 이미지 태그입니다. [예제 앱](../examples/managed-embedded-app/README.md)의 `managedruntime.OpenAppFromEnvironment`에 사용할 코어 버전은 [호환성 표](../deploy/operator/compatibility.json)에서 확인하세요. 운영자 `0.1.x`는 코어 `0.55.x`와 `0.56.x`를 지원합니다.
 
 운영자는 저장소와 네트워크, Secret, RBAC, 이미지, 복제본 수와 장애 대응을 관리합니다. 앱 개발자는 [임베딩 안내서](embedded-operator.md)에 따라 프로세스 내부에서 런타임을 열고 요청과 종료를 처리합니다. 운영자가 임의의 앱 이미지를 지정한다고 Rhiza가 자동으로 내장되지는 않습니다.
 
@@ -13,7 +13,7 @@ v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded
 관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
-2. 관리형 배포에서는 프로필의 `EmbeddedRuntime`을 켜고 앱 이미지를 지정합니다. 모드를 덮어쓰지 마세요.
+2. 관리형 배포에서는 CR에 앱 이미지를 지정합니다. 모드를 덮어쓰지 마세요.
    고정 PVC에서는 운영자가 직접 실행 모드와 설정 파일을 전달합니다. 개발 PC에서만 Local로 실행하려면
    `RHIZA_APP_MODE=direct`, `RHIZA_LOCAL=true`, `RHIZA_DATA_DIR`을 프로세스 시작 전에 지정하세요.
 3. `app.ready()?`가 참이 된 뒤 요청을 받습니다. 준비 상태가 쿼럼을 보장하지는 않습니다.
@@ -28,7 +28,7 @@ v0.37.0에서 도입한 Helm 차트와 [예제 앱](../examples/managed-embedded
 | 관리형 PVC | 위 구성에 `persistentVolume` 추가 | StatefulSet. 투표 노드(voter)마다 별도 PVC와 피어 Service를 사용합니다. 공유 오브젝트 스토리지도 필요합니다. |
 | 고정 PVC | `persistentVolume` 지정, `applicationProtocol` 생략 | StatefulSet. 디스크 ID와 순번을 고정하고, 앱이 직접 런타임을 엽니다. 원격 아카이브는 선택 사항입니다. 복제본 수를 변경할 수 없습니다. |
 
-아래 절차는 첫 번째 구성에서 제공된 참조 호스트를 실행합니다. 관리형 앱을 직접 만든 경우에만 Secret에 `"EmbeddedRuntime": true`를 넣고 [앱 CR 예시](../deploy/operator-managed/embedded-application.example.yaml)의 이미지와 HTTP 준비 상태 검사를 실제 앱에 맞춥니다. 예시의 `orders` 네임스페이스를 사용하려면 먼저 감시 대상과 권한을 추가하세요.
+아래 절차는 첫 번째 구성에서 참조 호스트를 실행합니다. 관리형 앱을 직접 만든 경우에는 [앱 CR 예시](../deploy/operator-managed/embedded-application.example.yaml)의 이미지와 HTTP 준비 상태 검사를 실제 앱에 맞춥니다. 현재 프로필은 `EmbeddedRuntime` 필드를 받지 않습니다. 예시의 `orders` 네임스페이스를 사용하려면 먼저 감시 대상과 권한을 추가하세요.
 
 ## 2. 새 클러스터 설치
 
@@ -64,7 +64,7 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 
 기존 버킷 또는 컨테이너에 전용 접두사와 접근 권한을 준비합니다. [프로필 예시](../deploy/operator-managed/profile.example.json)를 저장소 밖의 비공개 파일로 복사하고 모든 자리표시자를 바꿉니다. 파일, Secret 원문, 토큰을 Git이나 로그에 남기지 마세요.
 
-- `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 `/usr/local/bin/rhiza-ha-init`이 있어야 합니다. 운영자, 초기화 이미지, 참조 호스트를 같은 검증 버전으로 맞추세요. 가능하면 다이제스트로 고정합니다. Kustomize 이미지 변경만으로 Secret이나 별도 CR의 이미지가 바뀌지 않습니다.
+- `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 운영자 이미지의 다이제스트를 지정하세요. 이 이미지의 `rhiza-ha-init`은 초기화용이며 SQL 서버를 실행할 수 없습니다. Kustomize에서 운영자 이미지를 바꿔도 Secret이나 별도 CR의 이미지는 바뀌지 않습니다.
 - `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
 - 관리형 Graph(정책 10)는 최초 생성 전에 변경 불가능한 `runtime.json` Secret의 기존 `Storage` 객체에 `"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]`를 추가할 수 있습니다. 환경 변수로 덮어쓰지 않습니다. label과 property는 비어 있지 않은 UTF-8 문자열이며 중복 제거 전 최대 64개입니다. 정책 9에서는 비어 있지 않은 목록을 거부합니다.
 - 이 인덱스는 조회를 최적화할 뿐, 속성값의 중복을 막는 `UNIQUE` 제약이 아닙니다.
@@ -78,10 +78,12 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 
 [참조 호스트 CR](../deploy/operator/automatic-example.yaml)은 이름과 달리 자동 재해 복구를 켜지 않습니다. 새 클러스터용입니다. 파일 경로는 실제 비공개 파일로 바꿉니다.
 
+[호환성 표](../deploy/operator/compatibility.json)에 맞는 소스에서 [참조 서버 이미지 빌드 절차](../deploy/operator-managed/README.md#build-the-reference-workload)를 따르세요. `Dockerfile.operator`의 `--target managed-reference`로 빌드한 이미지는 운영자 릴리스에서 별도로 배포하지 않습니다. 예제 CR을 `/private/cluster.yaml`로 복사하고 `registry.invalid/rhiza-managed-reference:replace-me`를 직접 검증한 참조 서버 이미지의 `저장소@sha256:다이제스트`로 교체합니다.
+
 ```sh
 kubectl -n rhiza create secret generic runtime --from-file=runtime.json=/private/runtime.json
-kubectl apply --dry-run=server --validate=strict -f deploy/operator/automatic-example.yaml
-kubectl apply --validate=strict -f deploy/operator/automatic-example.yaml
+kubectl apply --dry-run=server --validate=strict -f /private/cluster.yaml
+kubectl apply --validate=strict -f /private/cluster.yaml
 kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.status.bootstrapPlan.clusterID}{"\n"}{.status.authority.generation}{"\n"}{.status.appliedVoterCount}{"\n"}'
 uid=$(kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.metadata.uid}')
 kubectl -n rhiza get deployment,statefulset,pod,pdb -l "rhiza.mrchypark.dev/cluster-uid=$uid"
@@ -176,7 +178,7 @@ spec:
 - 운영자는 CR의 `metadata.generation: 1`에서 원본을 검증한 뒤 `status.guardSourceIdentity`를 기록합니다. 이 값은 변경하거나 삭제할 수 없습니다. 후속 클러스터는 `profile.CommittedPodTemplate`을 사용합니다. 이미 generation이 1을 넘은 기존 CR에 두 근거가 모두 없으면 사이드카 구조를 변경할 수 없습니다.
 - 사이드카를 추가·삭제하거나 이름, 순서, 설정을 바꾸려면 CR에 원하는 전체 목록을 지정하세요. 새 이름(이름 변경 포함)과 이미지 변경에는 0이 아닌 SHA-256 다이제스트(`저장소@sha256:소문자16진수64자리`)가 필요합니다. 기존 `peer-quic` 포트를 다른 컨테이너로 옮길 수 없습니다. PVC 워크로드는 변경할 수 없습니다.
 - `ports`는 최대 4개입니다. HTTP는 `http`/TCP, 피어는 `peer-quic`/UDP로 각각 하나씩 지정하세요. 피어 포트는 프로필과 일치해야 하며 생성 후 번호를 바꿀 수 없습니다. 두 포트는 달라야 합니다.
-- 참조 호스트는 `command`, `args`, `env`를 받지 않습니다. 운영자가 `serve-managed-sql`과 실행형 준비 상태 검사를 지정합니다. 내장 앱에는 `readinessProbe.httpGet.port`와 앱의 경로(`path`)를 지정하세요. `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `successThreshold`, `failureThreshold`를 조정할 수 있습니다.
+- 참조 호스트는 예제의 `command`, `args`, `readinessProbe.httpGet`을 유지합니다. 운영자가 `serve-managed-sql`을 대신 지정하지 않습니다. 내장 앱에는 `readinessProbe.httpGet.port`와 앱의 경로(`path`)를 지정하세요. `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `successThreshold`, `failureThreshold`를 조정할 수 있습니다.
 - 내장 앱의 `env`는 최대 64개로 이름이 고유해야 합니다. `value` 또는 `valueFrom`의 `secretKeyRef`, `configMapKeyRef`, `fieldRef`를 사용합니다. 주입되는 `POD_UID`, `POD_NAME`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`를 재정의하지 마세요. 고정 PVC에서는 `RHIZA_` 전체가 예약됩니다.
 - 보조 `spec.volumes`는 최대 64개, 컨테이너 `volumeMounts`는 최대 32개입니다. `name`과 절대 경로 `mountPath`를 지정하고 필요하면 `subPath`, `readOnly`를 사용합니다. `mountPropagation`은 생략하거나 `None`으로 둡니다. 고정 PVC는 사용자 볼륨과 마운트를 허용하지 않습니다. `rhiza-data`, `rhiza-runtime-profile`, `tmp`, `kube-api-access-*` 및 데이터·프로필·임시 파일·서비스 계정 경로를 침범하지 마세요. `initContainers`, `ephemeralContainers`, `envFrom`, `volumeDevices`는 지원하지 않습니다.
 

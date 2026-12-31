@@ -83,6 +83,29 @@ jobs:
             org.opencontainers.image.version=${{ steps.source.outputs.version }}
           cache-from: type=gha,scope=operator-${{ matrix.arch }}
           cache-to: type=gha,scope=operator-${{ matrix.arch }},mode=max
+      - name: Build the separate managed reference workload (not published)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.operator
+          target: managed-reference
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: rhiza-managed-reference:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=managed-reference-${{ matrix.arch }}
+          cache-to: type=gha,scope=managed-reference-${{ matrix.arch }},mode=max
+      - name: Check that the reference host reaches its managed identity gate
+        shell: sh
+        run: |
+          set -eu
+          status=0
+          timeout 30s docker run --rm --network none --read-only --cap-drop ALL \
+            --entrypoint /usr/local/bin/rhiza-ha-init "rhiza-managed-reference:smoke-$ARCH" \
+            serve-managed-sql > "$EVIDENCE/reference-smoke.log" 2>&1 || status=$?
+          cat "$EVIDENCE/reference-smoke.log"
+          test "$status" = 1
+          grep -Fxq 'managed execution identity required' "$EVIDENCE/reference-smoke.log"
       - name: Verify the actual image and multi-call binary
         env:
           ARCH: ${{ matrix.arch }}
@@ -104,6 +127,7 @@ jobs:
           name: operator-evidence-${{ matrix.arch }}-${{ github.run_id }}
           path: |
             ${{ env.EVIDENCE }}/smoke.log
+            ${{ env.EVIDENCE }}/reference-smoke.log
             ${{ env.EVIDENCE }}/image-*.json
             ${{ env.EVIDENCE }}/runner.txt
           if-no-files-found: error

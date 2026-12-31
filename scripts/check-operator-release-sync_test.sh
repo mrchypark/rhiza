@@ -3,7 +3,7 @@
 # scripts/check-release-sync.sh tag prefix separation.
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo_root"
 
 chart_version=$(sed -nE 's/^version:[[:space:]]*"?([^"]*)"?/\1/p' deploy/helm/rhiza-operator/Chart.yaml | head -n 1)
@@ -58,4 +58,28 @@ if jq -e --arg op "$op_minor" \
     exit 1
 fi
 
-echo "OK release-sync separation and compatibility matrix tests passed"
+# 7. A version-matched operator still lacks the reference host's serve command.
+containers=$(yq -o=json '.spec.workload.podTemplate.spec.containers' deploy/operator/automatic-example.yaml)
+printf '%s\n' "$containers" |
+    jq -e 'length == 1 and (.[0] |
+        .image == "registry.invalid/rhiza-managed-reference:replace-me" and
+        .command == ["/usr/local/bin/rhiza-ha-init"] and
+        .args == ["serve-managed-sql","--runtime-profile","/etc/rhiza/managed/runtime.json",
+                  "--identity-file","/var/lib/rhiza/identity.json","--handoff-file","/var/lib/rhiza/bootstrap.json",
+                  "--listen","0.0.0.0:8080"] and
+        .readinessProbe.httpGet == {path:"/readyz",port:8080})' >/dev/null
+
+# 8. Replica control must reuse the installed example, not define another workload.
+example=deploy/operator/automatic-example.yaml
+name=$(yq -er '.metadata.name' "$example")
+namespace=$(yq -er '.metadata.namespace' "$example")
+replica_docs=$(sed -n '/^### Replica control$/,/^##/p' deploy/operator/README.md)
+printf '%s\n' "$replica_docs" | grep -Fq '(automatic-example.yaml)'
+printf '%s\n' "$replica_docs" | grep -Fxq "  name: $name"
+printf '%s\n' "$replica_docs" | grep -Fxq "kubectl scale rhizacluster/$name --replicas=5 -n $namespace"
+if printf '%s\n' "$replica_docs" | grep -Eq '^[[:space:]]*image:'; then
+    echo "FAIL replica control must reuse automatic-example.yaml, not supply a workload image" >&2
+    exit 1
+fi
+
+echo "OK release-sync separation, managed workload and compatibility matrix tests passed"

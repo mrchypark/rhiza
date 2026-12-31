@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"time"
 )
@@ -58,8 +59,12 @@ func PinnedRemoteFeedSource(endpoint, token string, wait time.Duration, pin ed25
 			return err
 		},
 	}
+	// net/http can continue dialing after request cancellation. Bound both
+	// connection phases independently of the long-poll wait.
 	return remoteFeedSource(endpoint, token, wait, &http.Transport{
-		TLSClientConfig: cfg,
-		IdleConnTimeout: 90 * time.Second,
+		DialContext:         (&net.Dialer{Timeout: defaultSourceTimeout}).DialContext,
+		TLSClientConfig:     cfg,
+		TLSHandshakeTimeout: defaultSourceTimeout,
+		IdleConnTimeout:     90 * time.Second,
 	})
 }

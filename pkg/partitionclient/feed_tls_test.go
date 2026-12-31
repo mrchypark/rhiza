@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -86,6 +88,65 @@ func TestPinnedFeedSnapshotNotModifiedAndChange(t *testing.T) {
 	snap, err := src(t.Context())
 	if err != nil || snap.Slot != 2 || len(snap.Rows) != 1 || snap.Rows[0][2] != "new" || <-results != 200 {
 		t.Fatalf("changed snapshot: %+v %v", snap, err)
+	}
+}
+
+func TestPinnedFeedCanceledHandshakesClose(t *testing.T) {
+	t.Parallel()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	pin, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := PinnedRemoteFeedSource("https://"+ln.Addr().String(), "tok", 0, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Observe each ClientHello before canceling. Never answer it or close
+	// the server end until the client has released every stalled socket.
+	var conns []net.Conn
+	for range 3 {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := src(ctx)
+			done <- err
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		if err := ln.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled feed: %v", err)
+		}
+		conns = append(conns, conn)
+	}
+	deadline := time.Now().Add(defaultSourceTimeout + 3*time.Second)
+	for i, conn := range conns {
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, conn); err != nil {
+			t.Fatalf("stalled handshake %d: expected EOF after cancellation: %v", i, err)
+		}
 	}
 }
 
