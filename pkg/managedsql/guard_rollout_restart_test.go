@@ -4,6 +4,7 @@ package managedsql
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,41 @@ func TestGuardedRetainedVoterAfterReplacementAndLeave(t *testing.T) {
 func TestGuardedRetainedVoterDuringLaterRepair(t *testing.T) {
 	for _, state := range []string{"Closed", "Aborted"} {
 		t.Run(state, func(t *testing.T) { testGuardedRetainedVoter(t, 3, state) })
+	}
+}
+
+// Registration can precede the learner listener. Check the actual peer path
+// while application readiness must still be false, before the single ADD.
+func verifyGuardRolloutPeers(t *testing.T, ctx context.Context, writer *Host, plan operator.V1Alpha2RepairPlan, handoff operator.V1Alpha2RepairHandoff) {
+	t.Helper()
+	member := planMember(plan)
+	reg, err := writer.node.ManagedRepairSnapshot(ctx, member.ID, member.PublicKey)
+	if err != nil {
+		t.Fatalf("pre-ADD registration for %s: %v", member.ID, err)
+	}
+	if reg.LearnerWALIdentity == "" || uint64(reg.Current.ConfigID) != plan.ExpectedConfigID || uint64(reg.AbortSlot) != plan.ExpectedAbortSlot || reg.PendingOK {
+		t.Fatalf("pre-ADD registration for %s: WAL present=%t config=%d want=%d abort=%d want=%d pending=%t", member.ID, reg.LearnerWALIdentity != "", reg.Current.ConfigID, plan.ExpectedConfigID, reg.AbortSlot, plan.ExpectedAbortSlot, reg.PendingOK)
+	}
+	member.WALIdentity = reg.LearnerWALIdentity
+	var prefix quepaxa.ValueHash
+	raw, err := hex.DecodeString(handoff.PreparedHash)
+	if err != nil || len(raw) != len(prefix) {
+		t.Fatalf("decode prepared prefix for %s: bytes=%d err=%v", member.ID, len(raw), err)
+	}
+	copy(prefix[:], raw)
+	c := writer.cfg
+	peer, err := network.NewTransportForManagedProfile(c.Runtime.ClusterID, c.Runtime.NodeID, &reg.Current, c.Runtime.PeerToken, network.ManagedPeerProfile{
+		ApplicationProtocol: c.Plan.ApplicationProtocol, BootstrapPlanDigest: c.Plan.BootstrapPlanDigest, Generation: c.Plan.Generation,
+	})
+	if err != nil {
+		t.Fatalf("create learner observer for %s: %v", member.ID, err)
+	}
+	defer peer.Close()
+	if err := peer.VerifyLearner(ctx, member, quepaxa.Slot(handoff.PreparedSlot), prefix); err != nil {
+		t.Fatalf("pre-ADD learner WAL and prefix for %s at slot %d: %v", member.ID, handoff.PreparedSlot, err)
+	}
+	if err := writer.node.ProbeManagedReplicaVotersExcept(ctx, reg.Current, reg.AbortSlot, plan.OldNodeID); err != nil {
+		t.Fatalf("pre-ADD survivors at config %d excluding %s: %v", reg.Current.ConfigID, plan.OldNodeID, err)
 	}
 }
 
@@ -60,12 +96,12 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 	installGuardServiceTransport(t, store, ref, nil)
 	hosts := openManagedLeaveHosts(t, configs, f)
 	if _, err := hosts[0].Execute(ctx, ExecuteRequest{RequestID: "create", SQL: "CREATE TABLE rollout (id INTEGER)"}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("create rollout table before first replacement: %v", err)
 	}
 	replace := func(writer *Host, old, survivor, next int) (Config, *Host) {
 		t.Helper()
 		if err := f.closeHost(hosts[old]); err != nil {
-			t.Fatal(err)
+			t.Fatalf("stop old voter %s: %v", members[old].ID, err)
 		}
 		member := members[next]
 		uid := pods[next]["metadata"].(map[string]any)["uid"].(string)
@@ -82,21 +118,21 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 		// Hold admission at the exact prepared cut, before the ADD is proposed.
 		live, err := writer.live(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("load authority before replacing with %s: %v", uid, err)
 		}
 		if err := writer.validateRepairStartState(ctx, *plan); err != nil {
-			t.Fatal(err)
+			t.Fatalf("validate repair start for %s: %v", uid, err)
 		}
 		if _, result, err := operator.BeginV1Alpha2Repair(ctx, store, live, live.Authority(), *plan); err != nil || result != operator.V1Alpha2CASApplied {
 			t.Fatalf("close repair %s: %v %v", uid, result, err)
 		}
 		handoff, err := writer.CaptureRepairHandoff(ctx, plan.OperationID)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("capture prepared cut for %s: %v", uid, err)
 		}
 		binding, err := operator.ValidateV1Alpha2RepairPodBinding(ctx, store, ref, *plan)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("verify repair Pod binding for %s: %v", uid, err)
 		}
 		cfg := configs[0]
 		cfg.PodUID = uid
@@ -107,7 +143,7 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 		cfg.GuardedScalePrepared, cfg.Prepared = cfg.Prepared, nil
 		h, err := f.open(ctx, cfg)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("open learner %s: %v", uid, err)
 		}
 		t.Cleanup(func() { _ = f.closeHost(h) })
 		if err := h.Ready(ctx); err == nil {
@@ -116,8 +152,10 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 		if err := writer.Ready(ctx); err != nil {
 			t.Fatalf("existing writer became unavailable during enrollment: %v", err)
 		}
+		verifyGuardRolloutPeers(t, ctx, writer, *plan, handoff)
 		if err := writer.ReplaceVoter(ctx, *plan); err != nil {
-			t.Fatal(err)
+			snapshot, probeErr := writer.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+			t.Fatalf("replace %s with %s after learner and survivor probes: prepared slot=%d source config=%d current config=%d pending=%t snapshot err=%v: %v", plan.OldNodeID, uid, handoff.PreparedSlot, plan.ExpectedConfigID, snapshot.Current.ConfigID, snapshot.PendingOK, probeErr, err)
 		}
 		awaitPublicInternalReady(t, ctx, h)
 		pods[next]["status"].(map[string]any)["containerStatuses"] = []any{map[string]any{
@@ -130,7 +168,7 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 	if state != "" {
 		writer := hosts[0]
 		if err := f.closeHost(hosts[2]); err != nil {
-			t.Fatal(err)
+			t.Fatalf("stop second old voter before %s: %v", state, err)
 		}
 		member := members[4]
 		candidate := operator.V1Alpha2RepairPodRequest{PodName: "pod-4", PodUID: "pod-4",
@@ -140,27 +178,27 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 			t.Fatalf("plan subsequent replacement: %+v %v", plan, err)
 		}
 		if err := writer.validateRepairStartState(ctx, *plan); err != nil {
-			t.Fatal(err)
+			t.Fatalf("validate subsequent replacement for %s: %v", state, err)
 		}
 		live, err := writer.live(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("load authority before subsequent replacement for %s: %v", state, err)
 		}
 		if _, result, err := operator.BeginV1Alpha2Repair(ctx, store, live, live.Authority(), *plan); err != nil || result != operator.V1Alpha2CASApplied {
 			t.Fatalf("close subsequent replacement: %v %v", result, err)
 		}
 		if state == "Aborted" {
 			if _, err := writer.CaptureRepairHandoff(ctx, plan.OperationID); err != nil {
-				t.Fatal(err)
+				t.Fatalf("capture subsequent handoff before candidate disappears: %v", err)
 			}
 			pods[4]["metadata"].(map[string]any)["uid"] = "candidate-gone"
 			if err := writer.ReplaceVoter(ctx, *plan); err != nil {
-				t.Fatal(err)
+				t.Fatalf("abort subsequent replacement after candidate disappeared: %v", err)
 			}
 		}
 		live, err = writer.live(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("load subsequent repair state, want %s: %v", state, err)
 		}
 		if r, ok := live.Repair(); !ok || r.State != state {
 			t.Fatalf("expected later repair %s, got %s", state, r.State)
@@ -170,7 +208,7 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 			t.Fatalf("retained voter before restart: %+v %v", before, err)
 		}
 		if err := f.closeHost(d); err != nil {
-			t.Fatal(err)
+			t.Fatalf("stop retained voter during %s: %v", state, err)
 		}
 		h, err := f.open(ctx, cfg)
 		if err != nil {
@@ -198,18 +236,18 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 		approveManagedStep(t, ctx, cfg, 4, 3, 3)
 		live, err := hosts[0].live(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("load authority before LEAVE: %v", err)
 		}
 		record, err := hosts[0].beginLeave(ctx, live, LeaveVoterRequest{NodeID: members[3].ID}, 3)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("begin LEAVE: %v", err)
 		}
 		if err := hosts[0].resumeLeave(ctx, record); err != nil {
-			t.Fatal(err)
+			t.Fatalf("resume LEAVE: %v", err)
 		}
 		live, err = hosts[0].live(ctx)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("load authority after LEAVE: %v", err)
 		}
 		if _, result, err := operator.CommitV1Alpha2ReplicaStep(ctx, store, live, live.Authority(), nil); err != nil || result != operator.V1Alpha2CASApplied {
 			t.Fatalf("clear down step: %v %v", result, err)
@@ -222,7 +260,7 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 		t.Fatalf("old voter did not observe latest configuration: %+v %v", before, err)
 	}
 	if err := f.closeHost(d); err != nil {
-		t.Fatal(err)
+		t.Fatalf("stop retained voter at config %d: %v", before.Current.ConfigID, err)
 	}
 	restart := func(configID uint) *Host {
 		t.Helper()
@@ -246,7 +284,7 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 	restarted := restart(5)
 	replace(restarted, 0, 4, 5)
 	if err := f.closeHost(restarted); err != nil {
-		t.Fatal(err)
+		t.Fatalf("stop retained voter after third replacement: %v", err)
 	}
 	reject := func(bad Config, want string) {
 		t.Helper()
@@ -269,6 +307,6 @@ func testGuardedRetainedVoter(t *testing.T, count int, state string) {
 	pods[3]["metadata"].(map[string]any)["uid"] = cfg.PodUID
 	restarted = restart(7)
 	if _, err := restarted.Execute(ctx, ExecuteRequest{RequestID: "after", SQL: "INSERT INTO rollout VALUES (1)"}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("write after restart at config 7: %v", err)
 	}
 }
