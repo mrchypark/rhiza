@@ -60,6 +60,12 @@ handoff_baseline() {
   unchanged_source
   same_old
   same_operator
+  guard_phases > "$logs/transient-phases.json"
+  jq -e 'map(select(.phase=="quorum_suspect_started" or .phase=="quorum_suspect_reset")) |
+    {started:map(select(.phase=="quorum_suspect_started"))|length,
+     reset:map(select(.phase=="quorum_suspect_reset"))|length} |
+    select(.started==.reset)' "$logs/transient-phases.json" | tee "$logs/transient-summary.json"
+  test -s "$logs/transient-summary.json"
   for ip in $old_ips; do check_kv "$ip" "$final_value"; done
 }
 
@@ -80,7 +86,6 @@ start_handoff_watches() {
     watch_pids="$watch_pids $!"
   done
   wait_for 15 watches_ready
-  date +%s.%N > "$logs/injection-start"
 }
 
 watches_ready() {
@@ -115,11 +120,15 @@ measure_handoff() {
   kv_series after
 }
 
-handoff_summary() {
+guard_phases() {
   k logs deployment/rhiza-operator -c operator |
     jq -Rn --arg uid "$uid" '[inputs|select(contains("GUARD_RECOVERY_PHASE ") and contains("uid="+$uid+" ")) |
-      [scan(" (ts|phase|elapsed_ms|grace_seconds|grace_source|outcome|reason|since|deadline)=([a-zA-Z0-9.:_-]+)") |
-       {key:.[0],value:.[1]}] | from_entries]' > "$logs/guard-phases.json"
+      [scan(" (ts|phase|elapsed_ms|grace_seconds|grace_source|outcome|reason|since|previous_since|deadline)=([a-zA-Z0-9.:_-]+)") |
+       {key:.[0],value:.[1]}] | from_entries]'
+}
+
+handoff_summary() {
+  guard_phases > "$logs/guard-phases.json"
   jq -e 'any(.[];.phase=="cutover" and .outcome=="ok") and any(.[];.phase=="fenced")' "$logs/guard-phases.json" >/dev/null
   jq -Rn '[inputs|split(" ")|{phase:.[0],op:.[1],ms:(.[2]|tonumber*1000)}] |
     group_by([.phase,.op])|map(sort_by(.ms)|{phase:.[0].phase,op:.[0].op,n:length,

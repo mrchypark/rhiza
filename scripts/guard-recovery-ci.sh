@@ -129,6 +129,17 @@ summarize_guard_log() {
     {lines:length,last:.[-1],groups:(group_by([.scope,.matches])|map(.[0]+{count:length}))}'
 }
 guard_diagnostics() {
+  if [ "$scenario" = handoff-async ]; then
+    k --request-timeout=5s get pod floci -o json 2>/dev/null | jq '
+      {phase:.status.phase, containers:[.status.containerStatuses[]? |
+       {ready,restartCount,exit:.state.terminated.exitCode,reason:(.state.terminated.reason//.state.waiting.reason)}]}' > "$logs/gateway-state.json"
+    k --request-timeout=5s logs pod/floci --tail=80 --limit-bytes=32768 2>/dev/null |
+      jq -Rn '["Permission denied","AccessDeniedException","Read-only file system","No such file or directory",
+        "OutOfMemoryError","Address already in use","Application run failed","Failed to bind",
+        "Unable to create","UnsupportedOperationException","ExceptionInInitializerError"] as $known |
+        [inputs|. as $line|$known[] as $msg|select($line|contains($msg))|$msg] |
+        group_by(.)|map({hint:.[0],lines:length})' > "$logs/gateway-hints.json"
+  fi
   k --request-timeout=5s logs deployment/rhiza-operator -c operator --tail=300 --limit-bytes=131072 2>/dev/null |
     summarize_guard_log > "$logs/operator-summary.json"
   k get pods -l rhiza.mrchypark.dev/cluster-uid -o json | jq --arg old "${uid:-}" '
@@ -191,15 +202,24 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 create() { guard && k create --validate=strict -f - -o name; }
 random() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
-random > "$private/access"
-random > "$private/secret"
+endpoint=versity:9000
+gateway_pod=versity
+if [ "$scenario" = handoff-async ]; then
+  endpoint=floci:4566
+  gateway_pod=floci
+  printf %s rhiza-local-test > "$private/access"
+  printf %s rhiza-local-test > "$private/secret"
+else
+  random > "$private/access"
+  random > "$private/secret"
+fi
 random > "$private/admin"
 printf 'header = "Authorization: Bearer %s"\n' "$(cat "$private/admin")" > "$private/http"
 printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$(cat "$private/access")" "$(cat "$private/secret")" > "$private/s3"
 secret() {
   k create secret generic "$@" --dry-run=client -o json | jq '.immutable=true' | create
 }
-secret gateway-auth --from-file="$private/access" --from-file="$private/secret"
+if [ "$scenario" != handoff-async ]; then secret gateway-auth --from-file="$private/access" --from-file="$private/secret"; fi
 secret guard-client --from-file="$private/http" --from-file="$private/s3"
 random > "$private/token"
 secret rhiza-sql-client-credential --from-file="$private/token"
@@ -221,25 +241,29 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
       {name:"auth",secret:{secretName:"guard-client",defaultMode:288}})
   ]} |
   if $scenario=="handoff-async" then
-    .items[0].spec.enableServiceLinks=false |
-    .items[0].spec.containers[0] |= (del(.args,.env) |
-      .readinessProbe={tcpSocket:{port:4566},periodSeconds:1}) |
-    .items[1].spec.ports[0].targetPort=4566
+    # Same Floci image defaults, port and service-link policy as the managed
+    # bootstrap fixture. Do not inherit the Versity POSIX volume or numeric UID.
+    .items=[
+      {apiVersion:"v1",kind:"Service",metadata:{name:"floci"},spec:{selector:{app:"floci"},ports:[{port:4566,targetPort:4566}]}},
+      {apiVersion:"v1",kind:"Pod",metadata:{name:"floci",labels:{app:"floci"}},spec:{
+        automountServiceAccountToken:false,enableServiceLinks:false,restartPolicy:"Never",activeDeadlineSeconds:1200,
+        containers:[{name:"floci",image:$gw,ports:[{containerPort:4566}],readinessProbe:{tcpSocket:{port:4566},periodSeconds:1}}]}},
+      .items[2]]
   else . end' | create
 stage gateway
-k --request-timeout=160s wait --for=condition=Ready pod/versity pod/guard-client --timeout=150s
+k --request-timeout=160s wait --for=condition=Ready "pod/$gateway_pod" pod/guard-client --timeout=150s
 client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
 if [ "$scenario" != handoff-async ]; then
   client_curl --retry 6 --retry-connrefused --retry-delay 1 -f -o /dev/null http://versity:9000/_/health
 fi
-[ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://versity:9000/$bucket")" = 200 ]
+[ "$(client_curl -f --config /auth/s3 -X PUT -o /dev/null -w '%{http_code}' "http://$endpoint/$bucket")" = 200 ]
 jq -n --arg init "$image" --arg writer "$writer" --arg bucket "$bucket" --arg protocol "$protocol" \
- --arg scenario "$scenario" \
+ --arg scenario "$scenario" --arg endpoint "$endpoint" \
  --rawfile admin "$private/admin" --rawfile access "$private/access" --rawfile secret "$private/secret" '
  {InitImage:$init,WriterImage:$writer,Service:"rhiza-sql",
  Policy:{failureGraceSeconds:(if $scenario=="quorum" then 20 else 8 end),cooldownSeconds:60,maxRecoveriesPerDay:1},
  ProfileSecretName:"runtime",PeerPort:9090,ApplicationProtocol:$protocol,EvidenceFormat:$protocol,
- Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:"versity:9000",
+ Storage:{enable_reconfiguration:true,admin_token:$admin,objstore_provider:"s3",objstore_endpoint:$endpoint,
  objstore_prefix:"guard-ci",objstore_bucket:$bucket,objstore_region:"us-east-1",objstore_insecure:true,objstore_access_key:$access,
  objstore_secret_key:$secret,objstore_durability:"before-ack"}}
  | if $scenario!="operator" then .Storage.local_graph_node_property_indexes=[{label:"Item",property:"key"}] else . end
@@ -428,6 +452,9 @@ inject() {
   guard
   same_old
   same_operator
+  if [ "$scenario" = handoff-async ] && [ "$index" = 0 ] && [ "$fault" != "$short_fault" ]; then
+    date +%s.%N > "$logs/injection-start"
+  fi
   k create -f "$private/$fault.json" -o jsonpath='{.metadata.uid}' > "$private/$fault.owned"
   test -s "$private/$fault.owned"
   index=$((index+1))
