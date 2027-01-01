@@ -23,6 +23,10 @@ func resetRetiredMetricsForTest(t *testing.T) {
 		retiredDeleteWarned.Delete(k)
 		return true
 	})
+	retiredDeleteIssued.Range(func(k, _ any) bool {
+		retiredDeleteIssued.Delete(k)
+		return true
+	})
 	origClock := retiredClock
 	t.Cleanup(func() {
 		retiredClock = origClock
@@ -34,15 +38,16 @@ func resetRetiredMetricsForTest(t *testing.T) {
 }
 
 type retiredMockServer struct {
-	t             *testing.T
-	ns            string
-	serviceName   string
-	selectedUID   string
-	clusters      map[string]map[string]json.RawMessage
-	deployments   map[string]object
-	deleteStatus  int
-	deletedUIDs   []string
-	statusUpdates int
+	t                *testing.T
+	ns               string
+	serviceName      string
+	selectedUID      string
+	clusters         map[string]map[string]json.RawMessage
+	deployments      map[string]object
+	deleteStatus     int
+	retainTerminated bool
+	deletedUIDs      []string
+	statusUpdates    int
 }
 
 func (m *retiredMockServer) handler() http.Handler {
@@ -120,7 +125,13 @@ func (m *retiredMockServer) handler() http.Handler {
 			}
 			_ = json.Unmarshal(body, &opts)
 			m.deletedUIDs = append(m.deletedUIDs, opts.Preconditions.UID)
-			delete(m.deployments, depName)
+			if m.retainTerminated {
+				if dep, ok := m.deployments[depName]; ok {
+					asObject(dep["metadata"])["deletionTimestamp"] = "2027-01-01T02:00:00Z"
+				}
+			} else {
+				delete(m.deployments, depName)
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"Success"}`))
 		default:
@@ -471,5 +482,92 @@ func TestReconcileRetiredGuardClusterTwoHopAndUnrelatedCluster(t *testing.T) {
 	st, ok := parseV1Alpha2RetiredStatus(gen1Snap)
 	if !ok || !st.DeploymentCleaned || st.SuccessorUID != gen2Ref.UID {
 		t.Fatalf("expected 2nd-gen retired status cleaned, got ok=%v st=%+v", ok, st)
+	}
+}
+
+func TestReconcileRetiredGuardClusterTerminatingDeploymentStaysOverdueUntil404(t *testing.T) {
+	resetRetiredMetricsForTest(t)
+	ns := "prod"
+	srcRef := V1Alpha2ClusterRef{Namespace: ns, Name: "app-fin", UID: "uid-fin"}
+	dstRef := V1Alpha2ClusterRef{Namespace: ns, Name: guardTargetPrefix + "fin", UID: "uid-fin-new"}
+	depName, _ := V1Alpha2GenesisDeploymentName(srcRef.UID)
+	cutoverAt := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	mock := &retiredMockServer{
+		t:                t,
+		ns:               ns,
+		serviceName:      "app-svc",
+		selectedUID:      dstRef.UID,
+		retainTerminated: true,
+		clusters: map[string]map[string]json.RawMessage{
+			srcRef.Name: makeRetiredTestCluster(ns, srcRef.Name, srcRef.UID, 0, map[string]any{"OperationID": "op-fin"}, nil, nil),
+			dstRef.Name: makeRetiredTestCluster(ns, dstRef.Name, dstRef.UID, 0, nil, []guardCompletion{{
+				SourceUID:   srcRef.UID,
+				TargetUID:   dstRef.UID,
+				OperationID: "op-fin",
+				Anchor:      strings.Repeat("f", 64),
+				CompletedAt: cutoverAt,
+			}}, nil),
+		},
+		deployments: map[string]object{
+			depName: {
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": object{
+					"name":      depName,
+					"namespace": ns,
+					"uid":       "dep-uid-fin",
+					"ownerReferences": []any{object{
+						"apiVersion": V1Alpha2APIVersion,
+						"kind":       "RhizaCluster",
+						"name":       srcRef.Name,
+						"uid":        srcRef.UID,
+						"controller": true,
+					}},
+				},
+			},
+		},
+	}
+	srv := httptest.NewTLSServer(mock.handler())
+	defer srv.Close()
+	kube := newRetiredTestKube(t, srv, ns)
+	store := &V1Alpha2StatusStore{Kube: kube}
+	profile := V1Alpha2RuntimeProfile{Service: "app-svc"}
+	oneHour := int64(3600)
+	spec := V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}
+
+	// Past retention: DELETE succeeds, but finalizer keeps Deployment terminating.
+	// Must NOT mark deploymentCleaned=true or increment cleaned counter yet.
+	retiredClock = func() time.Time { return cutoverAt.Add(2 * time.Hour) }
+	snap, _ := store.Load(context.Background(), srcRef)
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, spec); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedUIDs) != 1 {
+		t.Fatalf("expected 1 delete call, got %d", len(mock.deletedUIDs))
+	}
+	snap, _ = store.Load(context.Background(), srcRef)
+	st, ok := parseV1Alpha2RetiredStatus(snap)
+	if !ok || st.DeploymentCleaned || st.CleanedAt != nil {
+		t.Fatalf("terminating deployment must not be marked cleaned: %+v", st)
+	}
+	_, rem, overdue, cleaned := GuardRetiredMetrics()
+	if rem != 1 || overdue != 1 || cleaned != 0 {
+		t.Fatalf("expected rem=1 overdue=1 cleaned=0 while terminating, got rem=%d overdue=%d cleaned=%d", rem, overdue, cleaned)
+	}
+
+	// Once finalizer clears and GET returns 404: marks deploymentCleaned=true and increments cleaned counter.
+	delete(mock.deployments, depName)
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, spec); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = store.Load(context.Background(), srcRef)
+	st, ok = parseV1Alpha2RetiredStatus(snap)
+	if !ok || !st.DeploymentCleaned || st.CleanedAt == nil {
+		t.Fatalf("expected deploymentCleaned=true after 404, got %+v", st)
+	}
+	_, rem, overdue, cleaned = GuardRetiredMetrics()
+	if rem != 0 || overdue != 0 || cleaned != 1 {
+		t.Fatalf("expected rem=0 overdue=0 cleaned=1 after 404, got rem=%d overdue=%d cleaned=%d", rem, overdue, cleaned)
 	}
 }

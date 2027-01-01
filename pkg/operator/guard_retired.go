@@ -35,11 +35,12 @@ type retiredClusterMetricState struct {
 }
 
 var (
-	retiredClustersMu             sync.Mutex
-	retiredClustersByUID          = map[string]retiredClusterMetricState{}
-	retiredDeploymentsCleaned     atomic.Uint64
-	retiredDeleteWarned           sync.Map // key: cluster UID
-	retiredClock                  = func() time.Time { return time.Now().UTC() }
+	retiredClustersMu         sync.Mutex
+	retiredClustersByUID      = map[string]retiredClusterMetricState{}
+	retiredDeploymentsCleaned atomic.Uint64
+	retiredDeleteWarned       sync.Map // key: cluster UID
+	retiredDeleteIssued       sync.Map // key: cluster UID
+	retiredClock              = func() time.Time { return time.Now().UTC() }
 )
 
 // GuardRetiredMetrics returns point-in-time counts of retired old-generation
@@ -76,6 +77,7 @@ func clearRetiredClusterMetric(uid string) {
 	delete(retiredClustersByUID, uid)
 	retiredClustersMu.Unlock()
 	retiredDeleteWarned.Delete(uid)
+	retiredDeleteIssued.Delete(uid)
 }
 
 func pruneRetiredClusters(scopeNamespace string, seenUID map[string]bool) {
@@ -84,6 +86,7 @@ func pruneRetiredClusters(scopeNamespace string, seenUID map[string]bool) {
 		if (scopeNamespace == "" || st.namespace == scopeNamespace) && !seenUID[uid] {
 			delete(retiredClustersByUID, uid)
 			retiredDeleteWarned.Delete(uid)
+			retiredDeleteIssued.Delete(uid)
 		}
 	}
 	retiredClustersMu.Unlock()
@@ -269,6 +272,9 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 	pastRetention := now.Sub(retired.RetiredAt) >= overdueThreshold
 
 	if !depExists {
+		if _, issued := retiredDeleteIssued.LoadAndDelete(ref.UID); issued {
+			retiredDeploymentsCleaned.Add(1)
+		}
 		cleanedAt := now
 		retired.DeploymentCleaned = true
 		retired.CleanedAt = &cleanedAt
@@ -304,12 +310,25 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 					return nil
 				}
 			} else {
-				retiredDeploymentsCleaned.Add(1)
-				depExists = false
-				log.Printf("guard_retired_deployment_cleaned cluster=%s/%s uid=%s deployment=%s successor_uid=%s retired_at=%s",
-					ref.Namespace, ref.Name, ref.UID, depName, successorUID, retired.RetiredAt.Format(time.RFC3339))
+				retiredDeleteIssued.Store(ref.UID, true)
+				// Confirm the Deployment actually disappeared (404) before marking
+				// cleanup complete. A Deployment with a finalizer may remain
+				// terminating after DELETE succeeds and must stay reported as
+				// remaining/overdue until a subsequent GET returns 404.
+				var after object
+				if getErr := kube.Get(ctx, depPath, &after); getErr != nil {
+					var apiErr *APIError
+					if errors.As(getErr, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+						depExists = false
+					}
+				}
 			}
 			if !depExists {
+				if _, issued := retiredDeleteIssued.LoadAndDelete(ref.UID); issued {
+					retiredDeploymentsCleaned.Add(1)
+				}
+				log.Printf("guard_retired_deployment_cleaned cluster=%s/%s uid=%s deployment=%s successor_uid=%s retired_at=%s",
+					ref.Namespace, ref.Name, ref.UID, depName, successorUID, retired.RetiredAt.Format(time.RFC3339))
 				cleanedAt := now
 				retired.DeploymentCleaned = true
 				retired.CleanedAt = &cleanedAt
