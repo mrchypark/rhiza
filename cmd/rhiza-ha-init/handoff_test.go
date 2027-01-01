@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -332,4 +333,141 @@ func TestHandoffQueryContextAndBlueErrorAndDisconnect(t *testing.T) {
 	if g.status.Phase != "green" {
 		t.Fatalf("transient error after cutover regressed phase to %q", g.status.Phase)
 	}
+}
+
+func TestHandoffUnifiedRESTHeadersQuerySSEAndAdminSplit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		api, c := newGateFixture()
+		g := c.gateway
+		g.limit = 4
+		blueSealed := false
+		var seenMu sync.Mutex
+		var seenURL, seenCustom, seenHost, seenConn, seenKeepAlive string
+		g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+			seenMu.Lock()
+			seenURL = r.Method + " " + r.URL.RequestURI()
+			seenCustom = r.Header.Get("X-Request-Id")
+			seenHost = r.Host
+			seenConn = r.Header.Get("Connection")
+			seenKeepAlive = r.Header.Get("X-Hop-Secret")
+			seenMu.Unlock()
+			switch {
+			case r.URL.Host == "10.1.1.1:8080" && r.URL.Path == "/v1/episodes" && r.Method == http.MethodGet:
+				if blueSealed {
+					return &http.Response{StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("sealed"))}, nil
+				}
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": {"application/json"}, "X-Backend": {"blue"}},
+					Body:       io.NopCloser(strings.NewReader(`{"items":[]}`)),
+				}, nil
+			case r.URL.Host == "10.1.1.1:8080" && r.URL.Path == "/v1/fail-500" && r.Method == http.MethodPost:
+				return &http.Response{StatusCode: 500, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("app error"))}, nil
+			case r.URL.Host == "10.1.1.1:8080" && r.URL.Path == "/events" && r.Method == http.MethodGet:
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("event: update\ndata: {\"tip\":1}\n\n")),
+				}, nil
+			case r.URL.Host == "10.1.1.1:8080" && r.URL.Path == "/readyz" && r.Method == http.MethodGet:
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("app-ready"))}, nil
+			case r.URL.Host == "10.1.1.2:8080":
+				return &http.Response{
+					StatusCode: 201,
+					Header:     http.Header{"Content-Type": {"application/json"}, "X-Backend": {"green"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				}, nil
+			default:
+				t.Errorf("unexpected upstream request: %s %s%s", r.Method, r.URL.Host, r.URL.RequestURI())
+				return &http.Response{StatusCode: 404, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			}
+		})
+		if err := c.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Unauthenticated REST GET with query string, custom header, Host, and hop-by-hop stripping.
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://yeoul.local/v1/episodes?limit=10&cursor=abc", nil)
+		req.Header.Set("X-Request-Id", "req-42")
+		req.Header.Set("Connection", "keep-alive, X-Hop-Secret")
+		req.Header.Set("X-Hop-Secret", "drop-me")
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		if rec.Code != 200 || rec.Header().Get("X-Backend") != "blue" {
+			t.Fatalf("unexpected REST GET response: code=%d headers=%v", rec.Code, rec.Header())
+		}
+		if seenURL != "GET /v1/episodes?limit=10&cursor=abc" || seenCustom != "req-42" || seenHost != "yeoul.local" || seenConn != "" || seenKeepAlive != "" {
+			t.Fatalf("header/query/host mismatch: url=%q custom=%q host=%q conn=%q hop=%q", seenURL, seenCustom, seenHost, seenConn, seenKeepAlive)
+		}
+
+		// 2. SSE streaming read on /events succeeds and preserves text/event-stream.
+		sseReq := httptest.NewRequestWithContext(ctx, http.MethodGet, "/events?view=hosts", nil)
+		sseRec := httptest.NewRecorder()
+		g.ServeHTTP(sseRec, sseReq)
+		if sseRec.Code != 200 || !strings.Contains(sseRec.Body.String(), "event: update") {
+			t.Fatalf("unexpected SSE response: code=%d body=%q", sseRec.Code, sseRec.Body.String())
+		}
+
+		// 3. Steady-state app HTTP 500 on POST must NOT permanently poison g.uncertain.
+		failReq := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/fail-500", strings.NewReader(`{}`))
+		failRec := httptest.NewRecorder()
+		g.ServeHTTP(failRec, failReq)
+		if failRec.Code != 500 || g.uncertain {
+			t.Fatalf("steady-state 500 poisoned uncertain: code=%d uncertain=%v", failRec.Code, g.uncertain)
+		}
+
+		// 4. Separate admin listener mode proxies /readyz to the backend app while adminHandler serves gateway /readyz.
+		g.inlineAdmin = false
+		appReadyRec := httptest.NewRecorder()
+		g.ServeHTTP(appReadyRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", nil))
+		if appReadyRec.Code != 200 || appReadyRec.Body.String() != "app-ready" {
+			t.Fatalf("expected /readyz proxied to app when inlineAdmin=false, got code=%d body=%q", appReadyRec.Code, appReadyRec.Body.String())
+		}
+		adminReadyRec := httptest.NewRecorder()
+		g.adminHandler().ServeHTTP(adminReadyRec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/readyz", nil))
+		if adminReadyRec.Code != 204 {
+			t.Fatalf("expected adminHandler /readyz=204, got %d", adminReadyRec.Code)
+		}
+		g.inlineAdmin = true
+
+		// 5. During drain: REST GET keeps serving on Blue (0ms), while REST POST queues for Green;
+		// once Blue seals (503), REST GET transparently waits and retries on Green.
+		api.drain()
+		if err := c.sync(ctx); err != nil || api.acks != 1 || g.status.Phase != "drained" {
+			t.Fatalf("drain failed: err=%v acks=%d phase=%s", err, api.acks, g.status.Phase)
+		}
+		recDrainRead := httptest.NewRecorder()
+		g.ServeHTTP(recDrainRead, httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/episodes?limit=5", nil))
+		if recDrainRead.Code != 200 || recDrainRead.Header().Get("X-Backend") != "blue" {
+			t.Fatalf("REST GET failed during drain: code=%d", recDrainRead.Code)
+		}
+		queuedPost, sealedGet := make(chan int, 1), make(chan int, 1)
+		go func() {
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/episodes", strings.NewReader(`{"title":"hello"}`))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			queuedPost <- w.Code
+		}()
+		blueSealed = true
+		go func() {
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/episodes", nil)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			sealedGet <- w.Code
+		}()
+		synctest.Wait()
+		api.selected = "green"
+		api.digest = strings.Repeat("e", 64)
+		if err := c.sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if code := <-queuedPost; code != 201 {
+			t.Fatalf("expected queued REST POST=201 on green, got %d", code)
+		}
+		if code := <-sealedGet; code != 201 {
+			t.Fatalf("expected sealed REST GET retried on green=201, got %d", code)
+		}
+	})
 }
