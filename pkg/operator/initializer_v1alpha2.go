@@ -918,8 +918,27 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		// A generated CR is never a genesis request. Only its predecessor
 		// can release the staged candidate, including after a restart.
 		snapshot, profile, err = selectedGuardSuccessorWithProfile(ctx, kube, ref, profile)
-		if err != nil || snapshot.object == nil {
+		if err != nil {
 			return err
+		}
+		if snapshot.object == nil {
+			// A retired 2nd+ generation rhiza-dr-* CR is no longer selected by
+			// the Service, but still needs status.retired tracking and TTL GC
+			// once it has committed authority. Uncommitted staged candidates
+			// fail Load and remain untouched.
+			committed, loadErr := (&V1Alpha2StatusStore{Kube: kube}).Load(ctx, ref)
+			if loadErr != nil {
+				return nil
+			}
+			var retiredSpec V1Alpha2ClusterSpec
+			if json.Unmarshal(committed.object["spec"], &retiredSpec) != nil || retiredSpec.ManagedPVC() {
+				return nil
+			}
+			_, cutoverToOther, selErr := guardServiceSelection(ctx, kube, ref, profile)
+			if selErr != nil || !cutoverToOther {
+				return selErr
+			}
+			return reconcileRetiredGuardCluster(ctx, kube, ref, profile, committed, retiredSpec)
 		}
 	} else {
 		snapshot, err = ReconcileV1Alpha2ManagedInitialization(ctx, kube, ref, profile)
@@ -955,8 +974,12 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		}
 		if cutoverToOther {
 			guardUnselectedLogged.Delete(ref.UID)
-			return nil
+			if appInitPending {
+				return ErrV1Alpha2ApplicationInitPending
+			}
+			return reconcileRetiredGuardCluster(ctx, kube, ref, profile, snapshot, spec)
 		}
+		clearRetiredClusterMetric(ref.UID)
 		guardOK = selected
 		if selected {
 			guardUnselectedLogged.Delete(ref.UID)
@@ -1200,6 +1223,7 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 		}
 	}
 	pruneGuardUnselectedLogged(kube.Namespace, seenUID)
+	pruneRetiredClusters(kube.Namespace, seenUID)
 	pruneAppInitPending(kube.Namespace, seenUID)
 	reconcileOne := func(ref V1Alpha2ClusterRef) {
 		rv := refRV[ref.UID]

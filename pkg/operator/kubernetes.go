@@ -182,6 +182,30 @@ func (k *Kubernetes) DeleteSecret(ctx context.Context, namespace, name, uid stri
 	return k.request(ctx, http.MethodDelete, apiPath, object{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": object{"uid": uid}}, nil)
 }
 
+func (k *Kubernetes) DeleteDeployment(ctx context.Context, namespace, name, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("Kubernetes deletion requires an exact UID")
+	}
+	if !validNamespace(namespace) || len(name) == 0 || len(name) > 253 {
+		return fmt.Errorf("Deployment deletion requires valid namespace and name")
+	}
+	for _, label := range strings.Split(name, ".") {
+		if !validNamespace(label) {
+			return fmt.Errorf("invalid Deployment deletion name")
+		}
+	}
+	if !k.deleteAllNamespaces && !k.deleteNamespaces[namespace] {
+		return fmt.Errorf("Deployment deletion namespace is not allowed")
+	}
+	apiPath := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + name
+	return k.request(ctx, http.MethodDelete, apiPath, object{
+		"apiVersion":        "v1",
+		"kind":              "DeleteOptions",
+		"propagationPolicy": "Background",
+		"preconditions":     object{"uid": uid},
+	}, nil)
+}
+
 func (k *Kubernetes) request(ctx context.Context, method, apiPath string, value any, out any) error {
 	target, err := k.targetURL(apiPath)
 	if err != nil {

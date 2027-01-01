@@ -765,3 +765,11 @@ spec:
                         physicalBinding: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
                         bootstrapPlanDigest: {type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-f]{64}$'}
                         evidenceFormat: {type: string, minLength: 1, maxLength: 256}
+                retired:
+                  type: object
+                  required: [retiredAt, successorUID, deploymentCleaned]
+                  properties:
+                    retiredAt: {type: string, format: date-time, minLength: 1, maxLength: 64}
+                    successorUID: {type: string, minLength: 1, maxLength: 256}
+                    deploymentCleaned: {type: boolean}
+                    cleanedAt: {type: string, format: date-time, minLength: 1, maxLength: 64}
