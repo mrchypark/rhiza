@@ -43,6 +43,7 @@ func guardProbeFlushRequested(ctx context.Context) bool {
 func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (network.RecoveryProbe, error) {
 	var flush func(context.Context, uint64) error
 	queryFn := h.Query
+	quorumVerified := true
 	if guardProbeFlushRequested(ctx) {
 		flush = func(flushCtx context.Context, tip uint64) error {
 			n, release, ok := h.openNodeForWrite()
@@ -60,7 +61,8 @@ func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (net
 			// If the operator crashed after reserving a transition on our exact
 			// authority binding and before sealing the Async archive, linearizable
 			// admission rejects new queries. Fall back to flushing the node's
-			// local certified tip so recovery can finish sealing without wedging.
+			// local certified tip (marking Quorum=false so the operator requires
+			// a voter quorum of flush responses and takes the max CertifiedTip).
 			if !h.isTransitionReservedForAuthority(qCtx) {
 				return QueryResponse{}, err
 			}
@@ -73,10 +75,11 @@ func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (net
 			if tipErr != nil || tip == 0 {
 				return QueryResponse{}, err
 			}
+			quorumVerified = false
 			return QueryResponse{ConsensusTip: uint64(tip), AppliedSlot: uint64(tip)}, nil
 		}
 	}
-	return guardProbeWithMembership(ctx, h.cfg, queryFn, h.guardMembership, flush, authorization, nonce)
+	return guardProbeWithMembership(ctx, h.cfg, queryFn, h.guardMembership, flush, &quorumVerified, authorization, nonce)
 }
 
 func (h *Host) isTransitionReservedForAuthority(ctx context.Context) bool {
@@ -96,11 +99,16 @@ func (h *Host) isTransitionReservedForAuthority(ctx context.Context) bool {
 }
 
 func guardProbe(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), authorization, nonce string) (network.RecoveryProbe, error) {
-	return guardProbeWithMembership(ctx, cfg, query, nil, nil, authorization, nonce)
+	return guardProbeWithMembership(ctx, cfg, query, nil, nil, nil, authorization, nonce)
 }
 
 func (h *Host) guardMembership(ctx context.Context) (uint64, []network.VoterRecoveryMember, error) {
-	current, err := h.node.ManagedCurrentCluster(ctx)
+	n, release, ok := h.openNodeForWrite()
+	if !ok {
+		return 0, nil, network.ErrDurabilityUnavailable
+	}
+	defer release()
+	current, err := n.ManagedCurrentCluster(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -120,7 +128,7 @@ func (h *Host) guardMembership(ctx context.Context) (uint64, []network.VoterReco
 	return uint64(current.ConfigID), members, nil
 }
 
-func guardProbeWithMembership(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), membership func(context.Context) (uint64, []network.VoterRecoveryMember, error), flush func(context.Context, uint64) error, authorization, nonce string) (network.RecoveryProbe, error) {
+func guardProbeWithMembership(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), membership func(context.Context) (uint64, []network.VoterRecoveryMember, error), flush func(context.Context, uint64) error, quorumVerified *bool, authorization, nonce string) (network.RecoveryProbe, error) {
 	token := cfg.Runtime.AdminToken
 	if !cfg.ExperimentalGenerationGuard || token == "" || len(nonce) != 64 ||
 		subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+token)) != 1 {
@@ -144,9 +152,13 @@ func guardProbeWithMembership(ctx context.Context, cfg Config, query func(contex
 			return network.RecoveryProbe{}, err
 		}
 	}
+	quorum := true
+	if quorumVerified != nil {
+		quorum = *quorumVerified
+	}
 	probe := network.RecoveryProbe{Nonce: nonce, Status: network.VoterRecoveryStatus{
 		ClusterID: string(cfg.Runtime.ClusterID), NodeID: string(cfg.Runtime.NodeID),
-		Durability: string(cfg.Runtime.ObjStoreDurability), Ready: true, Quorum: true,
+		Durability: string(cfg.Runtime.ObjStoreDurability), Ready: true, Quorum: quorum,
 		CertifiedTip: res.ConsensusTip, AppliedTip: res.AppliedSlot,
 	}}
 	if membership != nil {

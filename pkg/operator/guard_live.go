@@ -69,14 +69,25 @@ func drainLiveGateway(ctx context.Context, k *Kubernetes, service, serviceUID, s
 	}
 }
 
-// flushLiveSourceArchive asks a live verified source voter (after write drain)
-// to synchronously flush its object-store archive through its linearizable
-// ConsensusTip, returning the HMAC-verified CertifiedTip. Used on Async
-// clusters so planned LiveBlueGreen never loses unarchived ACKs on seal.
+// flushLiveSourceArchive asks verified source voters (after write drain) to
+// synchronously flush their object-store archive through their CertifiedTip,
+// returning the HMAC-verified tip. A single responder suffices when it proves
+// Quorum=true (linearizable ReadIndex); if a reserved transition forced the
+// local-tip fallback (Quorum=false), a voter quorum of distinct responders is
+// required and the maximum CertifiedTip across that quorum is returned so
+// quorum intersection covers the highest committed Async slot.
 func flushLiveSourceArchive(ctx context.Context, client *http.Client, pods []object, source V1Alpha2BeforeAckTarget, adminToken string) (uint64, error) {
 	if client == nil || adminToken == "" || len(pods) == 0 {
 		return 0, fmt.Errorf("live archive flush requires verified source pods and admin token")
 	}
+	expectedVoters := guardExpectedVoterIDs(source)
+	quorum := len(expectedVoters)/2 + 1
+	voterSet := make(map[opcontract.NodeID]bool, len(expectedVoters))
+	for _, id := range expectedVoters {
+		voterSet[id] = true
+	}
+	fallbackVoters := make(map[opcontract.NodeID]uint64, quorum)
+	var fallbackMaxTip uint64
 	var lastErr error
 	for _, pod := range pods {
 		if !guardProbeRunning(pod) {
@@ -119,14 +130,25 @@ func flushLiveSourceArchive(ctx context.Context, client *http.Client, pods []obj
 		if !network.VerifyRecoveryProbe(probe, challenge, adminToken) ||
 			probe.Status.ClusterID != string(source.Bootstrap.ClusterID) ||
 			probe.Status.NodeID != string(nodeID) ||
-			!probe.Status.Ready || !probe.Status.Quorum || probe.Status.CertifiedTip == 0 {
+			!probe.Status.Ready || probe.Status.CertifiedTip == 0 {
 			lastErr = fmt.Errorf("source pod %s flush probe failed verification", nodeID)
 			continue
 		}
-		return probe.Status.CertifiedTip, nil
+		if probe.Status.Quorum {
+			return probe.Status.CertifiedTip, nil
+		}
+		if voterSet[opcontract.NodeID(nodeID)] {
+			fallbackVoters[opcontract.NodeID(nodeID)] = probe.Status.CertifiedTip
+			if probe.Status.CertifiedTip > fallbackMaxTip {
+				fallbackMaxTip = probe.Status.CertifiedTip
+			}
+			if len(fallbackVoters) >= quorum {
+				return fallbackMaxTip, nil
+			}
+		}
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no running source pod available for live archive flush")
+		lastErr = fmt.Errorf("no running source pod available for live archive flush (fallback voters=%d/%d)", len(fallbackVoters), quorum)
 	}
 	return 0, lastErr
 }

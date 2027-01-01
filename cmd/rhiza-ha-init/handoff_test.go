@@ -268,12 +268,24 @@ func TestHandoffQueryContextAndBlueErrorAndDisconnect(t *testing.T) {
 	if code := gateCall(ctx, g, "/query"); code != 200 {
 		t.Fatalf("expected 200 with live upstream ctx, got %d", code)
 	}
-	// 2. Steady-state Blue 503 on /query must return 503 immediately without spinning for Green.
+	// 2. Steady-state Blue 503 on /query (even during a transient pre-drain sync error)
+	// must return 503 immediately without spinning or blocking for Green.
+	api.ready = "False"
+	if err := c.sync(ctx); err == nil {
+		t.Fatal("expected error when blue backend unready")
+	}
+	if g.status.Phase != "blue" {
+		t.Fatalf("pre-drain sync error falsely changed phase to %q", g.status.Phase)
+	}
 	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("busy"))}, nil
 	})
 	if code := gateCall(ctx, g, "/query"); code != 503 {
 		t.Fatalf("expected immediate 503 on steady-state blue, got %d", code)
+	}
+	api.ready = "True"
+	if err := c.sync(ctx); err != nil {
+		t.Fatal(err)
 	}
 	// 3. Downstream client disconnect during 200 OK /execute response copy must not poison g.uncertain.
 	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {

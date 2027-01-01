@@ -66,13 +66,16 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
 			// On control/verification error, close write admission immediately.
-			// Keep Blue readHosts only if cutover has not happened yet, and
-			// never regress an already-acknowledged "drained" or "green" phase.
-			phase := "draining"
+			// Keep Blue readHosts only if cutover has not happened yet, never
+			// regress an already-acknowledged "drained" or "green" phase, and
+			// never emit "draining" before an actual drain operation starts.
+			phase := "blue"
 			if c.cutover != "" {
 				phase = "green"
 			} else if c.acknowledged {
 				phase = "drained"
+			} else if c.operation != "" {
+				phase = "draining"
 			}
 			var readHosts []string
 			if c.cutover == "" {
