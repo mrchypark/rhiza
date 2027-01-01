@@ -247,8 +247,18 @@ func (r *ctxCheckReader) Read(p []byte) (int, error) {
 func (r *ctxCheckReader) Close() error { return nil }
 
 type failingWriter struct {
-	httptest.ResponseRecorder
+	hdr  http.Header
+	code int
 }
+
+func (w *failingWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *failingWriter) WriteHeader(code int) { w.code = code }
 
 func (w *failingWriter) Write(p []byte) (int, error) {
 	return 0, errors.New("client disconnected")
@@ -299,7 +309,7 @@ func TestHandoffQueryContextAndBlueErrorAndDisconnect(t *testing.T) {
 		}()
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/execute", strings.NewReader("payload"))
 		req.Header.Set("Authorization", "Bearer test-client")
-		fw := &failingWriter{ResponseRecorder: *httptest.NewRecorder()}
+		fw := &failingWriter{}
 		g.ServeHTTP(fw, req)
 	}()
 	if g.uncertain {
