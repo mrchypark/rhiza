@@ -497,32 +497,43 @@ func (g *handoffGateway) serveRead(w http.ResponseWriter, r *http.Request, body 
 		http.Error(w, "not forwarded", http.StatusServiceUnavailable)
 		return
 	}
-	forward := func(targetHost string) (*http.Response, error) {
+	forward := func(targetHost string) (*http.Response, context.CancelFunc, error) {
 		var bodyReader io.Reader
 		if len(body) > 0 {
 			bodyReader = bytes.NewReader(body)
 		}
-		// Use r.Context() directly so streaming/SSE reads are bounded by
-		// client disconnect and Transport.ResponseHeaderTimeout rather than
-		// a fixed 60s response-body deadline.
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, buildUpstreamURL(targetHost, r.URL), bodyReader)
+		// Start with a cancellable child of r.Context(). SSE streams stay
+		// unbounded until client disconnect, while non-SSE responses get a
+		// 60s upstream body-read timer once headers arrive.
+		reqCtx, cancel := context.WithCancel(r.Context())
+		req, err := http.NewRequestWithContext(reqCtx, r.Method, buildUpstreamURL(targetHost, r.URL), bodyReader)
 		if err != nil {
-			return nil, err
+			cancel()
+			return nil, nil, err
 		}
 		copyHeaders(req.Header, r.Header)
 		if r.Host != "" {
 			req.Host = r.Host
 		}
-		return g.transport.RoundTrip(req)
+		resp, err := g.transport.RoundTrip(req)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		return resp, cancel, nil
 	}
-	resp, err := forward(host)
+	resp, cancel, err := forward(host)
 	// Safe reads are strictly idempotent. If Blue just sealed its archive (503)
 	// or exited during cutover (phase is draining/drained/green), transparently
 	// wait for Green and serve the read there. Steady-state Blue errors return
 	// immediately instead of blocking for a cutover that is not in progress.
 	if phase != "green" && (err != nil || resp.StatusCode == http.StatusServiceUnavailable) && g.isCutoverInProgress() {
+		// Cancel and close immediately without an unbounded body drain
+		// (DisableKeepAlives is true, so a stalled 503 body must never block retry).
+		if cancel != nil {
+			cancel()
+		}
 		if resp != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 		}
 		greenHost, ok := g.waitGreenRead(r.Context())
@@ -531,15 +542,18 @@ func (g *handoffGateway) serveRead(w http.ResponseWriter, r *http.Request, body 
 			http.Error(w, "not forwarded", http.StatusServiceUnavailable)
 			return
 		}
-		resp, err = forward(greenHost)
+		resp, cancel, err = forward(greenHost)
 	}
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "upstream outcome unknown", http.StatusBadGateway)
 		return
 	}
+	defer cancel()
 	defer resp.Body.Close()
 	if !isEventStream(resp) {
+		bodyTimer := time.AfterFunc(60*time.Second, cancel)
+		defer bodyTimer.Stop()
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	}
 	copyHeaders(w.Header(), resp.Header)
