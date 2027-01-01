@@ -23,6 +23,35 @@ import (
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
+func assertGuardedMembershipUnchanged(t *testing.T, ctx context.Context, h *Host, check func()) {
+	t.Helper()
+	before, err := h.live(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := h.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+	if err != nil || start.PendingOK {
+		t.Fatalf("expected stable membership before rejection: %v", err)
+	}
+	check()
+	after, err := h.live(ctx)
+	if err != nil || after.ResourceVersion() != before.ResourceVersion() {
+		t.Fatalf("rejected operation changed cluster status: %v", err)
+	}
+	end, err := h.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
+	if err != nil || !sameReplicaSnapshot(start, end) || start.LocalWALIdentity != end.LocalWALIdentity {
+		t.Fatalf("rejected operation changed certified membership or WAL: %v", err)
+	}
+}
+
+func assertGuardedManualLeaveDenied(t *testing.T, ctx context.Context, h *Host, id types.NodeID) {
+	t.Helper()
+	err := h.LeaveVoter(ctx, LeaveVoterRequest{NodeID: id})
+	if !errors.Is(err, network.ErrInvalidRequest) || !strings.Contains(err.Error(), "external replica leave requires fresh Host certification") {
+		t.Fatalf("manual leave was not rejected for missing host certification: %v", err)
+	}
+}
+
 func TestGuardedHostUsesCommonReplicaStepProposal(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("requires Linux loopback aliases for authenticated common-port Pod endpoints")
@@ -68,15 +97,16 @@ func TestGuardedHostUsesCommonReplicaStepProposal(t *testing.T) {
 	if err != nil || !present || step.From != 3 || step.To != 4 {
 		t.Fatalf("missing common scale step: present=%t step=%+v err=%v", present, step, err)
 	}
-	if err := hosts[0].LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[0].Runtime.NodeID}); !errors.Is(err, errGuardMembership) {
-		t.Fatalf("guarded public leave was not blocked: %v", err)
-	}
-	if err := hosts[0].ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}); err == nil {
-		t.Fatal("empty guarded replacement plan was not rejected")
-	}
-	if plan, err := hosts[0].PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil); err != nil || plan != nil {
-		t.Fatalf("healthy guarded cluster should not plan replacement: plan=%v err=%v", plan, err)
-	}
+	assertGuardedMembershipUnchanged(t, ctx, hosts[0], func() {
+		assertGuardedManualLeaveDenied(t, ctx, hosts[0], configs[1].Runtime.NodeID)
+		if err := hosts[0].ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}); err == nil || err.Error() != "append-only replacement requires ADD-first" {
+			t.Fatalf("unexpected result for empty guarded replacement plan: %v", err)
+		}
+		ids := []types.NodeID{configs[0].Runtime.NodeID, configs[1].Runtime.NodeID, configs[2].Runtime.NodeID}
+		if plan, err := hosts[0].PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, ids); err != nil || plan != nil {
+			t.Fatalf("healthy guarded cluster should not plan replacement: plan=%v err=%v", plan, err)
+		}
+	})
 }
 
 // A guarded cluster uses the same approved ReplicaStep and ADD-only repair
@@ -114,20 +144,6 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 	store := configs[0].Store
 	ref := configs[0].Ref
 
-	ordinaryBlocked := func() {
-		t.Helper()
-		if err := writer.LeaveVoter(ctx, LeaveVoterRequest{NodeID: configs[0].Runtime.NodeID}); !errors.Is(err, errGuardMembership) {
-			t.Fatalf("guarded public leave was not rejected: %v", err)
-		}
-		if err := writer.ReplaceVoter(ctx, operator.V1Alpha2RepairPlan{}); !errors.Is(err, errGuardMembership) {
-			t.Fatalf("guarded public replacement was not rejected: %v", err)
-		}
-		if plan, err := writer.PlanVoterReplacement(ctx, operator.V1Alpha2RepairPodRequest{}, nil); !errors.Is(err, errGuardMembership) || plan != nil {
-			t.Fatalf("guarded public replacement planning was not rejected: plan=%v err=%v", plan, err)
-		}
-	}
-	ordinaryBlocked()
-
 	setManagedReplicas(t, fixture, 4)
 	a, err := operator.LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
@@ -139,10 +155,6 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 	}
 	if len(current.Current.Members) != 3 {
 		t.Fatalf("source roster=%d", len(current.Current.Members))
-	}
-	up := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "guard-up-1", ConfigID: uint64(current.Current.ConfigID), From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute)}
-	if _, outcome, err := operator.CommitV1Alpha2ReplicaStep(ctx, store, a, a.Authority(), up); err != nil || outcome != operator.V1Alpha2CASApplied {
-		t.Fatalf("approve guarded up step: %s %v", outcome, err)
 	}
 
 	podUID := "pod-3"
@@ -160,27 +172,41 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 	asAny := pods4[3]["status"].(map[string]any)
 	asAny["containerStatuses"] = []any{map[string]any{"restartCount": 0, "state": map[string]any{"waiting": map[string]any{"reason": "ContainerCreating"}}}}
 	installReplicaObservation(t, store, ref, pods4, 4)
-	inactive := false
-	installGuardServiceTransport(t, store, ref, &inactive)
-
-	a, err = operator.LoadV1Alpha2Admission(ctx, store, ref)
-	if err != nil {
-		t.Fatal(err)
+	recovering := false
+	installGuardServiceTransport(t, store, ref, &recovering)
+	present := []types.NodeID{configs[0].Runtime.NodeID, configs[1].Runtime.NodeID, configs[2].Runtime.NodeID, nodeID}
+	// A proposed target is not approval. The same candidate must also stay
+	// blocked during recovery, even after an up step has been approved.
+	assertGuardedMembershipUnchanged(t, ctx, writer, func() {
+		assertGuardedManualLeaveDenied(t, ctx, writer, configs[1].Runtime.NodeID)
+		if p, err := writer.PlanVoterReplacement(ctx, replacement, present); err != nil || p != nil {
+			t.Fatalf("proposal alone must not plan ADD: plan=%v err=%v", p, err)
+		}
+	})
+	up := &operator.V1Alpha2ReplicaStep{Generation: a.Authority().Generation, DeploymentUID: a.Authority().Binding.DeploymentUID, DeploymentResourceVersion: "guard-up-1", ConfigID: uint64(current.Current.ConfigID), From: 3, To: 4, ExpiresAt: time.Now().Add(time.Minute)}
+	if _, outcome, err := operator.CommitV1Alpha2ReplicaStep(ctx, store, a, a.Authority(), up); err != nil || outcome != operator.V1Alpha2CASApplied {
+		t.Fatalf("approve guarded up step: %s %v", outcome, err)
 	}
-	current, err = writer.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
-	if err != nil {
-		t.Fatal(err)
+	plan, err := writer.PlanVoterReplacement(ctx, replacement, present)
+	if err != nil || plan == nil || plan.Sequence != operator.V1Alpha2RepairAdd || plan.Replacement != replacement ||
+		!replicaStepPlanMatches(*up, *plan) || !slices.Contains(plan.FinalVoterIDs, nodeID) {
+		t.Fatalf("invalid guarded enrollment plan: %+v err=%v", plan, err)
 	}
-	plan, err := writer.planVoterEnrollment(ctx, a, current, 4, replacement)
-	if err != nil {
-		t.Fatalf("plan guarded enrollment: %v", err)
+	if allowed, err := operator.GuardScaleRepairAuthorized(a, *plan, nodeID); err != nil || allowed {
+		t.Fatalf("unapproved snapshot authorized the ADD: allowed=%t err=%v", allowed, err)
 	}
-	if plan == nil || plan.Sequence != operator.V1Alpha2RepairAdd || len(plan.FinalVoterIDs) != 4 || !slices.Contains(plan.FinalVoterIDs, nodeID) {
-		t.Fatalf("invalid guarded enrollment plan: %+v", plan)
-	}
-
+	recovering = true
+	assertGuardedMembershipUnchanged(t, ctx, writer, func() {
+		if p, err := writer.PlanVoterReplacement(ctx, replacement, present); !errors.Is(err, errGuardMembership) || p != nil {
+			t.Fatalf("recovery did not block planning: plan=%v err=%v", p, err)
+		}
+		if err := writer.ReplaceVoter(ctx, *plan); !errors.Is(err, errGuardMembership) {
+			t.Fatalf("recovery did not block approved ADD: %v", err)
+		}
+	})
+	recovering = false
 	enrollDone := make(chan error, 1)
-	go func() { enrollDone <- writer.replaceVoterLocked(ctx, *plan) }()
+	go func() { enrollDone <- writer.ReplaceVoter(ctx, *plan) }()
 
 	var handoff operator.V1Alpha2RepairHandoff
 	var binding operator.V1Alpha2RepairPodBinding
@@ -248,7 +274,8 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 		t.Fatal(err)
 	}
 	record, ok := a.Repair()
-	if !ok || record.State != "Completed" || record.Completion == nil || len(record.Completion.FinalVoterIDs) != 4 {
+	if !ok || record.State != "Completed" || record.Completion == nil || record.Completion.Kind != "Terminal" ||
+		record.Completion.PlanDigest != plan.Digest() || !slices.Equal(record.Completion.FinalVoterIDs, plan.FinalVoterIDs) {
 		t.Fatalf("guarded up repair not completed: %+v", record)
 	}
 	current, err = writer.node.ManagedRepairSnapshot(ctx, "", quepaxa.PublicKey{})
@@ -307,6 +334,12 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 	// tests. Drive the exact closed leave plan and resume path here so the
 	// guarded membership/configID transition is exercised without loopback
 	// aliases.
+	assertGuardedMembershipUnchanged(t, ctx, writer, func() {
+		assertGuardedManualLeaveDenied(t, ctx, writer, nodeID)
+		if err := writer.ReplaceVoter(ctx, *plan); err == nil || err.Error() != "ordinary replacement is fenced during an external down step" {
+			t.Fatalf("unexpected ADD during down step: %v", err)
+		}
+	})
 	downRecord, err := writer.beginLeave(ctx, a, LeaveVoterRequest{NodeID: nodeID}, 3)
 	if err != nil {
 		t.Fatalf("begin guarded down leave: %v", err)
@@ -330,7 +363,12 @@ func runGuardedHostReplicaScaleEnrollRestartAndLeave(t *testing.T, durability ty
 	if err != nil || current.Current.ConfigID != 3 || len(current.Current.Members) != 3 {
 		t.Fatalf("guarded down membership: config=%d members=%d err=%v", current.Current.ConfigID, len(current.Current.Members), err)
 	}
-	ordinaryBlocked()
+	assertGuardedMembershipUnchanged(t, ctx, writer, func() {
+		assertGuardedManualLeaveDenied(t, ctx, writer, configs[1].Runtime.NodeID)
+		if p, err := writer.PlanVoterReplacement(ctx, replacement, present); err == nil || err.Error() != "retired voter identity cannot be enrolled or replaced" || p != nil {
+			t.Fatalf("unexpected retired voter planning result: plan=%v err=%v", p, err)
+		}
+	})
 }
 
 func TestGuardedHostRecoveryPrecedesNewScale(t *testing.T) {
@@ -410,7 +448,13 @@ func installGuardServiceTransport(t *testing.T, store *operator.V1Alpha2StatusSt
 			if active != nil && *active {
 				annotations["rhiza.mrchypark.dev/quorum-lost-since"] = "2026-01-01T00:00:00Z"
 			}
-			return repairGateJSON(map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "guard-service", "namespace": ref.Namespace, "uid": "guard-service-uid", "annotations": annotations}}), nil
+			return repairGateJSON(map[string]any{
+				"apiVersion": "v1", "kind": "Service",
+				"metadata": map[string]any{"name": "guard-service", "namespace": ref.Namespace, "uid": "guard-service-uid", "annotations": annotations},
+				"spec": map[string]any{"selector": map[string]string{
+					"rhiza.mrchypark.dev/cluster-uid": ref.UID, "rhiza.mrchypark.dev/generation": "0",
+				}},
+			}), nil
 		}
 		return base.RoundTrip(req)
 	})

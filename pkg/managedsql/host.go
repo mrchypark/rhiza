@@ -434,9 +434,8 @@ func repairPlanMatchesConfiguredLearner(plan operator.V1Alpha2RepairPlan, cfg Co
 	return cfg.Runtime.Learner != nil && plan.ClusterUID == cfg.Ref.UID && plan.Generation == cfg.Plan.Generation && plan.DeploymentUID == cfg.Plan.DeploymentUID && plan.StorageID == cfg.Plan.StorageID && plan.BootstrapPlanDigest == cfg.Plan.BootstrapPlanDigest && plan.Replacement.PodUID == cfg.PodUID && plan.Replacement.NodeID == cfg.Runtime.NodeID && plan.Replacement.PublicKey == cfg.Runtime.Learner.PublicKey && plan.Replacement.PeerURL == cfg.Runtime.Learner.PeerURL
 }
 
-// Guarded replacement stays forbidden. A guarded scale enrollment is the only
-// repair-shaped startup allowed: either its exact up-step repair is live, or a
-// restarted Pod proves the same identity is already in the certified roster.
+// Guarded enrollments require an exact repair or scale step; same-Pod
+// restarts must also pass the runtime's independent adoption checks.
 func guardScaleStartupAllowed(a operator.V1Alpha2AdmissionSnapshot, cfg Config) (bool, error) {
 	hasLearner, hasOrigin := cfg.Runtime.Learner != nil, len(cfg.RepairOrigin) != 0
 	if !hasLearner && !hasOrigin {

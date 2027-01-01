@@ -12,10 +12,9 @@ import (
 	"github.com/mrchypark/rhiza/pkg/recovery"
 )
 
-// GuardScaleRepairAuthorized permits a guarded repair startup only when the
-// exact identity is already in the certified roster (a same-Pod restart), or
-// when an active, approved scale-up step owns the identical closed/terminal
-// add-only enrollment. Ordinary replacements are never authorized here.
+// GuardScaleRepairAuthorized checks the certified roster for a restart or
+// the exact repair intent for a new enrollment. A restart still requires the
+// runtime to verify the live Pod binding, immutable origin and adopted WAL.
 func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) (bool, error) {
 	if hasV1Alpha2Transition(a.Transition()) {
 		return false, nil
@@ -28,19 +27,16 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 		if guardScaleRestartPlanMatches(saved, nodeID) {
 			return true, nil
 		}
-		// Allow an in-place restart of a voter enrolled by the exact certified
-		// terminal 1-Pod repair recorded on the cluster status.
-		if repair, ok := a.Repair(); ok && repair.State == "Completed" && repair.Completion != nil &&
-			repair.Completion.Kind == "Terminal" && saved.Replacement.NodeID == nodeID &&
-			slices.Contains(saved.FinalVoterIDs, nodeID) &&
-			(saved.Replacement.PodUID == "" || func() bool {
-				podID, err := opcontract.ManagedNodeID(saved.Replacement.PodUID)
-				return err == nil && opcontract.NodeID(podID) == nodeID
-			}()) &&
-			reflect.DeepEqual(repair.Plan, saved) {
-			return true, nil
+		repair, ok := a.Repair()
+		if !ok || !repairMatchesAuthority(repair.Plan, a.Authority()) ||
+			saved.Replacement.NodeID != nodeID || !slices.Contains(saved.FinalVoterIDs, nodeID) ||
+			!repairMatchesAuthority(saved, a.Authority()) || validateV1Alpha2RepairPlan(a.status, saved, false) != nil {
+			return false, nil
 		}
-		return false, nil
+		if reflect.DeepEqual(repair.Plan, saved) {
+			return repair.State == "Completed" && repair.Completion != nil && repair.Completion.Kind == "Terminal", nil
+		}
+		return guardRetainedVoterRestart(a.status.appliedVoterIDs, repair, saved), nil
 	}
 	step, active, err := a.ReplicaStep()
 	if err != nil {
@@ -48,6 +44,64 @@ func GuardScaleRepairAuthorized(a V1Alpha2AdmissionSnapshot, saved V1Alpha2Repai
 	}
 	repair, repairOK := a.Repair()
 	return guardScaleRepairAuthorizedState(applied, step, active, repair, repairOK, saved, nodeID), nil
+}
+
+// A later repair replaces the status record, not the immutable local adoption.
+// Require an explicit certified roster (not bootstrap fallback) and a voter
+// retained by the later plan. Both plans passed the bounded config ID check.
+func guardRetainedVoterRestart(applied []opcontract.NodeID, r V1Alpha2RepairRecord, saved V1Alpha2RepairPlan) bool {
+	id := saved.Replacement.NodeID
+	if saved.Sequence != V1Alpha2RepairAddThenRemove || r.Plan.ExpectedConfigID < saved.ExpectedConfigID+2 ||
+		!slices.Contains(applied, id) || !slices.Contains(r.Plan.FinalVoterIDs, id) || r.Plan.Replacement.NodeID == id {
+		return false
+	}
+	h := r.PreparedHandoff
+	switch r.State {
+	case "Completed":
+		if r.Completion == nil || r.Completion.Kind != "Terminal" || !slices.Equal(applied, r.Completion.FinalVoterIDs) {
+			return false
+		}
+	case "Closed", "Aborted":
+		if r.State == "Aborted" && (r.Completion == nil || r.Completion.Kind != "Abort" ||
+			r.Completion.ConfigID != r.Plan.ExpectedConfigID || r.AddCompletion != nil) {
+			return false
+		}
+		// Before the handoff the surviving peer can be required to form the
+		// quorum that publishes it. Verify the exact pre-operation roster.
+		source := slices.Clone(r.Plan.FinalVoterIDs)
+		if r.Plan.Sequence != V1Alpha2RepairLeave {
+			source = slices.DeleteFunc(source, func(v opcontract.NodeID) bool { return v == r.Plan.Replacement.NodeID })
+		}
+		if r.Plan.Sequence != V1Alpha2RepairAdd {
+			source = append(source, r.Plan.OldNodeID)
+			slices.Sort(source)
+		}
+		if !slices.Equal(applied, source) {
+			return false
+		}
+		if h == nil {
+			return r.State == "Closed" && r.Completion == nil && r.AddCompletion == nil
+		}
+	default:
+		return false
+	}
+	if h == nil {
+		return false
+	}
+	roster := h.PreparedConfig
+	if r.Plan.Sequence == V1Alpha2RepairLeave {
+		if r.Completion != nil && (h.RemoveTerminalSlot != r.Completion.Slot || h.RemoveTerminalHash != r.Completion.Hash ||
+			uint64(h.Survivors.ConfigID) != r.Completion.ConfigID) {
+			return false
+		}
+		roster = &h.Survivors
+	}
+	if roster == nil {
+		return false
+	}
+	member, ok := roster.MemberSet()[id]
+	return ok && member.WALIdentity != "" && member.PublicKey == saved.Replacement.PublicKey &&
+		member.PeerURL == saved.Replacement.PeerURL
 }
 
 func guardScaleRestartPlanMatches(saved V1Alpha2RepairPlan, nodeID opcontract.NodeID) bool {

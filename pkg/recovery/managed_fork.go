@@ -159,7 +159,7 @@ func managedGenerationProtocol(protocol string) bool {
 // or voter identity. The caller owns exclusive target startup and must bind
 // operationID to the source and fresh target assignments. For Async only
 // the sealed published prefix survives, not a locally durable suffix.
-func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOptions) (_ ForkResult, resultErr error) {
+func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOptions, standby *ManagedStandby) (_ ForkResult, resultErr error) {
 	var zero ForkResult
 	intent, err := managedForkIntent(ctx, bucket, o)
 	if err != nil {
@@ -226,6 +226,15 @@ func forkManagedGeneration(ctx context.Context, bucket objstore.Bucket, o ForkOp
 		}
 	}()
 	prepare := func() error {
+		if standby != nil {
+			// The caller cannot supply a local path or a claimed tip. Only
+			// our private, fully materialized, owner-sealed view is eligible.
+			if standby.view != view || !standby.sealed || !standby.matches(view) {
+				return fmt.Errorf("standby does not match the sealed view")
+			}
+			restored = standby.restored
+			return nil
+		}
 		var err error
 		dir, err = os.MkdirTemp("", "rhiza-managed-fork-*")
 		if err != nil {

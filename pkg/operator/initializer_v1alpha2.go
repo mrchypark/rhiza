@@ -978,6 +978,9 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
 			return err
 		}
+		if guardRolloutPending(snapshot) {
+			return nil
+		}
 		if selected, err := guardSelected(ctx, kube, ref, profile); err != nil || !selected {
 			return err
 		}

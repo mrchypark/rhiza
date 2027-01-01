@@ -97,6 +97,13 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if _, err := snapshot.BootstrapPlan(); err != nil {
 		return err
 	}
+	if profile.HasGuardProfile() {
+		// Guarded Rolling owns even same-image template changes. Never let
+		// this generic path bypass a deferred or refused admission.
+		if strategy, err := guardDeploymentStrategy(snapshot); err != nil || strategy != "BlueGreen" {
+			return err
+		}
+	}
 	admission, err := LoadV1Alpha2Admission(ctx, store, ref)
 	if err != nil {
 		return err
@@ -107,7 +114,7 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return err
 	}
 	repair, hasRepair := admission.Repair()
-	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling || (hasRepair && repair.State == "Closed") {
+	if pending || hasV1Alpha2Transition(admission.Transition()) || admission.SQLReservationsClosed() || scaling || (hasRepair && repair.State == "Closed") || guardRolloutPending(admission.status) {
 		return nil
 	}
 	rawCluster, err := json.Marshal(snapshot.object)
@@ -170,29 +177,13 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if !changed {
 		return nil
 	}
-	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, wantTpl.Spec.Containers, runtimeProfileKey(cluster.Spec.RuntimeProfileRef))
-	if err != nil {
-		return err
-	}
-	if err := ApplyV1Alpha2PodTemplate(podSpec, wantTpl); err != nil {
-		return err
-	}
 	var next map[string]any
 	if json.Unmarshal(b, &next) != nil {
 		return fmt.Errorf("invalid managed image upgrade Deployment")
 	}
-	spec := asObject(next["spec"])
-	spec["strategy"] = managedRolloutStrategy()
-	tpl := asObject(spec["template"])
-	tplMeta := asObject(tpl["metadata"])
-	if tplMeta == nil {
-		tplMeta = map[string]any{}
-		tpl["metadata"] = tplMeta
-	}
-	if err := ApplyV1Alpha2PodTemplateMetadata(tplMeta, wantTpl); err != nil {
+	if err := setManagedUpgradeTemplate(ref, profile, cluster.Spec, asObject(next["spec"])); err != nil {
 		return err
 	}
-	tpl["spec"] = podSpec
 	meta := asObject(next["metadata"])
 	delete(meta, "annotations")
 	delete(meta, "generation")
@@ -208,6 +199,32 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 	if json.Unmarshal(writtenMeta, &wm) != nil || wm.UID != dep.Metadata.UID || wm.ResourceVersion == dep.Metadata.ResourceVersion || json.Unmarshal(written["spec"], &writtenSpec) != nil || !managedRolloutStrategyMatches(writtenSpec["strategy"]) {
 		return fmt.Errorf("managed image upgrade readback mismatch")
 	}
+	return nil
+}
+
+func setManagedUpgradeTemplate(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, cluster V1Alpha2ClusterSpec, spec object) error {
+	wantTpl := cluster.Workload.PodTemplate
+	podSpec, err := V1Alpha2ManagedSQLPodSpec(ref, profile, wantTpl.Spec.Containers, runtimeProfileKey(cluster.RuntimeProfileRef))
+	if err != nil {
+		return err
+	}
+	if err := ApplyV1Alpha2PodTemplate(podSpec, wantTpl); err != nil {
+		return err
+	}
+	tpl := asObject(spec["template"])
+	if tpl == nil {
+		return fmt.Errorf("missing Deployment template")
+	}
+	spec["strategy"] = managedRolloutStrategy()
+	tplMeta := asObject(tpl["metadata"])
+	if tplMeta == nil {
+		tplMeta = map[string]any{}
+		tpl["metadata"] = tplMeta
+	}
+	if err := ApplyV1Alpha2PodTemplateMetadata(tplMeta, wantTpl); err != nil {
+		return err
+	}
+	tpl["spec"] = podSpec
 	return nil
 }
 

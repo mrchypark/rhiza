@@ -344,6 +344,9 @@ func V1Alpha2ManagedSQLPodSpec(ref V1Alpha2ClusterRef, profile V1Alpha2RuntimePr
 		if err := validateGuardContainer(c, profile); err != nil {
 			return nil, err
 		}
+		// Keep serving existing connections while Kubernetes withdraws the
+		// endpoint. The hook runs before SIGTERM, without a shell in the image.
+		main["lifecycle"] = guardDrainHook()
 		main["env"] = append(main["env"].([]any), map[string]any{"name": GenerationGuardEnv, "value": profile.GuardVersion()})
 		if strings.HasPrefix(ref.Name, guardTargetPrefix) {
 			init[0]["args"] = append(init[0]["args"].([]string), "--verify-guard-pin-access")

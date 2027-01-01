@@ -348,7 +348,7 @@ func replicaSelector(view V1Alpha2AuthorityView) string {
 
 func replicaStepPending(s V1Alpha2AdmissionSnapshot) bool {
 	_, pending := s.Pending()
-	return pending || hasV1Alpha2Transition(s.Transition())
+	return pending || hasV1Alpha2Transition(s.Transition()) || guardRolloutPending(s.status)
 }
 
 func replicaStepDirectionMatches(step V1Alpha2ReplicaStep, sequence V1Alpha2RepairSequence, finalCount int) bool {

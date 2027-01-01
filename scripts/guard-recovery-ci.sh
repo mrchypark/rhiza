@@ -51,7 +51,7 @@ chaos_kind=networkchaos
 durability=before-ack
 case "$scenario" in
   operator) ;;
-  quorum|restart-before-ack|restart-async|handoff-async)
+  quorum|restart-before-ack|restart-async|handoff-async|rolling|bluegreen)
     [ "${RHIZA_GUARD_MODE:-ci}" = ci ] && [ "${RHIZA_RUNNER:-}" = github-hosted ] &&
       [ "$protocol" = rhiza-managed-request-graph-append-only/v1 ] &&
       [ "$namespace" = "rhiza-guard-$run_id" ] &&
@@ -59,8 +59,14 @@ case "$scenario" in
       [ "${image#*@}" != "${writer#*@}" ] &&
       [ "$RHIZA_HOST_KUBECONFIG" = "$RUNNER_TEMP/$namespace/kubeconfig" ] || exit 2
     fault_count=2
-    if [ "$scenario" = handoff-async ]; then
-      durability=async
+    if [ "$scenario" = handoff-async ] || [ "$scenario" = rolling ] || [ "$scenario" = bluegreen ]; then
+      if [ "$scenario" != handoff-async ]; then
+        chaos_kind=
+        [ "${RHIZA_GUARD_NEXT_IMAGE%@*}" = "localhost/$namespace-next" ] || exit 2
+        [ "${RHIZA_GUARD_NEXT_IMAGE#*@}" != "${writer#*@}" ] || exit 2
+      else
+        durability=async
+      fi
       gateway=floci/floci:2.3.0@sha256:e0b292df4dc9559b7b1bf4f51bdda4bb8e269276236438cd03cae661260ea8a9
     elif [ "$scenario" != quorum ]; then
       chaos_kind=podchaos
@@ -91,7 +97,7 @@ else
   workers='[]'
 fi
 guard
-k get "pods,deployments,daemonsets,services,statefulsets,rhizaclusters,$chaos_kind" -o json | jq -e '
+k get "pods,deployments,daemonsets,services,statefulsets,rhizaclusters${chaos_kind:+,$chaos_kind}" -o json | jq -e '
   all(.items[]; (.kind|IN("Pod","DaemonSet","Deployment","Service")) and
     (.metadata.labels["app.kubernetes.io/name"]=="chaos-mesh" or
      (.metadata.name|test("^chaos-(daemon|controller-manager|dashboard|dns-server|mesh)(-|$)"))))' >/dev/null
@@ -158,7 +164,7 @@ guard_diagnostics() {
            "context deadline exceeded"][] as $hint | select(($m//"")|contains($hint)) | $hint]}][-32:]' \
       > "$logs/podchaos-events.json"
   fi
-  if [ "$scenario" = handoff-async ]; then
+  if [ "$gateway_pod" = floci ]; then
     k --request-timeout=5s get pod floci -o json 2>/dev/null | jq '
       {phase:.status.phase, containers:[.status.containerStatuses[]? |
        {ready,restartCount,exit:.state.terminated.exitCode,reason:(.state.terminated.reason//.state.waiting.reason)}]}' > "$logs/gateway-state.json"
@@ -206,9 +212,11 @@ cleanup() {
   if [ "${watch_pids:-}" ]; then stop_handoff_watches; fi
   if [ "$rc" != 0 ] && guard; then
     printf 'guard failed at %s\n' "$phase" >&2
+    if [ -n "$chaos_kind" ]; then
     k get "$chaos_kind" -o json | jq '[.items[]|{name:.metadata.name,finalizers:(.metadata.finalizers|length),
       desiredRunning:(.status.experiment.desiredPhase=="Run"),conditions:[.status.conditions[]?|{type,status}],
       records:[.status.experiment.containerRecords[]?|{id,selectorKey,phase,injectedCount,recoveredCount}]}]' > "$logs/fault-state.json"
+    fi
     k get rhizaclusters -o json | jq '[.items[]|{name:.metadata.name,uid:.metadata.uid,
       init:.status.applicationInit.phase,bootstrap:(.status.bootstrapPlan.members|length),
       transition:(.status.authority.transition!=null),anchor:(.status.authority.evidence.Anchor!=null)}]' > "$logs/clusters.json"
@@ -233,14 +241,14 @@ cleanup() {
 }
 faults="partition-$nonce"
 if [ "$fault_count" = 2 ]; then faults="$faults partition-b-$nonce"; fi
-if [ "$chaos_kind" = podchaos ]; then faults=; fi
+if [ "$chaos_kind" = podchaos ] || [ -z "$chaos_kind" ]; then faults=; fi
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 create() { guard && k create --validate=strict -f - -o name; }
 random() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 endpoint=versity:9000
 gateway_pod=versity
-if [ "$scenario" = handoff-async ]; then
+if [ "$scenario" = handoff-async ] || [ -z "$chaos_kind" ]; then
   endpoint=floci:4566
   gateway_pod=floci
   printf %s rhiza-local-test > "$private/access"
@@ -255,7 +263,7 @@ printf 'aws-sigv4 = "aws:amz:us-east-1:s3"\nuser = "%s:%s"\n' "$(cat "$private/a
 secret() {
   k create secret generic "$@" --dry-run=client -o json | jq '.immutable=true' | create
 }
-if [ "$scenario" != handoff-async ]; then secret gateway-auth --from-file="$private/access" --from-file="$private/secret"; fi
+if [ "$gateway_pod" != floci ]; then secret gateway-auth --from-file="$private/access" --from-file="$private/secret"; fi
 secret guard-client --from-file="$private/http" --from-file="$private/s3"
 random > "$private/token"
 secret rhiza-sql-client-credential --from-file="$private/token"
@@ -276,7 +284,7 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
     pod("guard-client";{image:$client,command:["sleep","1200"],volumeMounts:[{name:"auth",mountPath:"/auth",readOnly:true}]};
       {name:"auth",secret:{secretName:"guard-client",defaultMode:288}})
   ]} |
-  if $scenario=="handoff-async" then
+  if $scenario=="handoff-async" or $scenario=="rolling" or $scenario=="bluegreen" then
     # Same Floci image defaults, port and service-link policy as the managed
     # bootstrap fixture. Do not inherit the Versity POSIX volume or numeric UID.
     .items=[
@@ -289,7 +297,7 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
 stage gateway
 k --request-timeout=160s wait --for=condition=Ready "pod/$gateway_pod" pod/guard-client --timeout=150s
 client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
-if [ "$scenario" = handoff-async ]; then
+if [ "$gateway_pod" = floci ]; then
   # Kubelet readiness probes hit the Pod IP, not the Service. Prove the
   # client can reach the S3 API through its actual route before the sole PUT.
   stage s3-service-ready
@@ -350,6 +358,8 @@ jq -n --slurpfile ref "$private/reference.json" --slurpfile profile "$logs/profi
  runtimeProfileRef:{name:"runtime",key:"runtime.json"},workload:{podTemplate:{spec:{containers:[($ref[0][0]+{name:"sql",image:$writer})]}}}}}
  | if $scenario=="handoff-async" or ($scenario|startswith("restart-")) then
      .spec.failureGraceSeconds=$profile[0].policy.failureGraceSeconds
+   elif $scenario=="bluegreen" then
+     .spec.workload.podTemplate.spec.containers[0].readinessProbe={httpGet:{path:"/readyz",port:8080},periodSeconds:1}
    else . end
  | if $scenario!="operator" then .spec.workload.podTemplate.spec += {
    nodeSelector:{"rhiza-ci-worker":"true"},
@@ -378,7 +388,7 @@ snapshot() {
     echo "writer restarted during $phase" >&2
     exit 1
   fi
-  jq -e --arg writer "$writer" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
+  jq -e --arg writer "${4:-$writer}" --arg ready "$2" --argjson workers "$workers" --arg version "$durability-v1" '
     select($workers==[] or ([.items[].spec.nodeName]|sort)==$workers) |
     .items | select(length==3 and all(.[];
       .metadata.deletionTimestamp==null and .spec.hostNetwork!=true and .status.phase=="Running" and
@@ -465,6 +475,46 @@ same_old() {
 source_status
 jq -e '.transition==null' "$private/source" >/dev/null
 same_old
+if [ "$scenario" = bluegreen ]; then
+  stage live-bluegreen
+  TEST_CONTEXT="kind-$namespace" TEST_NAMESPACE="$namespace" TEST_NAMESPACE_UID="$RHIZA_HOST_NAMESPACE_UID" \
+    NEW_WRITER="$RHIZA_GUARD_NEXT_IMAGE" TMPDIR="$logs" sh scripts/test-guard-livebluegreen.sh
+  target=$(k get svc rhiza-sql -o json | jq -er --arg old "$uid" --arg svc "$svc_uid" '
+    select(.metadata.uid==$svc and .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$old and
+      (.metadata.annotations["rhiza.mrchypark.dev/recovery-cutover"]|test("^[0-9a-f]{64}$"))) |
+    .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(.!=$old and length>0)')
+  same_old
+  snapshot "$target" ready "$logs/new.json" "$RHIZA_GUARD_NEXT_IMAGE"
+  stage bluegreen-stale-writers
+  # Blue's exact original containers must still be alive. Explicit HTTP
+  # rejection is evidence; a timeout or DNS failure must not count.
+  for ip in $old_ips; do
+    http "$ip" query "$query" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    http "$ip" execute "{\"request_id\":\"stale-$ip\",\"sql\":\"INSERT INTO guard_ci VALUES (99)\"}" 503
+    [ "$(cat "$private/body")" = "operation unavailable" ]
+    printf 'old=%s query=503 execute=503\n' "$ip" >> "$logs/direct.txt"
+  done
+  write_row rhiza-sql 2
+  graph_write rhiza-sql d
+  for ip in $(jq -r '.[].ip' "$logs/new.json") rhiza-sql; do
+    rows "$ip" '[[1],[2]]'
+    graph_rows "$ip" '[["a"],["b"],["c"],["d"]]'
+    printf 'green=%s rows=1,2 graph=a,b,c,d\n' "$ip" >> "$logs/direct.txt"
+  done
+  same_old
+  stage verified
+  exit 0
+fi
+if [ "$scenario" = rolling ]; then
+  stage rolling
+  TEST_CONTEXT="kind-$namespace" TEST_NAMESPACE="$namespace" TEST_NAMESPACE_UID="$RHIZA_HOST_NAMESPACE_UID" \
+    NEW_WRITER="$RHIZA_GUARD_NEXT_IMAGE" TMPDIR="$logs" sh scripts/test-guard-rolling.sh
+  rows rhiza-sql '[[1]]'
+  graph_rows rhiza-sql '[["a"],["b"],["c"]]'
+  stage verified
+  exit 0
+fi
 stage injection
 operator_identity() {
   k get pods -l app.kubernetes.io/name=rhiza-operator -o json | jq -e --arg image "$image" '

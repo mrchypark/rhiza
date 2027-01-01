@@ -109,7 +109,7 @@ curl -fsS -H @/private/header -H 'Content-Type: application/json' \
 
 ## 3. 복제본 수 변경과 자동 확장
 
-관리형 클러스터에서 초기화가 끝나면 `kubectl -n rhiza scale rhizacluster/rhiza --replicas=4`처럼 CR의 `/scale`만 변경합니다. 운영자가 생성한 워크로드를 직접 조정하지 마세요. 운영자와 호스트는 한 번에 한 노드씩 멤버십을 변경합니다. 축소하려면 현재 단계에 대응하는 새로운 증명이 필요합니다. 고정 PVC에는 이 절차를 적용하지 않습니다. 아래의 가드 복구 경로는 재구성이 켜져 있고 고정 이미지·템플릿·프로필을 유지하면 같은 승인 단계를 사용합니다. 스케일 단계가 진행되는 동안에는 자동 복구와 무장 확인을 멈추고 완료 후 현재 인증 roster로 다시 확인합니다. 일반 Pod 교체와 이미지 업그레이드는 계속 금지합니다.
+관리형 클러스터에서 초기화가 끝나면 `kubectl -n rhiza scale rhizacluster/rhiza --replicas=4`처럼 CR의 `/scale`만 변경합니다. 운영자가 생성한 워크로드를 직접 조정하지 마세요. 운영자와 호스트는 한 번에 한 노드씩 멤버십을 변경합니다. 축소하려면 현재 단계에 대응하는 새로운 증명이 필요합니다. 고정 PVC에는 이 절차를 적용하지 않습니다. 아래의 가드 복구 경로도 재구성이 켜져 있으면 같은 승인 단계를 사용합니다. 진행 중인 스케일 단계와 호환 배포를 동시에 시작하지 않습니다. 호환 배포 중에 들어온 스케일 제안은 배포 완료 후 다시 평가합니다.
 
 ```sh
 kubectl -n rhiza get rhizacluster rhiza -w \
@@ -173,7 +173,7 @@ spec:
 - `metadata.labels`와 `metadata.annotations`는 각각 최대 64개입니다. `rhiza.mrchypark.dev/` 접두사는 예약되어 있습니다.
 - `spec.nodeSelector`, `tolerations`, `affinity`, `priorityClassName`과 `terminationGracePeriodSeconds`(최소 30초)를 지정할 수 있습니다. 기본 분산 규칙은 강제가 아닙니다. 노드·가용 영역 배치를 따로 확인하세요.
 - `spec.containers`는 1~64개입니다. 첫 컨테이너가 앱이며 이름과 첫 위치는 고정입니다. 각 컨테이너에는 고유한 `name`과 `image`가 필요하며 이름은 `rhiza-`로 시작할 수 없습니다. `resources.requests`와 `resources.limits`를 지원합니다.
-- NoPVC 내장 앱의 사이드카 변경은 기존 Pod를 직접 수정하는 방식이 아니라 Guarded BlueGreen 세대 전환입니다. 먼저 운영자와 같은 버전의 `RhizaCluster` CRD를 명시적으로 업데이트하세요. Helm 업그레이드만으로는 기존 CRD가 갱신되지 않습니다.
+- NoPVC 내장 앱의 사이드카 변경은 기본적으로 Guarded BlueGreen 세대 전환입니다. 호환되는 변경은 아래의 `Rolling`도 선택할 수 있습니다. 먼저 운영자와 같은 버전의 `RhizaCluster` CRD를 명시적으로 업데이트하세요. Helm 업그레이드만으로는 기존 CRD가 갱신되지 않습니다.
 - Guard 프로필, 다이제스트로 고정한 기본 앱·초기화 이미지, 세대 전환에 사용할 고정 Service가 필요합니다. 복구 전환이 예약되지 않았는지 확인하세요.
 - 운영자는 CR의 `metadata.generation: 1`에서 원본을 검증한 뒤 `status.guardSourceIdentity`를 기록합니다. 이 값은 변경하거나 삭제할 수 없습니다. 후속 클러스터는 `profile.CommittedPodTemplate`을 사용합니다. 이미 generation이 1을 넘은 기존 CR에 두 근거가 모두 없으면 사이드카 구조를 변경할 수 없습니다.
 - 사이드카를 추가·삭제하거나 이름, 순서, 설정을 바꾸려면 CR에 원하는 전체 목록을 지정하세요. 새 이름(이름 변경 포함)과 이미지 변경에는 0이 아닌 SHA-256 다이제스트(`저장소@sha256:소문자16진수64자리`)가 필요합니다. 기존 `peer-quic` 포트를 다른 컨테이너로 옮길 수 없습니다. PVC 워크로드는 변경할 수 없습니다.
@@ -190,6 +190,49 @@ spec:
 - 초기화가 멈추면 `kubectl -n rhiza logs deployment/rhiza-operator --tail=100`과 `kubectl -n rhiza describe pod POD_NAME`에서 프로필 불일치, RBAC, 이미지, 스케줄링, 초기화 컨테이너와 볼륨 이벤트를 확인합니다. 운영자는 기본 10초 간격으로 목록을 다시 확인합니다. 운영자의 `/metrics`에서 `rhiza_operator_ready`와 `rhiza_operator_leader`를 구분하세요. 리더 선출용 Lease는 데이터베이스 투표권이나 복구 권한을 주지 않습니다.
 - Pod 하나가 사라졌지만 쿼럼이 살아 있으면 일반 관리형 호스트의 멤버 교체와 따라잡기 진행을 확인합니다. 관리형 PDB의 `maxUnavailable: 1`은 자발적 축출을 제한할 뿐입니다. 새 Pod가 Ready라고 기존 투표 노드가 안전하게 제외됐다고 판단하지 마세요. `status.repair`, `replicaStep`, `replicaCheck`가 멈추면 상태를 직접 지우지 말고 UID·세대·단계와 오류를 기록합니다.
 
+### GuardOnly NoPVC에서 앱과 사이드카 배포하기
+
+| 선택 | 언제 사용하나요? | 바뀌는 대상 |
+| --- | --- | --- |
+| `Rolling` | 신구 앱이 같은 프로토콜과 데이터 형식으로 동시에 읽고 쓸 수 있고, 이전 앱도 새 버전이 쓴 데이터를 읽을 수 있을 때 | 같은 CR·Deployment·Service에서 Pod를 한 개씩 교체합니다. 아카이브를 봉인하지 않습니다. |
+| `BlueGreen` 또는 주석 없음 | 신구 프로세스를 한 쿼럼에 섞을 수 없지만 새 앱이 기존 복원 지점을 읽을 수 있을 때 | 새 세대를 준비하고 기존 세대를 봉인한 뒤 최종 복원·검증을 거쳐 Service를 전환합니다. 봉인 후 전환까지 중단이 있습니다. |
+| 재해 복구(DR) | 쿼럼 장애가 지속되거나 운영자가 명시적으로 새 세대 복구를 요청할 때 | 마지막으로 확정한 앱과 복원 가능한 데이터를 사용합니다. 배포 중인 새 이미지를 자동 채택하지 않습니다. |
+
+운영자가 앱 호환성을 추론하지 않습니다. 호환성 확인은 배포 담당자가 합니다. 예를 들어 이전 앱이 반드시 읽는 열을 먼저 삭제하면 안 됩니다. 배포 전후에 호환되는 스키마를 먼저 추가하고, 모든 앱의 전환과 복구 계획을 확인한 다음 별도 단계에서 이전 스키마를 제거하세요. 기존 저장 형식 자체를 읽을 수 없는 이미지는 BlueGreen으로도 자동 변환되지 않습니다.
+
+**Rolling 전제 조건**
+
+- Rolling은 현재 합의에 참여하는 voter가 3~63개일 때만 시작합니다. 교체 중 새 voter를 먼저 추가한 뒤 이전 voter를 제외하므로 한 자리가 필요합니다. 64개 구성에서는 BlueGreen을 선택하거나 먼저 63개로 축소하고 실제 멤버십 변경이 끝난 뒤 배포하세요. `spec.replicas`를 바꾸는 것만으로는 축소가 완료되지 않습니다.
+- 새 운영자가 만든 NoPVC GuardOnly 클러스터에서 프로필의 `Storage.enable_reconfiguration`을 켭니다. 기존 모든 voter가 Ready이고, 인증된 복구 프로브가 동일한 쿼럼 구성과 Pod별 피어 주소를 보고해야 합니다. 첫 앱 이름, 피어 포트와 앱 HTTP 포트를 유지합니다.
+- 운영자가 앱 컨테이너에 넣는 `lifecycle.preStop.sleep.seconds: 5`를 Kubernetes가 지원해야 합니다. 이전 버전에서 생성한 Pod에 이 훅이 없으면 먼저 BlueGreen으로 새 세대를 만드세요. 사용자가 직접 수명 주기 훅을 추가하지 않습니다.
+- 앱의 준비 검사는 새 Pod가 쿼럼에 정식 편입되고 실제 요청을 처리할 수 있을 때만 성공해야 합니다. 단순히 HTTP 서버가 켜진 것만 확인하는 검사는 사용할 수 없습니다. `maxSurge: 0`, `maxUnavailable: 1`, `minReadySeconds: 5`를 사용합니다. 5초는 엔드포인트 변경 전파를 기다리는 여유 시간이지 합의 완료 증거가 아닙니다.
+
+예를 들어 현재 Service가 가리키는 CR 이름이 `rhiza`인 경우, 실제 배포 이미지의 고정 다이제스트를 넣어 아래처럼 한 번의 패치로 요청합니다. 주석은 **RhizaCluster의 metadata**에 둡니다. Pod 템플릿이나 Service에 두지 않습니다.
+
+```sh
+kubectl -n rhiza patch rhizacluster rhiza --type=json -p='[
+  {"op":"add","path":"/metadata/annotations/rhiza.mrchypark.dev~1upgrade-strategy","value":"Rolling"},
+  {"op":"replace","path":"/spec/workload/podTemplate/spec/containers/0/image","value":"registry.example.com/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+]'
+kubectl -n rhiza get rhizacluster rhiza -w -o 'custom-columns=CR:.metadata.name,PENDING:.status.authority.guardRolloutPending,COMMITTED:.status.authority.guardRollout'
+```
+
+위 JSON Patch는 `metadata.annotations` 맵이 이미 있는 경우입니다. 맵이 없으면 첫 연산만 `{"op":"add","path":"/metadata/annotations","value":{"rhiza.mrchypark.dev/upgrade-strategy":"Rolling"}}`으로 바꿉니다. 새 사이드카를 추가할 때는 두 번째 연산을 `add`, 경로를 `/spec/workload/podTemplate/spec/containers/-`, 값은 `name`과 다이제스트 고정 `image`가 있는 컨테이너 객체로 지정합니다. 주석은 이후 배포에도 적용되므로 호환되지 않는 변경을 요청할 때는 같은 패치에서 `BlueGreen`으로 바꿉니다.
+
+운영자가 승인한 템플릿은 변경 불가능한 Secret에 보관합니다. 최초 할당과 기존 Pod가 사용하는 프로필 Secret은 바뀌지 않습니다. `guardRolloutPending`에 표시된 값이 `guardRollout`으로 확정되고 대기 값이 비워졌는지, 모든 Pod가 원하는 이미지로 Ready 상태인지 확인하세요. 이 값들은 템플릿과 클러스터 신원에 묶인 식별자이지 이미지 다이제스트가 아닙니다. 승인 이후 추가한 CR 변경은 현재 배포를 덮어쓰지 않습니다. 상태 필드나 Secret을 직접 편집·삭제하지 마세요.
+
+정상 배포에서 쿼럼을 유지하더라도 추가 노드 장애, 엔드포인트 전파 지연, 기존 연결 재사용이나 장기 스트림까지 무중단을 보장하지 않습니다. 앱은 종료 신호를 받으면 새 요청을 중단하고 진행 중 요청을 정리해야 합니다. 응답이 끊긴 쓰기는 새 요청 ID로 재시도하지 말고 원본 요청 ID와 내용으로 결과를 확인하세요.
+
+**배포가 멈춘 경우**: 먼저 Pod 이벤트, 이미지 접근 권한, 프로브, 멤버십 복구 진행 상태를 확인합니다. 예를 들어 이미지 다운로드 오류는 가능한 한 해당 다이제스트의 접근 문제부터 해결합니다. 새 이미지를 임의로 덮어쓰거나 Deployment를 직접 되돌리지 마세요. 정상 완료가 불가능하고 복구 비용을 수용하기로 했다면 아래처럼 현재 Service의 선택자와 원본 CR UID가 일치하는지 직접 대조한 뒤 **Service**에 수동 복구를 요청합니다. 예시의 `public-sql`은 실제 프로필의 `Service` 이름으로 바꿉니다.
+
+```sh
+kubectl -n rhiza get svc public-sql -o jsonpath='{.spec.selector}'
+kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.metadata.uid}'
+kubectl -n rhiza annotate service public-sql rhiza.mrchypark.dev/recover-source-uid=확인한-원본-CR-UID
+```
+
+이 절차는 무중단 롤백이 아니라 **새 세대로 전환하는 재해 복구**입니다. 전환 중 중단이 있고 Async에서는 성공 응답한 미게시 쓰기도 유실될 수 있습니다. 운영자가 승인한 이전·신규 ReplicaSet과 각 Pod의 소유 관계, 원본 프로필, 복원 지점을 확인할 수 없다면 진행하지 않습니다. Service 전환과 새 CR의 `status.recoveryHistory`를 확인한 뒤 새 CR을 대상으로 수정된 이미지를 배포합니다.
+
 ## 6. 재해 복구의 경계
 
 NoPVC 환경의 자동/수동 재해 복구는 별도의 `RhizaRecovery` CR이 아니라 `RhizaCluster`와 독립 `Service`의 어노테이션 경로를 사용합니다.
@@ -198,6 +241,6 @@ NoPVC 환경의 자동/수동 재해 복구는 별도의 `RhizaRecovery` CR이 �
 
 앱의 HTTP 준비 검사와 인증된 `GET /recovery/probe`는 같은 포트를 사용합니다. 독립 Service의 유일한 TCP 포트를 이 포트로 연결하고 복구 경로는 운영자만 접근하도록 제한하세요. 모든 원본 Pod가 Ready이고 인증된 쿼럼 응답이 확인되어야 자동 복구가 활성화됩니다. 최초 경로 오류로는 활성화되지 않지만 활성화 이후의 지속적인 통신 장애는 복구를 유발할 수 있습니다. 수동 요청은 이 최초 확인을 요구하지 않습니다. 대상의 모든 Pod가 Ready이고 인증된 복구 지점 확인이 끝나야 Service가 전환됩니다.
 
-별도의 [가드 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guarded-recovery-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 일반 이미지 변경과 임의 Pod 교체는 허용하지 않으며, 승인된 확장·축소는 공통 `ReplicaStep` 경로를 사용합니다. 수동 요청은 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
+별도의 [가드 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guarded-recovery-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 배포 변경은 위 절차를 따르고, 승인된 확장·축소는 공통 `ReplicaStep` 경로를 사용합니다. 수동 요청은 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
 
 일반 구성에서 쿼럼을 잃으면 새 쓰기와 자동 변경을 중지하고 원래의 디스크, 아카이브, 미확정 요청과 권한 증거를 보존하세요. Pod 삭제 응답은 격리된 프로세스의 종료 증거가 아닙니다. 기존 쓰기 주체 전체의 종료, 재생성 방지, 진행 중인 저장소 작업 완료와 복원 범위 및 새 쿼럼의 권한을 확인할 수 없다면 복구를 진행하지 마세요. 상태나 잠금을 직접 편집하거나 같은 이름으로 CR을 다시 만들어 복구하지 않습니다.

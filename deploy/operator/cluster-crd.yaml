@@ -483,6 +483,8 @@ spec:
                   required: [everApplicationReserved]
                   properties:
                     everApplicationReserved: {type: boolean}
+                    guardRollout: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
+                    guardRolloutPending: {type: string, pattern: '^[0-9a-f]{64}$', maxLength: 64}
                     generation: {type: integer, format: int64, minimum: 0}
                     owner:
                       type: object

@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
+	"time"
 
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
 )
@@ -293,7 +295,7 @@ func ensureNoPVCTargetProfileSecret(ctx context.Context, k *Kubernetes, ref V1Al
 // @sha256-pinned digest) or any mutable podTemplate field (env, volumeMounts,
 // probes, resources, etc.). It reuses the existing verified generation-transition
 // and Service-cutover path with Automatic == nil so there is no failure-grace delay.
-func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec, sourceSpecRaw V1Alpha2ClusterSpec, svc object) (resultErr error) {
+func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p, installed V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec, sourceSpecRaw V1Alpha2ClusterSpec, svc object) (resultErr error) {
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
 		return fmt.Errorf("NoPVC blue-green upgrade requires at least one container")
@@ -329,7 +331,15 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
+	source.installedProfile = &installed
 	sourceWriters := &guardWriters{kube: k, profile: p, source: source}
+	strategy, err := guardDeploymentStrategy(s)
+	if err != nil {
+		return err
+	}
+	if strategy == guardLiveBlueGreen && ((p.GuardVersion() != BeforeAckVersion && p.GuardVersion() != AsyncVersion) || managedHTTPPort(sourceSpecRaw.Workload.PodTemplate.Spec.Containers[0]) != managedHTTPPort(spec.Workload.PodTemplate.Spec.Containers[0])) {
+		return fmt.Errorf("live blue-green requires BeforeAck or Async and an unchanged client port")
+	}
 	sourcePods, err := sourceWriters.verifySourceWriters(ctx, source)
 	if err != nil {
 		return err
@@ -338,6 +348,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		sourcePods:      sourcePods,
 		version:         p.GuardVersion(),
 		upgradeDigest:   noPVCBlueGreenDigest(spec.Workload.PodTemplate),
+		liveUpgrade:     strategy == guardLiveBlueGreen,
 		guardChecks:     sourceWriters,
 		kube:            k,
 		path:            path,
@@ -345,6 +356,10 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		sourceAuthority: s.Authority(),
 	}
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
+	intent.rollout, err = readGuardRollout(s)
+	if err != nil {
+		return err
+	}
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
 		return err
@@ -395,6 +410,22 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		Guards:       intent,
 		Automatic:    nil, // Planned blue-green upgrade: no failure-grace delay.
 	}
+	if intent.liveUpgrade {
+		req.liveDrain = func(ctx context.Context) error {
+			return drainLiveGateway(ctx, k, p.Service, intent.uid, ref.UID, t.Ref.UID, requestID)
+		}
+		if p.GuardVersion() == AsyncVersion {
+			req.liveFlush = func(ctx context.Context) (uint64, error) {
+				// Re-verify live source pod inventory right before sending
+				// AdminToken so terminated/reassigned Pod IPs are never probed.
+				freshPods, err := sourceWriters.verifySourceWriters(ctx, source)
+				if err != nil {
+					return 0, fmt.Errorf("re-verify source writers before live flush: %w", err)
+				}
+				return flushLiveSourceArchive(ctx, guardHTTPClient(), freshPods, source.Target, p.Storage.AdminToken)
+			}
+		}
+	}
 	bucket, err := guardBucket(ctx, p)
 	if err != nil {
 		return err
@@ -402,6 +433,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	defer func() { resultErr = errors.Join(resultErr, bucket.Close()) }()
 	var result V1Alpha2BeforeAckResult
 	resumed := false
+	liveStarted := time.Now()
 	if stage.DeploymentRV == "" {
 		result, resumed, err = resumeVerifiedBeforeAckCut(ctx, store, bucket, req)
 		if err != nil {
@@ -414,9 +446,12 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 			return err
 		}
 	}
+	forkDone := time.Now()
 	if err := installGuardPin(ctx, k, targetProfile, t, result.AnchorHash); err != nil {
 		return err
 	}
+	samePassLive := false
+	var initDone, readyDone time.Time
 	if stage.DeploymentRV != "" {
 		members, err := CollectV1Alpha2BootstrapMembers(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, targetProfile.InitImage, len(t.Bootstrap.Members), targetProfile.PeerPort, targetProfile)
 		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
@@ -426,21 +461,67 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if err != nil {
 			return err
 		}
-		_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap)
-		return err
-	}
-	if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
-		return err
-	}
-	pods, err := targetWriters.verifyWriters(ctx, stage)
-	if err != nil {
-		return err
-	}
-	if !embeddedGuardPodsReady(pods) {
-		return ErrV1Alpha2BootstrapPending
-	}
-	if err := guardTargetReady(ctx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err != nil {
-		return err
+		if _, err := InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, t.Ref, stage.Deployment, stage.Spec, t.Assignment.DeploymentUID, deploymentRV, t.Assignment, t.Bootstrap); err != nil {
+			return err
+		}
+		initDone = time.Now()
+		if !intent.liveUpgrade {
+			return nil
+		}
+		samePassLive = true
+		// For planned LiveBlueGreen, avoid sleeping for the next operator poll
+		// cycle: reconcile production and poll tightly until Green is Ready so
+		// Service cutover completes in the same reconcile pass.
+		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+			return err
+		}
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
+		defer cancelWait()
+		delay := 150 * time.Millisecond
+		const maxDelay = 400 * time.Millisecond
+		for {
+			pods, err := targetWriters.verifyWriters(waitCtx, stage)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if waitCtx.Err() != nil {
+					return ErrV1Alpha2BootstrapPending
+				}
+				return err
+			}
+			if embeddedGuardPodsReady(pods) {
+				if err := guardTargetReady(waitCtx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err == nil {
+					break
+				}
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-waitCtx.Done():
+				timer.Stop()
+				return ErrV1Alpha2BootstrapPending
+			case <-timer.C:
+			}
+			delay = min(delay+100*time.Millisecond, maxDelay)
+		}
+		readyDone = time.Now()
+	} else {
+		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
+			return err
+		}
+		pods, err := targetWriters.verifyWriters(ctx, stage)
+		if err != nil {
+			return err
+		}
+		if !embeddedGuardPodsReady(pods) {
+			return ErrV1Alpha2BootstrapPending
+		}
+		if err := guardTargetReady(ctx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err != nil {
+			return err
+		}
 	}
 	target, err := LoadV1Alpha2Admission(ctx, store, t.Ref)
 	if err != nil {
@@ -454,12 +535,23 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
+	if err := verifyBeforeAckCutoverReadyWithOptions(ctx, store, bucket, req, result, samePassLive); err != nil {
 		return err
 	}
 	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
 		return err
 	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
-	return k.Put(ctx, path, svc, nil)
+	if err := k.Put(ctx, path, svc, nil); err != nil {
+		return err
+	}
+	if samePassLive {
+		log.Printf("guard_live_timing fork_ms=%d init_ms=%d ready_ms=%d cutover_ms=%d total_ms=%d",
+			forkDone.Sub(liveStarted).Milliseconds(),
+			initDone.Sub(forkDone).Milliseconds(),
+			readyDone.Sub(initDone).Milliseconds(),
+			time.Since(readyDone).Milliseconds(),
+			time.Since(liveStarted).Milliseconds())
+	}
+	return nil
 }

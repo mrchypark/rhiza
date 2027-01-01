@@ -77,7 +77,7 @@ var forkLease = 10 * time.Minute
 // writer before calling it and must not start the target until it returns.
 func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (ForkResult, error) {
 	if options.ApplicationProtocol != "" || options.Reconfiguration || len(options.LocalGraphNodePropertyIndexes) != 0 {
-		return forkManagedGeneration(ctx, bucket, options)
+		return forkManagedGeneration(ctx, bucket, options, nil)
 	}
 	if options.ReadOnlySealedSource {
 		return ForkResult{}, fmt.Errorf("read-only sealed source fork requires a managed application protocol")

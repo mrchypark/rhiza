@@ -1,12 +1,26 @@
 name: Guarded Graph quorum loss
 on:
   workflow_dispatch:
+    inputs:
+      rolling_only:
+        description: Only run the compatible rolling deployment check (no fault injection)
+        type: boolean
+        default: false
+      bluegreen_only:
+        description: Only run the incompatible live BlueGreen deployment (no fault injection)
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/guard-quorum.yml
       - scripts/guard-*.sh
       - scripts/test-guard-async-timing.sh
       - scripts/test-guard-restart-chain.sh
+      - scripts/test-guard-rolling.sh
+      - scripts/test-guard-livebluegreen.sh
+      - scripts/test-guard-traffic.sh
+      - scripts/testdata/guard-bluegreen/**
+      - scripts/testdata/guard-rolling/revision.go
       - pkg/operator/guard*.go
 permissions:
   contents: read
@@ -25,6 +39,8 @@ jobs:
         run: |
           sh scripts/test-guard-async-timing.sh
           sh scripts/test-guard-restart-chain.sh
+          sh scripts/test-guard-rolling.sh --self-test
+          sh scripts/test-guard-livebluegreen.sh --self-test
   quorum:
     if: github.event_name == 'workflow_dispatch'
     needs: timing-oracles
@@ -32,7 +48,7 @@ jobs:
       # Each job owns an isolated Kind cluster and independent failure receipts.
       fail-fast: false
       matrix:
-        scenario: [quorum, restart-before-ack, restart-async, handoff-async]
+        scenario: ${{ fromJSON(inputs.bluegreen_only && '["bluegreen"]' || inputs.rolling_only && '["rolling"]' || '["rolling","bluegreen","quorum","restart-before-ack","restart-async","handoff-async"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -67,7 +83,7 @@ jobs:
           mv "$tools/linux-amd64/helm" "$tools/helm"
           chmod 0755 "$tools/yq" "$tools/helm" "$tools/kubectl"
           echo "$tools" >> "$GITHUB_PATH"
-      - name: Guarded Graph automatic recovery on three isolated Kind workers
+      - name: Guarded deployment or recovery on three isolated Kind workers
         env:
           RHIZA_RUNNER: ${{ runner.environment }}
           RHIZA_GUARD_SCENARIO: ${{ matrix.scenario }}

@@ -239,12 +239,14 @@ type guardChecks interface {
 // The reservation retains the original Service identity across reconciliation.
 // A replacement may explicitly adopt a verified seal, never initiate that seal.
 type guardIntent struct {
+	rollout      guardRollout
 	graphIndexes []opcontract.GraphNodePropertyIndex
 	archiveCodec string
 	sourcePods   []object
 	guardChecks
 	version                    string
 	upgradeDigest              string
+	liveUpgrade                bool
 	manualRecover              bool
 	kube                       *Kubernetes
 	reservedTarget             string
@@ -287,6 +289,9 @@ func (g *guardIntent) bind(svc object, ref V1Alpha2ClusterRef, transition json.R
 }
 
 func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
+	if g.liveUpgrade {
+		return hashJSON([]string{g.version, g.originalUID, ref.UID, guardLiveBlueGreen, g.upgradeDigest})
+	}
 	if g.upgradeDigest != "" {
 		return hashJSON([]string{g.version, g.originalUID, ref.UID, "bluegreen", g.upgradeDigest})
 	}
@@ -296,7 +301,14 @@ func (g *guardIntent) requestID(ref V1Alpha2ClusterRef) string {
 // These are point-in-time checks. Service, status and archive CAS operations
 // do not form one transaction. Never erase a reservation on a failed check.
 func (g *guardIntent) check(ctx context.Context, a V1Alpha2AdmissionSnapshot) error {
-	if g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
+	if g.upgradeDigest != "" {
+		strategy, err := guardDeploymentStrategy(a.status)
+		if err != nil || strategy == guardRolling || (strategy == guardLiveBlueGreen) != g.liveUpgrade {
+			return fmt.Errorf("upgrade strategy changed before seal")
+		}
+	}
+	rollout, err := readGuardRollout(a.status)
+	if err != nil || rollout != g.rollout || g.uid != g.originalUID || g.sourceAuthority != a.Authority() || !sameJSON(g.sourceSpec, a.status.object["spec"]) {
 		return fmt.Errorf("source or Service replaced before seal")
 	}
 	live, err := guardedService(ctx, g.kube, g.path)
@@ -390,21 +402,21 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 // The stable Service owns the incident clock. Its UID and original source
 // determine one destination even if an automatic attempt is resumed manually.
 func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, p V1Alpha2RuntimeProfile, s V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) (resultErr error) {
-	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	installed := p
+	if len(spec.Workload.PodTemplate.Spec.Containers) == 0 {
+		return fmt.Errorf("missing guarded application container")
+	}
+	rollout, err := readGuardRollout(s)
 	if err != nil {
 		return err
 	}
-	if !upgrade {
-		if err := validateGuardWorkload(spec, p); err != nil {
-			return err
-		}
+	p, err = loadRollingTemplate(ctx, k, s, installed, spec, rollout.committed)
+	if err != nil {
+		return err
 	}
 	path := "/api/v1/namespaces/" + ref.Namespace + "/services/" + p.Service
 	svc, err := guardedService(ctx, k, path)
 	if err != nil {
-		return err
-	}
-	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
 		return err
 	}
 	if !guardSelector(svc, ref.UID) {
@@ -419,10 +431,58 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	var rollingTarget *V1Alpha2RuntimeProfile
+	strategy, err := guardDeploymentStrategy(s)
+	rolling := strategy == guardRolling
+	if rollout.pending != "" {
+		target, loadErr := loadRollingTemplate(ctx, k, s, installed, spec, rollout.pending)
+		if loadErr != nil {
+			return loadErr
+		}
+		if p.CommittedPodTemplate == nil || s.rolloutDigest(*p.CommittedPodTemplate) == rollout.pending {
+			return fmt.Errorf("missing or ambiguous rolling source template")
+		}
+		// A later CR edit is a separate request, not a replacement for the
+		// revision already admitted by CAS.
+		rollingTarget = &target
+		spec.Workload.PodTemplate = *target.CommittedPodTemplate
+		rolling = true
+	} else if err != nil {
+		return err
+	}
+	if err := validateGuardService(svc, p.Service, spec.Workload.PodTemplate.Spec.Containers[0], p.PeerPort); err != nil {
+		return err
+	}
+	upgrade, sourceSpec, err := detectNoPVCBlueGreenUpgrade(ctx, k, ref, p, s, spec)
+	if err != nil {
+		return err
+	}
+	if !upgrade {
+		if err := validateGuardWorkload(spec, p); err != nil {
+			return err
+		}
+	}
 	closedReplacement := s.replicaStep == nil && s.repair != nil && s.repair.State == "Closed" &&
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
 	deferBlueGreen := closedReplacement || s.replicaStep != nil
 	manualRecover := str(annotations[guardManualRecover]) == ref.UID
+	if upgrade && rolling {
+		if !deferBlueGreen && !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && annotations[guardSuspect] == nil {
+			err := reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
+			switch {
+			case errors.Is(err, errGuardRollingCapacity):
+				// Refuse this rollout, but keep DR and an explicit scale-down live.
+				log.Printf("guarded rollout blocked for %s/%s: %v", ref.Namespace, ref.Name, err)
+			case !errors.Is(err, errGuardRollingUnavailable):
+				return err
+			case spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B":
+				return ErrV1Alpha2BootstrapPending
+			}
+		}
+		// Continue the in-flight recovery or membership action on the
+		// committed source. Never turn a rolling request into a DR request.
+		deferBlueGreen = true
+	}
 	if !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
 		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
 			return err
@@ -432,7 +492,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		}
 	}
 	if upgrade && !deferBlueGreen {
-		return reconcileNoPVCBlueGreen(ctx, k, ref, p, s, spec, sourceSpec, svc)
+		return reconcileNoPVCBlueGreen(ctx, k, ref, p, installed, s, spec, sourceSpec, svc)
 	}
 	if upgrade && deferBlueGreen {
 		if err := validateV1Alpha2PodTemplate(sourceSpec.Workload.PodTemplate); err != nil {
@@ -447,6 +507,8 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	if err != nil {
 		return err
 	}
+	source.installedProfile = &installed
+	source.rollingTarget = rollingTarget
 	if !hasV1Alpha2Transition(admission.Transition()) && !source.isClosedAddThenRemove() {
 		if corrected, err := reconcileGuardSourceDeploymentReplicas(ctx, k, ref, source); err != nil {
 			return err
@@ -482,6 +544,7 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 	}
 	var auto *V1Alpha2AutomaticAttempt
 	intent := &guardIntent{sourcePods: sourcePods, version: p.GuardVersion(), manualRecover: manualRecover, guardChecks: writers, kube: k, path: path, sourceSpec: s.object["spec"], sourceAuthority: s.Authority()}
+	intent.rollout = rollout
 	intent.graphIndexes = p.Storage.LocalGraphNodePropertyIndexes
 	intent.archiveCodec = guardArchiveCodec(p)
 	if err := intent.bind(svc, ref, admission.Transition()); err != nil {
@@ -576,7 +639,17 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
 	}
 	stageStart := time.Now()
-	stage, err := stageGuardTarget(ctx, k, source, p, name, requestID, intent.reservedTarget)
+	stageInput := source
+	if rollout.committed != "" {
+		// A new generation must bind its own genesis to the rolled writer,
+		// not the initial image still pinned by the old generation's voters.
+		sourceProfile := p
+		writers.sourceProfile = &sourceProfile
+		p.ProfileSecretName = noPVCTargetSecretName(rollout.committed)
+		stageInput.Spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: p.ProfileSecretName, Key: runtimeProfileKey(source.Spec.RuntimeProfileRef)}
+		writers.profile = p
+	}
+	stage, err := stageGuardTarget(ctx, k, stageInput, p, name, requestID, intent.reservedTarget)
 	if err != nil {
 		logGuardCohort(ref, name, "stage_target", stageStart, err)
 		return err

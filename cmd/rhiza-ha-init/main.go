@@ -18,6 +18,9 @@ import (
 )
 
 func run(args []string) error {
+	if len(args) > 0 && args[0] == "serve-handoff-gateway" {
+		return runHandoff(args[1:])
+	}
 	if len(args) > 0 && args[0] == "serve-managed-sql" {
 		hainit.EnsureWritableTempDir(operator.V1Alpha2BootstrapDataDir)
 		return runServe(args[1:])
