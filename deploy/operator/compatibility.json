@@ -3,7 +3,7 @@
   "matrix": [
     {
       "operatorMinor": "0.1",
-      "supportedCoreMinors": ["0.55", "0.56"],
+      "supportedCoreMinors": ["0.55", "0.56", "0.57"],
       "notes": "Independent operator release series (operator/v0.1.x / Helm chart 0.1.x) for Rhiza v1alpha2."
     },
     {

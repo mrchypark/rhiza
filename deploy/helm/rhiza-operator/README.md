@@ -15,7 +15,7 @@ helm install rhiza "$chart" -n rhiza --create-namespace --wait
 kubectl rollout status deployment/rhiza-operator -n rhiza
 ```
 
-The default operator image is `ghcr.io/mrchypark/rhiza-operator:v0.1.7`.
+The default operator image is `ghcr.io/mrchypark/rhiza-operator:v0.1.8`.
 Override `image.repository` and `image.tag` for a reviewed build. Set
 `replicaCount` to 2 for active/standby operation. The operator can get,
 create and delete Secrets in its namespace; the managed Host account has
@@ -37,7 +37,7 @@ minor versions are tracked in
 
 | Operator / Helm Chart | Supported Rhiza Core |
 | --- | --- |
-| `0.1.x` | `0.55.x`, `0.56.x` |
+| `0.1.x` | `0.55.x`, `0.56.x`, `0.57.x` |
 | `0.55.x` (legacy) | `0.55.x` |
 
 ## Upgrades
