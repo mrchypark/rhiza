@@ -165,7 +165,7 @@ spec:
 | `persistentVolume.size`, `.storageClassName` | PVC를 사용할 때 크기는 1~999999 뒤에 `Mi`, `Gi` 또는 `Ti`를 붙입니다. 스토리지 클래스 이름은 선택 사항입니다. 생성 후 저장 방식 전환은 불가합니다. 관리형 PVC에서는 `replicas`만, 고정 PVC에서는 어떤 사양도 변경할 수 없습니다. |
 | `workload.podTemplate` | 아래의 제한된 Pod 템플릿을 사용합니다. 완전한 Kubernetes PodSpec이 아닙니다. |
 | `automaticRecovery` | 기본값은 문자열 `"OFF"`입니다. `A`와 `B`는 별도 가드 복구 경로에서 자동 판단을 요청합니다. PVC에서는 `"OFF"`만 허용합니다. |
-| `provisionalRetentionSeconds` | 0~9223372036초, 기본 172800초입니다. 설정만으로 정리 작업의 실행을 보장하지 않습니다. |
+| `provisionalRetentionSeconds` | 0~9223372036초, 기본 172800초(48시간)입니다. 컷오버 완료 후 후속 세대가 `armed`되고 계보(`recoveryHistory`)가 기록된 상태에서 이 기간이 지나면 퇴역한 구세대 `Deployment`를 자동 삭제합니다(`0`이면 자동 삭제를 비활성화하고 24시간 경과 후 `overdue` 메트릭으로 보고합니다). S3 아카이브와 구세대 CR 계보는 삭제하지 않습니다. |
 | `deletionPolicy` | 기본 `Orphan` 또는 `Delete`입니다. 관리형 PDB의 소유자 참조가 달라집니다. 기본값이어도 생성된 워크로드는 CR을 소유자로 참조하므로 CR 삭제가 워크로드 보존을 보장하지 않습니다. 어느 값도 외부 저장소 삭제 권한이 아닙니다. |
 
 ### workload.podTemplate 상세

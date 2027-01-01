@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
 type operatorHealth struct {
@@ -28,7 +30,16 @@ func (h *operatorHealth) handler() http.Handler {
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		fmt.Fprintf(w, "rhiza_operator_ready %d\nrhiza_operator_leader %d\nrhiza_operator_build_info 1\n", boolMetric(h.ready.Load()), boolMetric(h.leader.Load()))
+		retiredTotal, retiredRemaining, retiredOverdue, retiredCleaned := operator.GuardRetiredMetrics()
+		fmt.Fprintf(w,
+			"rhiza_operator_ready %d\nrhiza_operator_leader %d\nrhiza_operator_build_info 1\nrhiza_operator_retired_clusters %d\nrhiza_operator_retired_deployments_remaining %d\nrhiza_operator_retired_deployments_overdue %d\nrhiza_operator_retired_deployments_cleaned_total %d\n",
+			boolMetric(h.ready.Load()),
+			boolMetric(h.leader.Load()),
+			retiredTotal,
+			retiredRemaining,
+			retiredOverdue,
+			retiredCleaned,
+		)
 	})
 	return mux
 }

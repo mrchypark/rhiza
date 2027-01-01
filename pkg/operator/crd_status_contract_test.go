@@ -163,6 +163,15 @@ func TestCRDStatusRequiredFieldsMatchGoStructs(t *testing.T) {
 				Hash:             strings.Repeat("b", 64),
 			},
 		},
+		{
+			name:   "V1Alpha2RetiredStatus",
+			marker: "retired:\n",
+			value: V1Alpha2RetiredStatus{
+				RetiredAt:         now,
+				SuccessorUID:      "successor-uid",
+				DeploymentCleaned: false,
+			},
+		},
 	}
 
 	for _, tc := range cases {

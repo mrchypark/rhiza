@@ -145,6 +145,13 @@ func runConfigured(ctx context.Context, namespace string, poll time.Duration, de
 	if err != nil {
 		return err
 	}
+	deleteScope := options.WatchNamespaces
+	if profilePath != "" {
+		deleteScope = kube.Namespace
+	}
+	if err := kube.ConfigureDeletion(deleteScope, kube.Namespace); err != nil {
+		return fmt.Errorf("configure deletion scope: %w", err)
+	}
 	health := &operatorHealth{}
 	if err := startOperatorHealth(ctx, options.HealthListen, health); err != nil {
 		return fmt.Errorf("start operator health server: %w", err)
