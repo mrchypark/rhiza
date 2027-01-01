@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -66,9 +67,11 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		if err != nil {
 			// On control/verification error, close write admission immediately.
 			// Keep Blue readHosts only if cutover has not happened yet, and
-			// never regress an already-acknowledged "drained" phase back to "draining".
+			// never regress an already-acknowledged "drained" or "green" phase.
 			phase := "draining"
-			if c.acknowledged && c.cutover == "" {
+			if c.cutover != "" {
+				phase = "green"
+			} else if c.acknowledged {
 				phase = "drained"
 			}
 			var readHosts []string
@@ -123,11 +126,22 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 	m, s := svc.Metadata, svc.Spec
 	if m.UID != c.serviceUID || m.Name != c.service || m.Namespace != c.ns || m.DeletionTimestamp != nil ||
 		s.Type == "ExternalName" || s.PublishNotReadyAddresses || len(s.Selector) != 2 || s.Selector[generationLabel] != "0" ||
-		len(s.Ports) != 1 || s.Ports[0].Port != 8080 || (s.Ports[0].Protocol != "" && s.Ports[0].Protocol != "TCP") {
+		len(s.Ports) != 1 || s.Ports[0].Port < 1 || s.Ports[0].Port > 65535 || (s.Ports[0].Protocol != "" && s.Ports[0].Protocol != "TCP") {
 		return errors.New("invalid handoff Service")
 	}
-	switch s.Ports[0].TargetPort {
-	case nil, float64(8080), "http":
+	targetPort := s.Ports[0].Port
+	switch tp := s.Ports[0].TargetPort.(type) {
+	case nil:
+	case string:
+		if tp != "http" {
+			return errors.New("invalid reference SQL target port")
+		}
+		targetPort = 0
+	case float64:
+		if tp < 1 || tp > 65535 || float64(int(tp)) != tp {
+			return errors.New("invalid reference SQL target port")
+		}
+		targetPort = int(tp)
 	default:
 		return errors.New("invalid reference SQL target port")
 	}
@@ -164,7 +178,7 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		c.cutover = digest
 		phase = "green"
 	}
-	hosts, err := c.backends(ctx, base, uid)
+	hosts, err := c.backends(ctx, base, uid, targetPort)
 	if err != nil {
 		return err
 	}
@@ -177,7 +191,7 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 
 // Use the verified selector's Ready Pod addresses, never a recycled Blue
 // connection or a Service IP whose forwarding tables might still select Blue.
-func (c *handoffController) backends(ctx context.Context, base, uid string) ([]string, error) {
+func (c *handoffController) backends(ctx context.Context, base, uid string, targetPort int) ([]string, error) {
 	var pods struct {
 		Items []struct {
 			Metadata handoffMeta
@@ -217,8 +231,8 @@ func (c *handoffController) backends(ctx context.Context, base, uid string) ([]s
 			}
 		}
 		for _, port := range p.Spec.Containers[0].Ports {
-			if ready && port.Name == "http" && port.ContainerPort == 8080 && port.Protocol == "TCP" {
-				hosts = append(hosts, net.JoinHostPort(ip.String(), "8080"))
+			if ready && port.Name == "http" && (port.Protocol == "" || port.Protocol == "TCP") && port.ContainerPort >= 1 && port.ContainerPort <= 65535 && (targetPort == 0 || port.ContainerPort == targetPort) {
+				hosts = append(hosts, net.JoinHostPort(ip.String(), strconv.Itoa(port.ContainerPort)))
 				break
 			}
 		}

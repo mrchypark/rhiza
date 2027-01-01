@@ -1096,13 +1096,38 @@ func (n *Node) syncBeforeAckArchive(ctx context.Context, core *quepaxa.Core, slo
 // to the managed object-store archive. Used by planned LiveBlueGreen upgrades
 // on Async clusters to guarantee zero unarchived ACK loss prior to sealing.
 func (n *Node) SyncManagedArchiveThrough(ctx context.Context, slot quepaxa.Slot) error {
-	if n == nil || n.archive == nil || n.core == nil {
+	if n == nil {
+		return network.ErrDurabilityUnavailable
+	}
+	_, opCtx, release, err := n.borrowInternalApplication(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if n.archive == nil || n.core == nil {
 		return network.ErrDurabilityUnavailable
 	}
 	if slot == 0 {
 		return nil
 	}
-	return n.syncBeforeAckArchive(ctx, n.core, slot)
+	return n.syncBeforeAckArchive(opCtx, n.core, slot)
+}
+
+// ManagedCertifiedTip returns the node's local certified consensus tip while
+// holding the internal application lifecycle borrow.
+func (n *Node) ManagedCertifiedTip(ctx context.Context) (quepaxa.Slot, error) {
+	if n == nil {
+		return 0, network.ErrDurabilityUnavailable
+	}
+	_, _, release, err := n.borrowInternalApplication(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if n.core == nil {
+		return 0, network.ErrDurabilityUnavailable
+	}
+	return n.core.Tip(), nil
 }
 
 func (n *Node) recordManagedApplicationStart(ctx context.Context) error {

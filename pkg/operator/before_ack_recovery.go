@@ -502,6 +502,27 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			if err := req.authorize(ctx, store, a, probe); err != nil {
 				return zero, err
 			}
+			if intent, ok := req.Guards.(*guardIntent); ok {
+				live, err := store.Load(ctx, req.Source)
+				if err != nil {
+					return zero, err
+				}
+				if live.resourceVersion != a.status.resourceVersion {
+					liveAdm, parseErr := parseV1Alpha2Admission(live)
+					if parseErr != nil || !sameAdmissionReservationState(liveAdm, a) {
+						return zero, fmt.Errorf("source changed before reservation")
+					}
+					a = liveAdm
+				} else if live.Authority() != a.Authority() {
+					return zero, fmt.Errorf("source changed before reservation")
+				}
+				if err := intent.check(ctx, a); err != nil {
+					return zero, err
+				}
+				if err := intent.verifyTargetHostLiveAccess(ctx); err != nil {
+					return zero, err
+				}
+			}
 			if standby != nil {
 				if err := req.liveDrain(ctx); err != nil {
 					return zero, fmt.Errorf("drain planned source: %w", err)
@@ -520,22 +541,6 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 				}
 			}
 			if intent, ok := req.Guards.(*guardIntent); ok {
-				live, err := store.Load(ctx, req.Source)
-				if err != nil {
-					return zero, err
-				}
-				if live.resourceVersion != a.status.resourceVersion {
-					liveAdm, parseErr := parseV1Alpha2Admission(live)
-					if parseErr != nil || !sameAdmissionReservationState(liveAdm, a) {
-						return zero, fmt.Errorf("source changed before reservation")
-					}
-					a = liveAdm
-				} else if live.Authority() != a.Authority() {
-					return zero, fmt.Errorf("source changed before reservation")
-				}
-				if err := intent.check(ctx, a); err != nil {
-					return zero, err
-				}
 				if _, controller := intent.guardChecks.(*guardWriters); controller && r.SourceBootstrap.Reconfiguration {
 					if err := fenceGuardScale(ctx, intent.kube, a.status); err != nil {
 						return zero, err
@@ -877,6 +882,10 @@ func resumeVerifiedBeforeAckCut(ctx context.Context, store *V1Alpha2StatusStore,
 // via VerifyGenerationAnchorForPolicy so missing or corrupted target checkpoint
 // blocks cannot pass final cutover.
 func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, result V1Alpha2BeforeAckResult) error {
+	return verifyBeforeAckCutoverReadyWithOptions(ctx, store, bucket, req, result, false)
+}
+
+func verifyBeforeAckCutoverReadyWithOptions(ctx context.Context, store *V1Alpha2StatusStore, bucket objstore.Bucket, req V1Alpha2BeforeAckRequest, result V1Alpha2BeforeAckResult, skipCheckpointReverify bool) error {
 	if result.AnchorHash == ([32]byte{}) {
 		return fmt.Errorf("incomplete managed target verification")
 	}
@@ -886,6 +895,9 @@ func verifyBeforeAckCutoverReady(ctx context.Context, store *V1Alpha2StatusStore
 	}
 	if !ok || got.OperationID != result.OperationID || got.TargetPrefix != result.TargetPrefix || got.AnchorHash != result.AnchorHash || got.Cut != result.Cut {
 		return fmt.Errorf("recovery result differs from live transition")
+	}
+	if skipCheckpointReverify {
+		return nil
 	}
 	a, err := LoadV1Alpha2Admission(ctx, store, req.Source)
 	if err != nil {

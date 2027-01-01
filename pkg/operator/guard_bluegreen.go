@@ -416,7 +416,13 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		}
 		if p.GuardVersion() == AsyncVersion {
 			req.liveFlush = func(ctx context.Context) (uint64, error) {
-				return flushLiveSourceArchive(ctx, guardHTTPClient(), sourcePods, source.Target, p.Storage.AdminToken)
+				// Re-verify live source pod inventory right before sending
+				// AdminToken so terminated/reassigned Pod IPs are never probed.
+				freshPods, err := sourceWriters.verifySourceWriters(ctx, source)
+				if err != nil {
+					return 0, fmt.Errorf("re-verify source writers before live flush: %w", err)
+				}
+				return flushLiveSourceArchive(ctx, guardHTTPClient(), freshPods, source.Target, p.Storage.AdminToken)
 			}
 		}
 	}
@@ -469,20 +475,37 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if err := ReconcileV1Alpha2ManagedProduction(ctx, k, t.Ref); err != nil {
 			return err
 		}
-		waitCtx, cancelWait := context.WithTimeout(ctx, 60*time.Second)
+		waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
 		defer cancelWait()
+		delay := 150 * time.Millisecond
+		const maxDelay = 400 * time.Millisecond
 		for {
 			pods, err := targetWriters.verifyWriters(waitCtx, stage)
-			if err == nil && embeddedGuardPodsReady(pods) {
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if waitCtx.Err() != nil {
+					return ErrV1Alpha2BootstrapPending
+				}
+				return err
+			}
+			if embeddedGuardPodsReady(pods) {
 				if err := guardTargetReady(waitCtx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err == nil {
 					break
 				}
 			}
+			timer := time.NewTimer(delay)
 			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
 			case <-waitCtx.Done():
+				timer.Stop()
 				return ErrV1Alpha2BootstrapPending
-			case <-time.After(50 * time.Millisecond):
+			case <-timer.C:
 			}
+			delay = min(delay+100*time.Millisecond, maxDelay)
 		}
 		readyDone = time.Now()
 	} else {
@@ -512,10 +535,8 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	if err != nil {
 		return err
 	}
-	if !samePassLive {
-		if err := verifyBeforeAckCutoverReady(ctx, store, bucket, req, result); err != nil {
-			return err
-		}
+	if err := verifyBeforeAckCutoverReadyWithOptions(ctx, store, bucket, req, result, samePassLive); err != nil {
+		return err
 	}
 	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
 		return err

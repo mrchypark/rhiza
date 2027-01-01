@@ -1,6 +1,7 @@
 package managedsql
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/operator"
 	"github.com/mrchypark/rhiza/pkg/quepaxa"
 )
 
@@ -40,12 +42,57 @@ func guardProbeFlushRequested(ctx context.Context) bool {
 // path, never local readiness. Authorization is the entire Bearer header.
 func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (network.RecoveryProbe, error) {
 	var flush func(context.Context, uint64) error
-	if guardProbeFlushRequested(ctx) && h.node != nil {
+	queryFn := h.Query
+	if guardProbeFlushRequested(ctx) {
 		flush = func(flushCtx context.Context, tip uint64) error {
-			return h.node.SyncManagedArchiveThrough(flushCtx, quepaxa.Slot(tip))
+			n, release, ok := h.openNodeForWrite()
+			if !ok {
+				return network.ErrDurabilityUnavailable
+			}
+			defer release()
+			return n.SyncManagedArchiveThrough(flushCtx, quepaxa.Slot(tip))
+		}
+		queryFn = func(qCtx context.Context, req QueryRequest) (QueryResponse, error) {
+			res, err := h.Query(qCtx, req)
+			if err == nil {
+				return res, nil
+			}
+			// If the operator crashed after reserving a transition on our exact
+			// authority binding and before sealing the Async archive, linearizable
+			// admission rejects new queries. Fall back to flushing the node's
+			// local certified tip so recovery can finish sealing without wedging.
+			if !h.isTransitionReservedForAuthority(qCtx) {
+				return QueryResponse{}, err
+			}
+			n, release, ok := h.openNodeForWrite()
+			if !ok {
+				return QueryResponse{}, err
+			}
+			defer release()
+			tip, tipErr := n.ManagedCertifiedTip(qCtx)
+			if tipErr != nil || tip == 0 {
+				return QueryResponse{}, err
+			}
+			return QueryResponse{ConsensusTip: uint64(tip), AppliedSlot: uint64(tip)}, nil
 		}
 	}
-	return guardProbeWithMembership(ctx, h.cfg, h.Query, h.guardMembership, flush, authorization, nonce)
+	return guardProbeWithMembership(ctx, h.cfg, queryFn, h.guardMembership, flush, authorization, nonce)
+}
+
+func (h *Host) isTransitionReservedForAuthority(ctx context.Context) bool {
+	if h.cfg.Store == nil {
+		return false
+	}
+	initial, err := operator.LoadV1Alpha2ApplicationInit(ctx, h.cfg.Store, h.cfg.Ref)
+	if err != nil || initial.Assignment().Plan != h.cfg.Plan || initial.Assignment().State != "Consumed" {
+		return false
+	}
+	a, err := initial.Admission()
+	if err != nil || a.Authority() != h.authority {
+		return false
+	}
+	tr := bytes.TrimSpace(a.Transition())
+	return len(tr) > 0 && !bytes.Equal(tr, []byte("null"))
 }
 
 func guardProbe(ctx context.Context, cfg Config, query func(context.Context, QueryRequest) (QueryResponse, error), authorization, nonce string) (network.RecoveryProbe, error) {

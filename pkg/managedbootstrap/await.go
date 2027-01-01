@@ -222,6 +222,8 @@ func AwaitBootstrapWithRepair(ctx context.Context, kube *operator.Kubernetes, re
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	delay := 100 * time.Millisecond
+	const maxDelay = 500 * time.Millisecond
 	for {
 		plan, err := CheckGate(ctx, kube, ref, generation, podName, podUID, identityPath)
 		if errors.Is(err, ErrLearnerAdmissionPending) {
@@ -246,13 +248,14 @@ func AwaitBootstrapWithRepair(ctx context.Context, kube *operator.Kubernetes, re
 		if !errors.Is(err, ErrBootstrapPending) && !errors.Is(err, ErrLearnerAdmissionPending) {
 			return err
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}
+		delay = min(delay*2, maxDelay)
 	}
 }
 

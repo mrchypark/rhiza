@@ -23,14 +23,16 @@ import (
 // A single, non-replicated gateway is the admission point for a planned
 // handoff. The archive seal, not this in-memory queue, excludes old writers.
 type handoffGateway struct {
-	mu        sync.Mutex
-	status    handoffStatus
-	hosts     []string // active write hosts (nil while draining/drained)
-	readHosts []string // active read hosts (retains Blue during drain for 0ms reads)
-	open      chan struct{}
-	inFlight  int // in-flight writes only; reads never block write drain
-	started   bool
-	uncertain bool
+	mu              sync.Mutex
+	status          handoffStatus
+	hosts           []string // active write hosts (nil while draining/drained)
+	readHosts       []string // active read hosts (retains Blue during drain for 0ms reads)
+	open            chan struct{}
+	greenOpen       chan struct{}
+	greenOpenClosed bool
+	inFlight        int // in-flight writes only; reads never block write drain
+	started         bool
+	uncertain       bool
 
 	wait      time.Duration
 	limit     int
@@ -42,11 +44,12 @@ type handoffStatus struct {
 	Pending   int    "json:\"pending\""
 	Queued    uint64 "json:\"queued\""
 	Forwarded uint64 "json:\"forwarded\""
+	Uncertain bool   "json:\"uncertain,omitempty\""
 }
 
 func newHandoffGateway(wait time.Duration, limit int) *handoffGateway {
 	return &handoffGateway{
-		open: make(chan struct{}), wait: wait, limit: limit,
+		open: make(chan struct{}), greenOpen: make(chan struct{}), wait: wait, limit: limit,
 		transport: &http.Transport{
 			DisableKeepAlives: true, DisableCompression: true,
 			DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
@@ -70,10 +73,34 @@ func (g *handoffGateway) updateRoutes(phase string, writeHosts, readHosts []stri
 		g.started = true
 		close(g.open)
 	}
+	greenReady := phase == "green" && len(readHosts) > 0
+	if greenReady && !g.greenOpenClosed {
+		g.greenOpenClosed = true
+		close(g.greenOpen)
+	} else if !greenReady && g.greenOpenClosed {
+		g.greenOpen = make(chan struct{})
+		g.greenOpenClosed = false
+	}
 	g.status.Phase = phase
+	g.status.Uncertain = g.uncertain
 	g.hosts = writeHosts
 	g.readHosts = readHosts
 	return g.inFlight == 0 && !g.uncertain
+}
+
+func (g *handoffGateway) canAccept(isRead bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if isRead {
+		return len(g.readHosts) > 0 || g.status.Pending < g.limit
+	}
+	return len(g.hosts) > 0 || g.status.Pending < g.limit
+}
+
+func (g *handoffGateway) isCutoverInProgress() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.status.Phase == "draining" || g.status.Phase == "drained" || g.status.Phase == "green"
 }
 
 // Admission and drain share one lock. Only requests not yet admitted may
@@ -158,11 +185,11 @@ func (g *handoffGateway) waitGreenRead(ctx context.Context) (string, bool) {
 		g.status.Queued++
 		defer func() { g.status.Pending-- }()
 		for (g.status.Phase != "green" || len(g.readHosts) == 0) && ctx.Err() == nil {
-			open := g.open
+			greenOpen := g.greenOpen
 			g.mu.Unlock()
 			select {
 			case <-ctx.Done():
-			case <-open:
+			case <-greenOpen:
 			}
 			g.mu.Lock()
 		}
@@ -204,6 +231,10 @@ func (g *handoffGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if !g.canAccept(r.URL.Path == "/query") {
+		http.Error(w, "not forwarded", http.StatusServiceUnavailable)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, network.MaxRequestBodyBytes))
 	if err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
@@ -222,6 +253,7 @@ func (g *handoffGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		g.mu.Lock()
 		g.uncertain = g.uncertain || unresolved
+		g.status.Uncertain = g.uncertain
 		g.inFlight--
 		g.mu.Unlock()
 	}()
@@ -244,13 +276,16 @@ func (g *handoffGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	// Once upstream returns a definitive (<500) HTTP status, the write outcome
+	// on Blue is known regardless of whether the downstream client disconnects
+	// while reading the response body.
+	if resp.StatusCode < 500 {
+		unresolved = false
+	}
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		panic(http.ErrAbortHandler)
-	}
-	if resp.StatusCode < 500 {
-		unresolved = false
 	}
 }
 
@@ -260,36 +295,47 @@ func (g *handoffGateway) serveQuery(w http.ResponseWriter, r *http.Request, body
 		http.Error(w, "not forwarded", http.StatusServiceUnavailable)
 		return
 	}
-	forward := func(targetHost string) (*http.Response, error) {
+	forward := func(targetHost string) (*http.Response, context.CancelFunc, error) {
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+targetHost+"/query", bytes.NewReader(body))
 		if err != nil {
-			return nil, err
+			cancel()
+			return nil, nil, err
 		}
 		req.Header.Set("Authorization", r.Header.Get("Authorization"))
 		req.Header.Set("Content-Type", "application/json")
-		return g.transport.RoundTrip(req)
+		resp, err := g.transport.RoundTrip(req)
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		return resp, cancel, nil
 	}
-	resp, err := forward(host)
+	resp, cancel, err := forward(host)
 	// Reads are strictly idempotent. If Blue just sealed its archive (503) or
-	// exited during cutover, transparently wait for Green and serve the read there.
-	if phase != "green" && (err != nil || resp.StatusCode == http.StatusServiceUnavailable) {
+	// exited during cutover (phase is draining/drained/green), transparently
+	// wait for Green and serve the read there. Steady-state Blue errors return
+	// immediately instead of blocking for a cutover that is not in progress.
+	if phase != "green" && (err != nil || resp.StatusCode == http.StatusServiceUnavailable) && g.isCutoverInProgress() {
 		if resp != nil {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+		}
+		if cancel != nil {
+			cancel()
 		}
 		greenHost, ok := g.waitGreenRead(r.Context())
 		if !ok {
 			http.Error(w, "not forwarded", http.StatusServiceUnavailable)
 			return
 		}
-		resp, err = forward(greenHost)
+		resp, cancel, err = forward(greenHost)
 	}
 	if err != nil {
 		http.Error(w, "upstream outcome unknown", http.StatusBadGateway)
 		return
 	}
+	defer cancel()
 	defer resp.Body.Close()
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)

@@ -226,3 +226,88 @@ func TestHandoffBoundsAndCancellation(t *testing.T) {
 		}
 	})
 }
+
+type ctxCheckReader struct {
+	ctx  context.Context
+	data string
+	done bool
+}
+
+func (r *ctxCheckReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	return copy(p, r.data), io.EOF
+}
+
+func (r *ctxCheckReader) Close() error { return nil }
+
+type failingWriter struct {
+	httptest.ResponseRecorder
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	return 0, errors.New("client disconnected")
+}
+
+func TestHandoffQueryContextAndBlueErrorAndDisconnect(t *testing.T) {
+	ctx := t.Context()
+	api, c := newGateFixture()
+	g := c.gateway
+	if err := c.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// 1. /query must keep upstream request context alive until resp.Body is read.
+	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: &ctxCheckReader{ctx: r.Context(), data: "ok"}}, nil
+	})
+	if code := gateCall(ctx, g, "/query"); code != 200 {
+		t.Fatalf("expected 200 with live upstream ctx, got %d", code)
+	}
+	// 2. Steady-state Blue 503 on /query must return 503 immediately without spinning for Green.
+	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("busy"))}, nil
+	})
+	if code := gateCall(ctx, g, "/query"); code != 503 {
+		t.Fatalf("expected immediate 503 on steady-state blue, got %d", code)
+	}
+	// 3. Downstream client disconnect during 200 OK /execute response copy must not poison g.uncertain.
+	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("committed"))}, nil
+	})
+	func() {
+		defer func() {
+			if rec := recover(); rec != http.ErrAbortHandler {
+				t.Fatalf("expected ErrAbortHandler on client disconnect, got %v", rec)
+			}
+		}()
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/execute", strings.NewReader("payload"))
+		req.Header.Set("Authorization", "Bearer test-client")
+		fw := &failingWriter{ResponseRecorder: *httptest.NewRecorder()}
+		g.ServeHTTP(fw, req)
+	}()
+	if g.uncertain {
+		t.Fatal("downstream disconnect after 200 OK poisoned g.uncertain")
+	}
+	// 4. Transient sync error after cutover must not regress phase from "green" to "draining".
+	api.drain()
+	if err := c.sync(ctx); err != nil || api.acks != 1 {
+		t.Fatalf("drain failed: %v", err)
+	}
+	api.selected = "green"
+	api.digest = strings.Repeat("d", 64)
+	if err := c.sync(ctx); err != nil || g.status.Phase != "green" {
+		t.Fatalf("cutover failed: %v phase=%s", err, g.status.Phase)
+	}
+	api.ready = "False"
+	if err := c.sync(ctx); err == nil {
+		t.Fatal("expected error when green backend unready")
+	}
+	if g.status.Phase != "green" {
+		t.Fatalf("transient error after cutover regressed phase to %q", g.status.Phase)
+	}
+}
