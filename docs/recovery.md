@@ -103,14 +103,16 @@ certified prefix containing successful acknowledgments. It neither replaces
 quorum nor recovers a lost voter's outstanding recorder state. In runtime
 paths that support `async`, permanent loss of the authoritative voter disks
 can lose acknowledged changes newer than the last published prefix. The
-publication interval is not a guaranteed maximum loss window. The managed
-initializer and Host do not accept `async`.
+publication interval is not a guaranteed maximum loss window. Both the managed
+initializer and Host accept `before-ack` and `async` (NoPVC profiles require
+explicit `objstore_durability`; Managed PVC defaults to `before-ack` when
+omitted).
 
 ## Managed No-PVC HA and manual disaster recovery
 
 The namespace-scoped [managed operator](../deploy/operator/README.md) uses
 v1alpha2 Deployment Pods and init-container identity handoff. The public managed
-Host requires before-ack durability. Healthy-quorum replacement uses the
+Host defaults to `before-ack` durability and also accepts `async`. Healthy-quorum replacement uses the
 certified ADD-first path above, not a separate fencing Deployment.
 The operator validates the installed profile and reconciles initialization,
 genesis and bootstrap plans. Once that bootstrap authority is committed, a
@@ -150,14 +152,16 @@ serve local reads. First restore the original nodes, disks or network. Missing
 Pods, failed probes and object-store checkpoints cannot manufacture quorum or
 authorize a generation change.
 
-Whole-generation DR is separately authorized, not an automatic fallback
-implemented by the current operator. The approved design defaults automatic
-attempts to OFF. Explicit policy may trigger preparation after sustained
-actual ReadIndex/quorum failures, but failure detection is not activation
-authority. This automatic-attempt policy is not yet implemented or qualified.
-An `automaticRecovery: OFF` schema default or an accepted recovery request/status
-API is not a DR executor. Do not interpret another accepted policy value as
-execution support or a safe way to activate a new generation.
+Physical-fencing whole-cluster DR outside the guarded NoPVC workflow is
+separately authorized and not yet implemented or qualified by the current
+operator. Its approved design defaults automatic attempts to OFF; explicit
+policy may trigger preparation after sustained actual ReadIndex/quorum failures,
+but failure detection is not activation authority.
+For NoPVC workloads, manual and automatic (`A`/`B`) guarded recovery is
+implemented via a guarded NoPVC runtime profile (`WriterImage`, `Service`, and
+`Policy`; see [guarded recovery](guarded-before-ack-recovery.md));
+outside that guarded NoPVC path, do not treat `automaticRecovery` or recovery
+status fields as a physical-fencing DR executor.
 
 The DR design requires independent evidence of termination for the complete
 old writer, voter, learner and sidecar scope, prevention of recreation, and
@@ -174,11 +178,13 @@ StatefulSet recovery examples are unsupported by the current alpha2 API and
 must not be applied as an operational procedure.
 
 The source generation's immutable membership record binds its durability mode.
-The historical recovery design requires explicit data-loss authorization for an
-`async` source even when the target uses `before-ack`. The separately approved
-managed Async proposal permits only unpublished-tail loss beyond the verified
-published cut. Neither is an implemented managed DR procedure or an alpha2
-`allowDataLoss` field. The current [published-archive rehearsal](managed-async-recovery.md)
+Both the historical recovery design and the implemented guarded NoPVC `async-v1`
+workflow require explicit data-loss authorization (`Policy.allowDataLoss: true`
+for guarded NoPVC recovery; see [guarded recovery](guarded-before-ack-recovery.md))
+for an `async` source even when the target uses `before-ack`, permitting only
+unpublished-tail loss beyond the verified published cut. Physical-fencing DR
+outside that guarded NoPVC workflow remains unimplemented, and the standalone
+[published-archive rehearsal](managed-async-recovery.md)
 prepares isolated local data without activating a writer.
 Changing an environment variable cannot retroactively protect past
 acknowledgements. Unknown legacy durability records fail closed and must not

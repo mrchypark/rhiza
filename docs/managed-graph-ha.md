@@ -18,8 +18,9 @@ arbitrary application images or recovery from every infrastructure failure.
 
 Policy 9 or 10 alone does not select a supported profile. The exact protocol,
 evidence format, policy, generation, bootstrap-plan and member-config binding,
-and registered WAL identity must match the persisted/runtime binding. These
-profiles are restricted to generation 0; generation changes and membership
+and registered WAL identity must match the persisted/runtime binding. Managed
+append-only profiles run at generation 0 (guarded recovery forks into a new
+`RhizaCluster` CR UID at generation 0); generation recovery and membership
 maintenance remain separately authorized control paths. A retired, unknown,
 missing, or mismatched profile must fail before application writers/native
 state, checkpoint publication, new application intent, or object upload begins.
@@ -97,10 +98,12 @@ proof of no effect. Recovery itself adds zero application proposals and does
 not refresh retention or clear poison. A duplicate submission may be assigned
 a later slot than the canonical first receipt.
 
-The public managed Host requires `before-ack` object-store durability. An
-asynchronous success ACK beyond the remote archive head is outside this
-contract; a certified-only or uncertain result must not be reported as a
-durable ACK.
+The public managed Host defaults to `before-ack` object-store durability and
+also accepts `async` (as well as per-request durability overrides). Under
+`before-ack`, an asynchronous success ACK beyond the remote archive head is
+outside the contract; a certified-only or uncertain result must not be reported
+as a durable ACK. Under `async`, acknowledged writes may sit ahead of the
+remote archive head.
 
 ## NoPVC and recovery boundary
 
@@ -144,6 +147,8 @@ explicit gaps.
 Go normal/race checks, actual provider-SDK checks, native Rust/C ABI execution,
 and scoped Pod/Chaos Mesh qualification establish different evidence. A pass
 in one scope is not a substitute for another; emulator success is not
-production-cloud parity. Automatic generation DR remains unimplemented, with
-automatic-attempt policy defaulting to OFF. Recovery-intent schemas and status
-components do not constitute a completed manual or automatic DR executor.
+production-cloud parity. Physical-fencing whole-cluster DR outside the guarded
+NoPVC workflow remains unimplemented, with its automatic-attempt policy
+defaulting to OFF. For NoPVC workloads, manual and automatic (`A`/`B`) guarded
+recovery is implemented via a guarded NoPVC runtime profile (`WriterImage`,
+`Service`, and `Policy`); see [guarded recovery](guarded-before-ack-recovery.md).

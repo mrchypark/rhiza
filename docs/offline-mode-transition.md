@@ -118,8 +118,9 @@ managed operator reconciliation loop.
 
 ### Decide whether the source qualifies
 
-Use trusted, ownerless, single-container source Pods already configured
-with `restartPolicy: Never`. No init, ephemeral or sidecar containers, per-container
+Use trusted, ownerless source Pods already configured with
+`restartPolicy: Never` (one or more containers in `spec.containers`, all
+validated for clean exit). No init or ephemeral containers, per-container
 restart overrides or restart rules are allowed. Retain each original Pod
 object in the same namespace. The Job requires the planned name and UID,
 no deletion in progress, phase `Succeeded`, zero restarts, no prior state,
@@ -233,7 +234,7 @@ Names, UIDs and node IDs must each be distinct.
 
 ### Run the operator once
 
-Use a trusted image containing the binary built from `./cmd/rhiza-operator`
+Use a trusted image containing the binary built from `operator/cmd/rhiza-operator`
 as `rhiza-operator` (the `Dockerfile.operator` entrypoint). Provision a Secret named `transition-finalizer` with **only**
 the Job's transfer environment above. Give its service account `get` on
 the planned Pods in the source namespace. For example, with a fresh set
@@ -267,7 +268,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: operator
-          image: ghcr.io/mrchypark/rhiza-operator:v0.55.2
+          image: ghcr.io/mrchypark/rhiza-operator:v0.1.13
           command: ["rhiza-operator", "transition"]
           envFrom:
             - secretRef: {name: transition-finalizer}
@@ -355,9 +356,9 @@ traffic, or make arbitrary applications safe to terminate.
    the operation ID. Use simple, disjoint matchLabels selectors. The source
    must be fully rolled out and ready; the fresh target must be idle at
    zero replicas with no previous instances or shared source storage.
-3. Stop incoming traffic and background jobs. Each source Pod must run
-   one application container, without init/ephemeral containers or restart
-   overrides, with zero restarts. On SIGTERM the application must drain,
+3. Stop incoming traffic and background jobs. Each source Pod must have
+   no init/ephemeral containers or restart overrides, with zero restarts (all
+   containers in `spec.containers` must exit cleanly). On SIGTERM the application must drain,
    call `PublishTransition` with that operation and its downward API Pod UID,
    then exit zero only on success. Budget terminationGracePeriodSeconds for
    the entire export. Require a cluster that preserves terminal Pod and

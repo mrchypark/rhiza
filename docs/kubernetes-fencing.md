@@ -18,8 +18,10 @@ healthy-quorum Host repair and certified engine membership responsibilities.
 Normal HA does not require a separate always-on fencer or external lease.
 Healthy repair and whole-generation disaster recovery are different operations.
 
-Automatic generation DR is not implemented or qualified. The
-[approved automatic-attempt policy](../deploy/operator/README.md#approved-automatic-attempt-policy-not-implemented-or-qualified)
+Physical-fencing automatic generation DR (outside the guarded NoPVC workflow in
+[guarded recovery](guarded-before-ack-recovery.md)) is not implemented or
+qualified. The
+[approved automatic-attempt policy](../deploy/operator/README.md#physical-fencing-design-not-the-guarded-workflow)
 defaults OFF; it is not a claim that an enabled runtime can execute it.
 
 ## Safety boundary retained for independent recovery

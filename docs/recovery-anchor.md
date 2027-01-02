@@ -7,8 +7,9 @@ The current operator does not implement automatic generation DR through a separa
 Normal managed HA does not require this as an always-on external lease/fencer.
 For genesis, Host healthy-quorum repair and engine membership roles, use the
 [current operator guide](../deploy/operator/README.md). Its
-[automatic-attempt policy](../deploy/operator/README.md#approved-automatic-attempt-policy-not-implemented-or-qualified)
-is explicitly unimplemented and unqualified.
+[physical-fencing automatic-attempt policy](../deploy/operator/README.md#physical-fencing-design-not-the-guarded-workflow)
+is explicitly unimplemented and unqualified (distinct from the guarded NoPVC
+workflow in [guarded recovery](guarded-before-ack-recovery.md)).
 
 The [v0.23.1 original](https://github.com/mrchypark/rhiza/blob/2262531f266f2638eb21baea6f65de45465ffe90/docs/recovery-anchor.md)
 preserves the former alpha1/StatefulSet service configuration and

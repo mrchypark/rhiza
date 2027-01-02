@@ -34,9 +34,10 @@ roots for the default profile carry policy 7. A matching marker cannot prove
 that the stored history uses the binary codec. There is no automatic migration or
 old-history replay fallback; use a fresh cluster and logical export/import.
 The graph work cap is 10,000,000 execution work units per operation; it is not
-a parser CPU, wall-clock, or replica-slot bound. Resource exhaustion aborts
-the mutation without a receipt or partial stream/slot publication; retrying
-the same decision may block again, including after reopen.
+a parser CPU, wall-clock, or replica-slot bound. Resource exhaustion rolls back
+the mutation without publishing stream events, records a durable
+`MutationRejected` receipt (`resource_limit`), and advances `tip` idempotently
+so exact replay after reopen does not wedge.
 Durable SQL result retention advances the SQL policy to 6. The retained window
 allows 256 MiB of encoded SQL result blobs plus a charged 256-byte envelope for
 each of at most 64 SQL commands per slot. The deterministic charge ceiling is

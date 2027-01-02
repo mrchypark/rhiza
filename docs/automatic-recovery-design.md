@@ -1,6 +1,9 @@
 # 자동 세대 DR: 미구현 상태와 역사적 설계
 
-현재 자동 세대 DR는 구현되거나 qualification을 통과한 기능이 아니다.
+현재 물리적 fencing 기반의 자동 세대 DR(guarded NoPVC 워크플로우 외부)은
+구현되거나 qualification을 통과한 기능이 아니다. NoPVC 대상의 guarded
+수동·자동(`A`/`B`) 복구는 [guarded recovery](guarded-before-ack-recovery.md)를
+참고한다.
 이전 `RhizaRecovery` queue/status schema와 v1alpha2 CRD는 제거되었다.
 
 alpha1·StatefulSet·legacy fencer의 실행 예제와 당시 CI 기록은
@@ -19,7 +22,7 @@ genesis operator, healthy-quorum Host repair, certified engine membership의
 
 ## 승인된 정책과 아직 없는 실행 기능
 
-[승인된 automatic-attempt 정책](../deploy/operator/README.md#approved-automatic-attempt-policy-not-implemented-or-qualified)은
+[승인된 물리적 fencing automatic-attempt 정책](../deploy/operator/README.md#physical-fencing-design-not-the-guarded-workflow)은
 기본 OFF다. 명시적 정책이 있을 때 지속적인 실제 ReadIndex/quorum 실패를
 준비 시도의 조건으로 삼을 수 있지만, 현재 runtime이 이 정책을 실행하거나
 검증했다는 뜻은 아니다. Pod readiness나 시간 초과만으로 전환하지 않는다.
@@ -35,7 +38,9 @@ genesis operator, healthy-quorum Host repair, certified engine membership의
 4. 이 자동 시도 설계의 BeforeAck 경로에서는 성공한 ACK를 모두 포함하는
    source와 checkpoint 및 연속 certified suffix를 검증한다. 별도로 승인된
    [managed Async 제안](managed-async-recovery.md)은 검증된 게시 cut 이후의
-   미게시 tail 손실만 허용한다. 이 제안도 활성화 기능을 구현한 것은 아니다.
+   미게시 tail 손실만 허용한다. 이 물리적 fencing 설계는 활성화 기능을 구현하지
+   않았으며, NoPVC guarded 경로의 `async-v1`(`Policy.allowDataLoss: true`)
+   구현과는 별개다.
    archive 지연이나 알 수 없는 손실량을 0으로 기록하지 않고, 부족한 source를
    임의로 낮춘 tip, 빈 초기화 또는 새 bootstrap으로 대체하지 않는다.
 5. 정확한 source·storage·binding·generation·operation에 대한 live authority와

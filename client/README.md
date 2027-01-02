@@ -90,7 +90,7 @@ func main() {
 }
 ```
 
-`Read` supports `/sql/query`, reference-host `/query`, `/kv/get`, and `/graph/query`. It tries
+`Read` supports `/sql/query`, `/v1/sql/query`, reference-host `/query`, `/kv/get`, and `/graph/query`. It tries
 another configured endpoint on transport errors, HTTP 408, or any HTTP 5xx
 response, and returns `ErrReadUnavailable` if all attempts fail. Other
 non-success HTTP responses, including other 4xx responses and redirects, are
@@ -133,33 +133,30 @@ tip are observations, not a client-verified generation or snapshot proof;
 this client does not independently establish fencing or disaster recovery.
 Separate queries do not share a client-pinned snapshot.
 
-The currently existing reference host JSON decoder converts dynamic request
-numbers to float64. Consequently the legacy typed methods reject integer SQL
-arguments locally. `NewManagedExactNumbers` permits integer arguments **only**
-when every endpoint has the separately delivered exact-number server decoder;
-it does not detect or upgrade old servers. Typed results convert integral JSON
-numbers to int64 and fractional/exponent numbers to float64; out-of-range
-integers fail decoding. Null remains nil. The legacy JSON encoding cannot
-distinguish an integral real from an integer, and cannot represent unsigned
-results beyond int64. Binary arguments use the existing `$rhiza_blob`
-wire tag. JSON result strings do not distinguish SQL text from base64-encoded
-blob values; callers need schema knowledge, not an inferred binary type.
-Exact dynamic SQL type fidelity needs a separately coordinated versioned wire
-and server codec. `Query` and `Execute` implement a proposed versioned
-contract, but the matching server and end-to-end interoperability have not yet
-been verified; do not treat these methods as production ready.
+The legacy untagged `/query` and `/execute` endpoints on the reference host
+decode JSON numbers with `UseNumber()`, while `LegacyQuery` and `LegacyExecute`
+reject integer SQL arguments locally by default to protect callers talking to
+older float64-decoding hosts. `NewManagedExactNumbers` enables integer arguments
+on those legacy endpoints when every server supports exact number decoding.
+Typed results convert integral JSON numbers to int64 and fractional/exponent
+numbers to float64; out-of-range integers fail decoding. Null remains nil. The
+legacy JSON encoding cannot distinguish an integral real from an integer, and
+cannot represent unsigned results beyond int64. Binary arguments use the existing
+`$rhiza_blob` wire tag. JSON result strings do not distinguish SQL text from
+base64-encoded blob values; callers need schema knowledge, not an inferred
+binary type.
 
-The proposed paths are `/v1/sql/query` and `/v1/sql/execute`. Dynamic SQL
-arguments and row cells are objects: `{"type":"null"}`;
-`{"type":"int64","value":"-123"}` with canonical signed decimal text;
-`{"type":"bytes","value":"AQID"}` with canonical padded standard base64;
-`{"type":"text","value":"..."}`; `{"type":"bool","value":true}`;
-and `{"type":"float","value":1.5}` with a finite JSON number. Values of
-unsigned Go integer types are accepted only through MaxInt64 and are encoded
-as int64. Duplicate/unknown cell members, noncanonical integers or base64,
-non-finite numbers and values outside int64 are rejected. The typed methods
-bound request size and do not automatically retry mutations. The v1 contract
-and server behavior must be agreed and integration-tested before deployment.
+For exact dynamic SQL type fidelity, use the versioned `/v1/sql/query` and
+`/v1/sql/execute` endpoints exposed by the reference host (`Client.Query` and
+`Client.Execute`). Dynamic SQL arguments and row cells are objects:
+`{"type":"null"}`; `{"type":"int64","value":"-123"}` with canonical signed
+decimal text; `{"type":"bytes","value":"AQID"}` with canonical padded standard
+base64; `{"type":"text","value":"..."}`; `{"type":"bool","value":true}`; and
+`{"type":"float","value":1.5}` with a finite JSON number. Values of unsigned Go
+integer types are accepted only through MaxInt64 and are encoded as int64.
+Duplicate/unknown cell members, noncanonical integers or base64, non-finite
+numbers and values outside int64 are rejected. The typed methods bound request
+size and do not automatically retry mutations.
 
 `NewManagedBearer` creates a client with a private cloned HTTP transport and
 adds the bearer header on each request, forwarding idle-connection resets to
@@ -177,17 +174,15 @@ request and inspect the returned typed receipt and RETURNING rows; missing or ex
 is not proof of no effect. Authentication and the host's retention and
 durability limitations still apply.
 
-`Migrate` targets a separately delivered `POST /v1/sql/migrate` reference-host
-extension; it is **not present in the existing host**, and must not be used
-until that server change is integrated and verified. It sends the complete
-`rhiza.Migration` plan once, leaving validation and canonical identity to the
-host. On any non-204 response or transport error it returns a
+`Migrate` calls the reference host's `POST /v1/sql/migrate` endpoint. It sends
+the complete `rhiza.Migration` plan once, leaving validation and canonical
+identity to the host. On any non-204 response or transport error it returns a
 `*MigrationOutcomeUnknownError` matching `ErrOutcomeUnknown`. Retain the
 complete original plan; the host may have committed a prefix or an uncertain
 version. Do not automatically retry, replace the plan, or infer non-application
-from failure. Reconciliation requires the separately delivered server's
-documented recovery/status contract. Before submission, `MigrationSelectors`
-validates the complete contiguous plan and derives each version's request ID
+from failure. Reconciliation uses the host's `/v1/sql/recover` and
+`/v1/sql/status` endpoints. Before submission, `MigrationSelectors` validates the
+complete contiguous plan and derives each version's request ID
 using `managedsql.MigrationRequestID`. Persist those selectors **and the exact
 original plan**. `MigrationStatus` makes one `/v1/sql/status` observation on
 one host; its status and tip are local observations, not proof of remote object

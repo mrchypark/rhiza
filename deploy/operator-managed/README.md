@@ -105,23 +105,32 @@ Each managed CR selects its own same-namespace profile Secret; the
 operator no longer needs a copy of all profiles mounted in its Pod. Neither overlay nor base creates a
 RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
 
-1. Copy `profile.example.json` (for guarded recovery follow the
-   [separate instructions](../../docs/guarded-before-ack-recovery.md)) to a private
-   file outside the repository. Replace
-   every `REPLACE_WITH_` value with your existing storage configuration and a
-   private admin token; do not commit the resulting file. The example is a
-   schema illustration, not usable credentials or an automatically provisioned
-   endpoint. For S3, use `host[:port]`, not a URL; TLS is the default
-   (`objstore_insecure: false`). Use the supported provider-specific fields for
-   GCS/Azure instead of the S3 fields when appropriate. Managed storage
-   defaults to `before-ack`. With `async`, acknowledged writes may not yet
-   have reached shared storage.
-2. Create namespace `rhiza` if absent, then install the required Secret:
+1. Copy `profile.nopvc.example.json` for NoPVC clusters (or `profile.example.json`
+   for Managed PVC clusters; for guarded recovery details see
+   [guarded-before-ack-recovery.md](../../docs/guarded-before-ack-recovery.md))
+   to a private file outside the repository. Replace every `REPLACE_WITH_` value
+   with your existing storage configuration and a private admin token; do not
+   commit the resulting file. The example is a schema illustration, not usable
+   credentials or an automatically provisioned endpoint. For S3, use
+   `host[:port]`, not a URL; TLS is the default (`objstore_insecure: false`).
+   Use the supported provider-specific fields for GCS/Azure instead of the S3
+   fields when appropriate. NoPVC clusters require `@sha256:`-pinned
+   `InitImage` and `WriterImage`, `Service`, `Policy`, an explicit
+   `objstore_durability` (`"before-ack"` or `"async"`), and an immutable Secret
+   (`immutable: true`). When setting `objstore_durability: "async"` on a NoPVC
+   profile, you must also set `Policy.allowDataLoss: true` (even with
+   `automaticRecovery: "OFF"`), acknowledging that writes beyond the sealed
+   published prefix can be lost on recovery. Managed PVC clusters default to
+   `before-ack` when `objstore_durability` is omitted. With `async`,
+   acknowledged writes may not yet have reached shared storage.
+2. Create namespace `rhiza` if absent, then install the required Secret (with
+   `immutable: true` for NoPVC clusters):
 
    ```sh
    kubectl apply -f deploy/operator-managed/namespace.yaml
    kubectl create secret generic runtime -n rhiza \
-     --from-file=runtime.json=/absolute/path/to/private/runtime.json
+     --from-file=runtime.json=/absolute/path/to/private/runtime.json \
+     --dry-run=client -o yaml | kubectl patch --local -f - --type=merge -p '{"immutable":true}' -o yaml | kubectl apply -f -
    ```
 
 3. Render and apply the overlay from the repository root:
@@ -133,6 +142,15 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    kubectl apply --dry-run=server --validate=strict -f /absolute/path/to/private/cluster.yaml
    kubectl apply --validate=strict -f /absolute/path/to/private/cluster.yaml
    ```
+
+   For NoPVC clusters, also install
+   [guarded-recovery-rbac.yaml](../operator/guarded-recovery-rbac.yaml) (updated
+   for your namespace and exact `Service` name) and create the dedicated
+   ClusterIP `Service` named by `profile.Service` with TCP port targeting the
+   HTTP port and selectors `rhiza.mrchypark.dev/cluster-uid: "<cluster-uid>"`
+   and `rhiza.mrchypark.dev/generation: "0"` (see
+   [guarded-before-ack-recovery.md](../../docs/guarded-before-ack-recovery.md#source-and-routing));
+   production reconciliation and scaling require that Service to exist.
 
 Each CR sets `spec.runtimeProfileRef.name` and optionally `.key` (default
 `runtime.json`). The Secret must be in that CR's namespace and

@@ -289,10 +289,11 @@ are removed. No cloud endpoint or ambient cloud credentials are used.
 - Azure uses azblob and a connection string with an explicit local BlobEndpoint,
   account and test key. It does not use managed identity.
 
-Existing dependencies suffice: storage v1.56.0, azblob v1.6.1, minio-go/v7
-v7.0.95, and Thanos objstore v0.0.0-20260817070452-e42d91c337ee. No new helper
-runtime or SDK module is added. An unsupported emulator operation is a failing
-contract or reported gap, never evidence of production-cloud parity.
+Existing dependencies in `go.mod` suffice: `cloud.google.com/go/storage v1.72.0`,
+`azblob v1.8.4`, `minio-go/v7 v7.4.1`, and Thanos objstore
+`v0.0.0-20261217161244-1bfee7d095b3`. No new helper runtime or SDK module is
+added. An unsupported emulator operation is a failing contract or reported gap,
+never evidence of production-cloud parity.
 
 ## Local Kubernetes runner
 
@@ -345,9 +346,10 @@ The all-provider runner is separate; the Kubernetes smoke uses S3 only.
 
 This Go checkout has no `scripts/e2e-fast.sh` or `scripts/check-ci.sh`.
 `.github/workflows/ci.yml` uses `go test ./...`, hook-enabled targeted tests,
-`go vet ./...`, `go build ./cmd/rhiza ./cmd/rhiza-operator`, and a separate
-`go test -race ./...` job. Run the focused feature tests first, then affected
-package checks and the native suite before integration is declared complete.
+`go vet ./...`, `go build ./cmd/rhiza && (cd operator && go build ./cmd/rhiza-operator)`,
+and a separate `go test -race ./...` job. Run the focused feature tests first,
+then affected package checks and the native suite before integration is declared
+complete.
 
 ## Validation snapshot: 2026-10-26
 

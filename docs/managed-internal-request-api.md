@@ -83,7 +83,9 @@ The release includes engine-owned recovery and the exact-original receipt path.
 Qualification must distinguish Go normal/race checks, actual provider-SDK
 checks, native Rust/C ABI execution, and scoped Pod/Chaos Mesh experiments.
 None establishes production-cloud parity or recovery from every partition.
-The normal profiles require generation 0, append-only object data, and
-`before-ack` object-store durability. No online HA delete GC or automatic
+Managed append-only profiles run at generation 0 (guarded recovery forks into a
+new `RhizaCluster` CR UID at generation 0), use append-only object data, and
+accept `before-ack` (default for Managed PVC; explicit for NoPVC) or `async`
+object-store durability. No online HA delete GC or automatic
 old-profile migration is implied. See [managed HA](managed-graph-ha.md) for
 NoPVC restoration and deployment boundaries.

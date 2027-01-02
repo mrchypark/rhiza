@@ -68,11 +68,11 @@ mutations while threads are running. The same executable selects the runtime:
   `RHIZA_PVC_CONFIG`, it uses the server environment. Set `RHIZA_LOCAL=true`
   for a single writer without peers. A direct voter is not Local, and one
   voter is not HA. Do not mix direct mode with even a partial managed identity
-  (`POD_NAME`, `POD_UID`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`).
-- For fixed PVC voters, the operator selects direct mode and supplies
-  `RHIZA_PVC_CONFIG` as the path to a complete per-voter Go configuration.
-  It is not a set of overrides. Never supply an empty path, copy another
-  voter's identity, or fall back to environment defaults after an error.
+  (`POD_NAME`, `POD_UID`, `POD_NAMESPACE`, `RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`, `RHIZA_GENERATION_GUARD`).
+- In standalone direct mode (outside the v1alpha2 operator), `RHIZA_PVC_CONFIG`
+  may point to a complete per-voter Go configuration JSON file. It is not a set
+  of overrides. Never supply an empty path, copy another voter's identity, or
+  fall back to environment defaults after an error.
 
 Use the same SQL request types (`ManagedExecuteRequest`, `ManagedQueryRequest`)
 and KV request type (`ManagedKVRequest`) in both modes. Direct mode requires
@@ -356,7 +356,7 @@ through the same exact-recovery helper.
 `ManagedDb` deliberately has no generic operation escape hatch, local mode,
 or legacy operator listener or membership methods. It exposes typed SQL, KV,
 and Graph methods. The released managed HA profiles are explicit append-only 9/10,
-generation 0, with `before-ack` durability; see the
+generation 0, with `before-ack` or `async` durability; see the
 [managed request contract](../../docs/managed-internal-request-api.md) and
 [managed Graph HA boundary](../../docs/managed-graph-ha.md).
 `ready()` checks managed admission; `recover_pending()` resolves the retained

@@ -42,7 +42,9 @@ snapshot as the traversal. For example, given an existing `REL` edge:
 {"start_label":"Item","start_property":"key","start_value":"a","edge_type":"REL","result_property":"key","max_depth":2,"max_results":10,"max_scanned_edges":100,"max_bytes":1024,"consistency":"linearizable"}
 ```
 
-Managed Graph does not provision local indexes. The start lookup uses a
+Managed Graph does not provision local indexes by default, though policy-10
+profiles can opt into up to 64 node-local property indexes via
+`Storage.local_graph_node_property_indexes`. The start lookup uses a
 parameterized query with its own limits: at most two matching candidate IDs
 (`LIMIT 2`), 10,000 rows including intermediate label scans (`MaxRows`),
 10,000,000 engine work units and 16 MiB of query output. This is separate

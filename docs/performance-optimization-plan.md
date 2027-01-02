@@ -1,7 +1,13 @@
-# 성능 최적화 후속 작업
+# 성능 최적화 후속 작업 (역사적 작업 기록)
+
+> **역사적 기록 (2026-09-10)**: `feature/quorum-membership` 작업 브랜치 시절의
+> 계획 및 CI 측정 기록으로 보존한다. 이후 `Core.durableThrough` 내구성 워터마크,
+> 64슬롯 파이프라인, `operator/cmd/rhiza-operator` 서브모듈 이동 등 후속 변경이
+> `main`에 반영되었다. 현재 계약은 [멤버십 문서](quorum-membership.md)를 따른다.
 
 기준일: 2026-09-10. 브랜치: `feature/quorum-membership`.
-현재 로컬의 미커밋 멤버십 구현을 기준으로 한다. 아래 완료 표시는 머지·릴리즈를 뜻하지 않는다.
+당시 로컬의 미커밋 멤버십 구현을 기준으로 한다. 아래 완료 표시는 당시 시점의
+기록이며 머지·릴리즈를 뜻하지 않는다.
 
 ## 현재 상태
 
@@ -114,18 +120,6 @@ git diff --check
 설정 전환의 영속화 장벽, 오래된 voter 차단을 약화시키지 않는다.
 no-PVC 자동 복구·Node·Operator 연동 완료와 성능 최적화를 혼동하지 않는다.
 기존 미커밋 변경과 `docs/automatic-recovery-design.md`는 보존한다.
-
-## MiMo 병렬 실행 확인
-
-이전 작업의 `unreadable_encrypted_agent_task`는 이번 실행에서 재현되지 않았다.
-`multi_agent_v1__spawn_agent`에 `model: "opencode-go/mimo-v2.5"`와 범위가 명확한
-`message`를 지정하는 방식으로 실제 파일 읽기·수정·실행 및 테스트 작성을 확인했다.
-추가 옵션 생략은 검증된 호출법이며, 옵션이 과거 장애 원인이라는 증거는 아니다.
-`functions.exec`의 도구 결과는 `text(await tools.exec_command(...))`로 출력한다.
-정상 작업이 약 7분 24초 걸린 사례가 있으므로 짧은 대기 timeout만으로 실패로 단정하지 않는다.
-서브 에이전트 결과는 주 작업이 diff와 테스트로 검증한다. 이번에는 주 작업이 기존
-구현을 통합하고, MiMo에 소유 파일이 분리된 테스트 작성 및 독립 검토를 맡겼다.
-설정 변경이나 앱 재시작은 하지 않았다. 재사용법은 Yeoul `fact_006576`에 저장되어 있다.
 
 ## 최종 후보 기능 검증 (2026-09-10)
 
