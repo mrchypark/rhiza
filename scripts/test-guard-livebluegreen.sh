@@ -194,4 +194,23 @@ for endpoint in "$gate" rhiza-sql $(jq -r '.[].ip' "$logs/green"); do
   post "$endpoint" query '{"sql":"SELECT seq FROM rollout ORDER BY seq","consistency":"linearizable"}' |
     jq -e --argjson n "$n" '.rows==[range(1;$n+1)|[.]]' >/dev/null
 done
-printf 'PASS: live BlueGreen, different peer protocol, %s exact writes; queued reads and writes\n' "$n"
+# Verify post-cutover successor lineage (status.recoveryHistory) and retired
+# predecessor tracking (status.retired) are actually recorded by the operator.
+target_cluster=$(k get rhizaclusters -o json | jq -er --arg id "$target" '.items[]|select(.metadata.uid==$id)|.metadata.name')
+post_deadline=$(($(date +%s)+60))
+while :; do
+  if k get rhizacluster "$target_cluster" -o json | jq -e --arg src "$id" --arg dst "$target" '
+      (.status.recoveryHistory // []) | any(.[]; .sourceUID==$src and .targetUID==$dst and .planned==true)' >/dev/null &&
+     k get rhizacluster "$cluster" -o json | jq -e --arg dst "$target" '
+      .status.retired.successorUID==$dst and ((.status.retired.retiredAt // "") | length > 0)' >/dev/null; then
+    break
+  fi
+  if [ "$(date +%s)" -ge "$post_deadline" ]; then
+    echo "post-cutover recoveryHistory or retired status not recorded" >&2
+    k get rhizacluster "$target_cluster" -o jsonpath='{.status}' >&2; echo >&2
+    k get rhizacluster "$cluster" -o jsonpath='{.status}' >&2; echo >&2
+    exit 1
+  fi
+  sleep 1
+done
+printf 'PASS: live BlueGreen, different peer protocol, %s exact writes; queued reads and writes; recoveryHistory and retired status recorded\n' "$n"

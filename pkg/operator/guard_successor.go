@@ -324,6 +324,10 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 	intent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest}
 	matchedRequestID := intent.requestID(parent) == id
 	if !matchedRequestID && isBlueGreenHop {
+		liveIntent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: upgradeDigest, liveUpgrade: true}
+		matchedRequestID = liveIntent.requestID(parent) == id
+	}
+	if !matchedRequestID && isBlueGreenHop {
 		// Backward compatibility for in-flight primary-image upgrades started before podTemplate digesting.
 		legacyIntent := guardIntent{version: p.GuardVersion(), originalUID: transition.ServiceUID, upgradeDigest: p.WriterImage}
 		matchedRequestID = legacyIntent.requestID(parent) == id
