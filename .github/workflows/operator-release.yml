@@ -128,23 +128,35 @@ jobs:
         env:
           REVISION: ${{ steps.source.outputs.revision }}
         run: |
-          set -eu
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y skopeo
           skopeo copy "docker-daemon:$LOCAL_IMAGE" "oci-archive:$EVIDENCE/rhiza-operator-arm64.oci.tar:rhiza-operator:smoke-arm64"
-          image_id=$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")
+          source_image_id=$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")
           archive="$EVIDENCE/rhiza-operator-arm64.oci.tar"
+          echo 'Checking OCI index and manifest'
           manifest=$(tar -xOf "$archive" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest") end')
           printf '%s\n' "$manifest" | grep -Eq '^sha256:[0-9a-f]{64}$'
           archive_id=$(tar -xOf "$archive" "blobs/sha256/${manifest#sha256:}" | jq -er '.config.digest')
           printf '%s\n' "$archive_id" | grep -Eq '^sha256:[0-9a-f]{64}$'
           test "sha256:$(tar -xOf "$archive" "blobs/sha256/${manifest#sha256:}" | sha256sum | cut -d ' ' -f 1)" = "$manifest"
           test "sha256:$(tar -xOf "$archive" "blobs/sha256/${archive_id#sha256:}" | sha256sum | cut -d ' ' -f 1)" = "$archive_id"
-          test "$image_id" = "$archive_id"
+          printf 'Source Docker image ID: %s\nOCI manifest: %s\nOCI config/image ID: %s\n' "$source_image_id" "$manifest" "$archive_id"
+          # OCI conversion can change config bytes and therefore its digest.
+          # Compare the runtime configuration and all uncompressed layers,
+          # not the Docker image ID to the converted OCI config digest.
+          echo 'Comparing source and OCI runtime configuration and rootfs'
+          source_spec=$(docker image inspect "$LOCAL_IMAGE" | jq -cS '.[0] | {architecture:.Architecture,os:.Os,config:(.Config | {User,Env,Entrypoint,Cmd,WorkingDir,Labels,StopSignal,ExposedPorts,Volumes,Healthcheck,ArgsEscaped,OnBuild,Shell}),diff_ids:.RootFS.Layers}')
+          archive_spec=$(tar -xOf "$archive" "blobs/sha256/${archive_id#sha256:}" | jq -cS '{architecture,os,config:(.config | {User,Env,Entrypoint,Cmd,WorkingDir,Labels,StopSignal,ExposedPorts,Volumes,Healthcheck,ArgsEscaped,OnBuild,Shell}),diff_ids:.rootfs.diff_ids}')
+          if [ "$source_spec" != "$archive_spec" ]; then
+            echo 'ERROR: OCI conversion changed runtime configuration or rootfs' >&2
+            exit 1
+          fi
+          test "$(printf '%s' "$archive_spec" | jq -r '.architecture + "/" + .os')" = arm64/linux
           (cd "$EVIDENCE" && sha256sum rhiza-operator-arm64.oci.tar > SHA256SUMS)
-          jq -n --arg commit "$REVISION" --arg image_id "$image_id" --arg manifest_digest "$manifest" --arg image "$LOCAL_IMAGE" \
+          jq -n --arg commit "$REVISION" --arg image_id "$archive_id" --arg source_image_id "$source_image_id" --arg manifest_digest "$manifest" --arg image "$LOCAL_IMAGE" \
             --arg runner_arch "$(uname -m)" --arg run "$GITHUB_RUN_ID" \
-            '{commit:$commit,image_id:$image_id,manifest_digest:$manifest_digest,image:$image,runner_arch:$runner_arch,run_id:$run,format:"OCI archive",published:false}' > "$EVIDENCE/candidate.json"
+            '{commit:$commit,image_id:$image_id,source_docker_image_id:$source_image_id,manifest_digest:$manifest_digest,image:$image,runner_arch:$runner_arch,run_id:$run,format:"OCI archive",published:false}' > "$EVIDENCE/candidate.json"
       - name: Install kind for the ARM64 PR candidate
         if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
         uses: helm/kind-action@v1.12.0
