@@ -9,7 +9,7 @@
 ### Rust 앱 연결
 
 [Rust 예제](../sdk/rust/examples/app.rs)는 같은 바이너리로 직접 실행과 관리형 실행을 선택합니다.
-[Rust SDK](../sdk/rust/README.md) 0.57.3을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
+[Rust SDK](../sdk/rust/README.md) 0.57.4을 사용하고, 사전 빌드한 네이티브 라이브러리를 사용할 때도 같은 버전으로 맞추세요.
 관리형 전용 앱에서는 `rhizadb::ManagedDb::open_from_env()?`를 계속 사용할 수 있습니다.
 
 1. 앱에서 `let mut app = rhizadb::App::open_from_env()?;`로 엽니다. 별도 사이드카나 `start_operator` 호출은 필요 없습니다.
