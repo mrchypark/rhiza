@@ -2,7 +2,11 @@ package operator
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/types"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -54,7 +58,74 @@ func TestGuardLossContradiction(t *testing.T) {
 		t.Fatal("unauthenticated claim accepted")
 	}
 	results[0].ok = true
-	if guardLossEvidence(results) == nil {
-		t.Fatal("one verified ReadIndex must interrupt loss without granting admission")
+	if err := guardLossEvidence(results); !errors.Is(err, errGuardProbeContradictsLoss) {
+		t.Fatalf("one verified ReadIndex must return errGuardProbeContradictsLoss, got %v", err)
+	}
+}
+
+func TestGuardProbeContradictsLossResetsSuspectClock(t *testing.T) {
+	ref := V1Alpha2ClusterRef{Name: "cluster", Namespace: "ns", UID: "source-uid"}
+	since := time.Now().UTC().Add(-20 * time.Second)
+	sinceStr := since.Format(time.RFC3339Nano)
+	policy := AutoPolicy{FailureGraceSeconds: 60, CooldownSeconds: 600, MaxRecoveriesPerDay: 1}
+
+	// 1. When quorum-lost-since is set and one voter returns a signed Quorum=true
+	// probe (errGuardProbeContradictsLoss), handleGuardQuorumAssessment must clear
+	// the suspect clock on the Service so normal single-Pod HA replacement can
+	// resume instead of letting the grace timer expire into DR.
+	puts := make(chan object, 1)
+	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			var updated object
+			if err := json.NewDecoder(r.Body).Decode(&updated); err != nil {
+				t.Error(err)
+			}
+			puts <- updated
+			return
+		}
+		live := incidentService(ref.UID, object{guardSource: ref.UID, guardSuspect: sinceStr, "other": "preserved"})
+		asObject(live["metadata"])["resourceVersion"] = "9"
+		_ = json.NewEncoder(w).Encode(live)
+	})
+	svc := incidentService(ref.UID, object{guardSource: ref.UID, guardSuspect: sinceStr})
+	ann := asObject(nested(svc, "metadata", "annotations"))
+	proceed, _, err := handleGuardQuorumAssessment(t.Context(), k, ref, incidentPath, svc, ann, policy, "profile", time.Now().UTC(), since, V1Alpha2QuorumHealth{}, errGuardProbeContradictsLoss)
+	if err != nil || proceed {
+		t.Fatalf("expected suspect clock reset without proceeding to DR: proceed=%v err=%v", proceed, err)
+	}
+	select {
+	case updated := <-puts:
+		gotAnn := asObject(nested(updated, "metadata", "annotations"))
+		if gotAnn[guardSuspect] != nil || gotAnn[guardSource] != nil || gotAnn["other"] != "preserved" {
+			t.Fatalf("expected quorum-lost-since and recovery-source cleared while preserving other annotations, got %v", gotAnn)
+		}
+	default:
+		t.Fatal("expected Service PUT clearing quorum-lost-since")
+	}
+
+	// 2. When quorum-lost-since is NOT set, errGuardProbeContradictsLoss must be
+	// returned without starting a suspect clock or writing the Service.
+	noWriteK := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected Kubernetes request %s %s when no suspect clock is set", r.Method, r.URL.Path)
+	})
+	cleanSvc := incidentService(ref.UID, object{})
+	cleanAnn := asObject(nested(cleanSvc, "metadata", "annotations"))
+	proceed, _, err = handleGuardQuorumAssessment(t.Context(), noWriteK, ref, incidentPath, cleanSvc, cleanAnn, policy, "profile", time.Now().UTC(), time.Time{}, V1Alpha2QuorumHealth{}, errGuardProbeContradictsLoss)
+	if proceed || !errors.Is(err, errGuardProbeContradictsLoss) {
+		t.Fatalf("expected errGuardProbeContradictsLoss without write: proceed=%v err=%v", proceed, err)
+	}
+
+	// 3. When clearGuardClock fails with HTTP 409 Conflict, return a joined error
+	// containing errGuardProbeContradictsLoss and schedule an immediate requeue.
+	v1alpha2NextRequeueNS.Store(0)
+	failK := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	})
+	proceed, _, err = handleGuardQuorumAssessment(t.Context(), failK, ref, incidentPath, svc, ann, policy, "profile", time.Now().UTC(), since, V1Alpha2QuorumHealth{Voters: 3, Reachable: 1}, errGuardProbeContradictsLoss)
+	if proceed || !errors.Is(err, errGuardProbeContradictsLoss) {
+		t.Fatalf("expected joined error on clearGuardClock failure: proceed=%v err=%v", proceed, err)
+	}
+	if v1alpha2NextRequeueNS.Swap(0) == 0 {
+		t.Fatal("expected immediate requeue to be scheduled on HTTP 409 conflict")
 	}
 }

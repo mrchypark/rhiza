@@ -296,7 +296,7 @@ jq -n --arg gw "$gateway" --arg client "$client" --arg scenario "$scenario" '
   else . end' | create
 stage gateway
 k --request-timeout=160s wait --for=condition=Ready "pod/$gateway_pod" pod/guard-client --timeout=150s
-client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 7 "$@"; }
+client_curl() { k exec guard-client -- curl -q -sS --noproxy '*' --connect-timeout 2 --max-time 12 "$@"; }
 if [ "$gateway_pod" = floci ]; then
   # Kubelet readiness probes hit the Pod IP, not the Service. Prove the
   # client can reach the S3 API through its actual route before the sole PUT.
@@ -432,13 +432,14 @@ graph_rows() {
 }
 probe() {
   challenge=$(random)
+  out="$private/probe-$1"
   client_curl --config /auth/http -w '\n%{http_code}\n' \
-    "http://$1:8080/recovery/probe?nonce=$challenge" > "$private/probe"
-  [ "$(tail -n1 "$private/probe")" = "$2" ]
+    "http://$1:8080/recovery/probe?nonce=$challenge" > "$out"
+  [ "$(tail -n1 "$out")" = "$2" ]
   if [ "$2" = 503 ]; then
-    [ "$(sed '$d' "$private/probe")" = "quorum unverified" ]
+    [ "$(sed '$d' "$out")" = "quorum unverified" ]
   else
-    sed '$d' "$private/probe" | jq -e --arg nonce "$challenge" --arg durability "$durability" '
+    sed '$d' "$out" | jq -e --arg nonce "$challenge" --arg durability "$durability" '
       .nonce==$nonce and .status.quorum and .status.ready and .status.durability==$durability' >/dev/null
   fi
   printf 'voter=%s guard_probe=%s\n' "$1" "$2" >> "$logs/direct.txt"
@@ -572,7 +573,7 @@ inject() {
      metadata:{name:$name,namespace:$ns,labels:{"rhiza-ci-run":$id}},
      spec:{action:"partition",direction:"both",duration:"50s",mode:"all",
        selector:scope([$op]),target:{mode:"all",selector:scope($p)}}}
-    | if $scenario=="handoff-async" and ($name|startswith("short-")) then .spec.duration="8s"
+    | if $scenario=="handoff-async" and ($name|startswith("short-")) then .spec.duration="11s"
       elif $scenario=="quorum" or $scenario=="handoff-async" then .spec.duration="90s" |
         .spec.selector=scope([$p[$i]]) | .spec.target.selector=scope([$op]+$p[$i+1:])
       else . end' > "$private/$fault.json"
@@ -637,7 +638,12 @@ if [ "$scenario" = operator ]; then
 else
   # The client is outside both partitions. Demand a live, explicit failure
   # from every linearizable probe before reservation; timeouts never count.
-  for ip in $old_ips; do probe "$ip" 503; done
+  probe_pids=
+  for ip in $old_ips; do
+    ( probe "$ip" 503 ) &
+    probe_pids="$probe_pids $!"
+  done
+  for pid in $probe_pids; do wait "$pid"; done
   source_status
   jq -e '.transition==null' "$private/source" >/dev/null
   check_fault AllInjected

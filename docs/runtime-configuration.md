@@ -28,7 +28,7 @@ Configured via `rhiza-operator` CLI flags or `operator.ConfigureOperatorTimeouts
 | CLI Flag | Struct Field | Default | Allowed Range |
 | :--- | :--- | :--- | :--- |
 | `-http-timeout` | `HTTPTimeout` | `30s` | `[1s, 10m]` |
-| `-probe-timeout` | `ProbeTimeout` | `3s` | `[100ms, 1m]` |
+| `-probe-timeout` | `ProbeTimeout` | `5s` | `[100ms, 1m]` |
 | `-membership-timeout` | `MembershipTimeout` | `10s` | `[1s, 5m]` |
 | `-max-fence-timeout` | `MaxFenceTimeout` | `10s` | `[1s, 5m]` |
 | `-lease-duration` | `LeaseDuration` | `15s` | `[2s, 10m]` |

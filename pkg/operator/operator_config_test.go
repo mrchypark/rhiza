@@ -10,6 +10,9 @@ func TestOperatorTimeoutsDefaultsAndBounds(t *testing.T) {
 		_ = ConfigureOperatorTimeouts(DefaultOperatorTimeouts())
 	})
 	d := DefaultOperatorTimeouts()
+	if d.ProbeTimeout != 5*time.Second {
+		t.Fatalf("default ProbeTimeout = %s, want 5s", d.ProbeTimeout)
+	}
 	if err := d.Validate(); err != nil {
 		t.Fatalf("default timeouts invalid: %v", err)
 	}
@@ -18,7 +21,7 @@ func TestOperatorTimeoutsDefaultsAndBounds(t *testing.T) {
 	}
 	custom := OperatorTimeouts{
 		HTTPTimeout:                      45 * time.Second,
-		ProbeTimeout:                     5 * time.Second,
+		ProbeTimeout:                     7 * time.Second,
 		MembershipTimeout:                15 * time.Second,
 		MaxFenceTimeout:                  20 * time.Second,
 		LeaseDuration:                    20 * time.Second,
