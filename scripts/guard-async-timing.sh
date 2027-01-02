@@ -105,7 +105,7 @@ handoff_baseline() {
   check_kv rhiza-sql "$final_value"
   # Keep sampling through the short fault so a later 3s operator poll can
   # be witnessed even when the first sample precedes suspicion.
-  sample_deadline=$(($(date +%s)+10))
+  sample_deadline=$(($(date +%s)+14))
   while [ "$(date +%s)" -lt "$sample_deadline" ] && sample_injected; do sleep 0.2; done
   wait_for 45 check_fault AllRecovered
   date +%s.%N > "$logs/transient-recovered"

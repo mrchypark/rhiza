@@ -28,7 +28,7 @@ type OperatorTimeouts struct {
 func DefaultOperatorTimeouts() OperatorTimeouts {
 	return OperatorTimeouts{
 		HTTPTimeout:                      30 * time.Second,
-		ProbeTimeout:                     3 * time.Second,
+		ProbeTimeout:                     5 * time.Second,
 		MembershipTimeout:                10 * time.Second,
 		MaxFenceTimeout:                  10 * time.Second,
 		LeaseDuration:                    15 * time.Second,

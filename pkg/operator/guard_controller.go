@@ -353,6 +353,73 @@ func clearGuardClockWhenDisabled(ctx context.Context, k *Kubernetes, path string
 	return clearGuardClock(ctx, k, path, svc)
 }
 
+func handleGuardQuorumAssessment(
+	ctx context.Context,
+	k *Kubernetes,
+	ref V1Alpha2ClusterRef,
+	path string,
+	svc object,
+	annotations object,
+	policy AutoPolicy,
+	graceSource string,
+	now, since time.Time,
+	h V1Alpha2QuorumHealth,
+	assessErr error,
+) (bool, time.Time, error) {
+	if assessErr != nil {
+		if errors.Is(assessErr, errGuardProbeContradictsLoss) && annotations[guardSuspect] != nil {
+			prev := str(annotations[guardSuspect])
+			if clearErr := clearGuardClock(ctx, k, path, svc); clearErr != nil {
+				if isAPIConflict(clearErr) {
+					scheduleV1Alpha2Requeue(v1alpha2ImmediateRequeueDelay)
+				}
+				return false, time.Time{}, errors.Join(assessErr, clearErr)
+			}
+			logGuardPhase("quorum_suspect_reset", ref, "", "previous_since=%s voters=%d reachable=%d quorum=%t reason=probe_contradicts_loss",
+				prev, h.Voters, h.Reachable, h.QuorumVerified)
+			return false, time.Time{}, nil
+		}
+		return false, time.Time{}, assessErr
+	}
+	if h.Decision != AutoRecover {
+		if h.Decision == AutoSuspect && (since.IsZero() || since.After(now)) {
+			deadline := now.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
+			annotations[guardSuspect] = now.Format(time.RFC3339Nano)
+			annotations[guardSource] = ref.UID
+			if err := k.Put(ctx, path, svc, nil); err != nil {
+				return false, time.Time{}, err
+			}
+			logGuardPhase("quorum_suspect_started", ref, "", "since=%s grace_seconds=%d grace_source=%s deadline=%s voters=%d reachable=%d quorum=%t reason=%s",
+				now.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, deadline.Format(time.RFC3339Nano), h.Voters, h.Reachable, h.QuorumVerified, h.Reason)
+			scheduleV1Alpha2Requeue(time.Until(deadline))
+			return false, time.Time{}, nil
+		} else if h.Decision != AutoSuspect && annotations[guardSuspect] != nil {
+			prev := str(annotations[guardSuspect])
+			if err := clearGuardClock(ctx, k, path, svc); err != nil {
+				if isAPIConflict(err) {
+					scheduleV1Alpha2Requeue(v1alpha2ImmediateRequeueDelay)
+				}
+				return false, time.Time{}, err
+			}
+			logGuardPhase("quorum_suspect_reset", ref, "", "previous_since=%s voters=%d reachable=%d quorum=%t reason=%s",
+				prev, h.Voters, h.Reachable, h.QuorumVerified, h.Reason)
+			return false, time.Time{}, nil
+		} else {
+			if h.Decision == AutoSuspect && !since.IsZero() {
+				deadline := since.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
+				scheduleV1Alpha2Requeue(time.Until(deadline))
+			}
+			return false, time.Time{}, nil
+		}
+	}
+	if since.IsZero() {
+		since = now
+	}
+	logGuardPhase("grace_expired", ref, "", "since=%s grace_seconds=%d grace_source=%s elapsed_ms=%d voters=%d reachable=%d quorum=%t reason=%s",
+		since.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, now.Sub(since).Milliseconds(), h.Voters, h.Reachable, h.QuorumVerified, h.Reason)
+	return true, since, nil
+}
+
 func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterRef, stage guardStage) (bool, error) {
 	expectedIDs := guardExpectedVoterIDs(stage.Target)
 	if len(expectedIDs) < 3 || len(expectedIDs) > 64 {
@@ -601,42 +668,14 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 			graceSource = "cr"
 		}
 		h, err := assessV1Alpha2Quorum(ctx, store, ref, p.Storage.AdminToken, policy, true, now, since, completed, defaultV1Alpha2RecoveryProbe(guardHTTPClient()), intent)
+		proceed, effectiveSince, err := handleGuardQuorumAssessment(ctx, k, ref, path, svc, annotations, policy, graceSource, now, since, h, err)
 		if err != nil {
 			return err
 		}
-		if h.Decision != AutoRecover {
-			if h.Decision == AutoSuspect && (since.IsZero() || since.After(now)) {
-				deadline := now.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
-				annotations[guardSuspect] = now.Format(time.RFC3339Nano)
-				annotations[guardSource] = ref.UID
-				if err := k.Put(ctx, path, svc, nil); err != nil {
-					return err
-				}
-				logGuardPhase("quorum_suspect_started", ref, "", "since=%s grace_seconds=%d grace_source=%s deadline=%s reason=%s",
-					now.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, deadline.Format(time.RFC3339Nano), h.Reason)
-				scheduleV1Alpha2Requeue(time.Until(deadline))
-				return nil
-			} else if h.Decision != AutoSuspect && annotations[guardSuspect] != nil {
-				prev := str(annotations[guardSuspect])
-				if err := clearGuardClock(ctx, k, path, svc); err != nil {
-					return err
-				}
-				logGuardPhase("quorum_suspect_reset", ref, "", "previous_since=%s reason=%s", prev, h.Reason)
-				return nil
-			} else {
-				if h.Decision == AutoSuspect && !since.IsZero() {
-					deadline := since.Add(time.Duration(policy.FailureGraceSeconds) * time.Second)
-					scheduleV1Alpha2Requeue(time.Until(deadline))
-				}
-				return nil
-			}
+		if !proceed {
+			return nil
 		}
-		if since.IsZero() {
-			since = now
-		}
-		logGuardPhase("grace_expired", ref, "", "since=%s grace_seconds=%d grace_source=%s elapsed_ms=%d reason=%s",
-			since.Format(time.RFC3339Nano), policy.FailureGraceSeconds, graceSource, now.Sub(since).Milliseconds(), h.Reason)
-		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: since, Completed: completed}
+		auto = &V1Alpha2AutomaticAttempt{Authority: s.Authority(), AdminToken: p.Storage.AdminToken, Policy: policy, SuspectedSince: effectiveSince, Completed: completed}
 	}
 	stageStart := time.Now()
 	stageInput := source

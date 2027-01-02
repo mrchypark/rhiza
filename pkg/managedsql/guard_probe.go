@@ -151,7 +151,7 @@ func guardProbeWithMembership(ctx context.Context, cfg Config, query func(contex
 	if _, err := hex.DecodeString(nonce); err != nil {
 		return network.RecoveryProbe{}, ErrGuardProbeForbidden
 	}
-	timeout := 2 * time.Second
+	timeout := 5 * time.Second
 	if flush != nil {
 		timeout = 15 * time.Second
 	}

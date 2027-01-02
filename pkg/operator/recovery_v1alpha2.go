@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -174,7 +175,13 @@ func assessV1Alpha2Quorum(ctx context.Context, store *V1Alpha2StatusStore, ref V
 	quorumVerified := quorumReported && voters > 0 && reachable >= voters/2+1
 	if guard != nil && !quorumVerified && scale == nil && repairPreemption == nil {
 		if err := guardLossEvidence(results); err != nil {
-			return V1Alpha2QuorumHealth{}, err
+			return V1Alpha2QuorumHealth{
+				ClusterUID:     ref.UID,
+				Generation:     generation,
+				Voters:         voters,
+				Reachable:      reachable,
+				QuorumVerified: quorumVerified,
+			}, err
 		}
 	}
 	obs := AutoObservation{
@@ -215,13 +222,15 @@ type v1alpha2ProbeResult struct {
 	ok     bool
 }
 
+var errGuardProbeContradictsLoss = errors.New("guard probe contradicts quorum loss")
+
 // A signed successful ReadIndex from even one current Pod contradicts
 // continuous quorum loss. Do not grant write admission based on it, but
 // reset suspicion, including when the reported membership disagrees.
 func guardLossEvidence(results []v1alpha2ProbeResult) error {
 	for _, r := range results {
 		if r.ok && r.status.Quorum {
-			return fmt.Errorf("guard probe contradicts quorum loss")
+			return errGuardProbeContradictsLoss
 		}
 	}
 	return nil

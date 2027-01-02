@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza/internal/sqlpolicy"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -19,8 +20,12 @@ func TestGuardProbeUsesLinearizableRead(t *testing.T) {
 	calls := 0
 	query := func(ctx context.Context, q QueryRequest) (QueryResponse, error) {
 		calls++
-		if _, ok := ctx.Deadline(); !ok || q.Consistency != "linearizable" || q.SQL != "SELECT 1" {
+		dl, ok := ctx.Deadline()
+		if !ok || q.Consistency != "linearizable" || q.SQL != "SELECT 1" {
 			t.Fatal("invalid probe read")
+		}
+		if remaining := time.Until(dl); remaining <= 2*time.Second || remaining > 5*time.Second+200*time.Millisecond {
+			t.Fatalf("unexpected default guard probe deadline remaining=%s (want ~5s)", remaining)
 		}
 		return QueryResponse{ConsensusTip: 8, AppliedSlot: 7}, nil
 	}
