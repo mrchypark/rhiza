@@ -351,7 +351,7 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 	}
 	learnerID, hasLearner := stage.scale.enrolledLearner(expectedIDs)
 	maxPods := len(expectedIDs)
-	if hasLearner || (allowSourceReplacements && stage.isClosedAddThenRemove()) {
+	if hasLearner || (allowSourceReplacements && (stage.isClosedAddThenRemove() || (stage.scale != nil && stage.scale.step.To > stage.scale.step.From))) {
 		maxPods++
 	}
 	if pods.Metadata.Continue != "" || (!allowSourceReplacements && len(pods.Items) != maxPods) {
@@ -395,6 +395,13 @@ func (g *guardWriters) verifyWritersMode(ctx context.Context, stage guardStage, 
 		livePods++
 		if allowSourceReplacements && livePods > maxPods {
 			return nil, fmt.Errorf("writer inventory incomplete")
+		}
+		if allowSourceReplacements && idErr == nil && ownerRefsOK && isVoter && phase == "Unknown" {
+			if err := checkGuardPod(asObject(pod["spec"]), expectedTemplate); err != nil {
+				return nil, err
+			}
+			delete(roster, id)
+			continue
 		}
 		if allowSourceReplacements && idErr == nil && ownerOK && ((!isVoter && !isLearner && (!guardMainContainerStarted(pod) || isClosedReplacement)) || isLearner) {
 			if err := checkGuardPod(asObject(pod["spec"]), expectedTemplate); err != nil {

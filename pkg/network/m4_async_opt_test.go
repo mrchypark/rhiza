@@ -128,7 +128,7 @@ func startSpyLearnedPeer(t *testing.T, clusterID types.ClusterID, nodeID quepaxa
 		NextProtos:   []string{peerALPN},
 		Certificates: []tls.Certificate{cert},
 		ClientAuth:   tls.RequestClientCert,
-	}, newPeerQUICConfig(peerIdleTimeout))
+	}, newPeerQUICConfig(peerIdleTimeout()))
 	if err != nil {
 		t.Fatal(err)
 	}

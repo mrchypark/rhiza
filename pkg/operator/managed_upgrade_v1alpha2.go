@@ -185,7 +185,6 @@ func ReconcileV1Alpha2ManagedImageUpgrade(ctx context.Context, kube *Kubernetes,
 		return err
 	}
 	meta := asObject(next["metadata"])
-	delete(meta, "annotations")
 	delete(meta, "generation")
 	delete(meta, "managedFields")
 	delete(meta, "creationTimestamp")

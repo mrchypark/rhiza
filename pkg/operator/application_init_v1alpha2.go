@@ -197,7 +197,7 @@ func CommitV1Alpha2ApplicationInit(ctx context.Context, store *V1Alpha2StatusSto
 	err = store.Kube.Put(ctx, p+"/status", obj, &response)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
-		return V1Alpha2ApplicationInitSnapshot{}, "", fmt.Errorf("%w: %v", ErrV1Alpha2StatusConflict, err)
+		return V1Alpha2ApplicationInitSnapshot{}, "", fmt.Errorf("%w: %w", ErrV1Alpha2StatusConflict, err)
 	}
 	if err == nil {
 		snap, e := store.snapshot(old.status.ref, response)
@@ -214,6 +214,9 @@ func CommitV1Alpha2ApplicationInit(ctx context.Context, store *V1Alpha2StatusSto
 		if e == nil && a == consumed {
 			return V1Alpha2ApplicationInitSnapshot{status: live, assignment: a}, V1Alpha2CASMatchingReadback, fmt.Errorf("%w: matching consumed assignment does not establish ownership", ErrV1Alpha2StatusOutcomeUnknown)
 		}
+	}
+	if err != nil {
+		return V1Alpha2ApplicationInitSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: initialization outcome unknown: %w", ErrV1Alpha2StatusOutcomeUnknown, err)
 	}
 	return V1Alpha2ApplicationInitSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: initialization outcome unknown", ErrV1Alpha2StatusOutcomeUnknown)
 }

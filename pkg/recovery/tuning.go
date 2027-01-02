@@ -2,8 +2,38 @@ package recovery
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	defaultArchiveSyncTimeout = 5 * time.Minute
+	defaultForkLease          = 10 * time.Minute
+)
+
+var (
+	activeArchiveSyncTimeout atomic.Int64
+	activeForkLease          atomic.Int64
+)
+
+func init() {
+	activeArchiveSyncTimeout.Store(int64(defaultArchiveSyncTimeout))
+	activeForkLease.Store(int64(defaultForkLease))
+}
+
+func archiveSyncTimeoutDuration() time.Duration {
+	if v := activeArchiveSyncTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultArchiveSyncTimeout
+}
+
+func forkLeaseDuration() time.Duration {
+	if v := activeForkLease.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultForkLease
+}
 
 // Tuning configures archive sync and fork lease durations.
 type Tuning struct {
@@ -20,10 +50,10 @@ func ConfigureTuning(t Tuning) error {
 		return fmt.Errorf("fork_lease_duration %s out of range [10s, 2h]", t.ForkLeaseDuration)
 	}
 	if t.ArchiveSyncTimeout > 0 {
-		archiveSyncTimeout = t.ArchiveSyncTimeout
+		activeArchiveSyncTimeout.Store(int64(t.ArchiveSyncTimeout))
 	}
 	if t.ForkLeaseDuration > 0 {
-		forkLease = t.ForkLeaseDuration
+		activeForkLease.Store(int64(t.ForkLeaseDuration))
 	}
 	return nil
 }

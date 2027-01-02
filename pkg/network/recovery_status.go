@@ -6,12 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
-)
-
-var (
-	recoveryStatusTimeout  = 2 * time.Second
-	recoveryArchiveTimeout = 30 * time.Second
 )
 
 // VoterRecoveryStatus reports the read-only facts an operator needs to assess
@@ -55,7 +49,7 @@ func (s *Server) handleVoterRecoveryStatus(w http.ResponseWriter, r *http.Reques
 		writeHTTPError(w, http.StatusNotFound, "not_a_voter", "not a voter")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), recoveryStatusTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), recoveryStatusTimeout())
 	defer cancel()
 	release, err := s.acquireRead(ctx, false)
 	if err != nil {
@@ -76,7 +70,7 @@ func (s *Server) handleRecoveryArchive(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusForbidden, "forbidden", "recovery archive is not authorized")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), recoveryArchiveTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), recoveryArchiveTimeout())
 	defer cancel()
 	if err := s.recoveryArchive(ctx); err != nil {
 		writeAPIError(w, err)

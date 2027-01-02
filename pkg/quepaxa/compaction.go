@@ -320,6 +320,13 @@ func (c *Core) compactThroughOwnedWith(through Slot, recoveryRoot [32]byte, requ
 		c.unlockCompactionBarrier()
 		return fmt.Errorf("recovery root is not locally verified and quorum sealed through %d", through)
 	}
+	if !requirePrepared {
+		if _, durableSeal := c.durableSealSlotLocked(through, recoveryRoot); !durableSeal {
+			c.mu.Unlock()
+			c.unlockCompactionBarrier()
+			return fmt.Errorf("managed compaction seal decision at slot %d is not durably logged through %d", seal.DecisionSlot, c.durableThrough)
+		}
+	}
 	prefix, ok := c.prefixHashLocked(through)
 	if !ok {
 		c.mu.Unlock()
@@ -418,6 +425,11 @@ func (c *Core) compactThroughOwnedWith(through Slot, recoveryRoot [32]byte, requ
 	defer c.mu.Unlock()
 	if c.floor >= through || c.membershipVersion != membershipVersion || c.reconfiguration != nil {
 		return fmt.Errorf("compaction floor advanced while rewrite was running")
+	}
+	if !requirePrepared {
+		if _, durableSeal := c.durableSealSlotLocked(through, recoveryRoot); !durableSeal {
+			return fmt.Errorf("managed compaction seal decision is no longer durably logged")
+		}
 	}
 	verified, err := c.verifyBaseSuffixLocked(base)
 	if err != nil {
@@ -763,17 +775,60 @@ func (c *Core) RecoveryRoot() (Slot, [32]byte, bool) {
 	return c.floor, c.floorRoot, c.floor != 0 && c.floorRoot != ([32]byte{})
 }
 
+func (c *Core) recordSealedRootLocked(seal CheckpointSeal, decisionSlot Slot) {
+	prev, ok := c.sealedRoots[seal.RootHash]
+	if ok && seal.Index < prev.Index {
+		return
+	}
+	if !ok || seal.Index > prev.Index {
+		c.sealedRoots[seal.RootHash] = SealedCheckpoint{CheckpointSeal: seal, DecisionSlot: decisionSlot}
+		if decisionSlot > seal.Index {
+			if c.earliestSealSlot == nil {
+				c.earliestSealSlot = make(map[[32]byte]Slot)
+			}
+			c.earliestSealSlot[seal.RootHash] = decisionSlot
+		} else {
+			delete(c.earliestSealSlot, seal.RootHash)
+		}
+		return
+	}
+	if decisionSlot >= prev.DecisionSlot {
+		c.sealedRoots[seal.RootHash] = SealedCheckpoint{CheckpointSeal: seal, DecisionSlot: decisionSlot}
+	}
+	if decisionSlot > seal.Index {
+		if c.earliestSealSlot == nil {
+			c.earliestSealSlot = make(map[[32]byte]Slot)
+		}
+		if cur, has := c.earliestSealSlot[seal.RootHash]; !has || decisionSlot < cur {
+			c.earliestSealSlot[seal.RootHash] = decisionSlot
+		}
+	}
+}
+
+func (c *Core) durableSealSlotLocked(floor Slot, root [32]byte) (Slot, bool) {
+	seal, ok := c.sealedRoots[root]
+	if !ok || floor == 0 || seal.Index != floor {
+		return 0, false
+	}
+	if seal.DecisionSlot > floor && seal.DecisionSlot <= c.durableThrough {
+		return seal.DecisionSlot, true
+	}
+	if slot, ok := c.earliestSealSlot[root]; ok && slot > floor && slot <= c.durableThrough {
+		return slot, true
+	}
+	return 0, false
+}
+
 // RecoverySealDecision returns the certificate for the installed floor, not
 // a newer candidate which may still be waiting for local compaction.
 func (c *Core) RecoverySealDecision() (DecidedValue, bool) {
 	c.mu.RLock()
-	seal, ok := c.sealedRoots[c.floorRoot]
-	valid := ok && c.floor != 0 && seal.Index == c.floor && seal.DecisionSlot > c.floor && seal.DecisionSlot <= c.durableThrough
+	slot, valid := c.durableSealSlotLocked(c.floor, c.floorRoot)
 	c.mu.RUnlock()
 	if !valid {
 		return DecidedValue{}, false
 	}
-	return c.CertifiedValue(seal.DecisionSlot)
+	return c.CertifiedValue(slot)
 }
 
 func (c *Core) installBaseLocked(base consensusBase) {
@@ -890,6 +945,7 @@ func (c *Core) installBaseLocked(base consensusBase) {
 	for root, seal := range c.sealedRoots {
 		if seal.Index < base.ClosedThrough {
 			delete(c.sealedRoots, root)
+			delete(c.earliestSealSlot, root)
 		}
 	}
 	used := make(map[ValueHash]struct{})

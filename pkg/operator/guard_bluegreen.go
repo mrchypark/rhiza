@@ -431,6 +431,13 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 				}
 				return drainLiveSourcePods(ctx, guardHTTPClient(), freshPods, p.Storage.AdminToken, requestID, t.Ref.UID)
 			}
+			req.liveDrainAbort = func(ctx context.Context) {
+				freshPods, err := sourceWriters.verifySourceWriters(ctx, source)
+				if err != nil {
+					return
+				}
+				abortLiveSourcePodsDrain(ctx, guardHTTPClient(), freshPods, p.Storage.AdminToken, requestID, t.Ref.UID)
+			}
 		}
 		if p.GuardVersion() == AsyncVersion {
 			req.liveFlush = func(ctx context.Context) (uint64, error) {

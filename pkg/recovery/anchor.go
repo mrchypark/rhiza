@@ -294,7 +294,8 @@ func MaterializeGeneration(ctx context.Context, bucket objstore.Bucket, result F
 	if err := source.Load(ctx); err != nil {
 		return GenerationAnchor{}, err
 	}
-	snapshot, err := source.BeginRecoverySnapshot(ctx, "materialize-"+shortHash(operationID), forkLease)
+	lease := forkLeaseDuration()
+	snapshot, err := source.BeginRecoverySnapshot(ctx, "materialize-"+shortHash(operationID), lease)
 	if err != nil {
 		return GenerationAnchor{}, err
 	}
@@ -360,7 +361,7 @@ func MaterializeGeneration(ctx context.Context, bucket objstore.Bucket, result F
 		if err := sourceCP.Verify(ctx, root.Index, root.RootHash, root.Hash); err != nil {
 			return GenerationAnchor{}, err
 		}
-		rootPin, err = sourceCP.PinRecoveryRoot(ctx, root, "materialize-"+shortHash(operationID), forkLease)
+		rootPin, err = sourceCP.PinRecoveryRoot(ctx, root, "materialize-"+shortHash(operationID), lease)
 		if err != nil {
 			return GenerationAnchor{}, err
 		}
@@ -469,7 +470,7 @@ func MaterializeGeneration(ctx context.Context, bucket objstore.Bucket, result F
 			return GenerationAnchor{}, fmt.Errorf("target checkpoint CURRENT does not match materialized state")
 		}
 	} else {
-		claim, err := targetCP.AcquireGenerationClaim(ctx, "generation-"+shortHash(operationID), index, forkLease)
+		claim, err := targetCP.AcquireGenerationClaim(ctx, "generation-"+shortHash(operationID), index, lease)
 		if err != nil {
 			return GenerationAnchor{}, err
 		}
@@ -478,7 +479,7 @@ func MaterializeGeneration(ctx context.Context, bucket objstore.Bucket, result F
 		if err != nil {
 			return GenerationAnchor{}, err
 		}
-		claim, err = targetCP.BindPublisherClaim(ctx, claim, index, targetRoot.RootHash, forkLease)
+		claim, err = targetCP.BindPublisherClaim(ctx, claim, index, targetRoot.RootHash, lease)
 		if err != nil {
 			return GenerationAnchor{}, err
 		}
@@ -588,7 +589,7 @@ func resumeMaterializedGeneration(ctx context.Context, bucket objstore.Bucket, r
 	if err != nil || !present || intent.Version != 2 || intent.OperationID != operationID || intent.SourcePrefix != sourcePrefix || intent.TargetPrefix != targetPrefix || intent.ManifestHash != result.ManifestHash || intent.SourceBootstrapHash != bootstrap || hashErr != nil || intent.TargetMembershipHash != targetHash {
 		return GenerationAnchor{}, false, fmt.Errorf("published generation anchor does not match fork intent")
 	}
-	pin, err := PinGenerationAnchor(ctx, bucket, targetPrefix, "resume-"+shortHash(operationID), forkLease)
+	pin, err := PinGenerationAnchor(ctx, bucket, targetPrefix, "resume-"+shortHash(operationID), forkLeaseDuration())
 	if err != nil {
 		return GenerationAnchor{}, false, fmt.Errorf("verify published generation root: %w", err)
 	}

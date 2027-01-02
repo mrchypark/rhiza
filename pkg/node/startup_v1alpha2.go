@@ -1767,11 +1767,19 @@ func (n *Node) verifyPreparedAdoptionWithLock(ctx context.Context, identity reco
 	if err != nil {
 		return err
 	}
-	prefix, ok := core.PrefixHash(adoption.Tip)
-	if core.WALIdentity() != adoption.WALIdentity || core.Tip() < adoption.Tip || !ok || prefix != adoption.PrefixHash {
+	allowManagedCompaction := isManagedAppendOnlyProtocol(n.managedApplicationProtocol())
+	if core.WALIdentity() != adoption.WALIdentity || core.Tip() < adoption.Tip {
 		return fmt.Errorf("prepared WAL continuity mismatch")
 	}
-	if err := verifyAdoptedWALBase(core, adoption); err != nil {
+	if core.CompactionFloor() <= adoption.Tip {
+		prefix, ok := core.PrefixHash(adoption.Tip)
+		if !ok || prefix != adoption.PrefixHash {
+			return fmt.Errorf("prepared WAL continuity mismatch")
+		}
+	} else if !allowManagedCompaction {
+		return fmt.Errorf("prepared WAL continuity mismatch")
+	}
+	if err := verifyAdoptedWALBase(core, adoption, allowManagedCompaction); err != nil {
 		return err
 	}
 	openStage = ""
@@ -1814,18 +1822,28 @@ func (n *Node) verifyExistingManagedSQLBeforeOpen(ctx context.Context, core *que
 		return fmt.Errorf("managed SQLite tip %d is ahead of certified WAL tip %d; preserve existing data", appliedTip, core.Tip())
 	}
 	openStage = "adoption_sql_base_binding"
-	if adoption.BaseSeal != nil {
+	allowManagedCompaction := isManagedAppendOnlyProtocol(n.managedApplicationProtocol())
+	adoptionBase := adoptionBaseSlot(adoption)
+	var verifySeal *quepaxa.CheckpointSeal
+	if allowManagedCompaction && floor > adoptionBase {
+		compactedSeal, _, ok := verifiedCompactedAppendOnlySeal(core)
+		if !ok {
+			return fmt.Errorf("managed SQLite verification base differs from adopted WAL")
+		}
+		verifySeal = &compactedSeal
+	} else if adoption.BaseSeal != nil {
 		base, root, ok := core.RecoveryRoot()
 		prefix, prefixOK := core.PrefixHash(adoption.BaseSeal.Index)
 		if !ok || base != floor || base != adoption.BaseSeal.Index || root != adoption.BaseSeal.RootHash || !prefixOK || prefix != adoption.BaseSeal.PrefixHash {
 			return fmt.Errorf("managed SQLite verification base differs from adopted WAL")
 		}
+		verifySeal = adoption.BaseSeal
 	} else if floor != 0 {
 		openStage = "adoption_sql_base_missing"
 		return fmt.Errorf("managed SQLite verification has no checkpoint for WAL floor %d", floor)
 	}
 	openStage = "adoption_sql_adopted_prefix"
-	if quepaxa.Slot(appliedTip) > adoption.Tip {
+	if quepaxa.Slot(appliedTip) > adoption.Tip && floor <= adoption.Tip {
 		adoptedPrefix, ok := core.PrefixHash(adoption.Tip)
 		if core.Tip() < adoption.Tip || !ok || adoptedPrefix != adoption.PrefixHash {
 			return fmt.Errorf("managed SQLite verification WAL does not extend adopted prefix")
@@ -1851,7 +1869,7 @@ func (n *Node) verifyExistingManagedSQLBeforeOpen(ctx context.Context, core *que
 		}
 	}()
 	var checkpointFiles []materializer.CheckpointFile
-	if adoption.BaseSeal != nil {
+	if verifySeal != nil {
 		clusterPrefix := path.Join(n.config.ObjStorePrefix, string(n.config.ClusterID))
 		cacheDir := filepath.Join(tmp, "checkpoint-cache")
 		openStage = "adoption_sql_cache_create"
@@ -1864,8 +1882,8 @@ func (n *Node) verifyExistingManagedSQLBeforeOpen(ctx context.Context, core *que
 			return err
 		}
 		openStage = "adoption_sql_root_open"
-		root, err := manager.OpenRoot(ctx, uint64(adoption.BaseSeal.Index), adoption.BaseSeal.RootHash)
-		if err != nil || root.Hash != adoption.BaseSeal.StateHash {
+		root, err := manager.OpenRoot(ctx, uint64(verifySeal.Index), verifySeal.RootHash)
+		if err != nil || root.Hash != verifySeal.StateHash {
 			if err == nil {
 				openStage = "adoption_sql_root_state_hash"
 				err = fmt.Errorf("checkpoint state hash differs from adopted seal")
@@ -1878,7 +1896,7 @@ func (n *Node) verifyExistingManagedSQLBeforeOpen(ctx context.Context, core *que
 			return err
 		}
 		openStage = "adoption_sql_checkpoint_download"
-		files, err := manager.DownloadRootFiles(ctx, uint64(adoption.BaseSeal.Index), adoption.BaseSeal.RootHash, checkpointDir)
+		files, err := manager.DownloadRootFiles(ctx, uint64(verifySeal.Index), verifySeal.RootHash, checkpointDir)
 		if err != nil {
 			return fmt.Errorf("download adopted SQL checkpoint: %w", err)
 		}
@@ -2010,7 +2028,7 @@ func (n *Node) newManagedStartupBucket(ctx context.Context) (*objectstore.Metere
 		ServiceAccount: n.config.ObjStoreServiceAccount, AzureTenantID: n.config.ObjStoreAzureTenantID,
 		AzureClientID: n.config.ObjStoreAzureClientID, AzureClientSecret: n.config.ObjStoreAzureClientSecret,
 		AzureStorageAccount: n.config.ObjStoreAzureStorageAccount, AzureStorageAccountKey: n.config.ObjStoreAzureStorageAccountKey,
-		AzureConnectionString: n.config.ObjStoreAzureConnectionString,
+		AzureConnectionString: n.config.ObjStoreAzureConnectionString, AzureUserAssignedID: n.config.ObjStoreAzureUserAssignedID,
 	}, finalPrefix)
 }
 
@@ -2026,8 +2044,50 @@ func loadPreparedAdoption(name string) (preparedAdoption, error) {
 	return adoption, nil
 }
 
-func verifyAdoptedWALBase(core *quepaxa.Core, adoption preparedAdoption) error {
+func adoptionBaseSlot(adoption preparedAdoption) quepaxa.Slot {
 	if adoption.BaseSeal == nil {
+		return 0
+	}
+	return adoption.BaseSeal.Index
+}
+
+// verifiedCompactedAppendOnlySeal confirms that a locally compacted WAL floor
+// is backed by a matching quorum-certified QCKP decision in the retained suffix.
+func verifiedCompactedAppendOnlySeal(core *quepaxa.Core) (quepaxa.CheckpointSeal, quepaxa.DecidedValue, bool) {
+	if core == nil {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	base, root, ok := core.RecoveryRoot()
+	if !ok || base == 0 || base != core.CompactionFloor() || root == ([32]byte{}) {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	prefix, prefixOK := core.PrefixHash(base)
+	if !prefixOK || prefix == ([32]byte{}) {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	decision, hasSeal := core.RecoverySealDecision()
+	if !hasSeal || decision.Slot <= base {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	seal, isSeal, err := quepaxa.DecodeCheckpointSeal(decision.Value)
+	if err != nil || !isSeal {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	if seal.Index != base || seal.RootHash != root || seal.PrefixHash != prefix || seal.GenerationAnchorHash != core.GenerationAnchorHash() {
+		return quepaxa.CheckpointSeal{}, quepaxa.DecidedValue{}, false
+	}
+	return seal, decision, true
+}
+
+func verifyAdoptedWALBase(core *quepaxa.Core, adoption preparedAdoption, allowManagedCompaction bool) error {
+	if allowManagedCompaction && core.CompactionFloor() > adoptionBaseSlot(adoption) {
+		if adoption.BaseSeal != nil && adoption.BaseDecision == nil {
+			return fmt.Errorf("prepared checkpoint decision is missing")
+		}
+		if _, _, ok := verifiedCompactedAppendOnlySeal(core); !ok {
+			return fmt.Errorf("prepared WAL checkpoint base mismatch")
+		}
+	} else if adoption.BaseSeal == nil {
 		if core.CompactionFloor() != 0 {
 			return fmt.Errorf("prepared WAL has an unrecorded checkpoint base")
 		}
@@ -2107,7 +2167,7 @@ func (n *Node) verifyManagedPreparedRestore(ctx context.Context, prepared *recov
 	} else if uint64(view.Base()) != n.material.Tip() {
 		return preparedAdoption{}, fmt.Errorf("prepared SQLite does not match restored checkpoint index")
 	}
-	if err := verifyAdoptedWALBase(n.core, adoption); err != nil {
+	if err := verifyAdoptedWALBase(n.core, adoption, false); err != nil {
 		return preparedAdoption{}, err
 	}
 	return adoption, nil
@@ -2117,14 +2177,33 @@ func (n *Node) verifyManagedAdoptionAfterOpen(ctx context.Context, adoption prep
 	if n == nil || n.core == nil || n.material == nil || !n.opened.Load() || n.core.WALIdentity() != adoption.WALIdentity {
 		return fmt.Errorf("managed adoption WAL is not open")
 	}
-	prefix, ok := n.core.PrefixHash(adoption.Tip)
-	if n.core.Tip() < adoption.Tip || !ok || prefix != adoption.PrefixHash {
+	allowManagedCompaction := isManagedAppendOnlyProtocol(n.managedApplicationProtocol())
+	if n.core.Tip() < adoption.Tip {
 		return fmt.Errorf("managed adoption certified prefix changed after open")
 	}
-	if err := verifyAdoptedWALBase(n.core, adoption); err != nil {
+	if n.core.CompactionFloor() <= adoption.Tip {
+		prefix, ok := n.core.PrefixHash(adoption.Tip)
+		if !ok || prefix != adoption.PrefixHash {
+			return fmt.Errorf("managed adoption certified prefix changed after open")
+		}
+	} else if !allowManagedCompaction {
+		return fmt.Errorf("managed adoption certified prefix changed after open")
+	}
+	if err := verifyAdoptedWALBase(n.core, adoption, allowManagedCompaction); err != nil {
 		return err
 	}
-	if adoption.BaseSeal != nil {
+	if allowManagedCompaction && n.core.CompactionFloor() > adoptionBaseSlot(adoption) {
+		if n.checkpoints == nil {
+			return fmt.Errorf("managed adoption checkpoint verifier is unavailable")
+		}
+		seal, decision, ok := verifiedCompactedAppendOnlySeal(n.core)
+		if !ok {
+			return fmt.Errorf("revalidate managed checkpoint base: missing certified recovery seal")
+		}
+		if err := n.core.ValidateCheckpointBase(ctx, seal, decision); err != nil {
+			return fmt.Errorf("revalidate managed checkpoint base: %w", err)
+		}
+	} else if adoption.BaseSeal != nil {
 		if n.checkpoints == nil || adoption.BaseDecision == nil {
 			return fmt.Errorf("managed adoption checkpoint verifier is unavailable")
 		}
@@ -2154,7 +2233,7 @@ func (n *Node) replayAdoptedCertifiedSuffix(ctx context.Context, adoption prepar
 	if n == nil || n.core == nil || n.material == nil || !n.opened.Load() || n.core.WALIdentity() != adoption.WALIdentity {
 		return fmt.Errorf("managed adopted suffix is unavailable")
 	}
-	if err := verifyAdoptedWALBase(n.core, adoption); err != nil {
+	if err := verifyAdoptedWALBase(n.core, adoption, isManagedAppendOnlyProtocol(n.managedApplicationProtocol())); err != nil {
 		return err
 	}
 	through := n.core.Tip()

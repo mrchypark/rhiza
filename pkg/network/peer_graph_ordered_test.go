@@ -117,7 +117,7 @@ func TestQUICLearnedGraphRemoteCancellation(t *testing.T) {
 	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{
 		MinVersion: tls.VersionTLS13, NextProtos: []string{peerALPN},
 		Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequestClientCert,
-	}, newPeerQUICConfig(peerIdleTimeout))
+	}, newPeerQUICConfig(peerIdleTimeout()))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1956,12 +1956,30 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 		n.checkpointer.ConfigurePublication(
 			func() bool {
 				seal, ok, err := core.LatestCheckpointSeal()
-				return core.IsVoter() && err == nil && (!ok || material.Tip() > uint64(seal.Index))
+				tip := material.Tip()
+				if !core.IsVoter() || err != nil || (ok && tip <= uint64(seal.Index)) {
+					return false
+				}
+				if n.config.EnableReconfiguration {
+					if _, pending := core.PendingReconfiguration(); pending {
+						return false
+					}
+					if _, err := core.CheckpointMembership(quepaxa.Slot(tip)); err != nil {
+						return false
+					}
+				}
+				return true
 			},
 			func(ctx context.Context, root *checkpoint.Checkpoint) error {
+				if err := n.checkpoints.ValidatePublisherClaim(ctx, string(core.NodeID()), root.Index, root.RootHash); err != nil {
+					return err
+				}
+				if root.Index <= uint64(core.CompactionFloor()) {
+					return fmt.Errorf("%w: checkpoint index %d is at or below compaction floor %d", checkpoint.ErrStaleCheckpoint, root.Index, core.CompactionFloor())
+				}
 				prefix, ok := core.PrefixHash(quepaxa.Slot(root.Index))
 				if !ok {
-					return fmt.Errorf("checkpoint prefix %d is unavailable", root.Index)
+					return fmt.Errorf("%w: checkpoint prefix %d is unavailable", checkpoint.ErrStaleCheckpoint, root.Index)
 				}
 				order, following, err := core.CheckpointLeaderOrders(quepaxa.Slot(root.Index))
 				if err != nil {
@@ -1975,12 +1993,12 @@ func (n *Node) openInternal(ctx context.Context, enroll bool, prelocked *qlog.Lo
 				if n.config.EnableReconfiguration {
 					history, err := core.CheckpointMembership(quepaxa.Slot(root.Index))
 					if err != nil {
-						return err
+						return fmt.Errorf("%w: %v", checkpoint.ErrStaleCheckpoint, err)
 					}
 					seal.Membership = &history
 				}
-				if err := n.checkpoints.ValidatePublisherClaim(ctx, string(core.NodeID()), root.Index, root.RootHash); err != nil {
-					return err
+				if prior, hash, exists := core.LatestPreparedCheckpoint(); exists && (prior > seal.Index || (prior == seal.Index && hash != seal.RootHash)) {
+					return fmt.Errorf("%w: checkpoint index %d conflicts with prepared fence %d", checkpoint.ErrStaleCheckpoint, seal.Index, prior)
 				}
 				if err := core.PrepareCheckpoint(ctx, seal); err != nil {
 					return err

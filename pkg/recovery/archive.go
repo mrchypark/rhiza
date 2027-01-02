@@ -47,8 +47,6 @@ func optimisticCASBackoff(retry int) time.Duration {
 	return base + jitter
 }
 
-var archiveSyncTimeout = 5 * time.Minute
-
 var (
 	ErrArchiveClosed = errors.New("archive manager is closed")
 	ErrArchiveBusy   = errors.New("archive maintenance is active")
@@ -1144,7 +1142,7 @@ func (m *Manager) flushBatch(batch *syncBatch, core source) {
 		if tip := core.Tip(); tip > target {
 			target = tip
 		}
-		ctx, cancel := context.WithTimeout(m.ctx, archiveSyncTimeout)
+		ctx, cancel := context.WithTimeout(m.ctx, archiveSyncTimeoutDuration())
 		batch.err = m.syncNowBatch(ctx, core, target, batch)
 		cancel()
 	}

@@ -387,6 +387,7 @@ func (c *Core) evictColdDecisionsLocked() {
 		for root, seal := range c.sealedRoots {
 			if seal.Index < latestSeal.Index && seal.DecisionSlot <= c.evictedThrough && root != c.floorRoot && c.preparedCheckpoints[seal.Index] != root {
 				delete(c.sealedRoots, root)
+				delete(c.earliestSealSlot, root)
 				if seal.Index != c.floor && seal.Index%coldPrefixStride != 0 && c.preparedCheckpoints[seal.Index] == ([32]byte{}) {
 					protected := false
 					for _, remaining := range c.sealedRoots {

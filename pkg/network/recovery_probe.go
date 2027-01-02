@@ -57,7 +57,7 @@ func (s *Server) handleRecoveryProbe(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound, "not_a_voter", "not a voter")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), recoveryStatusTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), recoveryStatusTimeout())
 	defer cancel()
 	release, err := s.acquireRead(ctx, false)
 	if err != nil {

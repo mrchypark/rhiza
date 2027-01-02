@@ -185,7 +185,7 @@ func startPeerServer(ctx context.Context, server *Server, members []quepaxa.Memb
 		// peer token. Requesting (not requiring) it keeps the admin-token
 		// read-only sync path working for clients without a peer identity.
 		ClientAuth: tls.RequestClientCert,
-	}, newPeerQUICConfig(peerIdleTimeout))
+	}, newPeerQUICConfig(peerIdleTimeout()))
 	if err != nil {
 		return nil, err
 	}
@@ -342,9 +342,10 @@ func (s *PeerServer) serveStream(conn *quic.Conn, stream *quic.Stream) {
 			}
 			ctx := stream.Context()
 			if request.Operation == peerfb.OperationPrepareCheckpoint || request.Operation == peerfb.OperationPreVerifyCheckpoint {
-				_ = stream.SetDeadline(time.Now().Add(checkpointPrepareTimeout))
+				prepareTimeout := checkpointPrepareTimeout()
+				_ = stream.SetDeadline(time.Now().Add(prepareTimeout))
 				var cancelRPC context.CancelFunc
-				ctx, cancelRPC = context.WithTimeout(ctx, checkpointPrepareTimeout)
+				ctx, cancelRPC = context.WithTimeout(ctx, prepareTimeout)
 				defer cancelRPC()
 			} else if request.Operation == peerfb.OperationRecord {
 				var cancelRPC context.CancelFunc

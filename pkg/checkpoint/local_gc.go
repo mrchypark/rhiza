@@ -54,7 +54,7 @@ func (m *Manager) WithBoundedLocalOperation(ctx context.Context, work func(conte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	opCtx := context.WithValue(ctx, localOperationKey{}, &localOperation{request: ctx, timeout: localRPCTimeout})
+	opCtx := context.WithValue(ctx, localOperationKey{}, &localOperation{request: ctx, timeout: localRPCTimeoutDuration()})
 	return work(opCtx)
 }
 
@@ -124,7 +124,7 @@ func (m *Manager) withLocalMaintenanceContextOnce(ctx context.Context, work func
 		return err
 	}
 	requestCtx := ctx
-	admission := &localOperation{request: context.WithoutCancel(ctx), timeout: localRPCTimeout}
+	admission := &localOperation{request: context.WithoutCancel(ctx), timeout: localRPCTimeoutDuration()}
 	ctx = context.WithValue(context.WithoutCancel(ctx), localOperationKey{}, admission)
 	controlVersion := types.LocalArchiveFormatVersion
 	gate := NewManager(LocalBucket(m.bucket), m.prefix, "", m.configID)
@@ -170,7 +170,7 @@ func (m *Manager) withLocalMaintenanceContextOnce(ctx context.Context, work func
 		return fmt.Errorf("Local maintenance readback mismatch")
 	}
 	var workErr error
-	operation := &localOperation{request: requestCtx, timeout: localRPCTimeout}
+	operation := &localOperation{request: requestCtx, timeout: localRPCTimeoutDuration()}
 	ctx = context.WithValue(ctx, localOperationKey{}, operation)
 	if requestCtx.Err() == nil {
 		workErr = work(ctx)

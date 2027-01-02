@@ -87,7 +87,8 @@ func RecoverApplicationEvidence(ctx context.Context, bucket objstore.Bucket, tar
 	}
 
 	// Pin the immutable checkpoint root.
-	pin, err := PinGenerationAnchor(ctx, bucket, targetPrefix, "recovery-evidence-"+shortHash(anchor.OperationID), forkLease)
+	lease := forkLeaseDuration()
+	pin, err := PinGenerationAnchor(ctx, bucket, targetPrefix, "recovery-evidence-"+shortHash(anchor.OperationID), lease)
 	if err != nil {
 		return ApplicationEvidence{}, fmt.Errorf("pin generation anchor: %w", err)
 	}
@@ -185,7 +186,7 @@ func RecoverApplicationEvidence(ctx context.Context, bucket objstore.Bucket, tar
 	}
 	// Final lease renewal proves the pin was still valid; any race between
 	// goroutine stop and this check is caught by the error path.
-	if err := pin.Renew(parentCtx, forkLease); err != nil {
+	if err := pin.Renew(parentCtx, lease); err != nil {
 		return ApplicationEvidence{}, fmt.Errorf("recovery pin lease expired: %w", err)
 	}
 

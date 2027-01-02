@@ -11,8 +11,6 @@ import (
 	"github.com/thanos-io/objstore"
 )
 
-var localRPCTimeout = 30 * time.Second
-
 type localOperationKey struct{}
 type localReadbackKey struct{}
 
@@ -23,7 +21,7 @@ func LocalReadbackContext(ctx context.Context) (context.Context, context.CancelF
 		return ctx, func() {}
 	}
 	// Retain the RPC retry allowance, shared across Get, body, Close and Attributes.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localRPCTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localRPCTimeoutDuration())
 	return context.WithValue(ctx, localReadbackKey{}, true), cancel
 }
 
@@ -226,7 +224,7 @@ func (r *localRPCReader) Close() error {
 	r.cancel()
 	done := make(chan error, 1)
 	go func() { done <- r.ReadCloser.Close() }()
-	timer := time.NewTimer(localRPCTimeout)
+	timer := time.NewTimer(localRPCTimeoutDuration())
 	defer timer.Stop()
 	var completionDone <-chan struct{}
 	if readback, _ := r.completion.Value(localReadbackKey{}).(bool); readback {

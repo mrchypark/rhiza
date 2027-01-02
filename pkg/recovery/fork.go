@@ -70,8 +70,6 @@ type forkIntent struct {
 	Reconfiguration      bool     `json:"reconfiguration,omitempty"`
 }
 
-var forkLease = 10 * time.Minute
-
 // Fork copies a verified, pinned archive generation and its recovery
 // checkpoint into an isolated target prefix. The caller must fence every old
 // writer before calling it and must not start the target until it returns.
@@ -131,7 +129,8 @@ func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (For
 		return ForkResult{}, ErrArchiveHeadMissing
 	}
 	owner := "fork-" + shortHash(options.OperationID)
-	snapshot, err := source.BeginRecoverySnapshot(ctx, owner, forkLease)
+	lease := forkLeaseDuration()
+	snapshot, err := source.BeginRecoverySnapshot(ctx, owner, lease)
 	if err != nil {
 		return ForkResult{}, fmt.Errorf("pin source archive: %w", err)
 	}
@@ -155,7 +154,7 @@ func Fork(ctx context.Context, bucket objstore.Bucket, options ForkOptions) (For
 		if err := sourceCheckpoint.Verify(ctx, root.Index, root.RootHash, seal.StateHash); err != nil {
 			return ForkResult{}, fmt.Errorf("verify source checkpoint: %w", err)
 		}
-		rootPin, err = sourceCheckpoint.PinRecoveryRoot(ctx, root, owner, forkLease)
+		rootPin, err = sourceCheckpoint.PinRecoveryRoot(ctx, root, owner, lease)
 		if err != nil {
 			return ForkResult{}, fmt.Errorf("pin source checkpoint: %w", err)
 		}
@@ -286,7 +285,7 @@ func forkAnchoredGeneration(ctx context.Context, bucket objstore.Bucket, options
 	if source.headCAS == nil {
 		return ForkResult{}, ErrArchiveHeadMissing
 	}
-	snapshot, err := source.BeginRecoverySnapshot(ctx, "fork-"+shortHash(options.OperationID), forkLease)
+	snapshot, err := source.BeginRecoverySnapshot(ctx, "fork-"+shortHash(options.OperationID), forkLeaseDuration())
 	if err != nil {
 		return ForkResult{}, err
 	}
@@ -340,7 +339,8 @@ func newForkEvidenceGuard(ctx context.Context, snapshot *RecoverySnapshot, root 
 	g := &forkEvidenceGuard{ctx: work, cancel: cancel, done: make(chan struct{}), snapshot: snapshot, root: root}
 	go func() {
 		defer close(g.done)
-		ticker := time.NewTicker(forkLease / 3)
+		lease := forkLeaseDuration()
+		ticker := time.NewTicker(lease / 3)
 		defer ticker.Stop()
 		for {
 			select {
@@ -349,10 +349,10 @@ func newForkEvidenceGuard(ctx context.Context, snapshot *RecoverySnapshot, root 
 			case <-ticker.C:
 				var err error
 				if g.snapshot != nil {
-					err = g.snapshot.Renew(work, forkLease)
+					err = g.snapshot.Renew(work, lease)
 				}
 				if err == nil && g.root != nil {
-					err = g.root.Renew(work, forkLease)
+					err = g.root.Renew(work, lease)
 				}
 				if err != nil {
 					g.mu.Lock()
@@ -434,7 +434,7 @@ func verifyCachedForkResult(ctx context.Context, bucket objstore.Bucket, targetP
 	if err := target.Load(ctx); err != nil {
 		return err
 	}
-	snapshot, err := target.BeginRecoverySnapshot(ctx, "fork-verify-"+shortHash(operationID), forkLease)
+	snapshot, err := target.BeginRecoverySnapshot(ctx, "fork-verify-"+shortHash(operationID), forkLeaseDuration())
 	if err != nil {
 		return err
 	}

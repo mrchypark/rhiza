@@ -444,10 +444,10 @@ func reconcileGuardSourceDeploymentReplicas(ctx context.Context, k *Kubernetes, 
 	if rawReplicas == nil || depReplicas <= 0 || stage.matchesDeployment(len(expectedIDs), depReplicas) {
 		return false, nil
 	}
-	wantReplicas := int64(len(expectedIDs))
-	if stage.scale != nil && int(stage.scale.step.From) == len(expectedIDs) && stage.scale.step.To > 0 {
-		wantReplicas = int64(stage.scale.step.To)
+	if _, hasLearner := stage.scale.enrolledLearner(expectedIDs); hasLearner {
+		return false, nil
 	}
+	wantReplicas := int64(len(expectedIDs))
 	scalePath := depPath + "/scale"
 	scaleObj := object{
 		"apiVersion": "autoscaling/v1",

@@ -2,8 +2,34 @@ package quepaxa
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 )
+
+const defaultFrozenRecoveryTimeout = 500 * time.Millisecond
+
+var (
+	activeMaxRetainedDecisionSlots atomic.Int64
+	activeFrozenRecoveryTimeout    atomic.Int64
+)
+
+func init() {
+	activeFrozenRecoveryTimeout.Store(int64(defaultFrozenRecoveryTimeout))
+}
+
+func maxRetainedDecisionSlots() int {
+	if v := int(activeMaxRetainedDecisionSlots.Load()); v > 0 {
+		return v
+	}
+	return DefaultMaxRetainedDecisionSlots
+}
+
+func frozenRecoveryTimeoutDuration() time.Duration {
+	if v := activeFrozenRecoveryTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultFrozenRecoveryTimeout
+}
 
 // Tuning configures consensus memory bounds and recovery timeouts.
 type Tuning struct {
@@ -20,10 +46,10 @@ func ConfigureTuning(t Tuning) error {
 		return fmt.Errorf("frozen_recovery_timeout %s out of range [10ms, 1m]", t.FrozenRecoveryTimeout)
 	}
 	if t.MaxRetainedDecisionSlots > 0 {
-		DefaultMaxRetainedDecisionSlots = t.MaxRetainedDecisionSlots
+		activeMaxRetainedDecisionSlots.Store(int64(t.MaxRetainedDecisionSlots))
 	}
 	if t.FrozenRecoveryTimeout > 0 {
-		frozenRecoveryTimeout = t.FrozenRecoveryTimeout
+		activeFrozenRecoveryTimeout.Store(int64(t.FrozenRecoveryTimeout))
 	}
 	return nil
 }

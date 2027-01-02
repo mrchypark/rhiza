@@ -49,8 +49,23 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 	}()
 	lastRenew := time.Time{}
 	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		timeouts := operatorTimeouts()
 		attemptStart := time.Now()
-		acquired, err := renewOperatorLease(ctx, kube, base, path, leaseName, identity)
+		var renewCtx context.Context
+		var renewCancel context.CancelFunc
+		if leaderCancel != nil {
+			renewCtx, renewCancel = context.WithDeadline(ctx, lastRenew.Add(timeouts.RenewDeadline))
+		} else {
+			renewCtx, renewCancel = context.WithTimeout(ctx, timeouts.RenewDeadline)
+		}
+		acquired, err := renewOperatorLease(renewCtx, kube, base, path, leaseName, identity)
+		renewCancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			log.Printf("operator leader election renew error: %v", err)
 		}
@@ -62,7 +77,7 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 				leaderDone = make(chan error, 1)
 				go func() { leaderDone <- leader(leaderCtx) }()
 			}
-		} else if leaderCancel != nil && ((err == nil && !acquired) || (err != nil && time.Since(lastRenew) >= operatorTimeouts().RenewDeadline)) {
+		} else if leaderCancel != nil && ((err == nil && !acquired) || (err != nil && time.Since(lastRenew) >= timeouts.RenewDeadline)) {
 			leaderCancel()
 			<-leaderDone
 			leaderCancel = nil
@@ -80,7 +95,20 @@ func RunLeaderElection(ctx context.Context, kube *Kubernetes, identity, leaseNam
 			default:
 			}
 		}
-		timer := time.NewTimer(operatorTimeouts().RetryPeriod)
+		wait := timeouts.RetryPeriod
+		if leaderCancel != nil {
+			remaining := time.Until(lastRenew.Add(timeouts.RenewDeadline))
+			if remaining <= 0 {
+				leaderCancel()
+				<-leaderDone
+				leaderCancel = nil
+				return fmt.Errorf("operator lost leadership: renew deadline exceeded")
+			}
+			if remaining < wait {
+				wait = remaining
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -117,13 +145,16 @@ func renewOperatorLease(ctx context.Context, kube *Kubernetes, base, path, name,
 		return false, fmt.Errorf("invalid operator Lease identity")
 	}
 	now := time.Now().UTC()
-	renew, err := time.Parse(time.RFC3339Nano, lease.Spec.RenewTime)
-	if err != nil {
-		return false, fmt.Errorf("invalid operator Lease renewTime")
-	}
-	duration := time.Duration(lease.Spec.LeaseDurationSeconds) * time.Second
 	held := lease.Spec.HolderIdentity == identity
-	expired := lease.Spec.HolderIdentity == "" || duration <= 0 || now.After(renew.Add(duration))
+	expired := lease.Spec.HolderIdentity == ""
+	if !expired {
+		renew, err := time.Parse(time.RFC3339Nano, lease.Spec.RenewTime)
+		if err != nil {
+			return false, fmt.Errorf("invalid operator Lease renewTime")
+		}
+		duration := time.Duration(lease.Spec.LeaseDurationSeconds) * time.Second
+		expired = duration <= 0 || now.After(renew.Add(duration))
+	}
 	if !held && !expired {
 		return false, nil
 	}

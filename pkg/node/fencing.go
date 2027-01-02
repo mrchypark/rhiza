@@ -27,12 +27,18 @@ func (n *Node) TerminalDrain(ctx context.Context, expected network.TerminalDrain
 	n.terminalMu.Lock()
 	identity := n.terminalIdentity
 	if n.terminalDone == nil {
+		if !n.membershipWorkMu.TryLock() {
+			n.terminalMu.Unlock()
+			return TerminalDrainResult{}, fmt.Errorf("node shutdown or membership work is already in progress")
+		}
 		if !n.shutdownMu.TryLock() {
+			n.membershipWorkMu.Unlock()
 			n.terminalMu.Unlock()
 			return TerminalDrainResult{}, fmt.Errorf("node shutdown is already in progress")
 		}
 		if !n.opened.Load() || n.core == nil || n.bucket == nil || n.config == nil {
 			n.shutdownMu.Unlock()
+			n.membershipWorkMu.Unlock()
 			n.terminalMu.Unlock()
 			return TerminalDrainResult{}, fmt.Errorf("terminal drain requires a live engine with a lifetime mutation tracker")
 		}
@@ -41,6 +47,7 @@ func (n *Node) TerminalDrain(ctx context.Context, expected network.TerminalDrain
 	if expected.ClusterID == "" || expected.NodeID == "" || expected.WALIdentity == "" || expected != identity {
 		if n.terminalDone == nil {
 			n.shutdownMu.Unlock()
+			n.membershipWorkMu.Unlock()
 		}
 		n.terminalMu.Unlock()
 		return TerminalDrainResult{}, fmt.Errorf("terminal drain identity mismatch")
@@ -52,6 +59,7 @@ func (n *Node) TerminalDrain(ctx context.Context, expected network.TerminalDrain
 		n.terminalDone = make(chan struct{})
 		go func() {
 			defer close(n.terminalDone)
+			defer n.membershipWorkMu.Unlock()
 			defer n.shutdownMu.Unlock()
 			bucket := n.bucket
 			n.terminalErr = n.shutdownEngine(false)

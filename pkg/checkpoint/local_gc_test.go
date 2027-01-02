@@ -448,14 +448,15 @@ func TestLocalReadbackStreamSharesDeadline(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				request, stop := context.WithCancel(context.Background())
-				state := &localOperation{request: request, timeout: localRPCTimeout}
+				timeout := localRPCTimeoutDuration()
+				state := &localOperation{request: request, timeout: timeout}
 				ctx := context.WithValue(request, localOperationKey{}, state)
 				stop()
 				started := time.Now()
 				completion, cancel := LocalReadbackContext(ctx)
 				defer cancel()
 				deadline, ok := completion.Deadline()
-				if !ok || deadline.Sub(started) != localRPCTimeout || completion.Value(localOperationKey{}) != state || state.request != request || state.timeout != localRPCTimeout {
+				if !ok || deadline.Sub(started) != timeout || completion.Value(localOperationKey{}) != state || state.request != request || state.timeout != timeout {
 					t.Fatal("readback changed the caller state or RPC allowance")
 				}
 				release := make(chan struct{})
@@ -478,7 +479,7 @@ func TestLocalReadbackStreamSharesDeadline(t *testing.T) {
 					}
 				} else {
 					// Body errors may need Close too, but it cannot extend the total deadline.
-					if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != localRPCTimeout {
+					if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != timeout {
 						t.Fatalf("shared budget lost: elapsed=%v err=%v", time.Since(started), err)
 					}
 				}

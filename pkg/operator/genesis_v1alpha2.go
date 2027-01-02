@@ -254,7 +254,7 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 	err = s.Kube.Put(ctx, p+"/status", obj, &response)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
-		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %v", ErrV1Alpha2StatusConflict, err)
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %w", ErrV1Alpha2StatusConflict, err)
 	}
 	if err == nil {
 		if snap, e := s.snapshot(ref, response); e == nil && snap.resourceVersion != rv && sameJSON(snap.object["status"], statusRaw) {
@@ -266,6 +266,9 @@ func initializeV1Alpha2AuthorityWithPlan(ctx context.Context, s *V1Alpha2StatusS
 		if snap, e := s.snapshot(ref, live); e == nil && snap.resourceVersion != rv && sameJSON(snap.object["status"], statusRaw) {
 			return snap, nil
 		}
+	}
+	if err != nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: genesis update or readback could not establish the result: %w", ErrV1Alpha2StatusOutcomeUnknown, err)
 	}
 	return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: genesis update or readback could not establish the result", ErrV1Alpha2StatusOutcomeUnknown)
 }
