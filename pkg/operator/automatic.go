@@ -597,18 +597,28 @@ func expectedBootstrapCandidate(r *ClusterResource, sts object) bootstrapCandida
 
 func bootstrapTemplateInstalled(ctr object, r *ClusterResource) bool {
 	secretName := bootstrapSecretName(r)
-	found := false
-	peersCleared := false
+	var hasMembers, hasAdmin, hasPeerTokens, peersCleared bool
 	for _, raw := range list(ctr["env"]) {
 		entry := asObject(raw)
 		switch str(entry["name"]) {
 		case "RHIZA_CLUSTER_MEMBERS":
-			found = str(nested(entry, "valueFrom", "secretKeyRef", "name")) == secretName
+			hasMembers = entry["value"] == nil &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "name")) == secretName &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "key")) == "members"
+		case "RHIZA_ADMIN_TOKEN":
+			hasAdmin = entry["value"] == nil &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "name")) == secretName &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "key")) == "admin"
+		case "RHIZA_PEER_TOKENS":
+			hasPeerTokens = entry["value"] == nil &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "name")) == secretName &&
+				str(nested(entry, "valueFrom", "secretKeyRef", "key")) == "peer_tokens"
 		case "RHIZA_PEER_TOKEN":
-			peersCleared = str(entry["value"]) == ""
+			val, isStr := entry["value"].(string)
+			peersCleared = entry["valueFrom"] == nil && (entry["value"] == nil || (isStr && val == ""))
 		}
 	}
-	return found && peersCleared
+	return hasMembers && hasAdmin && hasPeerTokens && peersCleared
 }
 
 func (c *Controller) installBootstrapCredentials(ctx context.Context, r *ClusterResource, sts, ctr object) error {
@@ -644,12 +654,10 @@ func (c *Controller) reconcileBootstrap(ctx context.Context, r *ClusterResource,
 	if err != nil {
 		return false, "", err
 	}
-	if len(pods) != 0 {
-		return false, "", fmt.Errorf("fresh bootstrap refuses to start while writer Pods already exist")
-	}
 	templateInstalled := bootstrapTemplateInstalled(ctr, r)
-	if !templateInstalled && int(number(nested(sts, "spec", "replicas"))) != 0 {
-		return false, "", fmt.Errorf("fresh bootstrap requires replicas=0 until credentials and template are installed; observed %d", number(nested(sts, "spec", "replicas")))
+	replicas := int(number(nested(sts, "spec", "replicas")))
+	if !templateInstalled && replicas != 0 {
+		return false, "", fmt.Errorf("fresh bootstrap requires replicas=0 until credentials and template are installed; observed %d", replicas)
 	}
 	key := c.bootstrapCandidateKey(r)
 	exists, err := c.Bucket.Exists(ctx, key)
@@ -658,6 +666,12 @@ func (c *Controller) reconcileBootstrap(ctx context.Context, r *ClusterResource,
 	}
 	expected := expectedBootstrapCandidate(r, sts)
 	if !exists {
+		if replicas != 0 || templateInstalled {
+			return false, "", fmt.Errorf("fresh bootstrap requires replicas=0 and uninstalled template before reservation")
+		}
+		if len(pods) != 0 {
+			return false, "", fmt.Errorf("fresh bootstrap refuses to start while writer Pods already exist")
+		}
 		if err := c.rejectRegisteredCluster(ctx, r.Spec.AdoptClusterID); err != nil {
 			return false, "", err
 		}
@@ -679,10 +693,48 @@ func (c *Controller) reconcileBootstrap(ctx context.Context, r *ClusterResource,
 			return false, "", fmt.Errorf("fresh bootstrap reservation differs from the current workload contract")
 		}
 	}
+	if templateInstalled {
+		bootstrapOp := &Resource{
+			Metadata: object{"uid": str(r.Metadata["uid"])},
+			Spec:     Spec{RecoveryID: r.Spec.LogicalID},
+			Status:   Status{Target: r.Spec.AdoptClusterID},
+		}
+		members, err := c.targetCredentials(ctx, bootstrapOp, bootstrapSecretName(r), nil)
+		if err != nil {
+			return false, "", fmt.Errorf("bootstrap credentials verification failed: %w", err)
+		}
+		sources, err := clusterMemberSources(r, sts, c.Kube.Namespace)
+		if err != nil {
+			return false, "", err
+		}
+		if len(members) != r.Spec.VoterCount || len(members) != len(sources) {
+			return false, "", fmt.Errorf("bootstrap credentials list %d voters but voterCount is %d", len(members), r.Spec.VoterCount)
+		}
+		wantByID := make(map[quepaxa.NodeID]quepaxa.Member, len(sources))
+		for _, src := range sources {
+			wantByID[src.ID] = src
+		}
+		for _, member := range members {
+			want, ok := wantByID[member.ID]
+			if !ok || member.URL != want.URL || member.PeerURL != want.PeerURL || member.LogURL != want.LogURL {
+				return false, "", fmt.Errorf("bootstrap credentials member %s does not match workload contract", member.ID)
+			}
+		}
+	}
+	if !templateInstalled || replicas == 0 {
+		if len(pods) != 0 {
+			return false, "", fmt.Errorf("fresh bootstrap refuses to start while writer Pods already exist")
+		}
+	}
 	if !templateInstalled {
 		current, currentCtr, err := c.writerFreeBootstrapTarget(ctx, r, sts)
 		if err != nil {
 			return false, "", err
+		}
+		if number(nested(current, "spec", "ordinals", "start")) != 0 ||
+			expectedBootstrapCandidate(r, current) != expected ||
+			bootstrapTemplateInstalled(currentCtr, r) {
+			return false, "", fmt.Errorf("fresh bootstrap write precondition changed: StatefulSet template drifted")
 		}
 		// Reservation commits before any write. The replica count and Pod list are
 		// checked again immediately before the write; the fresh resourceVersion on
@@ -694,10 +746,15 @@ func (c *Controller) reconcileBootstrap(ctx context.Context, r *ClusterResource,
 		}
 		return true, "bootstrap credentials installed; waiting for writer-free scale up", nil
 	}
-	if int(number(nested(sts, "spec", "replicas"))) == 0 {
-		current, _, err := c.writerFreeBootstrapTarget(ctx, r, sts)
+	if replicas == 0 {
+		current, currentCtr, err := c.writerFreeBootstrapTarget(ctx, r, sts)
 		if err != nil {
 			return false, "", err
+		}
+		if number(nested(current, "spec", "ordinals", "start")) != 0 ||
+			expectedBootstrapCandidate(r, current) != expected ||
+			!bootstrapTemplateInstalled(currentCtr, r) {
+			return false, "", fmt.Errorf("fresh bootstrap write precondition changed: StatefulSet template drifted")
 		}
 		asObject(current["spec"])["replicas"] = float64(r.Spec.VoterCount)
 		if err := c.Kube.Put(ctx, c.stsPath(r.Spec.StatefulSet), current, &current); err != nil {
@@ -705,8 +762,11 @@ func (c *Controller) reconcileBootstrap(ctx context.Context, r *ClusterResource,
 		}
 		return true, "bootstrap membership installed; starting voters", nil
 	}
-	if adopted {
+	if adopted && replicas == r.Spec.VoterCount {
 		return false, "", nil
+	}
+	if len(pods) != 0 {
+		return false, "", fmt.Errorf("fresh bootstrap refuses to start while writer Pods already exist")
 	}
 	return true, "bootstrap installed credentials but the workload is not exporting its bootstrap membership", nil
 }
@@ -1077,6 +1137,16 @@ func (c *Controller) observeAutomatic(ctx context.Context, r *ClusterResource, s
 			return obs, nil, err
 		}
 		state.Identities[ref.NodeID] = identity
+		for i := range state.Learners {
+			entry := &state.Learners[i]
+			if entry.SourceClusterID == state.ActiveClusterID && entry.Target.Pod == identity.Pod && entry.Target.PodUID == identity.PodUID && (entry.Target.WALIdentity == "" || entry.Target.WALIdentity == identity.WALIdentity) {
+				entry.Target.WALIdentity = identity.WALIdentity
+				entry.Target.NodeName = identity.NodeName
+				entry.Target.NodeUID = identity.NodeUID
+				entry.Target.ContainerID = identity.ContainerID
+				entry.Target.ImageID = identity.ImageID
+			}
+		}
 		statuses[ref.NodeID] = status
 		endpoint, err = podEndpoint(pod, r.Spec.Container, "/recovery/probe")
 		if err != nil {

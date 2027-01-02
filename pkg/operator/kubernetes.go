@@ -206,6 +206,29 @@ func (k *Kubernetes) DeleteDeployment(ctx context.Context, namespace, name, uid 
 	}, nil)
 }
 
+func (k *Kubernetes) DeleteService(ctx context.Context, namespace, name, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("Kubernetes deletion requires an exact UID")
+	}
+	if !validNamespace(namespace) || len(name) == 0 || len(name) > 253 {
+		return fmt.Errorf("Service deletion requires valid namespace and name")
+	}
+	for _, label := range strings.Split(name, ".") {
+		if !validNamespace(label) {
+			return fmt.Errorf("invalid Service deletion name")
+		}
+	}
+	if !k.deleteAllNamespaces && !k.deleteNamespaces[namespace] {
+		return fmt.Errorf("Service deletion namespace is not allowed")
+	}
+	apiPath := "/api/v1/namespaces/" + namespace + "/services/" + name
+	return k.request(ctx, http.MethodDelete, apiPath, object{
+		"apiVersion":    "v1",
+		"kind":          "DeleteOptions",
+		"preconditions": object{"uid": uid},
+	}, nil)
+}
+
 func (k *Kubernetes) DeletePodDisruptionBudget(ctx context.Context, namespace, name, uid string) error {
 	if uid == "" {
 		return fmt.Errorf("Kubernetes deletion requires an exact UID")
@@ -266,7 +289,10 @@ func (k *Kubernetes) request(ctx context.Context, method, apiPath string, value 
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+		_ = response.Body.Close()
+	}()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return &APIError{StatusCode: response.StatusCode}
 	}

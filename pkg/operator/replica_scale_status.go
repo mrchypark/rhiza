@@ -58,24 +58,30 @@ func (s V1Alpha2AdmissionSnapshot) ReplicaCheck() (V1Alpha2ReplicaCheck, bool, e
 // replica step recorded it, or the immutable initial roster before the first
 // completed step. Genesis bootstrap history remains separately available.
 func (s V1Alpha2StatusSnapshot) AppliedVoterIDs() ([]opcontract.NodeID, error) {
-	if s.repair != nil && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) > 0 {
-		// A terminal 1-Pod repair replaces OldNodeID without always rewriting
-		// status.appliedVoterIDs. When appliedVoterIDs is absent (before any
-		// scale step or matching appliedVoterCount) or an active replicaStep
-		// shares the repair's configID and appliedVoterIDs still lists the
-		// replaced voter at the same count, prefer the repair's certified roster.
-		if s.appliedVoterIDs == nil && len(s.repair.Plan.FinalVoterIDs) >= 3 &&
-			(s.appliedVoterCount == nil || len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount)) {
-			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
-			slices.Sort(ids)
-			return ids, nil
-		}
-		if s.replicaStep != nil && s.repair.Completion.ConfigID >= s.replicaStep.ConfigID &&
-			s.appliedVoterIDs != nil && len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) &&
-			slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
-			ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
-			slices.Sort(ids)
-			return ids, nil
+	if s.repair != nil && s.repair.Plan.Generation == s.authority.Generation && s.repair.Completion != nil && s.repair.Completion.Kind == "Terminal" && len(s.repair.Plan.FinalVoterIDs) > 0 {
+		seq := repairSequence(s.repair.Plan)
+		if seq == V1Alpha2RepairAddThenRemove || seq == V1Alpha2RepairRemoveThenAdd {
+			// A terminal 1-Pod replacement repair replaces OldNodeID without always
+			// rewriting status.appliedVoterIDs. When appliedVoterIDs is absent
+			// (before any scale step or matching appliedVoterCount) or an active
+			// replicaStep shares the repair's configID and appliedVoterIDs still
+			// lists the replaced voter at the same count, prefer the repair's
+			// certified roster. Scale sequences (Add/Leave) update appliedVoterIDs
+			// atomically in CommitV1Alpha2ReplicaStep and must not override
+			// AppliedVoterIDs while replicaStep is still active.
+			if s.appliedVoterIDs == nil && len(s.repair.Plan.FinalVoterIDs) >= 3 &&
+				(s.appliedVoterCount == nil || len(s.repair.Plan.FinalVoterIDs) == int(*s.appliedVoterCount)) {
+				ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
+				slices.Sort(ids)
+				return ids, nil
+			}
+			if (s.replicaStep == nil || s.repair.Completion.ConfigID >= s.replicaStep.ConfigID) &&
+				s.appliedVoterIDs != nil && len(s.appliedVoterIDs) == len(s.repair.Plan.FinalVoterIDs) &&
+				slices.Contains(s.appliedVoterIDs, s.repair.Plan.OldNodeID) {
+				ids := slices.Clone(s.repair.Plan.FinalVoterIDs)
+				slices.Sort(ids)
+				return ids, nil
+			}
 		}
 	}
 	if s.appliedVoterIDs != nil {
@@ -324,7 +330,7 @@ func validateV1Alpha2ReplicaRepairStep(s V1Alpha2AdmissionSnapshot, plan V1Alpha
 		}
 		return nil
 	}
-	if previous, ok := s.Repair(); ok && previous.Completion != nil && previous.Completion.ConfigID != step.ConfigID {
+	if previous, ok := s.Repair(); ok && previous.State == "Completed" && previous.Plan.Generation == step.Generation && previous.Completion != nil && previous.Completion.ConfigID > step.ConfigID {
 		return fmt.Errorf("completed replica step requires Host completion before another repair")
 	}
 	switch {
@@ -458,7 +464,9 @@ func AbandonV1Alpha2ReplicaStep(ctx context.Context, store *V1Alpha2StatusStore,
 	if replicaStepPending(old) {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("transition or pending write blocks replica step cancellation")
 	}
-	if repair, ok := old.Repair(); ok && repair.State != "Aborted" {
+	if repair, ok := old.Repair(); ok && (repair.State == "Closed" ||
+		(repair.State == "Completed" && repair.Plan.Generation == step.Generation &&
+			(repair.Completion == nil || repair.Completion.ConfigID > step.ConfigID || replicaStepTerminalMatches(step, repair, expected)))) {
 		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("replica step cancellation requires the repair to finish first")
 	}
 	return updateV1Alpha2AdmissionStatus(ctx, store, old, func(status, _ map[string]json.RawMessage) {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -367,6 +368,13 @@ func initializeManagedCandidate(ctx context.Context, kube *Kubernetes, ref V1Alp
 		if err := installSeedPin(ctx, kube, profile, target, anchorHash); err != nil {
 			return V1Alpha2StatusSnapshot{}, err
 		}
+		// Refresh Deployment RV after installSeedPin so status-only RV bumps
+		// during immutable rhiza-anchor-* ConfigMap creation do not abort
+		// genesis commit and leave an orphaned seed pin.
+		deploymentRV, err = refreshGuardCandidateRV(ctx, kube, ref, name, d.UID, d.Generation, deploymentRV)
+		if err != nil {
+			return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %v", ErrV1Alpha2BootstrapPending, err)
+		}
 	}
 	_, err = InitializeV1Alpha2AuthorityWithExpectedBootstrap(ctx, store, ref, name, c.Spec, d.UID, deploymentRV, assignment, bootstrap)
 	if err != nil {
@@ -469,6 +477,24 @@ func managedCandidateSpecMatches(raw, expected json.RawMessage) bool {
 		}
 	}
 	normalizeTmpVolume(pod, expectedPod)
+	normalizeTolerations := func(podObj map[string]json.RawMessage) {
+		raw, ok := podObj["tolerations"]
+		if !ok || len(bytes.TrimSpace(raw)) == 0 {
+			return
+		}
+		var list []json.RawMessage
+		if json.Unmarshal(raw, &list) != nil {
+			return
+		}
+		for i, item := range list {
+			list[i] = normalizeTolerationJSON(item)
+		}
+		if encoded, err := json.Marshal(list); err == nil {
+			podObj["tolerations"] = encoded
+		}
+	}
+	normalizeTolerations(pod)
+	normalizeTolerations(expectedPod)
 	expectedTemplate["spec"], _ = json.Marshal(expectedPod)
 	expectedSpec["template"], _ = json.Marshal(expectedTemplate)
 	expected, _ = json.Marshal(expectedSpec)
@@ -988,37 +1014,47 @@ func reconcileV1Alpha2ManagedCluster(ctx context.Context, kube *Kubernetes, ref 
 				ref.Namespace, ref.Name, ref.UID, profile.Service, guardClusterLabel, ref.UID, guardGenerationLabel)
 		}
 	}
+	var auxErrs []error
 	if err := ReconcileV1Alpha2ManagedProduction(ctx, kube, ref); err != nil {
-		return err
+		auxErrs = append(auxErrs, err)
 	}
 	if err := ReconcileV1Alpha2PartitionReaders(ctx, kube, ref, spec, profile); err != nil {
-		return err
+		auxErrs = append(auxErrs, err)
 	}
 	if appInitPending {
+		if len(auxErrs) > 0 {
+			return errors.Join(auxErrs...)
+		}
 		return ErrV1Alpha2ApplicationInitPending
 	}
+	var primaryErr error
 	if guardOK {
 		if err := reconcileGuardOnly(ctx, kube, ref, profile, snapshot, spec); err != nil {
-			return err
-		}
-		if guardRolloutPending(snapshot) {
-			return nil
-		}
-		if selected, err := guardSelected(ctx, kube, ref, profile); err != nil || !selected {
-			return err
-		}
-		if active, err := guardRecoveryActive(ctx, kube, ref, profile); err != nil {
-			return err
-		} else if active {
-			if snapshot.replicaStep == nil {
-				return nil
+			primaryErr = err
+		} else if !guardRolloutPending(snapshot) {
+			if selected, err := guardSelected(ctx, kube, ref, profile); err != nil {
+				primaryErr = err
+			} else if selected {
+				if active, err := guardRecoveryActive(ctx, kube, ref, profile); err != nil {
+					primaryErr = err
+				} else if active {
+					if snapshot.replicaStep != nil {
+						primaryErr = ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
+					}
+				} else if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
+					primaryErr = err
+				} else {
+					primaryErr = ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
+				}
 			}
-		} else if err := ReconcileV1Alpha2ManagedImageUpgrade(ctx, kube, ref, profile); err != nil {
-			return err
 		}
-		return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
+	} else {
+		primaryErr = ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
 	}
-	return ReconcileV1Alpha2ReplicaScale(ctx, &V1Alpha2StatusStore{Kube: kube}, ref)
+	if primaryErr != nil {
+		auxErrs = append(auxErrs, primaryErr)
+	}
+	return errors.Join(auxErrs...)
 }
 
 func runV1Alpha2Initialization(ctx context.Context, kube *Kubernetes, interval time.Duration, scan func() error) error {
@@ -1226,6 +1262,12 @@ func initializeV1Alpha2ListWithContext(ctx context.Context, kube *Kubernetes, re
 	pruneRetiredClusters(kube.Namespace, seenUID)
 	pruneAppInitPending(kube.Namespace, seenUID)
 	reconcileOne := func(ref V1Alpha2ClusterRef) {
+		defer func() {
+			if r := recover(); r != nil {
+				clearAppInitPending(ref.UID)
+				log.Printf("initializer cluster %s/%s panicked: %v\n%s", ref.Namespace, ref.Name, r, debug.Stack())
+			}
+		}()
 		rv := refRV[ref.UID]
 		if shouldSkipAppInitPending(ref.UID, rv, appInitPendingNow()) {
 			return

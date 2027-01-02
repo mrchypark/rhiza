@@ -194,8 +194,10 @@ func guardProbeRestarting(pod object) bool {
 	return str(nested(state, "terminated", "containerID")) != ""
 }
 
+var errGuardProbeInventoryChanged = errors.New("guard probe inventory changed")
+
 func matchGuardProbePods(verified, live []object) error {
-	invalid := fmt.Errorf("guard probe inventory changed")
+	invalid := errGuardProbeInventoryChanged
 	if len(live) != len(verified) {
 		return invalid
 	}

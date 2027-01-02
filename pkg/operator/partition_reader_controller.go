@@ -632,20 +632,25 @@ func partitionReaderOwnedBy(existing map[string]any, ref V1Alpha2ClusterRef) boo
 
 func pruneOrphanedPartitionReaders(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, desiredNames map[string]bool) error {
 	selector := url.QueryEscape(partitionReaderClusterLabel + "=" + ref.UID + "," + partitionReaderRoleLabel + "=" + partitionReaderRoleValue)
-	collections := []string{
-		"/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/deployments",
-		"/api/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/services",
+	type resourceCollection struct {
+		path      string
+		deleteObj func(context.Context, string, string, string) error
 	}
-	for _, collection := range collections {
+	collections := []resourceCollection{
+		{
+			path:      "/apis/apps/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/deployments",
+			deleteObj: kube.DeleteDeployment,
+		},
+		{
+			path:      "/api/v1/namespaces/" + url.PathEscape(ref.Namespace) + "/services",
+			deleteObj: kube.DeleteService,
+		},
+	}
+	for _, col := range collections {
 		var list struct {
-			Items []struct {
-				Metadata struct {
-					Name string `json:"name"`
-					UID  string `json:"uid"`
-				} `json:"metadata"`
-			} `json:"items"`
+			Items []map[string]any `json:"items"`
 		}
-		err := kube.Get(ctx, collection+"?labelSelector="+selector, &list)
+		err := kube.Get(ctx, col.path+"?labelSelector="+selector, &list)
 		if err != nil {
 			if apiNotFound(err) || (len(desiredNames) == 0 && apiForbidden(err)) {
 				continue
@@ -653,15 +658,17 @@ func pruneOrphanedPartitionReaders(ctx context.Context, kube *Kubernetes, ref V1
 			return err
 		}
 		for _, item := range list.Items {
-			if desiredNames[item.Metadata.Name] || item.Metadata.Name == "" || item.Metadata.UID == "" {
+			meta, _ := item["metadata"].(map[string]any)
+			name, _ := meta["name"].(string)
+			uid, _ := meta["uid"].(string)
+			ns, _ := meta["namespace"].(string)
+			if name == "" || uid == "" || desiredNames[name] || (ns != "" && ns != ref.Namespace) || meta["deletionTimestamp"] != nil {
 				continue
 			}
-			itemPath := collection + "/" + url.PathEscape(item.Metadata.Name)
-			delErr := kube.request(ctx, http.MethodDelete, itemPath, object{
-				"apiVersion":    "v1",
-				"kind":          "DeleteOptions",
-				"preconditions": object{"uid": item.Metadata.UID},
-			}, nil)
+			if !partitionReaderOwnedBy(item, ref) {
+				continue
+			}
+			delErr := col.deleteObj(ctx, ref.Namespace, name, uid)
 			if delErr != nil && !apiNotFound(delErr) {
 				return delErr
 			}

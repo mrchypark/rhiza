@@ -55,11 +55,28 @@ func guardRetainedVoterRestart(applied []opcontract.NodeID, r V1Alpha2RepairReco
 		!slices.Contains(applied, id) || !slices.Contains(r.Plan.FinalVoterIDs, id) || r.Plan.Replacement.NodeID == id {
 		return false
 	}
+	seq := repairSequence(r.Plan)
 	h := r.PreparedHandoff
+	sourceRoster := func() []opcontract.NodeID {
+		source := slices.Clone(r.Plan.FinalVoterIDs)
+		if seq != V1Alpha2RepairLeave {
+			source = slices.DeleteFunc(source, func(v opcontract.NodeID) bool { return v == r.Plan.Replacement.NodeID })
+		}
+		if seq != V1Alpha2RepairAdd {
+			source = append(source, r.Plan.OldNodeID)
+			slices.Sort(source)
+		}
+		return source
+	}
 	switch r.State {
 	case "Completed":
-		if r.Completion == nil || r.Completion.Kind != "Terminal" || !slices.Equal(applied, r.Completion.FinalVoterIDs) {
+		if r.Completion == nil || r.Completion.Kind != "Terminal" {
 			return false
+		}
+		if !slices.Equal(applied, r.Completion.FinalVoterIDs) {
+			if (seq != V1Alpha2RepairAdd && seq != V1Alpha2RepairLeave) || !slices.Equal(applied, sourceRoster()) {
+				return false
+			}
 		}
 	case "Closed", "Aborted":
 		if r.State == "Aborted" && (r.Completion == nil || r.Completion.Kind != "Abort" ||
@@ -68,19 +85,11 @@ func guardRetainedVoterRestart(applied []opcontract.NodeID, r V1Alpha2RepairReco
 		}
 		// Before the handoff the surviving peer can be required to form the
 		// quorum that publishes it. Verify the exact pre-operation roster.
-		source := slices.Clone(r.Plan.FinalVoterIDs)
-		if r.Plan.Sequence != V1Alpha2RepairLeave {
-			source = slices.DeleteFunc(source, func(v opcontract.NodeID) bool { return v == r.Plan.Replacement.NodeID })
-		}
-		if r.Plan.Sequence != V1Alpha2RepairAdd {
-			source = append(source, r.Plan.OldNodeID)
-			slices.Sort(source)
-		}
-		if !slices.Equal(applied, source) {
+		if !slices.Equal(applied, sourceRoster()) {
 			return false
 		}
 		if h == nil {
-			return r.State == "Closed" && r.Completion == nil && r.AddCompletion == nil
+			return (r.State == "Closed" && r.Completion == nil && r.AddCompletion == nil) || r.State == "Aborted"
 		}
 	default:
 		return false
@@ -89,8 +98,8 @@ func guardRetainedVoterRestart(applied []opcontract.NodeID, r V1Alpha2RepairReco
 		return false
 	}
 	roster := h.PreparedConfig
-	if r.Plan.Sequence == V1Alpha2RepairLeave {
-		if r.Completion != nil && (h.RemoveTerminalSlot != r.Completion.Slot || h.RemoveTerminalHash != r.Completion.Hash ||
+	if seq == V1Alpha2RepairLeave || seq == V1Alpha2RepairRemoveThenAdd {
+		if seq == V1Alpha2RepairLeave && r.Completion != nil && (h.RemoveTerminalSlot != r.Completion.Slot || h.RemoveTerminalHash != r.Completion.Hash ||
 			uint64(h.Survivors.ConfigID) != r.Completion.ConfigID) {
 			return false
 		}

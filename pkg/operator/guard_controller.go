@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	opcontract "github.com/mrchypark/rhiza/pkg/operatorcontract"
@@ -346,11 +348,14 @@ func clearGuardClock(ctx context.Context, k *Kubernetes, path string, svc object
 // clearGuardClockWhenDisabled removes any leftover quorum-lost-since annotation
 // when automaticRecovery is OFF so switching from A/B to OFF cannot leave a
 // stale clock blocking replacement Pods on closed-candidate-blocked.
-func clearGuardClockWhenDisabled(ctx context.Context, k *Kubernetes, path string, svc object) error {
+func clearGuardClockWhenDisabled(ctx context.Context, k *Kubernetes, path string, svc object) (bool, error) {
 	if asObject(nested(svc, "metadata", "annotations"))[guardSuspect] == nil {
-		return nil
+		return false, nil
 	}
-	return clearGuardClock(ctx, k, path, svc)
+	if err := clearGuardClock(ctx, k, path, svc); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func handleGuardQuorumAssessment(
@@ -533,6 +538,32 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		(repairSequence(s.repair.Plan) == V1Alpha2RepairAddThenRemove || repairSequence(s.repair.Plan) == V1Alpha2RepairRemoveThenAdd)
 	deferBlueGreen := closedReplacement || s.replicaStep != nil
 	manualRecover := str(annotations[guardManualRecover]) == ref.UID
+	activeSuspect := annotations[guardSuspect] != nil && (spec.AutomaticRecovery == "A" || spec.AutomaticRecovery == "B")
+	if !hasV1Alpha2Transition(admission.Transition()) && (manualRecover || activeSuspect) {
+		deferBlueGreen = true
+	} else if upgrade && !deferBlueGreen && hasV1Alpha2Transition(admission.Transition()) {
+		var tr struct {
+			TargetClusterUID string `json:"targetClusterUID"`
+			ServiceUID       string `json:"serviceUID"`
+		}
+		if json.Unmarshal(admission.Transition(), &tr) == nil && tr.TargetClusterUID != "" {
+			origUID := tr.ServiceUID
+			if origUID == "" {
+				origUID = str(nested(svc, "metadata", "uid"))
+			}
+			drIntent := &guardIntent{originalUID: origUID, version: p.GuardVersion()}
+			drName := guardTargetPrefix + drIntent.requestID(ref)[:40]
+			var drTarget struct {
+				Metadata v1alpha2BootstrapMetadata
+			}
+			err := k.Get(ctx, "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/"+ref.Namespace+"/rhizaclusters/"+drName, &drTarget)
+			if err == nil && drTarget.Metadata.UID != "" && drTarget.Metadata.UID == tr.TargetClusterUID {
+				deferBlueGreen = true
+			} else if err != nil && !apiNotFound(err) {
+				return err
+			}
+		}
+	}
 	if upgrade && rolling {
 		if !deferBlueGreen && !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && annotations[guardSuspect] == nil {
 			err := reconcileGuardRollout(ctx, k, admission, installed, p, spec, rollout, svc)
@@ -551,11 +582,19 @@ func reconcileGuardOnly(ctx context.Context, k *Kubernetes, ref V1Alpha2ClusterR
 		deferBlueGreen = true
 	}
 	if !hasV1Alpha2Transition(admission.Transition()) && !manualRecover && spec.AutomaticRecovery != "A" && spec.AutomaticRecovery != "B" {
-		if err := clearGuardClockWhenDisabled(ctx, k, path, svc); err != nil {
+		cleared, err := clearGuardClockWhenDisabled(ctx, k, path, svc)
+		if err != nil {
 			return err
 		}
 		if closedReplacement {
 			return nil
+		}
+		if cleared {
+			svc, err = guardedService(ctx, k, path)
+			if err != nil {
+				return err
+			}
+			annotations = asObject(nested(svc, "metadata", "annotations"))
 		}
 	}
 	if upgrade && !deferBlueGreen {
@@ -919,14 +958,13 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 	if err := decodeV1Alpha2(mustMarshal(live["spec"]), &liveSpec); err != nil || (liveSpec.PodDisruptionBudget != nil && liveSpec.PodDisruptionBudget.Enabled == nil) {
 		return stage, fmt.Errorf("guarded target identity or spec mismatch")
 	}
-	spec.PodDisruptionBudget = liveSpec.PodDisruptionBudget
 	requireRoster := len(source.Target.VoterIDs) != 0
 	committed, err := initializeManagedCandidate(ctx, k, targetRef, p, &stage)
 	if err != nil {
 		return stage, err
 	}
 	if stage.DeploymentRV == "" {
-		targetStage, err := guardSourceStage(committed, spec, p)
+		targetStage, err := guardSourceStage(committed, liveSpec, p)
 		if err != nil {
 			return guardStage{}, err
 		}
@@ -949,25 +987,246 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 }
 
 // sameGuardTargetSpec compares a staged target CR spec against the expected
-// desired spec while ignoring non-membership podDisruptionBudget toggles so
-// editing spec.podDisruptionBudget on the source CR cannot wedge an in-flight
-// DR, BlueGreen, or LiveBlueGreen transition.
+// desired spec while ignoring non-membership operational policy toggles and
+// deterministic Kubernetes PodSpec defaults so editing them or deferring a
+// podTemplate edit on the source CR cannot wedge an in-flight DR, BlueGreen,
+// or LiveBlueGreen transition.
 func sameGuardTargetSpec(liveRaw any, desiredRaw []byte) bool {
-	stripPDB := func(raw []byte) ([]byte, bool) {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil || m == nil {
-			return nil, false
-		}
-		delete(m, "podDisruptionBudget")
-		b, err := json.Marshal(m)
-		return b, err == nil
-	}
-	liveNorm, ok1 := stripPDB(mustMarshal(liveRaw))
-	desiredNorm, ok2 := stripPDB(desiredRaw)
+	liveNorm, ok1 := normalizeGuardTargetSpecJSON(mustMarshal(liveRaw))
+	desiredNorm, ok2 := normalizeGuardTargetSpecJSON(desiredRaw)
 	if !ok1 || !ok2 {
 		return false
 	}
 	return sameJSON(liveNorm, desiredNorm)
+}
+
+func normalizeGuardTargetSpecJSON(raw []byte) ([]byte, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return nil, false
+	}
+	delete(m, "podDisruptionBudget")
+	delete(m, "automaticRecovery")
+	delete(m, "failureGraceSeconds")
+	delete(m, "provisionalRetentionSeconds")
+	if wlRaw, ok := m["workload"]; ok && len(wlRaw) > 0 {
+		if normWL, ok := normalizeGuardWorkloadJSON(wlRaw); ok {
+			m["workload"] = normWL
+		}
+	}
+	b, err := json.Marshal(m)
+	return b, err == nil
+}
+
+func normalizeGuardWorkloadJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	var wl map[string]json.RawMessage
+	if json.Unmarshal(raw, &wl) != nil || wl == nil {
+		return nil, false
+	}
+	ptRaw, ok := wl["podTemplate"]
+	if !ok || len(ptRaw) == 0 {
+		return raw, true
+	}
+	var pt map[string]json.RawMessage
+	if json.Unmarshal(ptRaw, &pt) != nil || pt == nil {
+		return nil, false
+	}
+	if metaRaw, hasMeta := pt["metadata"]; hasMeta {
+		if string(bytes.TrimSpace(metaRaw)) == "null" {
+			delete(pt, "metadata")
+		} else {
+			var meta map[string]json.RawMessage
+			if json.Unmarshal(metaRaw, &meta) == nil && meta != nil {
+				if annRaw, hasAnn := meta["annotations"]; hasAnn {
+					var ann map[string]string
+					if json.Unmarshal(annRaw, &ann) == nil {
+						delete(ann, kubectlRestartedAtAnnotation)
+						if len(ann) == 0 {
+							delete(meta, "annotations")
+						} else if b, err := json.Marshal(ann); err == nil {
+							meta["annotations"] = b
+						}
+					}
+				}
+				if lblRaw, hasLbl := meta["labels"]; hasLbl {
+					var lbl map[string]string
+					if json.Unmarshal(lblRaw, &lbl) == nil {
+						for k := range lbl {
+							if strings.HasPrefix(k, "rhiza.mrchypark.dev/") {
+								delete(lbl, k)
+							}
+						}
+						if len(lbl) == 0 {
+							delete(meta, "labels")
+						} else if b, err := json.Marshal(lbl); err == nil {
+							meta["labels"] = b
+						}
+					}
+				}
+				if len(meta) == 0 {
+					delete(pt, "metadata")
+				} else if b, err := json.Marshal(meta); err == nil {
+					pt["metadata"] = b
+				}
+			}
+		}
+	}
+	specRaw, ok := pt["spec"]
+	if !ok || len(specRaw) == 0 {
+		return raw, true
+	}
+	var podSpec map[string]json.RawMessage
+	if json.Unmarshal(specRaw, &podSpec) != nil || podSpec == nil {
+		return nil, false
+	}
+	if sameJSON(podSpec["terminationGracePeriodSeconds"], json.RawMessage("30")) {
+		delete(podSpec, "terminationGracePeriodSeconds")
+	}
+	if tolRaw, ok := podSpec["tolerations"]; ok {
+		var tols []json.RawMessage
+		if json.Unmarshal(tolRaw, &tols) == nil {
+			for i, item := range tols {
+				tols[i] = normalizeTolerationJSON(item)
+			}
+			if b, err := json.Marshal(tols); err == nil {
+				podSpec["tolerations"] = b
+			}
+		}
+	}
+	if volRaw, ok := podSpec["volumes"]; ok {
+		var vols []json.RawMessage
+		if json.Unmarshal(volRaw, &vols) == nil {
+			for i, item := range vols {
+				vols[i] = normalizeAuxVolumeJSON(item)
+			}
+			if b, err := json.Marshal(vols); err == nil {
+				podSpec["volumes"] = b
+			}
+		}
+	}
+	if ctrRaw, ok := podSpec["containers"]; ok {
+		var ctrs []map[string]json.RawMessage
+		if json.Unmarshal(ctrRaw, &ctrs) == nil {
+			for i := range ctrs {
+				normalizeGuardContainerJSON(ctrs[i], i == 0)
+			}
+			if b, err := json.Marshal(ctrs); err == nil {
+				podSpec["containers"] = b
+			}
+		}
+	}
+	var err error
+	if pt["spec"], err = json.Marshal(podSpec); err != nil {
+		return nil, false
+	}
+	if wl["podTemplate"], err = json.Marshal(pt); err != nil {
+		return nil, false
+	}
+	b, err := json.Marshal(wl)
+	return b, err == nil
+}
+
+func normalizeGuardContainerJSON(ctr map[string]json.RawMessage, isPrimary bool) {
+	httpPort := int32(8080)
+	if portsRaw, ok := ctr["ports"]; ok {
+		var ports []map[string]json.RawMessage
+		if json.Unmarshal(portsRaw, &ports) == nil {
+			var parsedPorts []V1Alpha2ContainerPort
+			if json.Unmarshal(portsRaw, &parsedPorts) == nil {
+				httpPort = managedHTTPPort(V1Alpha2Container{Ports: parsedPorts})
+			}
+			for i := range ports {
+				var proto string
+				if pRaw, hasProto := ports[i]["protocol"]; hasProto && json.Unmarshal(pRaw, &proto) == nil {
+					if proto == "" || strings.EqualFold(proto, "TCP") {
+						delete(ports[i], "protocol")
+					} else if upper := strings.ToUpper(proto); upper != proto {
+						if b, err := json.Marshal(upper); err == nil {
+							ports[i]["protocol"] = b
+						}
+					}
+				}
+			}
+			if b, err := json.Marshal(ports); err == nil {
+				ctr["ports"] = b
+			}
+		}
+	}
+	if resRaw, ok := ctr["resources"]; ok {
+		defaultResCanon, _ := canonicalizeSemanticResources(mustMarshal(V1Alpha2ManagedResources(false)))
+		if normRes, deleteRes := canonicalizeSemanticResources(resRaw); deleteRes || (len(normRes) > 0 && sameJSON(normRes, defaultResCanon)) {
+			delete(ctr, "resources")
+		} else if len(normRes) > 0 {
+			ctr["resources"] = normRes
+		}
+	}
+	if probeRaw, ok := ctr["readinessProbe"]; ok {
+		var probe map[string]json.RawMessage
+		if json.Unmarshal(probeRaw, &probe) == nil && probe != nil {
+			if httpRaw, hasHTTP := probe["httpGet"]; hasHTTP {
+				var hg map[string]json.RawMessage
+				if json.Unmarshal(httpRaw, &hg) == nil && hg != nil {
+					var p string
+					if pathRaw, hasPath := hg["path"]; hasPath && json.Unmarshal(pathRaw, &p) == nil && (p == "" || p == "/") {
+						delete(hg, "path")
+						if b, err := json.Marshal(hg); err == nil {
+							probe["httpGet"] = b
+						}
+					}
+					if sameJSON(probe["initialDelaySeconds"], json.RawMessage("0")) {
+						delete(probe, "initialDelaySeconds")
+					}
+					if sameJSON(probe["periodSeconds"], json.RawMessage("10")) {
+						delete(probe, "periodSeconds")
+					}
+					if sameJSON(probe["timeoutSeconds"], json.RawMessage("1")) {
+						delete(probe, "timeoutSeconds")
+					}
+					if sameJSON(probe["successThreshold"], json.RawMessage("1")) {
+						delete(probe, "successThreshold")
+					}
+					if sameJSON(probe["failureThreshold"], json.RawMessage("3")) {
+						delete(probe, "failureThreshold")
+					}
+					if isPrimary && len(probe) == 1 {
+						var parsedHG V1Alpha2HTTPGet
+						if json.Unmarshal(probe["httpGet"], &parsedHG) == nil && parsedHG.Path == "/readyz" && parsedHG.Port == httpPort {
+							delete(ctr, "readinessProbe")
+							goto normalizeEnv
+						}
+					}
+					if b, err := json.Marshal(probe); err == nil {
+						ctr["readinessProbe"] = b
+					}
+				}
+			}
+		}
+	}
+normalizeEnv:
+	if envRaw, ok := ctr["env"]; ok {
+		var envList []map[string]json.RawMessage
+		if json.Unmarshal(envRaw, &envList) == nil {
+			for i := range envList {
+				if vfRaw, hasVF := envList[i]["valueFrom"]; hasVF {
+					var vf any
+					if json.Unmarshal(vfRaw, &vf) == nil {
+						normalizeEmbeddedEnvValueFrom(vf)
+						if b, err := json.Marshal(vf); err == nil {
+							envList[i]["valueFrom"] = b
+						}
+					}
+				} else if valRaw, hasVal := envList[i]["value"]; hasVal {
+					trimmed := bytes.TrimSpace(valRaw)
+					if string(trimmed) == "null" || string(trimmed) == `""` {
+						delete(envList[i], "value")
+					}
+				}
+			}
+			if b, err := json.Marshal(envList); err == nil {
+				ctr["env"] = b
+			}
+		}
+	}
 }
 
 func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfile, t V1Alpha2BeforeAckTarget, hash [32]byte) error {

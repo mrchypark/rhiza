@@ -89,16 +89,19 @@ func pollModes(ctx context.Context, k *Kubernetes, finalize modeFinalizer) error
 }
 
 func (r *modeRequest) persist(ctx context.Context, k *Kubernetes, phase string) error {
-	r.Status.Phase = phase
-	r.Status.ObservedGeneration = r.Metadata.Generation
+	next := *r
+	next.Status.Phase = phase
+	next.Status.ObservedGeneration = r.Metadata.Generation
 	var saved modeRequest
-	if err := k.Put(ctx, modeRequests(k)+"/"+r.Metadata.Name+"/status", r, &saved); err != nil {
+	if err := k.Put(ctx, modeRequests(k)+"/"+r.Metadata.Name+"/status", &next, &saved); err != nil {
 		return err
 	}
 	m := saved.Metadata
 	if m.UID != r.Metadata.UID || m.Generation != r.Metadata.Generation || m.DeletionTimestamp != nil || m.ResourceVersion == "" || m.ResourceVersion == r.Metadata.ResourceVersion || saved.Status.Phase != phase {
 		return errors.New("unconfirmed mode transition status")
 	}
+	r.Status.Phase = phase
+	r.Status.ObservedGeneration = r.Metadata.Generation
 	r.Metadata.ResourceVersion = m.ResourceVersion
 	return nil
 }

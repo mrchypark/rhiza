@@ -165,7 +165,7 @@ func (c *Controller) advanceAutomatic(ctx context.Context, r *ClusterResource, s
 		}
 		state.Voters = append(state.Voters, VoterPod{NodeID: quepaxa.NodeID(intent.LearnerName), Pod: intent.LearnerName})
 		delete(state.Identities, intent.Failed)
-		state.Identities[quepaxa.NodeID(intent.LearnerName)] = FenceTarget{NodeID: intent.LearnerName, Pod: intent.LearnerName, PodUID: intent.LearnerUID, WALIdentity: intent.LearnerWAL}
+		state.Identities[quepaxa.NodeID(intent.LearnerName)] = learnerFenceTarget(state, intent.LearnerName, intent.LearnerUID, intent.LearnerWAL)
 	} else {
 		if child.Status.Target == "" || child.Status.Stage != "Complete" {
 			return block("target generation is not confirmed complete")

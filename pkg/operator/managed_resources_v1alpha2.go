@@ -14,7 +14,7 @@ type managedResourceList struct {
 // managedResourcesAcceptable admits LimitRange/defaulting values without
 // allowing a mutating controller to raise the operator's resource guardrails.
 func managedResourcesAcceptable(actual, expected json.RawMessage) bool {
-	if sameJSON(actual, expected) {
+	if sameJSON(actual, expected) || semanticResourcesEqual(actual, expected) {
 		return true
 	}
 	var got, want managedResourceList
@@ -67,11 +67,63 @@ func managedQuantity(raw string) (*big.Rat, bool) {
 			break
 		}
 	}
+	if !isDecimalQuantityBase(base) {
+		return nil, false
+	}
 	value, ok := new(big.Rat).SetString(base)
 	if !ok || value.Sign() <= 0 {
 		return nil, false
 	}
 	return value.Mul(value, multiplier), true
+}
+
+func isDecimalQuantityBase(base string) bool {
+	if len(base) == 0 || len(base) > 64 {
+		return false
+	}
+	i := 0
+	mantissaDigits := 0
+	seenDot := false
+	for i < len(base) {
+		c := base[i]
+		if c >= '0' && c <= '9' {
+			mantissaDigits++
+			i++
+		} else if c == '.' && !seenDot {
+			seenDot = true
+			i++
+		} else {
+			break
+		}
+	}
+	if mantissaDigits == 0 {
+		return false
+	}
+	if i == len(base) {
+		return true
+	}
+	if base[i] != 'e' && base[i] != 'E' {
+		return false
+	}
+	i++
+	if i < len(base) && (base[i] == '+' || base[i] == '-') {
+		i++
+	}
+	if i >= len(base) {
+		return false
+	}
+	exp := 0
+	for ; i < len(base); i++ {
+		c := base[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		exp = exp*10 + int(c-'0')
+		if exp > 24 {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeManagedResourceContainers(actual []map[string]json.RawMessage, expected []map[string]json.RawMessage) bool {

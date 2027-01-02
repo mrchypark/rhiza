@@ -215,18 +215,23 @@ func (c *Controller) abortMembership(ctx context.Context, r *Resource, pods map[
 
 func (c *Controller) membershipPods(ctx context.Context, refs []VoterPod) (map[quepaxa.NodeID]object, error) {
 	pods := make(map[quepaxa.NodeID]object, len(refs))
+	seenIDs := map[quepaxa.NodeID]bool{}
 	seenNames := map[string]bool{}
 	for _, ref := range refs {
-		if !identifier.MatchString(string(ref.NodeID)) || !identifier.MatchString(ref.Pod) || pods[ref.NodeID] != nil || seenNames[ref.Pod] {
+		if !identifier.MatchString(string(ref.NodeID)) || !identifier.MatchString(ref.Pod) || seenIDs[ref.NodeID] || seenNames[ref.Pod] {
 			return nil, fmt.Errorf("voter pod mappings must have unique valid node IDs and Pod names")
 		}
+		seenIDs[ref.NodeID] = true
 		seenNames[ref.Pod] = true
 		var pod object
 		if err := c.Kube.Get(ctx, c.corePath("pods", ref.Pod), &pod); err != nil {
-			return nil, fmt.Errorf("voter Pod %s is unavailable", ref.Pod)
+			if apiNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("voter Pod %s is unavailable: %w", ref.Pod, err)
 		}
 		if str(nested(pod, "metadata", "uid")) == "" || nested(pod, "metadata", "deletionTimestamp") != nil {
-			return nil, fmt.Errorf("voter Pod %s is unavailable", ref.Pod)
+			continue
 		}
 		pods[ref.NodeID] = pod
 	}

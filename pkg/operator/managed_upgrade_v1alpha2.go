@@ -532,39 +532,89 @@ func containerResourcesEqual(live, want json.RawMessage) bool {
 	return semanticResourcesEqual(live, want)
 }
 
+func parseSemanticResourceMap(raw json.RawMessage) (map[string]map[string]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, false
+	}
+	var outer map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &outer); err != nil || outer == nil {
+		return nil, false
+	}
+	out := make(map[string]map[string]string, len(outer))
+	for section, secRaw := range outer {
+		if section != "requests" && section != "limits" {
+			return nil, false
+		}
+		secTrim := bytes.TrimSpace(secRaw)
+		if string(secTrim) == "null" {
+			continue
+		}
+		var entries map[string]any
+		d := json.NewDecoder(bytes.NewReader(secTrim))
+		d.UseNumber()
+		if err := d.Decode(&entries); err != nil {
+			return nil, false
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		secMap := make(map[string]string, len(entries))
+		for k, v := range entries {
+			switch val := v.(type) {
+			case string:
+				secMap[k] = val
+			case json.Number:
+				if _, ok := managedQuantity(val.String()); !ok {
+					return nil, false
+				}
+				secMap[k] = val.String()
+			default:
+				return nil, false
+			}
+		}
+		out[section] = secMap
+	}
+	return out, true
+}
+
+func canonicalizeSemanticResources(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, true
+	}
+	parsed, ok := parseSemanticResourceMap(trimmed)
+	if !ok {
+		return nil, false
+	}
+	if len(parsed) == 0 {
+		return nil, true
+	}
+	canonical := make(map[string]map[string]string, len(parsed))
+	for section, entries := range parsed {
+		sec := make(map[string]string, len(entries))
+		for k, v := range entries {
+			if q, ok := managedQuantity(v); ok {
+				sec[k] = q.RatString()
+			} else {
+				sec[k] = v
+			}
+		}
+		canonical[section] = sec
+	}
+	b, err := json.Marshal(canonical)
+	if err != nil {
+		return nil, false
+	}
+	return b, false
+}
+
 func semanticResourcesEqual(a, b json.RawMessage) bool {
 	if sameJSON(a, b) {
 		return true
 	}
-	parseMap := func(raw json.RawMessage) (map[string]map[string]string, bool) {
-		var outer map[string]map[string]any
-		d := json.NewDecoder(bytes.NewReader(raw))
-		d.UseNumber()
-		if err := d.Decode(&outer); err != nil {
-			return nil, false
-		}
-		out := make(map[string]map[string]string, len(outer))
-		for section, entries := range outer {
-			if len(entries) == 0 {
-				continue
-			}
-			secMap := make(map[string]string, len(entries))
-			for k, v := range entries {
-				switch val := v.(type) {
-				case string:
-					secMap[k] = val
-				case json.Number:
-					secMap[k] = val.String()
-				default:
-					return nil, false
-				}
-			}
-			out[section] = secMap
-		}
-		return out, true
-	}
-	am, okA := parseMap(a)
-	bm, okB := parseMap(b)
+	am, okA := parseSemanticResourceMap(a)
+	bm, okB := parseSemanticResourceMap(b)
 	if !okA || !okB || len(am) != len(bm) {
 		return false
 	}
