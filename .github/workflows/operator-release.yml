@@ -18,6 +18,8 @@ on:
       - "go.sum"
       - "scripts/test-operator-image.sh"
       - "scripts/test-operator-image-test.sh"
+      - "scripts/test-gateway-candidate.sh"
+      - ".github/workflows/operator-release.yml"
   push:
     tags:
       - "operator/v*"
@@ -121,6 +123,87 @@ jobs:
             exit "$status"
           fi
           docker image inspect "$LOCAL_IMAGE" | jq '.[0] | {Id,Os,Architecture,user:.Config.User,labels:.Config.Labels}' > "$EVIDENCE/image-$ARCH.json"
+      - name: Export ARM64 candidate without publishing
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          skopeo copy "docker-daemon:$LOCAL_IMAGE" "oci-archive:$EVIDENCE/rhiza-operator-arm64.oci.tar:rhiza-operator:smoke-arm64"
+          image_id=$(docker image inspect --format '{{.Id}}' "$LOCAL_IMAGE")
+          archive="$EVIDENCE/rhiza-operator-arm64.oci.tar"
+          manifest=$(tar -xOf "$archive" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest") end')
+          printf '%s\n' "$manifest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          archive_id=$(tar -xOf "$archive" "blobs/sha256/${manifest#sha256:}" | jq -er '.config.digest')
+          printf '%s\n' "$archive_id" | grep -Eq '^sha256:[0-9a-f]{64}$'
+          test "sha256:$(tar -xOf "$archive" "blobs/sha256/${manifest#sha256:}" | sha256sum | cut -d ' ' -f 1)" = "$manifest"
+          test "sha256:$(tar -xOf "$archive" "blobs/sha256/${archive_id#sha256:}" | sha256sum | cut -d ' ' -f 1)" = "$archive_id"
+          test "$image_id" = "$archive_id"
+          (cd "$EVIDENCE" && sha256sum rhiza-operator-arm64.oci.tar > SHA256SUMS)
+          jq -n --arg commit "$REVISION" --arg image_id "$image_id" --arg manifest_digest "$manifest" --arg image "$LOCAL_IMAGE" \
+            --arg runner_arch "$(uname -m)" --arg run "$GITHUB_RUN_ID" \
+            '{commit:$commit,image_id:$image_id,manifest_digest:$manifest_digest,image:$image,runner_arch:$runner_arch,run_id:$run,format:"OCI archive",published:false}' > "$EVIDENCE/candidate.json"
+      - name: Install kind for the ARM64 PR candidate
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        uses: helm/kind-action@v1.12.0
+        with:
+          install_only: true
+          cluster_name: rhiza-gateway-smoke
+      - name: Start isolated Kubernetes
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        run: |
+          set -eu
+          clusters=$(kind get clusters)
+          if printf '%s\n' "$clusters" | grep -Fxq rhiza-gateway-smoke; then
+            echo 'refusing to modify a pre-existing cluster' >&2
+            exit 1
+          fi
+          nodes=$(docker ps -aq --filter label=io.x-k8s.kind.cluster=rhiza-gateway-smoke)
+          if [ -n "$nodes" ]; then
+            echo 'refusing to modify pre-existing kind node containers' >&2
+            exit 1
+          fi
+          touch "$RUNNER_TEMP/rhiza-gateway-smoke-owned"
+          kind create cluster --name rhiza-gateway-smoke --wait 120s
+      - name: Import the archive and exercise the imported gateway
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+        run: sh scripts/test-gateway-candidate.sh
+      - name: Delete and verify the owned kind cluster
+        if: always() && github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        run: |
+          set -eu
+          if [ ! -f "$RUNNER_TEMP/rhiza-gateway-smoke-owned" ]; then
+            echo 'No owned cluster was started.'
+            exit 0
+          fi
+          kind delete cluster --name rhiza-gateway-smoke
+          clusters=$(kind get clusters)
+          if printf '%s\n' "$clusters" | grep -Fxq rhiza-gateway-smoke; then
+            echo 'ERROR: owned kind cluster remains' >&2
+            exit 1
+          fi
+          nodes=$(docker ps -aq --filter label=io.x-k8s.kind.cluster=rhiza-gateway-smoke)
+          if [ -n "$nodes" ]; then
+            echo 'ERROR: owned kind node containers remain' >&2
+            exit 1
+          fi
+          rm "$RUNNER_TEMP/rhiza-gateway-smoke-owned"
+          echo 'Verified owned cluster and node containers removed.'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' && matrix.arch == 'arm64'
+        with:
+          name: gateway-arm64-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EVIDENCE }}/rhiza-operator-arm64.oci.tar
+            ${{ env.EVIDENCE }}/SHA256SUMS
+            ${{ env.EVIDENCE }}/candidate.json
+            ${{ env.EVIDENCE }}/gateway-smoke.log
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -130,6 +213,7 @@ jobs:
             ${{ env.EVIDENCE }}/reference-smoke.log
             ${{ env.EVIDENCE }}/image-*.json
             ${{ env.EVIDENCE }}/runner.txt
+            ${{ env.EVIDENCE }}/gateway-smoke.log
           if-no-files-found: error
           retention-days: 14
   release-image:
