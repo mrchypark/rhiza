@@ -166,7 +166,7 @@ spec:
 | `automaticRecovery` | 기본값은 문자열 `"OFF"`입니다. `A`와 `B`는 별도 가드 복구 경로에서 자동 판단을 요청합니다. PVC에서는 `"OFF"`만 허용합니다. |
 | `provisionalRetentionSeconds` | 0~9223372036초, 기본 172800초(48시간)입니다. 컷오버 완료 후 후속 세대가 `armed`되고 계보(`recoveryHistory`)가 기록된 상태에서 이 기간이 지나면 퇴역한 구세대 `Deployment`와 해당 관리형 `PodDisruptionBudget`(`<deployment>-pdb`)을 자동 삭제합니다(`0`이면 자동 삭제를 비활성화하고 24시간 경과 후 `overdue` 메트릭으로 보고합니다). S3 아카이브와 구세대 CR 계보는 삭제하지 않습니다. |
 | `deletionPolicy` | 기본 `Orphan` 또는 `Delete`입니다. 신규 생성 관리형 PDB는 해당 세대 워크로드(`Deployment`/`StatefulSet`)를 소유자로 참조해 워크로드 삭제 시 Kubernetes GC가 함께 정리하며, 업그레이드 이전의 레거시 PDB(`Orphan` 무소유 또는 `Delete` CR 소유)도 하위 호환으로 수용됩니다. 기본값이어도 생성된 워크로드는 CR을 소유자로 참조하므로 CR 삭제가 워크로드 보존을 보장하지 않습니다. 어느 값도 외부 저장소 삭제 권한이 아닙니다. |
-| `podDisruptionBudget.enabled` | 생략 시 기본 활성(`true`)이며 세대별 `maxUnavailable: 1` 관리형 PDB를 생성합니다. `podDisruptionBudget: {enabled: false}`를 지정하면 관리형 PDB를 생성하지 않고(기존 관리형 PDB가 있으면 정리), 활성화 시점의 `poddisruptionbudgets` 권한 검사도 건너뜁니다. (`v0.1.12` 이하로 운영자를 롤백하려면 먼저 CR에서 `spec.podDisruptionBudget`을 제거하고 워크로드 소유 `*-pdb` 객체를 삭제해야 합니다.) |
+| `podDisruptionBudget.enabled` | 생략 시 기본 활성(`true`)이며 세대별 `maxUnavailable: 1` 관리형 PDB를 생성합니다. `podDisruptionBudget: {enabled: false}`를 지정하면 관리형 PDB를 생성하지 않고(기존 관리형 PDB가 있으면 정리), 활성화 시점의 `poddisruptionbudgets` 권한 검사도 건너뜁니다. CR에 `spec.podDisruptionBudget`을 명시하려면 Core `v0.57.2+`(내장 Go 앱, Rust SDK `rhizadb`, 단독 `managed-reference` 워크로드 포함)와 운영자/`InitImage` `v0.1.13+`가 필요합니다(Core `<= v0.57.1`에서는 생략 시 기본 활성 동작 유지, `v0.57.2+`부터 런타임 부트스트랩 프로브와 관리형 PVC 파드 검증은 운영자 전용 `spec` 필드를 분리 처리). (`v0.1.12` 이하로 운영자를 롤백하려면 먼저 CR에서 `spec.podDisruptionBudget`을 제거하고 워크로드 소유 `*-pdb` 객체를 삭제해야 합니다.) |
 
 ### workload.podTemplate 상세
 

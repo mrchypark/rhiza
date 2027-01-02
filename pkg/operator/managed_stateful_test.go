@@ -183,6 +183,27 @@ func TestManagedPVCBootstrapBindings(t *testing.T) {
 	if err != nil || b.WorkloadUID != stsUID || b.ClaimUID != "disk-"+n || b.PeerIP != "10.43.0.10" {
 		t.Fatalf("unexpected binding %+v: %v", b, err)
 	}
+	// ManagedStatefulPod runs inside Managed PVC embedded pods and must tolerate
+	// operator-only spec fields (including podDisruptionBudget and future fields),
+	// while operator-side CollectV1Alpha2BootstrapMembers keeps strict validation.
+	liveClusterPath := "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters/cluster"
+	var clusterObj map[string]any
+	if err := json.Unmarshal(mustManagedJSON(objects[liveClusterPath]), &clusterObj); err != nil {
+		t.Fatal(err)
+	}
+	clusterSpec := clusterObj["spec"].(map[string]any)
+	clusterSpec["podDisruptionBudget"] = map[string]any{"enabled": false}
+	clusterSpec["futureOperatorField"] = map[string]any{"mode": "canary"}
+	savedCluster := objects[liveClusterPath]
+	objects[liveClusterPath] = clusterObj
+	b, err = ManagedStatefulPod(t.Context(), k, ref, "", n, "pod-"+n)
+	if err != nil || b.WorkloadUID != stsUID || b.ClaimUID != "disk-"+n || b.PeerIP != "10.43.0.10" {
+		t.Fatalf("ManagedStatefulPod failed with future operator-only spec field: binding=%+v err=%v", b, err)
+	}
+	if _, err := collect(); err == nil {
+		t.Fatal("CollectV1Alpha2BootstrapMembers must keep rejecting unknown operator spec fields")
+	}
+	objects[liveClusterPath] = savedCluster
 	if ValidateManagedStatefulPod(t.Context(), k, ref, "stale", n, "pod-"+n) == nil {
 		t.Fatal("accepted foreign controller")
 	}

@@ -327,7 +327,13 @@ accepted for zero-downtime upgrades and are explicitly cleaned up alongside the
 retired Deployment after `provisionalRetentionSeconds` (when greater than 0).
 Before rolling back the operator to `v0.1.12` or earlier, remove
 `spec.podDisruptionBudget` from CRs and delete workload-owned `*-pdb` objects
-so the older operator recreates legacy-owned PDBs cleanly. Even with `Orphan`,
+so the older operator recreates legacy-owned PDBs cleanly. Explicitly setting
+`spec.podDisruptionBudget` on a CR requires Core `v0.57.2+` (covering embedded
+Go apps, Rust SDK `rhizadb`, and standalone `managed-reference` workloads) and
+Operator/`InitImage` `v0.1.13+` (omitting the field keeps default enabled PDBs
+on Core `<= v0.57.1`; starting with Core `v0.57.2`, the runtime bootstrap probe
+and Managed PVC pod check ignore operator-only `spec` fields while the operator
+controller keeps strict full-spec validation). Even with `Orphan`,
 the generated Deployment references the CR as its owner. Deleting the CR can
 therefore remove the workload. Neither policy authorizes deletion of
 application storage evidence.

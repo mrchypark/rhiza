@@ -43,6 +43,10 @@ minor versions are tracked in
 | `0.1.x` | `0.55.x`, `0.56.x`, `0.57.x` |
 | `0.55.x` (legacy) | `0.55.x` |
 
+> Explicitly setting `spec.podDisruptionBudget` in a `RhizaCluster` CR requires
+> Operator/`InitImage` `v0.1.13+` and Rhiza Core `v0.57.2+` (omitting the field
+> keeps default enabled PDBs on Core `<= v0.57.1`).
+
 ## Upgrades
 
 The RhizaCluster CRD is shared cluster-wide. Helm installs

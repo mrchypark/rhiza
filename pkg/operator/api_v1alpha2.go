@@ -694,6 +694,156 @@ func DecodeV1Alpha2Cluster(data []byte) (V1Alpha2Cluster, error) {
 	}
 	return c, ValidateV1Alpha2Cluster(c)
 }
+
+// V1Alpha2ClusterBootstrapProbe is the narrow RhizaCluster contract consumed
+// by embedded runtimes, Managed PVC pod checks, and bootstrap init containers.
+// Operator-only spec fields (such as podDisruptionBudget or future operator
+// extensions) are intentionally excluded so runtime binaries stay compatible
+// with newer operator CRDs while DecodeV1Alpha2Cluster keeps strict full-spec
+// validation for the operator controller.
+type V1Alpha2ClusterBootstrapProbe struct {
+	APIVersion          string
+	Kind                string
+	Metadata            map[string]json.RawMessage
+	LogicalID           string
+	GenesisIntent       string
+	ApplicationProtocol string
+	Replicas            int32
+	PersistentVolume    *V1Alpha2PersistentVolume
+	Status              json.RawMessage
+}
+
+// ManagedPVC reports whether the probed cluster declares persistent voter claims.
+func (p V1Alpha2ClusterBootstrapProbe) ManagedPVC() bool {
+	return p.PersistentVolume != nil
+}
+
+// DecodeV1Alpha2ClusterBootstrapProbe validates the top-level RhizaCluster
+// envelope and every runtime-consumed spec field while tolerating unknown
+// operator-only spec fields. Retired legacy spec keys and case-variant spoofs
+// of runtime-consumed or retired keys remain strictly rejected.
+func DecodeV1Alpha2ClusterBootstrapProbe(data []byte) (V1Alpha2ClusterBootstrapProbe, error) {
+	var env struct {
+		APIVersion string                     `json:"apiVersion"`
+		Kind       string                     `json:"kind"`
+		Metadata   map[string]json.RawMessage `json:"metadata"`
+		Spec       map[string]json.RawMessage `json:"spec"`
+		Status     json.RawMessage            `json:"status,omitempty"`
+	}
+	if err := decodeV1Alpha2(data, &env); err != nil {
+		return V1Alpha2ClusterBootstrapProbe{}, err
+	}
+	if env.APIVersion != V1Alpha2APIVersion || env.Kind != "RhizaCluster" {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("expected v1alpha2 RhizaCluster")
+	}
+	if env.Metadata == nil {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("cluster metadata is required")
+	}
+	if env.Spec == nil {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("cluster spec is required")
+	}
+	retiredLegacyKeys := map[string]struct{}{
+		"membership":     {},
+		"fence":          {},
+		"statefulset":    {},
+		"container":      {},
+		"adoptclusterid": {},
+		"automatic":      {},
+		"policy":         {},
+		"bootstrap":      {},
+		"clusterdomain":  {},
+		"anchorid":       {},
+		"httpport":       {},
+		"peerport":       {},
+		"voterpods":      {},
+		"votercount":     {},
+	}
+	canonicalRuntimeKeys := map[string]string{
+		"logicalid":           "logicalID",
+		"genesisintent":       "genesisIntent",
+		"replicas":            "replicas",
+		"applicationprotocol": "applicationProtocol",
+		"persistentvolume":    "persistentVolume",
+		"runtimeprofileref":   "runtimeProfileRef",
+		"automaticrecovery":   "automaticRecovery",
+	}
+	seenLower := make(map[string]string, len(env.Spec))
+	for k := range env.Spec {
+		lower := strings.ToLower(k)
+		if prev, dup := seenLower[lower]; dup {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("duplicate spec field %q / %q", prev, k)
+		}
+		seenLower[lower] = k
+		if _, retired := retiredLegacyKeys[lower]; retired {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("unsupported legacy spec field %q", k)
+		}
+		if canonical, runtimeKey := canonicalRuntimeKeys[lower]; runtimeKey && k != canonical {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("non-canonical spec field %q (expected %q)", k, canonical)
+		}
+	}
+	isNull := func(raw json.RawMessage) bool {
+		return len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	}
+	var logicalID string
+	if raw := env.Spec["logicalID"]; isNull(raw) || json.Unmarshal(raw, &logicalID) != nil || !v1alpha2NonBlank.MatchString(logicalID) || utf8.RuneCountInString(logicalID) > 256 {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("logicalID is required")
+	}
+	var genesisIntent string
+	if raw := env.Spec["genesisIntent"]; isNull(raw) || json.Unmarshal(raw, &genesisIntent) != nil || !validV1Alpha2GenesisIntent(genesisIntent) {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("invalid genesisIntent")
+	}
+	var replicas int32
+	if raw := env.Spec["replicas"]; isNull(raw) || json.Unmarshal(raw, &replicas) != nil || replicas < 3 || replicas > 64 {
+		return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("replicas must be between 3 and 64")
+	}
+	var protocol string
+	if raw, present := env.Spec["applicationProtocol"]; present {
+		if isNull(raw) || json.Unmarshal(raw, &protocol) != nil || protocol == "" {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("unsupported application protocol")
+		}
+		if protocol != opcontract.ManagedApplicationProtocolSQLKV {
+			if _, _, err := opcontract.ManagedApplicationPolicy(protocol); err != nil {
+				return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("unsupported application protocol")
+			}
+		}
+	}
+	var pv *V1Alpha2PersistentVolume
+	if raw, present := env.Spec["persistentVolume"]; present && !isNull(raw) {
+		var parsed V1Alpha2PersistentVolume
+		if err := decodeV1Alpha2(raw, &parsed); err != nil {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("invalid persistent volume: %w", err)
+		}
+		if !pvcSize.MatchString(parsed.Size) || parsed.StorageClassName != "" && !validV1Alpha2ProfileSecretName(parsed.StorageClassName) {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("invalid persistent volume size or storage class")
+		}
+		var profileRef V1Alpha2RuntimeProfileRef
+		rawRef, hasRef := env.Spec["runtimeProfileRef"]
+		if !hasRef || isNull(rawRef) || decodeV1Alpha2(rawRef, &profileRef) != nil || !validV1Alpha2ProfileSecretName(profileRef.Name) || !validRuntimeProfileKey(runtimeProfileKey(&profileRef)) {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("persistent voters require Create, runtime profile, application protocol and automaticRecovery OFF")
+		}
+		var autoRec string
+		if rawAuto, hasAuto := env.Spec["automaticRecovery"]; hasAuto {
+			if isNull(rawAuto) || json.Unmarshal(rawAuto, &autoRec) != nil {
+				return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("invalid automaticRecovery")
+			}
+		}
+		if genesisIntent != "Create" || protocol == "" || (autoRec != "" && autoRec != "OFF") {
+			return V1Alpha2ClusterBootstrapProbe{}, fmt.Errorf("persistent voters require Create, runtime profile, application protocol and automaticRecovery OFF")
+		}
+		pv = &parsed
+	}
+	return V1Alpha2ClusterBootstrapProbe{
+		APIVersion:          env.APIVersion,
+		Kind:                env.Kind,
+		Metadata:            env.Metadata,
+		LogicalID:           logicalID,
+		GenesisIntent:       genesisIntent,
+		ApplicationProtocol: protocol,
+		Replicas:            replicas,
+		PersistentVolume:    pv,
+		Status:              env.Status,
+	}, nil
+}
 func DecodeV1Alpha2Recovery(data []byte) (V1Alpha2Recovery, error) {
 	var r V1Alpha2Recovery
 	if err := decodeV1Alpha2(data, &r); err != nil {
