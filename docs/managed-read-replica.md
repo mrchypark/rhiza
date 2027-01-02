@@ -85,8 +85,10 @@ from trusted history if local state is lost.
 Graph, automatic endpoint discovery and following voters beyond the pinned
 endpoint set are not supported. For recovered generations (`Profile.Generation > 0`),
 pin the successor cluster's `GenerationAnchorHash`, `BootstrapPlanDigest`, and
-`Members` from the verified recovery plan; when a predecessor archive is sealed
-(`ErrArchiveSealed`), reopen against the successor generation's trusted plan.
+`Members` from the verified recovery plan; once a predecessor archive is sealed
+and cutover completes, reopen against the successor generation's trusted plan
+(read-only archive sync loads a sealed `head.bin` without returning an
+`ErrArchiveSealed` sentinel).
 Reconfiguration mode selects certificate verification rules; it does not enroll
 the reader.
 

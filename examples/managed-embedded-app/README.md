@@ -142,7 +142,7 @@ post request/status '{"kind":"graph","request_id":"g5"}'
 
 기본 모드(`RHIZA_APP_MODE=managed` 또는 미지정)는 오퍼레이터가 주입한 정보를 사용합니다.
 `RHIZA_APP_MODE=direct`는 파일 또는 환경 설정으로 직접 엽니다. 관리형 식별자
-(`RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`, `POD_NAME`, `POD_UID`, `POD_NAMESPACE`)가
+(`RHIZA_CLUSTER_NAME`, `RHIZA_CLUSTER_UID`, `POD_NAME`, `POD_UID`, `POD_NAMESPACE`, `RHIZA_GENERATION_GUARD`)가
 하나라도 있으면 빈 문자열이어도 direct로 시작하지 않습니다. 관리형에는 direct의
 `RHIZA_LOCAL`, 노드·클러스터 ID, 멤버, 데이터 경로, 피어 주소, learner나 `RHIZA_PVC_CONFIG`를 넣지 마세요.
 초기화에 실패하면 다른 모드로 전환하지 않습니다.
@@ -196,24 +196,19 @@ Docker 빌드 컨텍스트는 반드시 이 예제를 포함한 Rhiza 저장소 
 이 경로는 쿼럼 상실 후 재해 복구와 다르다. 직접 고정 멤버 구성(`direct`)에는 이 루프가 없으며,
 고정 voter의 PVC를 다시 연결할 때는 기존 디스크와 voter ID를 유지해야 한다.
 
-세 구성 모두 포트 8080에 `/readyz` HTTP readiness probe를 설정한다.
+두 관리형 구성 모두 포트 8080에 `/readyz` HTTP readiness probe를 설정한다.
 인증 정보는 클러스터별 Secret으로 제공하고 앱 이미지에 넣지 않는다.
 
 - **NoPVC · Deployment:** [관리형 설치 안내](../../docs/embedded-operator.md)와
   [임베디드 앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 따른다.
-  프로필에 `EmbeddedRuntime: true`와 공유 오브젝트 스토리지용 `Storage`를 설정한다.
+  [NoPVC 가드 프로필 예시](../../deploy/operator-managed/profile.nopvc.example.json)를 기준으로
+  `@sha256:` 다이제스트 고정 `InitImage`/`WriterImage`, `Service`, `Policy`, 명시적 `objstore_durability`(`"before-ack"` 또는 `"async"`)와
+  공유 오브젝트 스토리지용 `Storage`를 `immutable: true` Secret으로 제공한다 (`EmbeddedRuntime` 필드는 더 이상 허용되지 않는다).
 - **관리형 PVC · StatefulSet:** [관리형 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#관리형-pvc-ha-배포)에 따라
-  NoPVC와 같은 관리형 앱·프로필을 쓰고 Host와 오퍼레이터의 서비스 계정에 PVC 조회 등 추가 권한을 부여한다. CR에
-  `persistentVolume`, `replicas: 3`, `applicationProtocol: rhiza-managed-request-append-only/v1`을
+  [프로필 예시](../../deploy/operator-managed/profile.example.json)를 쓰고 Host와 오퍼레이터의 서비스 계정에 PVC 조회 등 추가 권한을 부여한다. CR에
+  `persistentVolume`, `replicas: 3`, `applicationProtocol: rhiza-managed-request-append-only/v1`, `genesisIntent: Create`를
   함께 설정한다. 공유 오브젝트 스토리지가 필수다. HPA·KEDA는 `RhizaCluster`의
   `/scale`로 목표 수(3–64)만 변경한다. StatefulSet을 직접 조정하지 않는다.
-- **고정 PVC · StatefulSet:** [고정 PVC HA 배포 안내](../../docs/embedded-pvc-ha.md#고정-pvc-ha-배포)에 따라
-  `replicas: 3`을 지정하고 `applicationProtocol`을 생략한다. 이 모드는 생성 후 스케일링을 지원하지 않는다.
-  `spec.persistentVolume`과 전용 Secret을 설정한다. `runtime.json`에는
-  `InitImage`, `PeerPort`, `ProfileSecretName`만 넣는다. `EmbeddedRuntime`과
-  `Storage`는 허용되지 않는다. 선택 사항인 원격 저장소 설정은 같은 Secret의
-  `RHIZA_OBJSTORE_*` 키로 제공한다. 오퍼레이터가 앱에 `direct` 모드와
-  `RHIZA_PVC_CONFIG=/handoff/config.json`을 주입한다.
 
 관리형 SQL/KV는 `rhiza-managed-request-append-only/v1`, Graph까지 쓰려면
 `rhiza-managed-request-graph-append-only/v1`을 처음부터 선택하세요.
@@ -233,20 +228,22 @@ CR과 프로필의 프로토콜·증거 형식·정책이 일치해야 합니다
    `kubectl kustomize /path/to/private-overlay`로 CRD·RBAC·네임스페이스·이미지를 검토한 뒤
    `kubectl apply --validate=strict -k /path/to/private-overlay`로 설치하고
    `kubectl -n rhiza rollout status deployment/rhiza-operator`를 확인합니다.
-2. [프로필 예시](../../deploy/operator-managed/profile.example.json)를 저장소 밖에 복사합니다.
-   최상위에 `"EmbeddedRuntime": true`를 추가하고 `ProfileSecretName`을 `orders-runtime`,
-   `InitImage`를 1번의 오퍼레이터 이미지로 설정합니다. SQL/KV 프로토콜과 증거 형식은 그대로 두고
-   `PeerPort: 9000`, 피어 간 UDP 9000 통신, `before-ack`, 재구성 허용 여부를 확인합니다.
+2. [NoPVC 가드 프로필 예시](../../deploy/operator-managed/profile.nopvc.example.json)를 저장소 밖에 복사합니다.
+   `ProfileSecretName`을 `orders-runtime`, `InitImage`를 1번의 오퍼레이터 이미지 `@sha256:` 다이제스트,
+   `WriterImage`를 1번의 앱 이미지 `@sha256:` 다이제스트로 설정하고 `Service`와 `Policy`를 지정합니다.
+   SQL/KV 프로토콜과 증거 형식은 그대로 두고 `PeerPort: 9000`, 피어 간 UDP 9000 통신,
+   명시적 `objstore_durability`(`"before-ack"` 또는 `"async"`), 재구성 허용 여부를 확인합니다.
    모든 자리표시자를 전용 공유 저장소 설정과 비공개 인증 정보로 교체합니다. Kustomize는
    Secret 내부 이미지를 바꾸거나 저장소를 만들지 않습니다.
 3. [앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 별도 파일로 복사하고
    `metadata.namespace`를 `orders`에서 `rhiza`로, `spec.workload.podTemplate.spec.containers[0].image`를
-   1번의 **앱** 이미지로 바꿉니다. CR 이름은 `orders`, 프로필 참조는 `orders-runtime`과
+   1번의 **앱** 이미지 `@sha256:` 다이제스트로 바꿉니다. CR 이름은 `orders`, 프로필 참조는 `orders-runtime`과
    `runtime.json`을 유지합니다. 별도 Deployment나 참조 호스트용 CR은 생성하지 않습니다.
 
 ```sh
 kubectl -n rhiza create secret generic orders-runtime \
-  --from-file=runtime.json=/path/to/private/runtime.json
+  --from-file=runtime.json=/path/to/private/runtime.json \
+  --dry-run=client -o yaml | kubectl patch --local -f - --type=merge -p '{"immutable":true}' -o yaml | kubectl apply -f -
 kubectl -n rhiza apply --validate=strict -f /path/to/private/orders.yaml
 kubectl -n rhiza get rhizacluster orders
 uid=$(kubectl -n rhiza get rhizacluster orders -o jsonpath='{.metadata.uid}')

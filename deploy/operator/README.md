@@ -59,17 +59,21 @@ instead of applying the overlay in step 4.
    authentication. Provision storage and supply credentials through your own
    authorized mechanism; do not copy CI emulator credentials into a deployment.
 2. Prepare a private runtime profile with the chosen protocol/evidence identity,
-   `before-ack` durability, reconfiguration enabled, peer port and `InitImage`.
-   Use reviewed immutable image references. `InitImage` must contain
-   `/usr/local/bin/rhiza-ha-init`; the operator Deployment image must provide
-   `rhiza-operator`. The workload image must implement the reference host
-   contract, not merely expose an application executable.
-3. Install the profile as a Secret in that cluster's namespace and
-   reference its name/key with `spec.runtimeProfileRef`. `ProfileSecretName`
-   must match that name. The Host mounts the selected key at
-   `/etc/rhiza/managed/runtime.json`; the operator reads it through Kubernetes
-   without a shared profile-file mount. The initialized storage binding remains
-   authoritative; changing profile data is not a storage migration.
+   explicit `objstore_durability` (`"before-ack"` or `"async"`), reconfiguration
+   enabled, peer port, and `@sha256:`-pinned `InitImage`. For NoPVC clusters,
+   start from `deploy/operator-managed/profile.nopvc.example.json` and include
+   the required guard fields (`WriterImage` digest, `Service`, and `Policy`).
+   `InitImage` must contain `/usr/local/bin/rhiza-ha-init`; the operator
+   Deployment image must provide `rhiza-operator`. The workload image must
+   implement the reference host or embedded `managedruntime` contract, not
+   merely expose an application executable.
+3. Install the profile as a Secret in that cluster's namespace (NoPVC clusters
+   require `immutable: true` on the profile Secret) and reference its name/key
+   with `spec.runtimeProfileRef`. `ProfileSecretName` must match that name.
+   The Host mounts the selected key at `/etc/rhiza/managed/runtime.json`; the
+   operator reads it through Kubernetes without a shared profile-file mount.
+   The initialized storage binding remains authoritative; changing profile data
+   is not a storage migration.
 4. Render and review `kubectl kustomize deploy/operator-managed` with your
    namespace and operator image overrides, then apply that reviewed output with
    strict server-side validation. This installs the operator/host ServiceAccounts
@@ -187,12 +191,11 @@ The operator Role can get, create and delete Secrets across its namespace;
 it can also get/update `RhizaCluster` status and manage Pods, Services,
 Deployments and PodDisruptionBudgets across its namespace. The Host Role can
 read cluster resources and get/update cluster status across the namespace by
-default. If the optional legacy fencer manifest is applied, its Role can also
-get every Secret and get/create/update every ConfigMap in the namespace. Secret
-and recovery names are dynamic, so they cannot all be expressed with static
-`resourceNames`. These grants do not imply that a Service, fencer or DR
-controller runs. Use a namespace containing only Rhiza-managed objects, and add
-`resourceNames` to both Host cluster rules when installed cluster names are
+default. Secret and recovery names are dynamic, so they cannot all be expressed
+with static `resourceNames`. These grants do not imply that a Service, fencer
+or DR controller runs. Use a namespace containing only Rhiza-managed objects,
+and add `resourceNames` to both Host cluster rules when installed cluster names
+are
 known. Do not grant Host access to CR main-resource updates or unrelated Secret
 access.
 
@@ -229,36 +232,42 @@ recreation prevention or completion of outstanding storage work.
 
 ## Guarded recovery
 
-Managed storage defaults to `before-ack` and also accepts `async`. Neither
-durability setting alone enables recovery. Both a NoPVC reference host and an
-embedded Go application wrapped with `managedruntime.WithGuardProbe` (using an
-immutable runtime profile, pinned images, additional RBAC and a dedicated
-Service) support [guarded recovery](../../docs/guarded-before-ack-recovery.md)
-and `LiveBlueGreen` cutover.
+NoPVC managed clusters require a guard profile (`WriterImage`, `Service`, and
+`Policy`), an immutable profile Secret, and explicit `objstore_durability`
+(`"before-ack"` or `"async"`). Managed PVC clusters default to `before-ack`
+when `objstore_durability` is omitted and also accept `"async"`. Neither
+durability setting alone enables automatic recovery (`spec.automaticRecovery`
+defaults to `"OFF"`). Both a NoPVC reference host and an embedded Go
+application wrapped with `managedruntime.WithGuardProbe` (with pinned images,
+additional RBAC and a dedicated Service) support
+[guarded recovery](../../docs/guarded-before-ack-recovery.md) and
+`LiveBlueGreen` cutover.
 The controller permanently seals the source archive and verifies the replacement
 before switching the Service. Automatic modes A/B can trigger on operator
 isolation even if the source still has quorum. OFF permits manual requests only.
-Guarded Async requires `async-v1` and `allowDataLoss: true`; manual and
-automatic recovery can both lose acknowledged writes beyond the sealed prefix.
+Guarded Async derives guard version `async-v1` from `objstore_durability: "async"`
+and requires `Policy.allowDataLoss: true`; manual and automatic recovery can
+both lose acknowledged writes beyond the sealed prefix.
 This path excludes PVC workloads.
 
-For the before-ack guard, the `guarded-recovery-rbac.yaml` supplement grants the
+For guarded recovery, the `guarded-recovery-rbac.yaml` supplement grants the
 operator `create` on `serviceaccounts/token` for the named managed-host
 ServiceAccount. This is a trust boundary: it lets the operator mint tokens for
 that ServiceAccount, not merely inspect permissions. Restrict the operator
 principal and namespace accordingly. The guard requests short-lived tokens
 bound to the exact staged Pods and authenticates each token before reviewing
-the host's permissions; the host also needs the self-review permissions in the
-supplement. Scope the supplement to the exact guard Service for annotation reads
-and the host access to the target RhizaCluster and its status, Pods, ReplicaSet
-and Deployment. Do not grant SQL clients access to the host's runtime-profile
-Secret or admin credentials.
+the host's permissions; the supplement also grants `rhiza-managed-host`
+`SelfSubjectReview` and `SelfSubjectAccessReview` permissions. Scope the
+supplement to the exact guard Service for annotation reads and the host access
+to the target RhizaCluster and its status, Pods, ReplicaSet and Deployment.
+Do not grant SQL clients access to the host's runtime-profile Secret or admin
+credentials.
 
 These identity and authorization checks are point-in-time evidence. Permission
 or identity may change between the last review and the archive seal; the check
 is not an authorization lease or an atomic fence. Missing, denied or
-indeterminate evidence blocks a new before-ack seal. AsyncGuard retains its
-separate profile and does not use the before-ack SQL Secret contract.
+indeterminate evidence blocks a new seal. Both `before-ack` and `async` guarded
+clusters share this same profile and access-review contract.
 
 ## Physical fencing design (not the guarded workflow)
 
@@ -273,7 +282,7 @@ action. Infrastructure fencing semantics remain necessary at this boundary;
 an always-on fencer service is not mandatory for normal HA. This design adds
 no new lease, epoch or live permissions. Preserve pending application state,
 UNKNOWN outcomes and live anchor/Transition validation. The current runtime
-does not yet implement or qualify this automatic-attempt policy.
+does not yet implement or qualify this physical-fencing policy.
 
 The legacy `Controller.Run` entry point has been removed, so the old alpha1
 success-recovery loop is not executable. The alpha1 success-recovery CI and
@@ -283,9 +292,11 @@ workflows run on pull requests and main.
 These examples are not a claim of complete disaster recovery qualification:
 Chaos Mesh, isolated-process physical fencing and live-cloud parity require
 separate evidence. Existing private HA code does not provide legacy API support.
-Both HA kinds serve and store v1alpha2 only; there is no v1alpha1 conversion or
-compatibility path. Existing object lifecycle is an installation prerequisite;
-these files do not authorize deletion, adoption, or migration.
+`RhizaCluster` (`cluster-crd.yaml`) serves and stores `v1alpha2` only; there is
+no `v1alpha1` conversion path, and the legacy `RhizaRecovery` CRD has been
+removed in favor of `RhizaCluster` + guarded Service annotations. Existing
+object lifecycle is an installation prerequisite; these files do not authorize
+deletion, adoption, or migration.
 
 Submit resources with strict server-side field validation (for example,
 `kubectl apply --validate=strict -f resource.yaml`); unknown fields may
@@ -313,33 +324,6 @@ the generated Deployment references the CR as its owner. Deleting the CR can
 therefore remove the workload. Neither policy authorizes deletion of
 application storage evidence.
 
-Recovery targets the exact same-namespace cluster name and UID. Read the live
-authorized binding and fresh UID before creating a request: the example UID
-and generation 0 are placeholders, not authority. Retry limit defaults to six
-and is immutable in effective value; the optional positive deadline is also
-immutable. TTL is mutable before or after completion, applies to Complete and
-Failed request records only, and remains subject to finalizer and evidence
-gates. Omitted TTL retains the record; it does not delete workloads or data.
-
 Legacy alpha1 operational examples have no conversion path, and
 `RHIZA_AUTOMATIC_RECOVERY=true` is rejected. Outside guarded recovery, manual
 DR still requires complete independent evidence and live activation authority.
-
-## Phase-two status and queue components
-
-The status adapter updates only `status.recoveryQueue` with exact cluster UID
-and resourceVersion preconditions. Missing or mismatched authority refuses;
-ambiguous writes need exact readback, not a blind retry. Authority, pending
-writes and unrelated status fields are preserved.
-
-The queue selects from a complete current request list by creationTimestamp,
-using UID to break equal timestamps deterministically. An existing claim is
-never overtaken or released by these components. A protected request finalizer
-and fresh request/authority observations are required; unknown, deleted or
-changed records block. A [finalizer-install primitive](../../pkg/operator/finalizer_v1alpha2.go)
-exists for an exact UID and resourceVersion, but no running recovery controller
-invokes it. Safe claim release and trusted retention are not implemented in
-this path. Two-resource observations
-are not atomic, and a claim is bookkeeping, not permission to perform recovery.
-The legacy recovery loop is not exposed by `Controller`. CI seeds authority only
-as a test fixture; that seed is not a production genesis or recovery procedure.

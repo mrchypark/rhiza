@@ -20,7 +20,9 @@ deployment roles are in the [operator guide](../deploy/operator/README.md).
 A Pod deletion response or API absence does not prove process termination,
 recreation prevention or completion of outstanding storage work. Independent
 DR still requires those conditions, a source covering successful ACKs and live
-activation authority. Automatic generation DR is not implemented or qualified.
+activation authority. Physical-fencing automatic generation DR (outside the
+guarded NoPVC workflow in [guarded recovery](guarded-before-ack-recovery.md))
+is not implemented or qualified.
 
 ## Separate opt-in manual live-cluster qualification
 

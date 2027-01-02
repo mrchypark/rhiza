@@ -10,7 +10,7 @@
 
 | 구성 요소 | 현재 역할 |
 | --- | --- |
-| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 적용한다. 세대 전환은 아래의 가드가 설정된 참조 호스트에서만 지원한다. |
+| `rhiza-operator` | 런타임 프로필과 Secret을 검증하고 최초 워크로드·genesis·bootstrap plan을 확정한다. 이후 Host가 승인한 replica 변경을 적용하며, 가드가 설정된 NoPVC 참조 호스트·임베디드 앱의 세대 전환(`BlueGreen`, `LiveBlueGreen`, DR)을 조정한다. |
 | Kubernetes Deployment와 kubelet | 오퍼레이터가 적용한 replica 수를 유지하고 컨테이너를 재시작한다. Pod 손실은 인증된 leave가 아니며, 새 Pod의 생성만으로 투표 권한이 생기지도 않는다. |
 | 임베디드·참조 managed runtime | 공통 background replacement loop에서 gate를 통과한 교체 후보를 관측하고, learner 하나씩 ADD-first repair로 승인한다. 살아 있는 Host는 인증된 private leave 요청도 처리한다. |
 | Rhiza 엔진 | WAL identity, 현재 membership, 인증된 로그를 검증하고 learner catch-up과 결정의 인증·적용을 수행한다. |
@@ -136,9 +136,12 @@ initializer만 설치하는 것과 managed profile을 설치하는 것은 다르
 1. namespace, 공유 object-store namespace, 명시적 profile 9/10, peer 네트워크와
    private admin 인증을 배포 소유자가 결정하고 준비한다. CI emulator 자격 증명을
    실제 배포 설정으로 복사하지 않는다.
-2. `before-ack`, reconfiguration, peer port와 실제 실행 파일을 포함한 `InitImage`를
-   지정한 private runtime profile을 준비한다. Secret `runtime`의 key는
-   `runtime.json`이며 설치된 profile과 Secret 내용이 정확히 같아야 한다.
+2. NoPVC 클러스터는 [NoPVC 가드 프로필 예시](../deploy/operator-managed/profile.nopvc.example.json)를 기준으로
+   명시적 `objstore_durability`(`"before-ack"` 또는 `"async"`), reconfiguration, peer port,
+   `@sha256:` 다이제스트 고정 `InitImage`/`WriterImage`, 독립 `Service`, `Policy`를 지정한
+   private runtime profile을 준비하고 `immutable: true` Secret으로 설치한다. (관리형 PVC는
+   `profile.example.json`을 사용하며 `objstore_durability` 생략 시 기본값은 `"before-ack"`이다.)
+   Secret `runtime`의 key는 `runtime.json`이며 `ProfileSecretName`과 Secret 이름이 정확히 같아야 한다.
 3. 공개 [managed overlay](../deploy/operator-managed/)를 namespace와 검토한 image로
    렌더링·검토한 뒤 strict validation으로 적용한다. profile Secret과 storage는
    overlay가 대신 만들지 않는다. 상세 절차는 [설치 안내](../deploy/operator/README.md#installing-the-managed-reference-host)를 따른다.
@@ -165,7 +168,7 @@ quorum이 살아 있으면 참조 host가 gate를 통과한 새 ID와 새 WAL의
 ## 설정과 지원 경계
 
 - replica 수는 3–64 범위다. 오퍼레이터를 실행해 두면 Host가 승인한 변경을
-  한 번에 한 voter씩 적용한다. [고정 PVC](embedded-pvc-ha.md)는 수를 변경할 수 없다.
+  한 번에 한 voter씩 적용한다(NoPVC 및 관리형 PVC 모두 지원).
   Pod 손실은 leave가 아니며 제거된 voter ID는 재가입할 수 없다. pending 결과는 현재 repair
   record가 유지되는 동안 같은 ID로만 재시도한다. 새 Pod는 Host가 실제 WAL과 admission을
   검증한 add-only QuePaxa 전환이 기록되기 전까지 identity gate에서 대기한다.
@@ -186,17 +189,17 @@ quorum을 잃으면 쓰기와 linearizable 읽기는 실패한다. 준비된 노
 우선 원래 노드·디스크·네트워크를 복원하며 pending state와 UNKNOWN의 원본을 보존한다.
 UNKNOWN을 해결하려고 새 ID나 변경한 payload로 mutation을 다시 제출하지 않는다.
 
-앱이 `managedruntime.OpenFromEnvironment`를 직접 호출하는 구성과 PVC를 사용하는
-구성에서는 `GuardOnly`를 쓸 수 없다. `automaticRecovery` 값만 바꿔도 세대가 전환되지는 않는다.
-
-[가드를 사용하는 세대 복구](guarded-before-ack-recovery.md)는 전용 네임스페이스에
-PVC 없이 새로 배포하는 참조 호스트에서만 지원한다. 변경할 수 없는 프로필과
-추가 RBAC, 전용 Service가 필요하다. 오퍼레이터는 원본 아카이브를 영구 봉인하고
-교체 클러스터를 검증한 뒤 Service가 가리키는 대상을 바꾼다.
+[가드를 사용하는 세대 복구](guarded-before-ack-recovery.md)는 PVC 없이 배포하는
+참조 호스트와 `managedruntime.WithGuardProbe`로 HTTP 핸들러를 감싼 임베디드 앱 모두에서
+지원한다(PVC 워크로드는 제외). 최상위 `WriterImage`·`Service`·`Policy`가 포함된 변경 불가능한
+프로필 Secret, 추가 RBAC, 전용 Service가 필요하다 (`GuardOnly`나 `EmbeddedRuntime` 같은
+구 필드는 허용되지 않는다). 오퍼레이터는 원본 아카이브를 영구 봉인하고 교체 클러스터를 검증한 뒤
+Service가 가리키는 대상을 바꾼다.
 
 자동 복구의 기본값은 `OFF`다. `A`나 `B`를 선택하면 기존 노드가 쿼럼을 유지해도
 오퍼레이터가 네트워크에서 격리되어 쿼럼을 확인하지 못할 때 복구가 시작될 수 있다.
-Async로 세대를 복구하려면 `async-v1`과 `allowDataLoss: true`를 함께 지정해야 한다.
+Async로 세대를 복구하려면 `Storage.objstore_durability: "async"`와 `Policy.allowDataLoss: true`를
+함께 지정해야 하며(가드 버전 `async-v1`은 오퍼레이터가 durability에서 자동 도출한다),
 수동 복구와 자동 복구 모두 봉인 시점까지 아카이브에 반영되지 않은 쓰기는
 성공 응답을 받은 뒤에도 잃을 수 있다.
 

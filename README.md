@@ -141,17 +141,19 @@ running to apply Host-approved steps; never scale the generated workload.
 See the [replica-control guide](deploy/operator/README.md#replica-control).
 
 Managed HA uses an append-only protocol (9 for SQL/KV, 10 for Graph) and
-shared object storage. Without a PVC the operator creates a Deployment;
-with `persistentVolume` it creates a StatefulSet. A PVC without
-`applicationProtocol` selects a fixed roster instead: its replica count is
-immutable and the archive is optional. See the [embedded PVC guide](docs/embedded-pvc-ha.md).
+shared object storage. Without a PVC the operator creates a Deployment (which
+requires a guard profile with `WriterImage`, `Service`, and `Policy`, plus an
+immutable profile Secret); with `persistentVolume` (`applicationProtocol`
+required) it creates a Managed PVC StatefulSet. See the [embedded PVC guide](docs/embedded-pvc-ha.md).
 Pod loss alone never removes membership. Ordinary requests do not reserve a
 Kubernetes CR per mutation. HA object data is append-only with no online
 delete GC or reclamation. The NoPVC initializer does not enforce Recreate
 rollouts or manage peer/client Services.
 If quorum is lost, preserve pending/UNKNOWN evidence and restore the original
-quorum. Only a new reference host set up for [guarded recovery](docs/guarded-before-ack-recovery.md)
-can switch generations through the operator. Local single-writer backup/restore is a separate
+quorum. Both a NoPVC reference host and an embedded application configured for
+[guarded recovery](docs/guarded-before-ack-recovery.md) (`managedruntime.WithGuardProbe`
+in Go or `guard_probe` in Rust) can switch generations through the operator
+(`BlueGreen`, `LiveBlueGreen`, or DR). Local single-writer backup/restore is a separate
 [deployment contract](docs/local-init-container-recovery.md).
 
 ## Consistency and failure model
@@ -246,7 +248,7 @@ reserved `_rhiza_` namespace is inaccessible through public SQL APIs.
 
 ### Graph and Cypher
 
-Rhiza uses `latticedb-go v0.13.0` and exposes its deliberately small,
+Rhiza uses `latticedb-go v0.19.0` and exposes its deliberately small,
 case-sensitive Cypher subset. This is not full openCypher. Structural keywords
 and built-in function names are case-sensitive.
 
@@ -313,10 +315,10 @@ and orders results by distance then internal node ID. A limit failure returns
 the same JSON request body for transports that require GET; clients behind an
 intermediary that discards GET bodies should use POST.
 
-The exported `GraphReachableDirectionOutgoing`,
-`GraphReachableDirectionIncoming`, `MaxGraphReachable*`, and
-`MaxGraphQueryWork` constants expose the public direction values and library
-ceilings.
+The exported `GraphReachableDirectionOutgoing` and
+`GraphReachableDirectionIncoming` constants expose the public direction values,
+and the exported `MaxGraphReachable*` and `MaxGraphQueryWork` variables expose
+the library ceilings.
 
 Declare lookup indexes with `Config.LocalGraphNodePropertyIndexes` on voters and
 `ReplicaConfig.LocalGraphNodePropertyIndexes` on read replicas and learners.
@@ -357,8 +359,8 @@ See the [three-voter point lookup comparison](docs/graph-index-performance.md)
 for read throughput, write overhead and memory usage with and without an index.
 
 The dependency owns the complete language contract. See the version-pinned
-[`Supported Cypher Subset`](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/docs/engine_conformance.md#supported-cypher-subset)
-and [canonical EBNF grammar](https://github.com/mrchypark/latticedb-go/blob/v0.13.0/internal/engine/testdata/query_grammar.ebnf).
+[`Supported Cypher Subset`](https://github.com/mrchypark/latticedb-go/blob/v0.19.0/docs/engine_conformance.md#supported-cypher-subset)
+and [canonical EBNF grammar](https://github.com/mrchypark/latticedb-go/blob/v0.19.0/internal/engine/testdata/query_grammar.ebnf).
 
 ### Graph streams
 
@@ -397,7 +399,7 @@ The optional adapter exposes:
 
 - SQL: `POST /sql/execute`, `/sql/execute-returning`,
   `/sql/execute-returning-one`, `/sql/transaction`, `/sql/query`.
-- Graph: `POST /graph/execute`, `/graph/query`, `/graph/changes`, `POST`/`GET /graph/reachable`.
+- Graph: `POST /graph/execute`, `/graph/query`, `/graph/changes`, `POST`/`GET /graph/reachable`, `POST`/`GET /graph/shortest-path`.
 - Graph streams: `POST /graph/streams/read`, `POST /graph/streams/offset`,
   `PUT /graph/streams/offset`, and `POST /graph/streams/trim`.
 - KV: `POST /kv/put`, `/kv/get`, `/kv/delete`, `/kv/cas`.
@@ -522,7 +524,9 @@ object-store durability modes are:
   background.
 - `before-ack`: wait for durable object-store publication before acknowledging.
 
-Managed profiles default to `before-ack` and also accept `async`. With Async,
+Managed PVC profiles default to `before-ack` and also accept `async`; NoPVC
+managed profiles require explicit `objstore_durability` (`before-ack` or
+`async`). With Async,
 an acknowledged write may be missing from the published archive. Selecting
 durability alone does not enable generation recovery.
 S3 endpoints use `host[:port]` without a URL scheme. TLS is used unless
@@ -653,13 +657,15 @@ a fresh voter identity; the operator reconciles initialization. Normal HA does
 not require a separate fencer or external lease service. Without quorum,
 writes and linearizable reads fail; local reads remain available on ready
 nodes. Restore the original quorum or use a separately verified DR procedure.
-Only a **new NoPVC reference-host deployment** configured for
-[guarded recovery](docs/guarded-before-ack-recovery.md) can use the operator's
-manual or automatic generation switch. Automatic attempts default to OFF.
+Both a **NoPVC reference-host deployment** and an **embedded application**
+configured for [guarded recovery](docs/guarded-before-ack-recovery.md)
+(`managedruntime.WithGuardProbe` in Go or `guard_probe` in Rust) can use the
+operator's manual or automatic generation switch (and `LiveBlueGreen` cutover).
+Automatic attempts default to OFF.
 The guard seals the source archive before switching to a verified replacement.
 Operator isolation can trigger automatic recovery even with a healthy source
 quorum. Guarded Async requires explicit loss consent and can discard acknowledged
-writes. This mechanism is not available to embedded applications or PVC workloads;
+writes. This mechanism is not available to PVC workloads;
 Pod deletion alone is not proof of fencing.
 
 For smaller Go binaries (partition learners via `pkg/partitionclient` and
@@ -670,8 +676,7 @@ Raw server and replica examples live under [`deploy/k8s`](deploy/k8s), including
 three-peer SQL and Graph qualification manifests. They are not the managed
 CR installation. The [managed bootstrap CI](.github/workflows/ha-managed-bootstrap.yml)
 qualifies that path separately. The [legacy recovery chaos](e2e/chaos/README.md)
-and [fencing qualification](e2e/fencing/README.md) records are not current
-installation or recovery procedures.
+records are not current installation or recovery procedures.
 
 ## Peer security
 

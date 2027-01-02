@@ -20,9 +20,11 @@ membership APIs or their guards.
 
 The former deployment anchor `automatic-recovery-with-kubernetes-fencing`
 described the retired path. Its current replacement is the
-[approved policy/status section](../deploy/operator/README.md#approved-automatic-attempt-policy-not-implemented-or-qualified),
-not an installation recipe. Automatic generation DR remains unimplemented and
-unqualified. Queue/status bookkeeping is not recovery execution.
+[physical-fencing policy section](../deploy/operator/README.md#physical-fencing-design-not-the-guarded-workflow),
+not an installation recipe. Physical-fencing automatic generation DR (outside
+the guarded NoPVC workflow in [guarded recovery](guarded-before-ack-recovery.md))
+remains unimplemented and unqualified. Queue/status bookkeeping is not recovery
+execution.
 
 Whole-generation activation still needs independent old-runtime termination,
 recreation prevention, outstanding-storage-work evidence, complete successful

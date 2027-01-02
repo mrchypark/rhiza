@@ -68,8 +68,8 @@ binary is not made safe by pinning it.
 The app must also serve the authenticated nonce/HMAC `GET /recovery/probe`
 on the readiness HTTP port (8080 below). Protect Pod traffic and restrict that route to the
 operator: the probe sends the admin bearer over HTTP. The independent
-Service must expose one TCP port targeting that port by number or name
-`http`. A replacement uses the same app and its own cluster name, UID
+Service must expose at least one TCP port targeting that port by number or name
+`http` (and must not target `peer-quic`/`PeerPort`). A replacement uses the same app and its own cluster name, UID
 and anchor. Traffic switches only after all replacement Pods are Ready
 and authenticated probes confirm quorum and the applied, certified cut.
 For automatic recovery, all original voters must first be Ready and pass
@@ -171,13 +171,18 @@ selector:
 Apply [guarded-recovery-rbac.yaml](../deploy/operator/guarded-recovery-rbac.yaml) in
 addition to the base roles. Adjust namespaces, ServiceAccount subjects and
 the exact Service name. The operator gains namespace-wide RhizaCluster and
-ConfigMap creation, ReplicaSet listing and named Service update. The host
-gains ConfigMap get and named Service get (to observe recovery annotations
-before proposing replica scale). Both accounts must already be able to create
-`SelfSubjectAccessReview` requests. Before sealing, the operator checks pin
-creation/read, Service update, target status update and (unless
+ConfigMap creation, ReplicaSet listing, named Service update, and
+`serviceaccounts/token` creation for `rhiza-managed-host` (so it can mint
+short-lived Pod-bound tokens for host access verification). The host gains
+ConfigMap get, named Service get (to observe recovery annotations before
+proposing replica scale), and cluster-wide `SelfSubjectReview` /
+`SelfSubjectAccessReview` creation; the operator must already be able to create
+`SelfSubjectAccessReview` requests. Before sealing, the operator checks pin and
+handoff ConfigMap access, Service update, target status update, and (unless
 `spec.podDisruptionBudget.enabled` is `false`) PodDisruptionBudget
-creation/read; the staged host checks read access to its exact anchor pin.
+creation/read; the staged host is reviewed via its Pod-bound token for access
+to its exact anchor pin as well as target `RhizaCluster`, `RhizaCluster/status`,
+`Pods`, `ReplicaSet`, and `Deployment` reads/updates.
 
 Restrict Service edits like recovery commands. Protect CR status, workloads,
 images, Secrets, anchor ConfigMaps and storage credentials. The controller
@@ -225,21 +230,24 @@ fork and refusal to reopen the sealed source separately:
 go test ./pkg/managedsql -run '^TestManagedBeforeAckForkLiveQuorums$' -count=1 -v
 ```
 
-For an isolated, single-node Docker-hosted Kubernetes cluster with containerd
-and the v1alpha2 CRD already installed, export `RHIZA_TEST_CONTEXT`,
-`RHIZA_DOCKER_CONTEXT` and `RHIZA_NODE_CONTAINER` for the same node. Run:
+For full end-to-end Kubernetes verification on an isolated Kind cluster
+(covering guarded `before-ack-v1`, `async-v1`, `LiveBlueGreen` cutover, and
+retired workload/PDB cleanup), trigger the GitHub Actions workflow
+[guard-quorum.yml](../.github/workflows/guard-quorum.yml) (which runs
+[guard-quorum-kind.sh](../scripts/guard-quorum-kind.sh) on a GitHub-hosted
+runner; direct local execution of `guard-quorum-kind.sh` exits with status 2):
 
 ```sh
-sh scripts/test-partition-learner.sh --preflight
-sh scripts/test-partition-learner.sh --guard-run
+gh workflow run guard-quorum.yml
+# Optional focused modes:
+# gh workflow run guard-quorum.yml -f bluegreen_only=true
+# gh workflow run guard-quorum.yml -f rolling_only=true
 ```
 
-This is a **manual BeforeAck** switch using the example app and VersityGW.
-Require unchanged Service UID, replacement endpoints, restored SQL/KV data,
-and direct probe and write rejection on all three surviving source Pods.
-Verify namespace and test image cleanup; an identity mismatch stops removal.
-This procedure does not establish automatic BeforeAck failure detection,
-physical node loss, or safe integration of an arbitrary application.
+Verify unchanged Service UID, replacement endpoints, restored SQL/KV data,
+direct probe and write rejection on surviving source Pods, and retired
+Deployment/PDB cleanup. This procedure does not establish physical node loss
+or safe integration of an arbitrary application.
 
 ## Activation and failure handling
 
@@ -278,7 +286,9 @@ physical node loss, or safe integration of an arbitrary application.
 ## Resuming after a Service replacement
 
 The source's `status.authority.transition` records the original `serviceUID`,
-`manual` flag and exact target. The controller rechecks the source and Service
+`operationID`, `expectedGeneration`, `targetAssignment`, and `targetClusterUID`
+(plus optional scale/repair preemption or Async loss-consent metadata). The
+controller rechecks the source and Service
 before reservation and again before sealing. These checks are not atomic
 across Kubernetes objects and object storage. A concurrent change may leave a
 reservation without a seal, or a sealed source awaiting cutover.

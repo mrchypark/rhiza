@@ -39,7 +39,7 @@
 - [관리형 Kustomize 구성](../deploy/operator-managed/kustomization.yaml)은 기본 구성을 가져와 네임스페이스와 버전이 지정된 이미지를 추가하며 운영자 네임스페이스를 감시합니다.
 - Helm을 사용하면 `deploy/helm/rhiza-operator` 차트에서 렌더링한 CRD, RBAC, 네임스페이스, 이미지와 시작 인수를 먼저 검토하세요. 같은 리소스를 Kustomize로도 관리하지 마세요. 기존 CRD가 있는 경우 먼저 배포 대상 스키마와 대조하세요.
 
-**Helm 설치**: [차트](../deploy/helm/rhiza-operator/README.md)는 전용 네임스페이스마다 한 릴리스를 설치하고 그 네임스페이스만 감시합니다. `image.repository`와 `image.tag`로 운영자 이미지를 변경할 수 있고 `replicaCount=2`로 대기 운영자를 둘 수 있습니다. 자격 증명은 Helm 값으로 전달하지 않습니다.
+**Helm 설치**: [차트](../deploy/helm/rhiza-operator/README.md)는 기본적으로 릴리스 네임스페이스만 감시하며, 필요 시 `watchNamespaces` 값에 쉼표로 구분한 네임스페이스 목록이나 `"*"`를 지정해 다중/전체 네임스페이스를 감시할 수 있습니다. `image.repository`와 `image.tag`로 운영자 이미지를 변경할 수 있고 `replicaCount=2`로 대기 운영자를 둘 수 있습니다. 자격 증명은 Helm 값으로 전달하지 않습니다.
 
 ```sh
 helm template rhiza deploy/helm/rhiza-operator -n rhiza --include-crds
@@ -61,9 +61,9 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 
 ### 저장소와 Secret 준비
 
-기존 버킷 또는 컨테이너에 전용 접두사와 접근 권한을 준비합니다. [프로필 예시](../deploy/operator-managed/profile.example.json)를 저장소 밖의 비공개 파일로 복사하고 모든 자리표시자를 바꿉니다. 파일, Secret 원문, 토큰을 Git이나 로그에 남기지 마세요.
+기존 버킷 또는 컨테이너에 전용 접두사와 접근 권한을 준비합니다. NoPVC 클러스터는 [NoPVC 가드 프로필 예시](../deploy/operator-managed/profile.nopvc.example.json)(관리형 PVC는 [프로필 예시](../deploy/operator-managed/profile.example.json))를 저장소 밖의 비공개 파일로 복사하고 모든 자리표시자를 바꿉니다. 파일, Secret 원문, 토큰을 Git이나 로그에 남기지 마세요.
 
-- `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. `InitImage`에는 운영자 이미지의 다이제스트를 지정하세요. 이 이미지의 `rhiza-ha-init`은 초기화용이며 SQL 서버를 실행할 수 없습니다. Kustomize에서 운영자 이미지를 바꿔도 Secret이나 별도 CR의 이미지는 바뀌지 않습니다.
+- `ApplicationProtocol`과 `EvidenceFormat`은 CR의 `applicationProtocol`과 같은 문자열입니다. `ProfileSecretName`은 아래 예시에서 `runtime`입니다. NoPVC 클러스터는 `@sha256:` 다이제스트로 고정한 `InitImage`와 `WriterImage`, 독립 `Service`, `Policy`, 그리고 변경 불가능한 Secret(`immutable: true`)이 필수입니다. `InitImage`의 `rhiza-ha-init`은 초기화용이며 SQL 서버를 실행할 수 없습니다. Kustomize에서 운영자 이미지를 바꿔도 Secret이나 별도 CR의 이미지는 바뀌지 않습니다.
 - `PeerPort`는 1~65535 중 HTTP와 다른 포트를 선택합니다(예: UDP 9000). `Storage.enable_reconfiguration`은 `true`로 설정하고 `Storage.admin_token`에는 별도 난수 토큰을 넣습니다.
 - 관리형 Graph(정책 10)는 최초 생성 전에 변경 불가능한 `runtime.json` Secret의 기존 `Storage` 객체에 `"local_graph_node_property_indexes":[{"label":"BenchmarkNode","property":"id"}]`를 추가할 수 있습니다. 환경 변수로 덮어쓰지 않습니다. label과 property는 비어 있지 않은 UTF-8 문자열이며 중복 제거 전 최대 64개입니다. 정책 9에서는 비어 있지 않은 목록을 거부합니다.
 - 이 인덱스는 조회를 최적화할 뿐, 속성값의 중복을 막는 `UNIQUE` 제약이 아닙니다.
@@ -71,7 +71,7 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 - 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 가드 복구 경로를 사용하세요.
 - `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
 - S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
-- `objstore_durability`를 생략하면 `before-ack`입니다. 이 설정은 응답 전에 해당 결정을 아카이브에 반영해야 합니다. `async`도 허용되지만 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
+- NoPVC 클러스터에서는 `Storage.objstore_durability`를 `"before-ack"` 또는 `"async"`로 **명시**해야 합니다(생략 시 검증 실패). 관리형 PVC에서는 생략 시 `"before-ack"`가 기본값입니다. `before-ack`는 응답 전에 해당 결정을 아카이브에 반영해야 하며, `async`는 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
 
 ### 클러스터 생성과 확인
 
@@ -80,7 +80,8 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 [호환성 표](../deploy/operator/compatibility.json)에 맞는 소스에서 [참조 서버 이미지 빌드 절차](../deploy/operator-managed/README.md#build-the-reference-workload)를 따르세요. `Dockerfile.operator`의 `--target managed-reference`로 빌드한 이미지는 운영자 릴리스에서 별도로 배포하지 않습니다. 예제 CR을 `/private/cluster.yaml`로 복사하고 `registry.invalid/rhiza-managed-reference:replace-me`를 직접 검증한 참조 서버 이미지의 `저장소@sha256:다이제스트`로 교체합니다.
 
 ```sh
-kubectl -n rhiza create secret generic runtime --from-file=runtime.json=/private/runtime.json
+kubectl -n rhiza create secret generic runtime --from-file=runtime.json=/private/runtime.json \
+  --dry-run=client -o yaml | kubectl patch --local -f - --type=merge -p '{"immutable":true}' -o yaml | kubectl apply -f -
 kubectl apply --dry-run=server --validate=strict -f /private/cluster.yaml
 kubectl apply --validate=strict -f /private/cluster.yaml
 kubectl -n rhiza get rhizacluster rhiza -o jsonpath='{.status.bootstrapPlan.clusterID}{"\n"}{.status.authority.generation}{"\n"}{.status.appliedVoterCount}{"\n"}'
@@ -239,7 +240,7 @@ NoPVC 환경의 자동/수동 재해 복구는 별도의 `RhizaRecovery` CR이 �
 
 내장 앱의 가드 복구 설정은 일반 내장 배포와 다릅니다. 가드를 지원하는 운영자·초기화 이미지·앱을 함께 사용하세요. 최상위 `WriterImage`에 앱 다이제스트를 지정하고, `Service`와 `Policy`를 함께 설정합니다. 앱이 사용자 인증을 담당하며 운영자의 관리자 토큰을 사용자 인증에 쓰면 안 됩니다. 운영자가 주입하는 `RHIZA_GENERATION_GUARD`와 클러스터 식별자를 덮어쓰지 마세요.
 
-앱의 HTTP 준비 검사와 인증된 `GET /recovery/probe`는 같은 포트를 사용합니다. 독립 Service의 유일한 TCP 포트를 이 포트로 연결하고 복구 경로는 운영자만 접근하도록 제한하세요. 모든 원본 Pod가 Ready이고 인증된 쿼럼 응답이 확인되어야 자동 복구가 활성화됩니다. 최초 경로 오류로는 활성화되지 않지만 활성화 이후의 지속적인 통신 장애는 복구를 유발할 수 있습니다. 수동 요청은 이 최초 확인을 요구하지 않습니다. 대상의 모든 Pod가 Ready이고 인증된 복구 지점 확인이 끝나야 Service가 전환됩니다.
+앱의 HTTP 준비 검사와 인증된 `GET /recovery/probe`는 같은 포트를 사용합니다. 독립 Service는 이 포트를 대상으로 하는 TCP 포트를 최소 하나 이상 노출해야 하며(피어 포트는 노출 금지) 복구 경로는 운영자만 접근하도록 제한하세요. 모든 원본 Pod가 Ready이고 인증된 쿼럼 응답이 확인되어야 자동 복구가 활성화됩니다. 최초 경로 오류로는 활성화되지 않지만 활성화 이후의 지속적인 통신 장애는 복구를 유발할 수 있습니다. 수동 요청은 이 최초 확인을 요구하지 않습니다. 대상의 모든 Pod가 Ready이고 인증된 복구 지점 확인이 끝나야 Service가 전환됩니다.
 
 별도의 [가드 복구 절차](guarded-before-ack-recovery.md)는 새로 구성한 참조 호스트 또는 가드 지원 내장 앱에서 사용합니다. 변경 불가능한 프로필 Secret, 다이제스트로 고정한 초기화·쓰기 이미지, 독립 Service, 격리된 쓰기 권한과 [추가 RBAC](../deploy/operator/guarded-recovery-rbac.yaml)가 필요합니다. PVC는 지원하지 않습니다. 배포 변경은 위 절차를 따르고, 승인된 확장·축소는 공통 `ReplicaStep` 경로를 사용합니다. 수동 요청은 Service의 원본 UID 주석을 사용합니다. `A`와 `B` 모두 쿼럼을 일정 시간 확인하지 못하면 자동 판단을 시작할 수 있습니다. 운영자만 네트워크에서 단절돼도 발생할 수 있습니다. Async 경로는 성공한 쓰기의 손실을 명시적으로 허용해야 합니다.
 

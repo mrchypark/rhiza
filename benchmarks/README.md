@@ -35,22 +35,20 @@ jq -s -f benchmarks/summarize.jq benchmarks/results/<run>/raw/*.ndjson \
 
 ## CI performance comparison
 
-`.github/workflows/performance.yml` compares every performance-relevant pull
-request with its base commit on the same fixed `ubuntu-24.04` runner. It builds
-the benchmark binaries before measurement, pins `GOMAXPROCS=2`, and alternates
-base and candidate execution order across ten samples. The Job Summary contains
-three-peer `ExecuteReturning` measurements for 1 row, 100 rows, and a
-near-1-MiB result through the in-process server API, plus the `benchstat`
-comparison. Hiqlite's verified result is reused from
-`hiqlite-reference.json` while its pinned commit and benchmark patch are
-unchanged. CI checks Hiqlite's remote release tags on every run and only reuses
-the result when its recorded version is still latest; a newer release or a
-changed patch requires a fresh reference run and an updated JSON record.
-Current-run Rhiza output, the reused reference, and runner provenance are
-uploaded as a 30-day artifact. Until this workflow first
-lands on `main`, its bootstrap run uses the candidate's previous commit so both
-sides contain the same benchmark harness; later pull requests compare against
-their actual base commit.
+`.github/workflows/performance.yml` runs on pushes to `main` touching
+`benchmarks/**`, on a daily schedule, and via manual `workflow_dispatch`,
+comparing the candidate commit with its base commit on the same fixed
+`ubuntu-24.04` runner. It builds the benchmark binaries before measurement,
+pins `GOMAXPROCS=2`, and alternates base and candidate execution order across
+ten samples. The Job Summary contains three-peer `ExecuteReturning`
+measurements for 1 row, 100 rows, and a near-1-MiB result through the
+in-process server API, plus the `benchstat` comparison. Hiqlite's verified
+result is reused from `hiqlite-reference.json` while its pinned commit and
+benchmark patch are unchanged. CI checks Hiqlite's remote release tags on every
+run and only reuses the result when its recorded version is still latest; a
+newer release or a changed patch requires a fresh reference run and an updated
+JSON record. Current-run Rhiza output, the reused reference, and runner
+provenance are uploaded as a 30-day artifact.
 
 The Rhiza server qualification injects `SIGKILL` into each named voter while
 the 100,000-write workload is running. QuePaxa has no stable leader role, so

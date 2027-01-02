@@ -3,12 +3,15 @@
 v0.23.1 includes quorum-controlled membership across QuePaxa and Go/Rust
 management. The experimental API label remains: release availability does not
 make this automatic disaster recovery or infrastructure fencing. The current
-managed profiles are explicit append-only 9/10, generation 0, with `before-ack`
-durability. Historical local results below are not current release qualification.
+managed profiles are explicit append-only 9/10 at generation 0 (guarded
+recovery forks into a new `RhizaCluster` CR UID at generation 0) and accept
+`before-ack` or `async` durability. Historical local results below are not
+current release qualification.
 
 ## Protocol boundary
 
-Normal operation keeps the 16-slot pipeline. In reconfiguration mode a recorder
+Normal operation uses a 64-slot pipeline (`pkg/quepaxa/core.go`). In
+reconfiguration mode the lookahead/drain window remains 16 slots: a recorder
 also refuses a slot more than 16 positions ahead of its contiguous certified
 tip. This is bounded lookahead, not sequential consensus. Lagging recorders
 may exert backpressure; throughput still needs qualification.
@@ -73,7 +76,7 @@ stopped or that its storage work is complete.
 For a planned reduction change only `RhizaCluster.spec.replicas`. The
 operator applies one Host-approved step at a time to the generated Deployment
 or StatefulSet. Verify the certified target and live write/readback, not just
-the Pod count. Fixed PVC rosters cannot be scaled.
+the Pod count.
 
 Pod disappearance does not invoke leave, and managed leave uses no fence. A
 removed voter may not re-enroll. It does not claim storage completion or DR. If
@@ -101,7 +104,7 @@ the same WAL preserves this identity; an empty replacement WAL receives a new
 identity and cannot reuse the previous incarnation's promotion.
 
 `network.Transport.VerifyLearner` checks the WAL identity and prefix through the candidate's
-token-pinned QUIC endpoint. Readiness, Pod identity, or a reported log index
+public-key-pinned QUIC endpoint. Readiness, Pod identity, or a reported log index
 alone is not admission evidence. Removed voter IDs must not be reused.
 Same-identity rejoin requires the intact original WAL and current certified
 membership; replay into an empty WAL is not a rejoin certificate.
@@ -129,7 +132,7 @@ The QUIC transport pulls certified decision pages when a recorder reaches its
 lookahead limit. Ordinary pages can be installed as hints; pages containing a
 membership control require durable installation. A custom `quepaxa.Transport`
 must provide equivalent prefix catch-up to keep certified-only writes moving.
-Gap recovery has its own single-operation gate, so it can run while all sixteen
+Gap recovery has its own single-operation gate, so it can run while all 64
 frontend pipeline positions are occupied.
 
 Terminal Record requests fetch the complete certified drain through `T-1`,
@@ -149,17 +152,20 @@ HA object data is append-only; online delete GC is not part of this contract.
 
 Quorum loss makes writes and linearizable reads unavailable; ready nodes may
 still serve local reads. Restore the original quorum or use a separately
-verified manual DR procedure. Membership cannot manufacture quorum, and the
-current operator does not automatically start a new generation. Pod deletion
+verified recovery procedure. Membership cannot manufacture quorum. For NoPVC
+workloads, guarded manual and automatic (`A`/`B`) recovery is documented in
+[guarded recovery](guarded-before-ack-recovery.md); outside that guarded NoPVC
+workflow, physical-fencing whole-cluster DR remains unimplemented. Pod deletion
 does not prove isolated-process termination or outstanding storage completion.
-The approved, not-yet-implemented DR design defaults automatic attempts to OFF.
+The approved, not-yet-implemented physical-fencing DR design defaults automatic
+attempts to OFF.
 Explicit policy may begin preparation after sustained actual ReadIndex/quorum
 failures. Activation still needs all old runtimes/voters/sidecars terminated,
 recreation blocked, in-flight storage completed, every successful ACK covered
 by the verified source, live activation authority and a new ready quorum.
 Unknown evidence or partition remains Blocked for manual action; no new lease,
 epoch or live permissions are added. This is a design boundary, not a claim
-that the current operator implements or qualifies automatic DR.
+that the current operator implements or qualifies physical-fencing automatic DR.
 
 ### Unsupported legacy Operator workflow
 
@@ -190,9 +196,9 @@ that preserves SQL data and request-ID deduplication. Loss of the existing quoru
 still requires this separate generation-recovery procedure; membership cannot
 manufacture a quorum. Passive fixed read replicas are outside reconfiguration.
 
-The feature remains disabled for production pending final CI
-qualification. Passing focused and E2E tests do not claim production-ready,
-automatic no-PVC recovery.
+Managed profiles enable reconfiguration (`enable_reconfiguration: true`) for
+normal healthy-quorum replacement and scaling; for guarded NoPVC generation
+recovery, see [guarded recovery](guarded-before-ack-recovery.md).
 
 ## Local performance qualification
 
@@ -204,7 +210,8 @@ benchmark (1,000 operations, three runs) produced these medians:
 | Fixed membership | 13.49 ms | 296 |
 | Reconfiguration enabled | 14.32 ms | 315 |
 
-The pipeline remains 16 slots; this measurement shows approximately 6.2%
+At that historical revision, the pipeline was 16 slots; this measurement shows
+approximately 6.2%
 overhead, not identical throughput. It uses the in-process test transport and
 local WALs, not a Kubernetes deployment or an end-to-end SQL workload. The
 certified-only API also requires recorder catch-up and has a separate benchmark.
@@ -280,8 +287,9 @@ Cancellation does not undo prior appends or stop an already running shared fsync
 At that historical revision, durability scanned the retained prefix. v0.23.1
 tracks a contiguous verified durable frontier only after successful sync and
 resets it on recovery-base installation; pending appends alone do not advance
-it. Different sources can still fetch overlapping pages; the limit remains two, and the normal
-pipeline remains sixteen. These changes do not complete any deployment gate above.
+it. Different sources can still fetch overlapping pages; the per-node sync limit
+remains two, and at that historical revision the normal pipeline was sixteen
+slots. These changes do not complete any deployment gate above.
 
 Measurement for steps 2–4 used the Performance CI on `ubuntu-24.04`, Go 1.27.0,
 `CGO_ENABLED=0`, and `GOMAXPROCS=2`, with ten alternating one-second samples per

@@ -14,7 +14,7 @@ Used by guarded recovery (`V1Alpha2RuntimeProfile.Policy`) and legacy automatic 
 
 | JSON Field | Default (when omitted) | Allowed Range | Behavior |
 | :--- | :--- | :--- | :--- |
-| `failureGraceSeconds` | `30` (`DefaultFailureGraceSeconds`) | `1 .. maxPolicySeconds` | Explicit `0` or negative blocks automatic recovery (`AutoBlocked`). |
+| `failureGraceSeconds` | `30` (`DefaultFailureGraceSeconds`) | `0 .. maxPolicySeconds` | `0` disables the grace wait and proceeds immediately once other gates pass; negative values block automatic recovery (`AutoBlocked`). |
 | `cooldownSeconds` | `60` (`DefaultCooldownSeconds`) | `1 .. maxPolicySeconds` | Explicit `0` or negative blocks automatic recovery (`AutoBlocked`). |
 | `maxRecoveriesPerDay` | `64` (`DefaultMaxRecoveriesPerDay`) | `0` or positive | `0` disables the 24h recovery cap (unlimited; `cooldownSeconds` still applies). Negative values block recovery. For guarded recovery positive values, effective cap is `min(maxRecoveriesPerDay, 64)` to match `status.recoveryHistory` (`maxItems: 64`). |
 | `allowDataLoss` | `false` | `true` / `false` | Must match guarded recovery durability mode (`async` requires `true`; `before-ack` requires `false`). |
@@ -56,6 +56,14 @@ Validated on `Node.Open` via `ExecutionConfig.ValidateTuning()`. Zero values fal
 | `shutdown_timeout` | `ShutdownTimeout` | `10s` | `[100ms, 10m]` |
 | `drain_timeout` | `DrainTimeout` | `30s` | `[100ms, 10m]` |
 | `wal_segment_max_bytes` | `WALSegmentMaxBytes` | `64 MiB` | `[64 KiB, 4 GiB]` |
+| `wal_sync_interval` | `WALSyncInterval` | `1s` | `[10ms, 1m]` |
+| `wal_group_commit_delay` | `WALGroupCommitDelay` | `0` | `[0, 10ms]` |
+| `wal_async_periodic_sync` | `WALAsyncPeriodicSync` | `false` | `true` / `false` |
+| `generation_guard_lease_ttl` | `GenerationGuardLeaseTTL` | `250ms` | `[10ms, 30s]` |
+| `admission_lease_ttl` | `AdmissionLeaseTTL` | `250ms` | `[10ms, 30s]` |
+| `objstore_flush_max_slots` | `ObjStoreFlushMaxSlots` | `512` | `[1, 65536]` (`0` uses default) |
+| `objstore_flush_max_bytes` | `ObjStoreFlushMaxBytes` | `4 MiB` | `[64 KiB, 64 MiB]` |
+| `max_unflushed_bytes` | `MaxUnflushedWALBytes` | `0` | `0` (disabled) or `>= 64 KiB` |
 | `local_checkpoint_max_bytes` | `LocalCheckpointMaxBytes` | `32 GiB` | `>= 1 MiB` |
 | `local_descriptor_max_bytes` | `LocalDescriptorMaxBytes` | `16 KiB` | `>= 1024` |
 | `recovery_lease_duration` | `RecoveryLeaseDuration` | `2m` | `[5s, 1h]` |

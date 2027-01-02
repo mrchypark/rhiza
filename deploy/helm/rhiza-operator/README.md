@@ -1,10 +1,13 @@
 # Managed Rhiza operator
 
-Install one release per dedicated namespace. The operator watches only its
-release namespace. The Deployment, Roles and service accounts keep their
-managed names. The cluster-wide Node identity grant (get only) has a
-namespace suffix so installations in different namespaces do not collide.
-Do not install over resources owned by Kustomize or a different release.
+Install one release per dedicated namespace. By default the operator watches
+only its release namespace; set `watchNamespaces` to a comma-separated list of
+namespaces (to provision per-namespace Roles/RoleBindings) or `"*"` (for
+cluster-wide watching via a ClusterRole/ClusterRoleBinding). The Deployment,
+Roles and service accounts keep their managed names. The cluster-wide Node
+identity grant (get only) has a namespace suffix so installations in different
+namespaces do not collide. Do not install over resources owned by Kustomize or
+a different release.
 
 From the repository root:
 
@@ -62,8 +65,8 @@ uninstalling: removal of the release also removes Host accounts and RBAC.
 
 ## Maintainers
 
-Package byte-for-byte copies of `deploy/operator/{cluster-crd,crd}.yaml`
-in `crds/` so the chart works outside the checkout. After changing either
+Package a byte-for-byte copy of `deploy/operator/cluster-crd.yaml`
+in `crds/` so the chart works outside the checkout. After changing the
 canonical file, refresh its copy and run `sh scripts/check-operator-chart.sh`
 from the repository root with Helm, kubectl, Mike Farah yq v4 and jq.
 This compares rendered resources, including the operator image, with the

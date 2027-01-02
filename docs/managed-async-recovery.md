@@ -41,8 +41,11 @@ live authority. This rehearsal does not activate a writer.
    input record; record `HeadHash`, `PrefixHash`, `Base`, and `Tip`. If a specific
    cut was approved beforehand, compare its expected hashes and tip against the
    view before preparing. Do not silently substitute a later open. A bare
-   captured HEAD is not a generic replay recipe for a locator-backed cut; in
-   particular the policy-9 `AtHead` path does not rediscover `CURRENT`.
+   captured HEAD is not a generic replay recipe for an arbitrary newer cut:
+   `OpenReadOnlyViewAtHeadForApplicationProtocol` discovers a verified
+   checkpoint locator bounded by `capturedHead.Tip` for both policy 9 and
+   policy 10, so the restored cut stays pinned to the captured HEAD rather than
+   advancing past it.
 
 The following helper can be used from within the Rhiza source module because
 the protocol-to-policy mapping is internal. The caller supplies the already

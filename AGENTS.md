@@ -64,16 +64,20 @@ minor versions and Core minor versions is tracked in a matrix:
   - Bug fixes bump `<patch>` independently on whichever side changed (Core
     `v0.55.x` vs Operator `operator/v0.1.x`).
   - Both `scripts/check-release-sync.sh` and
-    `scripts/check-operator-release-sync.sh` enforce the matrix (including
-    `operator/go.mod`'s `github.com/mrchypark/rhiza` core requirement).
+    `scripts/check-operator-release-sync.sh` enforce the compatibility matrix,
+    and `scripts/check-operator-release-sync.sh` additionally checks
+    `operator/go.mod`'s `github.com/mrchypark/rhiza` core requirement.
 
 - **Core / SDK release (`v<version>`)**:
   - Prepare on a `chore/prepare-v<version>` or `feature/prepare-v<version>`
     branch (or with a `Prepare synchronized ...` PR title) touching only core
-    release-sync files (`README.md`, `CHANGELOG.md`, `docs/`,
-    `examples/*/{README.md,go.mod}`, `sdk/rust/`).
+    release-sync files (`README.md`, `docs/`, `examples/*/{README.md,go.mod}`,
+    `sdk/rust/`, plus `deploy/operator/compatibility.json`,
+    `deploy/operator/README.md`, and `deploy/helm/rhiza-operator/README.md` on
+    a Core minor bump).
   - Before pushing an annotated `v<version>` tag, stage and publish `rhizadb`
-    with `sdk/rust/scripts/stage-crate.sh` and verify
+    with `sdk/rust/scripts/publish-verified-crate.sh` (which wraps
+    `ci-package-artifact.sh` and `stage-crate.sh`) and verify
     `scripts/check-release-sync.sh v<version>`.
   - Pushing `v<version>` triggers `release-sync.yml` (core + crates.io) and
     publishing the GitHub Release triggers `native-archives.yml`; it does **not**
