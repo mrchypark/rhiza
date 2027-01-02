@@ -159,8 +159,8 @@ func ManagedStatefulPod(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 	if err = kube.Get(ctx, path, &raw); err != nil {
 		return empty, err
 	}
-	cluster, err := DecodeV1Alpha2Cluster(raw)
-	if err != nil || !cluster.Spec.ManagedPVC() {
+	cluster, err := DecodeV1Alpha2ClusterBootstrapProbe(raw)
+	if err != nil || !cluster.ManagedPVC() {
 		return empty, fmt.Errorf("managed PVC requires a persistent volume and application protocol")
 	}
 	var meta v1alpha2BootstrapMetadata
@@ -210,7 +210,7 @@ func ManagedStatefulPod(ctx context.Context, kube *Kubernetes, ref V1Alpha2Clust
 	}
 	for _, raw := range p.Spec.Volumes {
 		if managedClaimVolume(raw, podName) {
-			claim, err := readManagedClaim(ctx, kube, ref, podName, *cluster.Spec.PersistentVolume)
+			claim, err := readManagedClaim(ctx, kube, ref, podName, *cluster.PersistentVolume)
 			if err != nil {
 				return empty, err
 			}

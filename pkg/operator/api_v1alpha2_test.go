@@ -560,3 +560,153 @@ func TestValidateV1Alpha2ClusterUpdatePodDisruptionBudget(t *testing.T) {
 		t.Fatal("changing deletionPolicy on ManagedPVC must be rejected")
 	}
 }
+
+func TestDecodeV1Alpha2ClusterBootstrapProbe(t *testing.T) {
+	baseObj := func(extraSpec map[string]any) []byte {
+		spec := map[string]any{
+			"logicalID":           "logical",
+			"genesisIntent":       "Create",
+			"applicationProtocol": "rhiza-managed-request-append-only/v1",
+			"replicas":            3,
+			"workload": map[string]any{
+				"podTemplate": map[string]any{
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "app", "image": "app:v1"}},
+					},
+				},
+			},
+		}
+		for k, v := range extraSpec {
+			spec[k] = v
+		}
+		raw, err := json.Marshal(map[string]any{
+			"apiVersion": V1Alpha2APIVersion,
+			"kind":       "RhizaCluster",
+			"metadata":   map[string]any{"name": "c", "namespace": "ns", "uid": "uid", "resourceVersion": "1"},
+			"spec":       spec,
+			"status":     map[string]any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// PDB omitted, enabled: true, and enabled: false all pass both full operator
+	// decoding and narrow embedded bootstrap probe decoding.
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"pdb omitted", nil},
+		{"pdb enabled true", map[string]any{"podDisruptionBudget": map[string]any{"enabled": true}}},
+		{"pdb enabled false", map[string]any{"podDisruptionBudget": map[string]any{"enabled": false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := baseObj(tc.extra)
+			if _, err := DecodeV1Alpha2Cluster(raw); err != nil {
+				t.Fatalf("DecodeV1Alpha2Cluster(%s): %v", tc.name, err)
+			}
+			got, err := DecodeV1Alpha2ClusterBootstrapProbe(raw)
+			if err != nil {
+				t.Fatalf("DecodeV1Alpha2ClusterBootstrapProbe(%s): %v", tc.name, err)
+			}
+			if got.LogicalID != "logical" || got.GenesisIntent != "Create" || got.Replicas != 3 {
+				t.Fatalf("unexpected probe decode: %+v", got)
+			}
+		})
+	}
+
+	// Future operator-only spec fields must be tolerated by the narrow embedded
+	// bootstrap probe while remaining strictly rejected by the operator decoder.
+	futureRaw := baseObj(map[string]any{
+		"podDisruptionBudget": map[string]any{"enabled": false},
+		"futureOperatorField": map[string]any{"mode": "strict", "limit": 2},
+	})
+	if _, err := DecodeV1Alpha2Cluster(futureRaw); err == nil {
+		t.Fatal("DecodeV1Alpha2Cluster must keep rejecting unknown operator spec fields")
+	}
+	if _, err := DecodeV1Alpha2ClusterBootstrapProbe(futureRaw); err != nil {
+		t.Fatalf("DecodeV1Alpha2ClusterBootstrapProbe rejected future operator-only spec field: %v", err)
+	}
+
+	// Seed intent and omitted applicationProtocol also succeed.
+	if got, err := DecodeV1Alpha2ClusterBootstrapProbe(baseObj(map[string]any{"genesisIntent": "Seed"})); err != nil || got.GenesisIntent != "Seed" {
+		t.Fatalf("expected Seed intent to pass bootstrap probe: got=%+v err=%v", got, err)
+	}
+	noProtocolRaw, err := json.Marshal(map[string]any{
+		"apiVersion": V1Alpha2APIVersion,
+		"kind":       "RhizaCluster",
+		"metadata":   map[string]any{"name": "c", "namespace": "ns", "uid": "uid", "resourceVersion": "1"},
+		"spec":       map[string]any{"logicalID": "logical", "genesisIntent": "Create", "replicas": 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeV1Alpha2ClusterBootstrapProbe(noProtocolRaw); err != nil || got.ApplicationProtocol != "" {
+		t.Fatalf("expected omitted applicationProtocol to pass bootstrap probe: got=%+v err=%v", got, err)
+	}
+
+	// Managed PVC with PDB and future operator-only spec field passes bootstrap probe.
+	pvcRaw := baseObj(map[string]any{
+		"persistentVolume":    map[string]any{"size": "20Gi", "storageClassName": "fast-ssd"},
+		"runtimeProfileRef":   map[string]any{"name": "runtime", "key": "runtime.json"},
+		"podDisruptionBudget": map[string]any{"enabled": false},
+		"futureOperatorField": map[string]any{"enabled": true},
+	})
+	if got, err := DecodeV1Alpha2ClusterBootstrapProbe(pvcRaw); err != nil || !got.ManagedPVC() || got.PersistentVolume.Size != "20Gi" || got.PersistentVolume.StorageClassName != "fast-ssd" {
+		t.Fatalf("expected Managed PVC with future operator field to pass bootstrap probe: got=%+v err=%v", got, err)
+	}
+
+	// Fail-closed negative cases.
+	negCases := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown top-level key", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"l","genesisIntent":"Create","replicas":3},"extra":true}`},
+		{"trailing json", string(baseObj(nil)) + `{}`},
+		{"wrong apiVersion", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha1","kind":"RhizaCluster","metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"l","genesisIntent":"Create","replicas":3}}`},
+		{"wrong kind", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaRecovery","metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"l","genesisIntent":"Create","replicas":3}}`},
+		{"missing metadata", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","spec":{"logicalID":"l","genesisIntent":"Create","replicas":3}}`},
+		{"missing spec", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"}}`},
+		{"blank logicalID", string(baseObj(map[string]any{"logicalID": "   "}))},
+		{"null logicalID", string(baseObj(map[string]any{"logicalID": nil}))},
+		{"logicalID over 256 runes", string(baseObj(map[string]any{"logicalID": strings.Repeat("a", 257)}))},
+		{"invalid genesisIntent", string(baseObj(map[string]any{"genesisIntent": "Attach"}))},
+		{"null genesisIntent", string(baseObj(map[string]any{"genesisIntent": nil}))},
+		{"replicas too small", string(baseObj(map[string]any{"replicas": 2}))},
+		{"replicas too large", string(baseObj(map[string]any{"replicas": 65}))},
+		{"replicas null", string(baseObj(map[string]any{"replicas": nil}))},
+		{"replicas float", string(baseObj(map[string]any{"replicas": 3.5}))},
+		{"replicas string", string(baseObj(map[string]any{"replicas": "3"}))},
+		{"replicas int32 overflow", string(baseObj(map[string]any{"replicas": int64(4294967299)}))},
+		{"invalid applicationProtocol", string(baseObj(map[string]any{"applicationProtocol": "unknown/v99"}))},
+		{"empty applicationProtocol", string(baseObj(map[string]any{"applicationProtocol": ""}))},
+		{"null applicationProtocol", string(baseObj(map[string]any{"applicationProtocol": nil}))},
+		{"case variant ApplicationProtocol", `{"apiVersion":"rhiza.mrchypark.dev/v1alpha2","kind":"RhizaCluster","metadata":{"name":"c","namespace":"ns","uid":"uid","resourceVersion":"1"},"spec":{"logicalID":"l","genesisIntent":"Create","replicas":3,"ApplicationProtocol":"invalid"}}`},
+		{"case variant Membership", string(baseObj(map[string]any{"Membership": map[string]any{}}))},
+		{"case collision spec key", string(baseObj(map[string]any{"LogicalID": "other"}))},
+		{"pvc missing runtimeProfileRef", string(baseObj(map[string]any{"persistentVolume": map[string]any{"size": "20Gi"}}))},
+		{"pvc invalid size", string(baseObj(map[string]any{"persistentVolume": map[string]any{"size": "bad"}, "runtimeProfileRef": map[string]any{"name": "runtime"}}))},
+		{"pvc unknown subfield", string(baseObj(map[string]any{"persistentVolume": map[string]any{"size": "20Gi", "extra": true}, "runtimeProfileRef": map[string]any{"name": "runtime"}}))},
+		{"pvc automaticRecovery A", string(baseObj(map[string]any{"persistentVolume": map[string]any{"size": "20Gi"}, "runtimeProfileRef": map[string]any{"name": "runtime"}, "automaticRecovery": "A"}))},
+		{"pvc seed intent", string(baseObj(map[string]any{"genesisIntent": "Seed", "persistentVolume": map[string]any{"size": "20Gi"}, "runtimeProfileRef": map[string]any{"name": "runtime"}}))},
+	}
+	for _, retired := range []string{
+		"membership", "fence", "statefulSet", "container", "adoptClusterID",
+		"automatic", "policy", "bootstrap", "clusterDomain", "anchorID",
+		"httpPort", "peerPort", "voterPods", "voterCount",
+	} {
+		negCases = append(negCases, struct{ name, raw string }{
+			name: "retired_" + retired,
+			raw:  string(baseObj(map[string]any{retired: map[string]any{}})),
+		})
+	}
+	for _, tc := range negCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := DecodeV1Alpha2ClusterBootstrapProbe([]byte(tc.raw)); err == nil {
+				t.Fatalf("expected DecodeV1Alpha2ClusterBootstrapProbe to reject %s", tc.name)
+			}
+		})
+	}
+}

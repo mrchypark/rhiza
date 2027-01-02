@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mrchypark/rhiza"
@@ -295,16 +296,17 @@ func ProbeBootstrap(ctx context.Context, kube *operator.Kubernetes, ref operator
 	if err := kube.Get(ctx, path, &raw); err != nil {
 		return err
 	}
-	c, err := operator.DecodeV1Alpha2Cluster(raw)
+	c, err := operator.DecodeV1Alpha2ClusterBootstrapProbe(raw)
 	if err != nil {
 		return err
 	}
 	var name, namespace, uid, rv string
-	_ = json.Unmarshal(c.Metadata["name"], &name)
-	_ = json.Unmarshal(c.Metadata["namespace"], &namespace)
-	_ = json.Unmarshal(c.Metadata["uid"], &uid)
-	_ = json.Unmarshal(c.Metadata["resourceVersion"], &rv)
-	if name != ref.Name || namespace != ref.Namespace || uid != ref.UID || rv == "" || c.Spec.GenesisIntent == nil || (*c.Spec.GenesisIntent != "Create" && *c.Spec.GenesisIntent != "Seed") {
+	if json.Unmarshal(c.Metadata["name"], &name) != nil ||
+		json.Unmarshal(c.Metadata["namespace"], &namespace) != nil ||
+		json.Unmarshal(c.Metadata["uid"], &uid) != nil ||
+		json.Unmarshal(c.Metadata["resourceVersion"], &rv) != nil ||
+		name != ref.Name || namespace != ref.Namespace || uid != ref.UID || strings.TrimSpace(rv) == "" ||
+		(c.GenesisIntent != "Create" && c.GenesisIntent != "Seed") {
 		return errors.New("invalid bootstrap cluster identity")
 	}
 	if deletion := c.Metadata["deletionTimestamp"]; len(deletion) != 0 && !bytes.Equal(bytes.TrimSpace(deletion), []byte("null")) {
