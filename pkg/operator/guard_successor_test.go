@@ -629,6 +629,7 @@ func TestGuardUnselectedLoggedNamespacePruning(t *testing.T) {
 }
 
 func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
+	resetRetiredMetricsForTest(t)
 	ctx := t.Context()
 	p := testGuardProfile()
 	parentRef := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-blue"}
@@ -670,24 +671,55 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	targetSpec["runtimeProfileRef"] = map[string]any{"name": targetProfile.ProfileSecretName}
 	targetObj["spec"] = mustMarshal(targetSpec)
 
+	depName, err := V1Alpha2GenesisDeploymentName(parentRef.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const base = "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters"
+	const depBase = "/apis/apps/v1/namespaces/ns/deployments/"
+	const svcPath = "/api/v1/namespaces/ns/services/"
 	live := map[string]map[string]json.RawMessage{
 		base + "/" + parentRef.Name: sourceObj,
 		base + "/" + childRef.Name:  targetObj,
 	}
+	depDeleted := false
+	depObj := object{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": object{
+			"name":      depName,
+			"namespace": "ns",
+			"uid":       "dep-uid-blue",
+			"ownerReferences": []object{{
+				"apiVersion": V1Alpha2APIVersion,
+				"kind":       "RhizaCluster",
+				"name":       parentRef.Name,
+				"uid":        parentRef.UID,
+				"controller": true,
+			}},
+		},
+	}
+	var svc object
 	rv := 10
 	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
-		if r.Method == http.MethodGet {
+		switch {
+		case r.Method == http.MethodGet && path == svcPath+p.Service:
+			_ = json.NewEncoder(w).Encode(svc)
+		case r.Method == http.MethodGet && path == base:
+			items := make([]json.RawMessage, 0, len(live))
+			for _, obj := range live {
+				items = append(items, mustMarshal(obj))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.Method == http.MethodGet && strings.HasPrefix(path, base+"/"):
 			obj := live[path]
 			if obj == nil {
 				http.NotFound(w, r)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(obj)
-			return
-		}
-		if r.Method == http.MethodPut && strings.HasSuffix(path, "/status") {
+		case r.Method == http.MethodPut && strings.HasSuffix(path, "/status"):
 			key := strings.TrimSuffix(path, "/status")
 			var body map[string]json.RawMessage
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -701,10 +733,22 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 			body["metadata"] = mustMarshal(meta)
 			live[key] = body
 			_ = json.NewEncoder(w).Encode(body)
-			return
+		case r.Method == http.MethodGet && path == depBase+depName:
+			if depDeleted {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(depObj)
+		case r.Method == http.MethodDelete && path == depBase+depName:
+			depDeleted = true
+			_ = json.NewEncoder(w).Encode(object{"status": "Success"})
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	})
+	if err := k.ConfigureDeletion("ns", "ns"); err != nil {
+		t.Fatal(err)
+	}
 	store := &V1Alpha2StatusStore{Kube: k}
 	sourceAdm, err := LoadV1Alpha2Admission(ctx, store, parentRef)
 	if err != nil {
@@ -714,13 +758,35 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := incidentService(childRef.UID, object{})
+	svc = incidentService(childRef.UID, object{})
 	asObject(svc["metadata"])["uid"] = "svc-uid"
 	asObject(svc["metadata"])["name"] = p.Service
 	digest := guardCutoverDigest(svc, sourceAdm, childRef.UID, opID, anchor, nil)
 	asObject(asObject(svc["metadata"])["annotations"])[guardCutover] = digest
 	asObject(asObject(svc["metadata"])["annotations"])[guardSource] = parentRef.UID
 
+	// Before recordGuardCutover writes Green's recoveryHistory, retired GC must
+	// refuse to delete Blue's Deployment even past the retention window.
+	retention := int64(10)
+	t0 := time.Now().UTC()
+	retiredClock = func() time.Time { return t0 }
+	if err := reconcileRetiredGuardCluster(ctx, k, parentRef, p, sourceAdm.status, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &retention}); err != nil {
+		t.Fatalf("pre-history reconcileRetiredGuardCluster failed: %v", err)
+	}
+	retiredClock = func() time.Time { return t0.Add(time.Minute) }
+	sourceBefore, err := store.Load(ctx, parentRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileRetiredGuardCluster(ctx, k, parentRef, p, sourceBefore, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &retention}); err != nil {
+		t.Fatalf("pre-history past-retention reconcileRetiredGuardCluster failed: %v", err)
+	}
+	if depDeleted {
+		t.Fatal("retired Blue Deployment was deleted before Green recorded recoveryHistory")
+	}
+
+	// Now recordGuardCutover verifies the LiveBlueGreen requestID and writes
+	// Green's recoveryHistory (Planned=true).
 	updated, err := recordGuardCutover(ctx, store, targetAdm, svc, parentRef, reqID, anchor, plan, targetProfile)
 	if err != nil {
 		t.Fatalf("recordGuardCutover failed for LiveBlueGreen requestID: %v", err)
@@ -731,5 +797,26 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	}
 	if len(hist) != 1 || hist[0].SourceUID != parentRef.UID || hist[0].TargetUID != childRef.UID || hist[0].OperationID != opID || !hist[0].Planned {
 		t.Fatalf("unexpected recoveryHistory after LiveBlueGreen cutover: %+v", hist)
+	}
+
+	// Once Green's recoveryHistory is present, retired GC automatically cleans
+	// up Blue's Deployment and marks status.retired.deploymentCleaned=true.
+	sourceAfter, err := store.Load(ctx, parentRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileRetiredGuardCluster(ctx, k, parentRef, p, sourceAfter, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &retention}); err != nil {
+		t.Fatalf("post-history reconcileRetiredGuardCluster failed: %v", err)
+	}
+	if !depDeleted {
+		t.Fatal("retired Blue Deployment was not cleaned up after Green recorded LiveBlueGreen recoveryHistory")
+	}
+	sourceFinal, err := store.Load(ctx, parentRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, ok := parseV1Alpha2RetiredStatus(sourceFinal)
+	if !ok || retired.SuccessorUID != childRef.UID || !retired.DeploymentCleaned || retired.CleanedAt == nil {
+		t.Fatalf("unexpected retired status after cleanup: ok=%v status=%+v", ok, retired)
 	}
 }

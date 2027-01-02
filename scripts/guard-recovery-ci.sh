@@ -503,6 +503,26 @@ if [ "$scenario" = bluegreen ]; then
     printf 'green=%s rows=1,2 graph=a,b,c,d\n' "$ip" >> "$logs/direct.txt"
   done
   same_old
+  stage bluegreen-retired-gc
+  # After verifying fenced Blue writers stayed alive during retention, lower
+  # provisionalRetentionSeconds and verify the operator auto-cleans Blue's
+  # retired Deployment once Green's recoveryHistory arms successor lineage.
+  k patch rhizacluster "$source_name" --type=merge -p '{"spec":{"provisionalRetentionSeconds":1}}'
+  gc_deadline=$(($(date +%s)+90))
+  while :; do
+    if k get rhizacluster "$source_name" -o json | jq -e --arg dst "$target" '
+        .status.retired.successorUID==$dst and .status.retired.deploymentCleaned==true' >/dev/null &&
+       k get deployments -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json | jq -e '.items|length==0' >/dev/null; then
+      break
+    fi
+    if [ "$(date +%s)" -ge "$gc_deadline" ]; then
+      echo "retired Blue Deployment was not auto-cleaned after LiveBlueGreen cutover" >&2
+      k get rhizacluster "$source_name" -o jsonpath='{.status}' >&2; echo >&2
+      k get deployments -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o wide >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
   stage verified
   exit 0
 fi
