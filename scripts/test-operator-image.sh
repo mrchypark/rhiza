@@ -12,7 +12,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/rhiza-operator-image.XXXXXX")
 files="rhiza-operator-files-$arch-$$"
 operator="rhiza-operator-runtime-$arch-$$"
 init="rhiza-ha-init-runtime-$arch-$$"
-files_id='' operator_id='' init_id=''
+gateway="rhiza-gateway-runtime-$arch-$$"
+files_id='' operator_id='' init_id='' gateway_id=''
 init_tmp="$work/init-tmp"
 mkdir -p "$init_tmp"
 chmod 0777 "$init_tmp"
@@ -29,7 +30,7 @@ cleanup() {
     status=$?
     cleanup_failed=0
     trap - EXIT HUP INT TERM
-    for id in "$files_id" "$operator_id" "$init_id"; do
+    for id in "$files_id" "$operator_id" "$init_id" "$gateway_id"; do
         [ -n "$id" ] || continue
         if remaining=$(docker ps -aq --no-trunc --filter "id=$id"); then
             if [ -n "$remaining" ]; then
@@ -64,8 +65,9 @@ jq -e --arg arch "$arch" --arg revision "$revision" --arg version "$version" '
   .[0].Config.Labels["org.opencontainers.image.version"] == $version
 ' "$work/image.json" >/dev/null
 files_id=$(create_owned --name "$files" "$image")
-for binary in rhiza-operator rhiza-ha-init; do
-    docker cp -L "$files_id:/usr/local/bin/$binary" "$work/$binary"
+for binary in bin/rhiza-operator bin/rhiza-ha-init libexec/rhiza-ha-init; do
+    mkdir -p "$work/$(dirname "$binary")"
+    docker cp -L "$files_id:/usr/local/$binary" "$work/$binary"
     magic=$(od -An -tx1 -N6 "$work/$binary" | tr -d ' \n')
     [ "$magic" = 7f454c460201 ] || { echo "not a little-endian ELF64 binary: $binary" >&2; exit 1; }
     actual=$(od -An -tu1 -j18 -N2 "$work/$binary" | awk '{$1=$1;print}')
@@ -90,4 +92,14 @@ init_id=$(create_owned --name "$init" --platform "linux/$arch" \
 timeout 30s docker start -a "$init_id" > "$work/init-output" 2>&1
 [ -s "$init_tmp/identity" ] && [ -s "$init_tmp/termination" ] ||
     { echo 'ha-init did not write identity evidence' >&2; exit 1; }
-printf 'verified linux/%s: two ELF64 binaries; image metadata revision %s, version %s\n' "$arch" "$revision" "$version"
+
+# Invalid gateway arguments must reach the standalone gateway parser. This
+# requires neither Kubernetes credentials nor a running listener.
+gateway_id=$(create_owned --name "$gateway" --platform "linux/$arch" \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint /usr/local/libexec/rhiza-ha-init "$image" serve-handoff-gateway)
+gateway_status=0
+timeout 30s docker start -a "$gateway_id" > "$work/gateway-output" 2>&1 || gateway_status=$?
+[ "$gateway_status" -eq 1 ] && grep -Fxq 'invalid serve-handoff-gateway arguments' "$work/gateway-output" ||
+    { echo 'standalone gateway did not reach its argument validation' >&2; exit 1; }
+printf 'verified linux/%s: operator, multicall init and standalone gateway; image metadata revision %s, version %s\n' "$arch" "$revision" "$version"

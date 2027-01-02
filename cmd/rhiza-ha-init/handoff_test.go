@@ -64,6 +64,7 @@ func (a *gateAPI) Put(_ context.Context, path string, value, out any) error {
 func newGateFixture() (*gateAPI, *handoffController) {
 	api := &gateAPI{control: map[string]string{"serviceUID": "svc", "sourceUID": "blue"}, recordUID: "control", selected: "blue", serviceUID: "svc", ready: "True"}
 	c := &handoffController{api: api, ns: "ns", service: "sql", serviceUID: "svc", source: "blue", gateway: newHandoffGateway(time.Second, 1)}
+	c.gateway.readPaths = map[string]bool{"POST:/query": true, "GET:/events": true, "GET:/v1/episodes": true, "GET:/readyz": true}
 	return api, c
 }
 
@@ -298,25 +299,7 @@ func TestHandoffQueryContextAndBlueErrorAndDisconnect(t *testing.T) {
 	if err := c.sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// 3. Downstream client disconnect during 200 OK /execute response copy must not poison g.uncertain.
-	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("committed"))}, nil
-	})
-	func() {
-		defer func() {
-			if rec := recover(); rec != http.ErrAbortHandler {
-				t.Fatalf("expected ErrAbortHandler on client disconnect, got %v", rec)
-			}
-		}()
-		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/execute", strings.NewReader("payload"))
-		req.Header.Set("Authorization", "Bearer test-client")
-		fw := &failingWriter{}
-		g.ServeHTTP(fw, req)
-	}()
-	if g.uncertain {
-		t.Fatal("downstream disconnect after 200 OK poisoned g.uncertain")
-	}
-	// 4. Transient sync error after cutover must not regress phase from "green" to "draining".
+	// 3. Transient sync error after cutover must not regress phase from "green" to "draining".
 	api.drain()
 	if err := c.sync(ctx); err != nil || api.acks != 1 {
 		t.Fatalf("drain failed: %v", err)
@@ -470,4 +453,160 @@ func TestHandoffUnifiedRESTHeadersQuerySSEAndAdminSplit(t *testing.T) {
 			t.Fatalf("expected sealed REST GET retried on green=201, got %d", code)
 		}
 	})
+}
+
+func TestHandoffSafeClassification(t *testing.T) {
+	reads, err := parseHandoffReadPaths("GET:/events,POST:/query")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"GET:/recovery/probe", "GET:/events/", "GET:/events,GET:/events", "get:/events", "GET:/a%2fb", "GET:/a//b", "GET:/a/../b", "GET:/events,"} {
+		if _, err := parseHandoffReadPaths(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	g := newHandoffGateway(time.Second, 1)
+	g.readPaths = reads
+	g.update("blue", []string{"blue:80"})
+	calls := 0
+	g.transport = gateTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: ok\n\n"))}, nil
+	})
+	for _, target := range []string{"/recovery/probe", "/Recovery/Probe", "/recovery/probe/x", "/recovery%2fprobe", "/recovery/%70robe", "/recovery//probe", "/foo/../recovery/probe", "/recovery/probe/", "/recovery/probe%3f", "/recovery/probe;foo", "/recovery%252fprobe"} {
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+		if w.Code != 400 {
+			t.Errorf("%q: got %d", target, w.Code)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("blocked requests reached upstream: %d", calls)
+	}
+	r := httptest.NewRequest("GET", "/events", nil)
+	r.Header.Set("X-HTTP-Method-Override", "POST")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 400 || calls != 0 {
+		t.Fatal("method override forwarded")
+	}
+	w = httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/events?x=1", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "data: ok") || calls != 1 {
+		t.Fatal("allowlisted SSE failed")
+	}
+	for _, target := range []string{"/agents/authorized-keys", "/auth/callback"} {
+		if g.isReadRequest(httptest.NewRequest("GET", target, nil)) {
+			t.Errorf("%s classified as read", target)
+		}
+	}
+}
+
+func TestHandoffSideEffectGETNeverReplayed(t *testing.T) {
+	for _, target := range []string{"/agents/authorized-keys", "/auth/callback"} {
+		for _, failure := range []string{"503", "transport"} {
+			t.Run(target+"/"+failure, func(t *testing.T) {
+				g := newHandoffGateway(10*time.Millisecond, 2)
+				g.update("blue", []string{"blue:80"})
+				calls := 0
+				g.transport = gateTransport(func(*http.Request) (*http.Response, error) {
+					calls++
+					g.updateRoutes("draining", nil, []string{"blue:80"})
+					if failure == "transport" {
+						return nil, errors.New("connection lost")
+					}
+					return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
+				})
+				w := httptest.NewRecorder()
+				g.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+				if calls != 1 || !g.uncertain {
+					t.Fatalf("calls=%d uncertain=%v", calls, g.uncertain)
+				}
+				if w.Code != 503 && w.Code != 502 {
+					t.Fatalf("status %d", w.Code)
+				}
+				w = httptest.NewRecorder()
+				g.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+				if w.Code != 503 || calls != 1 {
+					t.Fatalf("draining status=%d calls=%d", w.Code, calls)
+				}
+			})
+		}
+	}
+}
+
+func TestHandoffWriteDisconnectAfterFlushedHeadersBlocksDrain(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		close(started)
+		<-release
+		_, _ = w.Write([]byte("completed"))
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	g := newHandoffGateway(time.Second, 1)
+	g.update("blue", []string{strings.TrimPrefix(upstream.URL, "http://")})
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		g.ServeHTTP(&failingWriter{}, httptest.NewRequest("POST", "/execute", nil))
+	}()
+	<-started
+	if got := <-done; got != http.ErrAbortHandler {
+		t.Fatalf("expected abort, got %v", got)
+	}
+	select {
+	case <-finished:
+		t.Fatal("upstream handler already finished")
+	default:
+	}
+	if g.updateRoutes("draining", nil, nil) {
+		t.Fatal("acknowledged incomplete upstream response")
+	}
+	g.mu.Lock()
+	uncertain, inFlight := g.uncertain, g.inFlight
+	g.mu.Unlock()
+	if !uncertain || inFlight != 0 {
+		t.Fatalf("uncertain=%v inFlight=%d", uncertain, inFlight)
+	}
+}
+
+func TestHandoffLiveSSEDrainClassification(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		t.Run(map[bool]string{true: "allowlisted", false: "default-write"}[allow], func(t *testing.T) {
+			g := newHandoffGateway(time.Second, 1)
+			if allow {
+				g.readPaths["GET:/events"] = true
+			}
+			g.update("blue", []string{"blue:80"})
+			reader, writer := io.Pipe()
+			g.transport = gateTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
+			})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				g.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/events", nil))
+			}()
+			// A synchronous pipe write confirms the stream is being consumed and remains open.
+			if _, err := writer.Write([]byte("data: live\n\n")); err != nil {
+				t.Fatal(err)
+			}
+			if got := g.updateRoutes("draining", nil, []string{"blue:80"}); got != allow {
+				t.Errorf("drain ready=%v, allowlisted=%v", got, allow)
+			}
+			_ = writer.Close()
+			<-done
+			if !g.updateRoutes("draining", nil, []string{"blue:80"}) {
+				t.Error("completed stream still blocks drain")
+			}
+		})
+	}
 }

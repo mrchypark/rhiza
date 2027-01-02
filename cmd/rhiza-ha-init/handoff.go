@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"strings"
 	"sync"
 	"syscall"
@@ -55,12 +56,14 @@ type handoffGateway struct {
 	started         bool
 	uncertain       bool
 
-	wait          time.Duration
-	limit         int
-	maxBodyBytes  int64
-	readPostPaths map[string]bool
-	inlineAdmin   bool // serve /readyz and /handoff/status on the main listener when --admin-listen is unset
-	transport     http.RoundTripper
+	wait         time.Duration
+	limit        int
+	maxBodyBytes int64
+	// With an empty allowlist, SSE is a write and blocks drain while open;
+	// an interrupted write response can also leave drain uncertain.
+	readPaths   map[string]bool // exact METHOD:path allowlist; all other requests are writes
+	inlineAdmin bool            // serve /readyz and /handoff/status on the main listener when --admin-listen is unset
+	transport   http.RoundTripper
 }
 
 type handoffStatus struct {
@@ -73,14 +76,14 @@ type handoffStatus struct {
 
 func newHandoffGateway(wait time.Duration, limit int) *handoffGateway {
 	return &handoffGateway{
-		open:          make(chan struct{}),
-		readOpen:      make(chan struct{}),
-		greenOpen:     make(chan struct{}),
-		wait:          wait,
-		limit:         limit,
-		maxBodyBytes:  network.MaxRequestBodyBytes,
-		readPostPaths: map[string]bool{"/query": true},
-		inlineAdmin:   true,
+		open:         make(chan struct{}),
+		readOpen:     make(chan struct{}),
+		greenOpen:    make(chan struct{}),
+		wait:         wait,
+		limit:        limit,
+		maxBodyBytes: network.MaxRequestBodyBytes,
+		readPaths:    map[string]bool{},
+		inlineAdmin:  true,
 		transport: &http.Transport{
 			DisableKeepAlives:     true,
 			DisableCompression:    true,
@@ -90,30 +93,43 @@ func newHandoffGateway(wait time.Duration, limit int) *handoffGateway {
 	}
 }
 
-func parseReadPostPaths(raw string) map[string]bool {
-	paths := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
-		p := strings.TrimSpace(part)
-		if p == "" {
-			continue
-		}
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		paths[p] = true
+// Only unambiguous ASCII paths are forwarded. Encoded characters, dot
+// segments, duplicate/trailing slashes, semicolons and backslashes can be
+// interpreted differently by upstream routers and therefore fail closed.
+func canonicalHandoffPath(p string) bool {
+	if p == "" || p[0] != '/' || path.Clean(p) != p {
+		return false
 	}
-	return paths
+	for _, c := range p {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strings.ContainsRune("/-._~", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseHandoffReadPaths(raw string) (map[string]bool, error) {
+	paths := map[string]bool{}
+	if raw == "" {
+		return paths, nil
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		method, p, ok := strings.Cut(entry, ":")
+		if !ok || (method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && method != http.MethodPost) || !canonicalHandoffPath(p) || blockedHandoffPath(p) || paths[entry] {
+			return nil, errors.New("invalid handoff read path")
+		}
+		paths[entry] = true
+	}
+	return paths, nil
+}
+
+func blockedHandoffPath(p string) bool {
+	p = strings.ToLower(p)
+	return p == "/recovery" || strings.HasPrefix(p, "/recovery/")
 }
 
 func (g *handoffGateway) isReadRequest(r *http.Request) bool {
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return true
-	case http.MethodPost:
-		return g.readPostPaths[r.URL.Path]
-	default:
-		return false
-	}
+	return g.readPaths[r.Method+":"+r.URL.Path]
 }
 
 func (g *handoffGateway) update(phase string, hosts []string) bool {
@@ -324,6 +340,18 @@ func (g *handoffGateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *handoffGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Do not let a backend reinterpret the method or path after classification.
+	for name := range r.Header {
+		switch strings.ToLower(name) {
+		case "x-http-method-override", "x-method-override", "x-http-method", "x-original-url", "x-rewrite-url":
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+	}
+	if r.URL.Opaque != "" || r.URL.RawPath != "" || !canonicalHandoffPath(r.URL.Path) || blockedHandoffPath(r.URL.Path) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
 	// Reset any write deadline left on a reused HTTP/1.1 keep-alive connection
 	// by a previous non-SSE response before dispatching this request.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
@@ -476,17 +504,21 @@ func (g *handoffGateway) serveWrite(w http.ResponseWriter, r *http.Request, body
 		return
 	}
 	defer resp.Body.Close()
-	// A completed HTTP response (<500, or >=500 when not actively draining)
-	// is a definitive response from upstream, never a dropped transport;
-	// only 5xx while draining/drained stays fail-closed.
-	if resp.StatusCode < 500 || !g.isDraining() {
-		unresolved = false
-	}
+	// A response header is not evidence that the handler has finished. An
+	// interrupted response body leaves the write uncertain even if downstream
+	// disconnected. This also assumes that the upstream completes all write
+	// side effects before completing its response; post-response side effects
+	// cannot be fenced by this protocol.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponseBody(w, resp); err != nil {
 		panic(http.ErrAbortHandler)
+	}
+	// A complete response is definitive, except a 5xx during drain remains
+	// ambiguous. inFlight still prevents an ACK until the deferred update.
+	if resp.StatusCode < 500 || !g.isDraining() {
+		unresolved = false
 	}
 }
 
@@ -574,9 +606,13 @@ func runHandoff(args []string) error {
 	wait := flags.Duration("wait", 180*time.Second, "")
 	limit := flags.Int("max-pending", 128, "")
 	maxBody := flags.Int64("max-body-bytes", network.MaxRequestBodyBytes, "")
-	readPostPaths := flags.String("read-post-paths", "/query", "")
+	readPaths := flags.String("read-paths", "", "comma-separated METHOD:/path entries for replay-safe reads; all other requests are writes")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || !validHandoffName(*service) || !validHandoffName(*uid) || !validHandoffName(*source) || *wait <= 0 || *wait > 10*time.Minute || *limit < 1 || *limit > 1024 || *maxBody < 1 || *maxBody > maxAllowedHandoffBodyBytes {
 		return fmt.Errorf("invalid serve-handoff-gateway arguments")
+	}
+	reads, err := parseHandoffReadPaths(*readPaths)
+	if err != nil {
+		return err
 	}
 	k, err := operator.NewInCluster(os.Getenv("POD_NAMESPACE"))
 	if err != nil {
@@ -586,7 +622,7 @@ func runHandoff(args []string) error {
 	defer stop()
 	g := newHandoffGateway(*wait, *limit)
 	g.maxBodyBytes = *maxBody
-	g.readPostPaths = parseReadPostPaths(*readPostPaths)
+	g.readPaths = reads
 	if *adminListen != "" {
 		g.inlineAdmin = false
 	}

@@ -41,6 +41,7 @@ case "$1:$2" in
             *-files-*) id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
             rhiza-operator-runtime-*) id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
             rhiza-ha-init-runtime-*) id=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd ;;
+            rhiza-gateway-runtime-*) id=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ;;
             *) exit 99 ;;
         esac
         case "$MOCK_CASE:$name" in
@@ -74,6 +75,11 @@ case "$1:$2" in
         printf '%b\000' "$machine" >> "$3"
         ;;
     start:*)
+        if [ "${3-}" = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ]; then
+            [ "$MOCK_CASE" != gateway ] || exit 0
+            printf '%s\n' 'invalid serve-handoff-gateway arguments'
+            exit 1
+        fi
         case " $* " in *" -a "*) printf '  --namespace string\n' ;; esac
         mount_path=
         for mount_file in "$MOCK_ROOT"/mount-*; do
@@ -105,7 +111,7 @@ DOCKER
 chmod +x "$work/bin/docker" "$work/bin/timeout"
 revision=0123456789abcdef0123456789abcdef01234567
 for arch in amd64 arm64; do
-    for scenario in success platform user revision version elf missing runtime collision-files collision-runtime collision-init; do
+    for scenario in success platform user revision version elf missing runtime gateway collision-files collision-runtime collision-init; do
         run="$work/$arch-$scenario"
         mkdir "$run"
         if PATH="$work/bin:$PATH" MOCK_ROOT="$run" MOCK_ARCH="$arch" MOCK_CASE="$scenario" MOCK_REVISION="$revision" \
@@ -129,6 +135,8 @@ for arch in amd64 arm64; do
             fi
             grep -q -- '--entrypoint /usr/local/bin/rhiza-operator' "$run/calls"
             grep -q -- '--entrypoint /usr/local/bin/rhiza-ha-init' "$run/calls"
+            grep -q -- '--entrypoint /usr/local/libexec/rhiza-ha-init' "$run/calls"
+            grep -q -- 'serve-handoff-gateway' "$run/calls"
             grep -q -- 'prepare-identity' "$run/calls"
             grep -q -- '--network none --read-only' "$run/calls"
         else
