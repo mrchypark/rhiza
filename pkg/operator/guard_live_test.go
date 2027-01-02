@@ -169,7 +169,9 @@ func TestDrainAndNotifyLiveSourcePods(t *testing.T) {
 	}
 
 	// 3. notifyLiveSourcePodsHandoff delivers verified Green targets to all Blue pods.
-	notifyLiveSourcePodsHandoff(t.Context(), http.DefaultClient, []object{p1, p2}, []object{pGreen}, token, op, "green-uid")
+	if err := notifyLiveSourcePodsHandoff(t.Context(), http.DefaultClient, []object{p1, p2}, []object{pGreen}, token, op, "green-uid"); err != nil {
+		t.Fatalf("expected handoff notify success, got %v", err)
+	}
 	if handoffs.Load() != 2 {
 		t.Fatalf("expected 2 handoff notifications, got %d", handoffs.Load())
 	}

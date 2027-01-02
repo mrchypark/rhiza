@@ -283,11 +283,13 @@ func drainLiveSourcePods(ctx context.Context, client *http.Client, pods []object
 }
 
 // notifyLiveSourcePodsHandoff pushes verified Ready Green pod endpoints to all
-// running Blue source pods in parallel (best-effort after Service cutover) so
-// Blue pods immediately forward queued writes and late-arriving requests to Green.
-func notifyLiveSourcePodsHandoff(ctx context.Context, client *http.Client, sourcePods, targetPods []object, adminToken, operation, targetUID string) {
+// running Blue source pods in parallel before Service cutover so Blue pods
+// immediately forward queued writes and late-arriving requests to Green.
+// Returns an error if any running source pod fails to acknowledge handoff so
+// the reconcile can retry before committing the Service selector change.
+func notifyLiveSourcePodsHandoff(ctx context.Context, client *http.Client, sourcePods, targetPods []object, adminToken, operation, targetUID string) error {
 	if client == nil || adminToken == "" || !validInitDigest(operation) || targetUID == "" {
-		return
+		return fmt.Errorf("live handoff notification requires client, admin token, operation, and target UID")
 	}
 	var greenAddrs []string
 	for _, pod := range targetPods {
@@ -301,7 +303,28 @@ func notifyLiveSourcePodsHandoff(ctx context.Context, client *http.Client, sourc
 		greenAddrs = append(greenAddrs, net.JoinHostPort(podIP, strconv.Itoa(podRecoveryProbePort(pod))))
 	}
 	if len(greenAddrs) == 0 {
-		return
+		return fmt.Errorf("no running Green target pod available for live handoff notification")
+	}
+	type sourceTarget struct {
+		endpoint string
+		name     string
+	}
+	var sources []sourceTarget
+	for _, pod := range sourcePods {
+		if !guardProbeRunning(pod) {
+			continue
+		}
+		podIP := str(nested(pod, "status", "podIP"))
+		if podIP == "" {
+			continue
+		}
+		sources = append(sources, sourceTarget{
+			endpoint: "http://" + net.JoinHostPort(podIP, strconv.Itoa(podRecoveryProbePort(pod))) + "/recovery/handoff",
+			name:     str(nested(pod, "metadata", "name")),
+		})
+	}
+	if len(sources) == 0 {
+		return nil
 	}
 	payload, err := json.Marshal(struct {
 		Operation string   `json:"operation"`
@@ -313,41 +336,40 @@ func notifyLiveSourcePodsHandoff(ctx context.Context, client *http.Client, sourc
 		Targets:   greenAddrs,
 	})
 	if err != nil {
-		return
+		return err
 	}
+	errs := make([]error, len(sources))
 	var wg sync.WaitGroup
-	for _, pod := range sourcePods {
-		if !guardProbeRunning(pod) {
-			continue
-		}
-		podIP := str(nested(pod, "status", "podIP"))
-		if podIP == "" {
-			continue
-		}
-		endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(podRecoveryProbePort(pod))) + "/recovery/handoff"
-		podName := str(nested(pod, "metadata", "name"))
+	for i, src := range sources {
 		wg.Add(1)
-		go func(ep, name string) {
+		go func(idx int, s sourceTarget) {
 			defer wg.Done()
 			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(callCtx, http.MethodPost, ep, bytes.NewReader(payload))
+			req, err := http.NewRequestWithContext(callCtx, http.MethodPost, s.endpoint, bytes.NewReader(payload))
 			if err != nil {
+				errs[idx] = fmt.Errorf("handoff notify %s: %w", s.name, err)
 				return
 			}
 			req.Header.Set("Authorization", "Bearer "+adminToken)
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := client.Do(req)
 			if err != nil {
-				log.Printf("guard_live_handoff_notify pod=%s err=%v", name, err)
+				log.Printf("guard_live_handoff_notify pod=%s err=%v", s.name, err)
+				errs[idx] = fmt.Errorf("handoff notify %s: %w", s.name, err)
 				return
 			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				log.Printf("guard_live_handoff_notify pod=%s status=%d", name, resp.StatusCode)
+			var out struct {
+				HandedOff bool `json:"handedOff"`
 			}
-		}(endpoint, podName)
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&out)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || decErr != nil || !out.HandedOff {
+				log.Printf("guard_live_handoff_notify pod=%s status=%d handedOff=%v err=%v", s.name, resp.StatusCode, out.HandedOff, decErr)
+				errs[idx] = fmt.Errorf("handoff notify %s failed: status=%d handedOff=%v err=%v", s.name, resp.StatusCode, out.HandedOff, decErr)
+			}
+		}(i, src)
 	}
 	wg.Wait()
+	return errors.Join(errs...)
 }
