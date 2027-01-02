@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "rhizadb"
-version = "0.57.3"
+version = "0.57.4"
 dependencies = [
  "base64",
  "serde",
