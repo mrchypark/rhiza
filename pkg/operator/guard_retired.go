@@ -215,9 +215,14 @@ func successorLineageEntryForSource(successor V1Alpha2StatusSnapshot, sourceUID 
 func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, snapshot V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) error {
 	existing, hasExisting := parseV1Alpha2RetiredStatus(snapshot)
 	if hasExisting && existing.DeploymentCleaned {
-		if _, autoDelete := retiredRetentionDuration(spec); autoDelete {
+		_, autoDelete := retiredRetentionDuration(spec)
+		if autoDelete || !spec.PodDisruptionBudgetEnabled() {
+			reason := "retired"
+			if !spec.PodDisruptionBudgetEnabled() {
+				reason = "disabled"
+			}
 			if depName, err := V1Alpha2GenesisDeploymentName(ref.UID); err == nil {
-				cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", snapshot.Authority().Binding.DeploymentUID, "retired")
+				cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", snapshot.Authority().Binding.DeploymentUID, reason)
 			}
 		}
 		recordRetiredClusterMetric(ref, false, false)
@@ -279,6 +284,9 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 	depName, err := V1Alpha2GenesisDeploymentName(ref.UID)
 	if err != nil {
 		return err
+	}
+	if !spec.PodDisruptionBudgetEnabled() {
+		cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", adm.Authority().Binding.DeploymentUID, "disabled")
 	}
 	var dep object
 	depPath := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments/" + depName

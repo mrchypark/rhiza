@@ -701,7 +701,7 @@ func TestReconcileRetiredGuardClusterPDBRetroactiveAndSafety(t *testing.T) {
 	oneHour := int64(3600)
 	zero := int64(0)
 
-	// provisionalRetentionSeconds=0 must NOT auto-delete leftover PDB.
+	// provisionalRetentionSeconds=0 must NOT auto-delete leftover PDB when PDB is enabled.
 	snap, _ := store.Load(context.Background(), srcRef)
 	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &zero}); err != nil {
 		t.Fatal(err)
@@ -709,6 +709,22 @@ func TestReconcileRetiredGuardClusterPDBRetroactiveAndSafety(t *testing.T) {
 	if len(mock.deletedPDBUIDs) != 0 {
 		t.Fatalf("provisionalRetentionSeconds=0 deleted PDB: %v", mock.deletedPDBUIDs)
 	}
+
+	// Explicit podDisruptionBudget.enabled=false on a retired cluster MUST delete PDB even with provisionalRetentionSeconds=0.
+	disabled := false
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{
+		ProvisionalRetentionSeconds: &zero,
+		PodDisruptionBudget:         &V1Alpha2PodDisruptionBudgetSpec{Enabled: &disabled},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 || mock.deletedPDBUIDs[0] != "pdb-retro" {
+		t.Fatalf("expected disabled PDB deleted on retired cluster even with retention=0, got %v", mock.deletedPDBUIDs)
+	}
+	// Restore PDB and clear cache to verify retroactive cleanup with autoDelete enabled.
+	clearManagedPDBCleanupState(srcRef.UID)
+	mock.deletedPDBUIDs = nil
+	mock.pdbs[depName+"-pdb"] = makePDB("pdb-retro", srcRef.UID, srcRef.UID, nil)
 
 	// With autoDelete enabled, cleans up leftover PDB once, then caches checked state.
 	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
