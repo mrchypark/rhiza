@@ -87,7 +87,7 @@ func (s *PeerServer) learnerReadFence(ctx context.Context, req *peerfb.RequestT,
 	if err != nil || !bytes.Equal(req.Hash, roster[:]) {
 		return nil, errors.New("learner fence membership mismatch")
 	}
-	ctx, cancel := context.WithTimeout(ctx, peerRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, peerRPCTimeout())
 	defer cancel()
 	ready := func() bool {
 		return server.Ready() && core.CanParticipateReadIndex() && core.ConfigID() == current.ConfigID && core.Health() == nil

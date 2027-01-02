@@ -430,7 +430,7 @@ func replicaChanged(ctx context.Context, store *V1Alpha2StatusStore, old V1Alpha
 		return V1Alpha2AdmissionSnapshot{}, "", errors.Join(cause, err)
 	}
 	if live.ResourceVersion() != old.ResourceVersion() {
-		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("%w: %v", ErrV1Alpha2StatusConflict, cause)
+		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("%w: %w", ErrV1Alpha2StatusConflict, cause)
 	}
 	return V1Alpha2AdmissionSnapshot{}, "", cause
 }

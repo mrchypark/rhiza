@@ -137,7 +137,11 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 	if peer != t {
 		return peer.SendDecision(ctx, decision)
 	}
-	if _, local := t.members[t.localID]; local && len(t.members) == 1 {
+	if len(t.members) == 0 {
+		return quepaxa.ErrQuorumUnavailable
+	}
+	_, localMember := t.members[t.localID]
+	if localMember && len(t.members) == 1 {
 		// No remote learner: preserve the existing empty fan-out result.
 		return quepaxa.ErrQuorumUnavailable
 	}
@@ -149,13 +153,13 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 	}
 	diagnosticKind := ""
 	var diagnosticResults *[2]learnerDiagnosticResult
-	if localtesthooks.Enabled && len(t.members) == 3 {
+	if localtesthooks.Enabled && localMember && len(t.members) == 3 {
 		diagnosticKind = foregroundLearnDiagnosticKind(decision.Proposal.Value)
 		if diagnosticKind != "" {
 			diagnosticResults = new([2]learnerDiagnosticResult)
 		}
 	}
-	results := make(chan error, len(t.members)-1)
+	results := make(chan error, len(t.members))
 	// Control/empty-payload decisions always send the full frame. Ordinary
 	// decisions send hash-only frames to peers that already recorded the
 	// proposal during OperationRecord, falling back lazily to the full frame
@@ -224,7 +228,10 @@ func (t *Transport) SendDecision(ctx context.Context, decision quepaxa.Decision)
 			}(member, index)
 		}
 	}
-	successes := 1 // local learner
+	successes := 0
+	if localMember {
+		successes = 1 // local learner
+	}
 	var firstErr error
 	for range pending {
 		err := <-results
@@ -297,13 +304,17 @@ func (t *Transport) sendFreezeDecision(ctx context.Context, decision quepaxa.Dec
 			return fmt.Errorf("freeze recorder %q is not a voter", summary.RecorderID)
 		}
 	}
+	if len(t.members) == 0 {
+		return quepaxa.ErrQuorumUnavailable
+	}
+	_, localMember := t.members[t.localID]
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
 		id  quepaxa.NodeID
 		err error
 	}
-	results := make(chan result, len(t.members)-1)
+	results := make(chan result, len(t.members))
 	pending := 0
 	for _, member := range t.members {
 		if member.ID == t.localID {
@@ -317,7 +328,10 @@ func (t *Transport) sendFreezeDecision(ctx context.Context, decision quepaxa.Dec
 			results <- result{id: member.ID, err: err}
 		}(member)
 	}
-	successes := 1
+	successes := 0
+	if localMember {
+		successes = 1
+	}
 	var firstErr error
 	quorum := len(t.members)/2 + 1
 	for range pending {

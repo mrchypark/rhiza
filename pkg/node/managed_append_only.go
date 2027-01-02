@@ -914,22 +914,26 @@ func (n *Node) promoteManagedAppendOnlySeal(ctx context.Context, sealed quepaxa.
 			return errors.Join(err, verifyErr, fmt.Errorf("verified managed append-only root changed during stale promotion"))
 		}
 	}
-	n.compactManagedLocalCheckpoint(sealed.Index, sealed.RootHash)
+	n.compactManagedLocalCheckpoint(ctx, sealed)
 	n.markManagedGraphInitialRootComplete()
 	return nil
 }
 
 // A promoted QCKP is already durable in object storage and restored locally.
 // Reclaim the WAL prefix it covers without trimming the shared archive.
-func (n *Node) compactManagedLocalCheckpoint(index quepaxa.Slot, root [32]byte) {
-	if n == nil || n.core == nil || n.material == nil || n.wal == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) || index == 0 || uint64(index) > n.material.Tip() {
+func (n *Node) compactManagedLocalCheckpoint(ctx context.Context, sealed quepaxa.SealedCheckpoint) {
+	if n == nil || n.core == nil || n.material == nil || n.wal == nil || n.managedStartup == nil || !isManagedAppendOnlyProtocol(n.managedStartup.Identity.ApplicationProtocol) || sealed.Index == 0 || sealed.DecisionSlot <= sealed.Index || uint64(sealed.Index) > n.material.Tip() {
 		return
 	}
 	if !managedLocalWALCompactionDue(n.wal.Bytes(), n.wal.Capacity().Limit) {
 		return
 	}
-	if err := n.core.CompactManagedThrough(index, root); err != nil {
-		log.Printf("managed local WAL compaction deferred through %d: %v", index, err)
+	if err := n.core.EnsureDurableThrough(ctx, sealed.DecisionSlot); err != nil {
+		log.Printf("managed local WAL compaction deferred through %d (durable seal %d): %v", sealed.Index, sealed.DecisionSlot, err)
+		return
+	}
+	if err := n.core.CompactManagedThrough(sealed.Index, sealed.RootHash); err != nil {
+		log.Printf("managed local WAL compaction deferred through %d: %v", sealed.Index, err)
 	}
 }
 
@@ -1008,16 +1012,10 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 			return nil
 		}
 	}
-	// A fresh empty Graph runtime has no positive materializer snapshot index.
-	// Advance it with the existing certified read-barrier control before taking
-	// the first immutable pair; this is not an application write or a genesis
-	// substitute.
-	if n.material.Tip() == 0 {
-		if err := n.advanceManagedGraphCheckpointCut(ctx); err != nil {
-			return err
-		}
-	}
-	if err := n.replayLocalDecisions(ctx); err != nil {
+	// A fresh empty runtime or a cluster resting on a reconfiguration terminal
+	// slot needs a positive non-boundary cut before capturing an immutable
+	// snapshot pair; this control proposal is not an application write.
+	if err := n.ensureManagedCheckpointCutReady(ctx); err != nil {
 		return err
 	}
 	files, cut, cleanup, err := n.material.CheckpointFilesAt(ctx)
@@ -1027,6 +1025,11 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 	defer cleanup()
 	if cut == 0 || cut > uint64(n.core.Tip()) {
 		return fmt.Errorf("managed append-only snapshot cut lies outside certified history")
+	}
+	if n.config.EnableReconfiguration {
+		if _, historyErr := n.core.CheckpointMembership(quepaxa.Slot(cut)); historyErr != nil {
+			return historyErr
+		}
 	}
 	actual := make([]checkpoint.File, 0, len(files))
 	sources := make([]checkpoint.Source, 0, len(files))
@@ -1074,7 +1077,7 @@ func (n *Node) publishManagedAppendOnlyCheckpoint(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	seal := quepaxa.CheckpointSeal{ConfigID: n.core.ConfigIDForSlot(quepaxa.Slot(cut)), Index: quepaxa.Slot(cut), RootHash: root.RootHash, StateHash: root.Hash, PrefixHash: prefix, NextLeaderOrder: next, FollowingLeaderOrder: following, GenerationAnchorHash: n.core.GenerationAnchorHash()}
+	seal := quepaxa.CheckpointSeal{ConfigID: n.core.ConfigIDForSlot(quepaxa.Slot(cut) + 1), Index: quepaxa.Slot(cut), RootHash: root.RootHash, StateHash: root.Hash, PrefixHash: prefix, NextLeaderOrder: next, FollowingLeaderOrder: following, GenerationAnchorHash: n.core.GenerationAnchorHash()}
 	if n.config.EnableReconfiguration {
 		history, historyErr := n.core.CheckpointMembership(seal.Index)
 		if historyErr != nil {

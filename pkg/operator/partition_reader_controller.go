@@ -344,16 +344,264 @@ func upsertPartitionReaderObject(ctx context.Context, kube *Kubernetes, ref V1Al
 		return fmt.Errorf("existing resource %s is not owned by partition reader cluster %s", itemPath, ref.UID)
 	}
 	if oldMeta, ok := existing["metadata"].(map[string]any); ok {
-		if rv, ok := oldMeta["resourceVersion"].(string); ok && rv != "" {
-			if newMeta, ok := desired["metadata"].(map[string]any); ok {
+		if newMeta, ok := desired["metadata"].(map[string]any); ok {
+			if rv, ok := oldMeta["resourceVersion"].(string); ok && rv != "" {
 				newMeta["resourceVersion"] = rv
+			}
+			if oldAnn, ok := oldMeta["annotations"].(map[string]any); ok && len(oldAnn) > 0 {
+				merged := make(map[string]any, len(oldAnn))
+				for k, v := range oldAnn {
+					merged[k] = v
+				}
+				if newAnn, ok := newMeta["annotations"].(map[string]any); ok {
+					for k, v := range newAnn {
+						merged[k] = v
+					}
+				}
+				newMeta["annotations"] = merged
 			}
 		}
 	}
 	if preserve != nil {
 		preserve(existing, desired)
 	}
+	if partitionReaderObjectMatches(existing, desired) {
+		return nil
+	}
 	return kube.Put(ctx, itemPath, desired, nil)
+}
+
+func partitionReaderObjectMatches(existing, desired map[string]any) bool {
+	rawDesired, err := json.Marshal(desired)
+	if err != nil {
+		return false
+	}
+	var normDesired map[string]any
+	if err := json.Unmarshal(rawDesired, &normDesired); err != nil {
+		return false
+	}
+	wantMeta, _ := normDesired["metadata"].(map[string]any)
+	gotMeta, _ := existing["metadata"].(map[string]any)
+	if wantMeta == nil || gotMeta == nil {
+		return false
+	}
+	if !exactMapMatch(wantMeta["labels"], gotMeta["labels"]) ||
+		!partitionReaderOwnerRefsMatch(wantMeta["ownerReferences"], gotMeta["ownerReferences"]) {
+		return false
+	}
+	wantSpec, _ := normDesired["spec"].(map[string]any)
+	gotSpec, _ := existing["spec"].(map[string]any)
+	if wantSpec == nil || gotSpec == nil {
+		return false
+	}
+	switch normDesired["kind"] {
+	case "Deployment":
+		return partitionReaderDeploymentSpecMatches(wantSpec, gotSpec)
+	case "Service":
+		return partitionReaderServiceSpecMatches(wantSpec, gotSpec)
+	default:
+		return false
+	}
+}
+
+func partitionReaderOwnerRefsMatch(wantRaw, gotRaw any) bool {
+	want, okW := wantRaw.([]any)
+	got, okG := gotRaw.([]any)
+	if !okW || !okG || len(want) != len(got) {
+		return false
+	}
+	for i := range want {
+		w, okW := want[i].(map[string]any)
+		g, okG := got[i].(map[string]any)
+		if !okW || !okG {
+			return false
+		}
+		for _, k := range []string{"apiVersion", "kind", "name", "uid", "controller"} {
+			if w[k] != g[k] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func partitionReaderDeploymentSpecMatches(want, got map[string]any) bool {
+	if want["replicas"] != got["replicas"] {
+		return false
+	}
+	wantSel, _ := want["selector"].(map[string]any)
+	gotSel, _ := got["selector"].(map[string]any)
+	if wantSel == nil || gotSel == nil || !exactMapMatch(wantSel["matchLabels"], gotSel["matchLabels"]) || hasNonEmptyField(gotSel, "matchExpressions") {
+		return false
+	}
+	wantTpl, _ := want["template"].(map[string]any)
+	gotTpl, _ := got["template"].(map[string]any)
+	if wantTpl == nil || gotTpl == nil {
+		return false
+	}
+	wantTplMeta, _ := wantTpl["metadata"].(map[string]any)
+	gotTplMeta, _ := gotTpl["metadata"].(map[string]any)
+	if wantTplMeta == nil || gotTplMeta == nil || !exactMapMatch(wantTplMeta["labels"], gotTplMeta["labels"]) {
+		return false
+	}
+	wantPod, _ := wantTpl["spec"].(map[string]any)
+	gotPod, _ := gotTpl["spec"].(map[string]any)
+	if wantPod == nil || gotPod == nil {
+		return false
+	}
+	if wantPod["automountServiceAccountToken"] != gotPod["automountServiceAccountToken"] ||
+		!exactMapMatch(wantPod["securityContext"], gotPod["securityContext"]) {
+		return false
+	}
+	for _, disallowed := range []string{"hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace", "hostAliases", "hostUsers", "serviceAccountName", "serviceAccount", "initContainers", "ephemeralContainers", "volumes"} {
+		if hasNonEmptyField(gotPod, disallowed) {
+			return false
+		}
+	}
+	wantContainers, okW := wantPod["containers"].([]any)
+	gotContainers, okG := gotPod["containers"].([]any)
+	if !okW || !okG || len(wantContainers) != len(gotContainers) {
+		return false
+	}
+	for i := range wantContainers {
+		wc, okW := wantContainers[i].(map[string]any)
+		gc, okG := gotContainers[i].(map[string]any)
+		if !okW || !okG {
+			return false
+		}
+		if wc["name"] != gc["name"] || wc["image"] != gc["image"] ||
+			!exactMapMatch(wc["securityContext"], gc["securityContext"]) ||
+			!exactValueMatch(wc["ports"], gc["ports"]) ||
+			!exactValueMatch(wc["env"], gc["env"]) ||
+			!partitionReaderReadinessProbeMatches(wc["readinessProbe"], gc["readinessProbe"]) {
+			return false
+		}
+		for _, disallowed := range []string{"command", "args", "envFrom", "volumeMounts", "volumeDevices", "lifecycle", "livenessProbe", "startupProbe", "workingDir", "stdin", "tty"} {
+			if hasNonEmptyField(gc, disallowed) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func partitionReaderReadinessProbeMatches(wantRaw, gotRaw any) bool {
+	want, okW := wantRaw.(map[string]any)
+	got, okG := gotRaw.(map[string]any)
+	if !okW || !okG {
+		return false
+	}
+	wantHTTP, okW := want["httpGet"].(map[string]any)
+	gotHTTP, okG := got["httpGet"].(map[string]any)
+	if !okW || !okG {
+		return false
+	}
+	for k, v := range gotHTTP {
+		switch k {
+		case "path", "port":
+			if v != wantHTTP[k] {
+				return false
+			}
+		case "scheme":
+			if v != "HTTP" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if gotHTTP["path"] != wantHTTP["path"] || gotHTTP["port"] != wantHTTP["port"] {
+		return false
+	}
+	defaults := map[string]float64{
+		"initialDelaySeconds": 0,
+		"periodSeconds":       10,
+		"timeoutSeconds":      1,
+		"successThreshold":    1,
+		"failureThreshold":    3,
+	}
+	for k, v := range got {
+		if k == "httpGet" {
+			continue
+		}
+		def, ok := defaults[k]
+		if !ok {
+			return false
+		}
+		n, ok := v.(float64)
+		if !ok || n != def {
+			return false
+		}
+	}
+	return true
+}
+
+func partitionReaderServiceSpecMatches(want, got map[string]any) bool {
+	if want["type"] != got["type"] ||
+		!exactMapMatch(want["selector"], got["selector"]) ||
+		!exactValueMatch(want["ports"], got["ports"]) {
+		return false
+	}
+	for _, disallowed := range []string{"externalIPs", "publishNotReadyAddresses", "externalName"} {
+		if hasNonEmptyField(got, disallowed) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNonEmptyField(m map[string]any, key string) bool {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
+}
+
+func exactMapMatch(wantRaw, gotRaw any) bool {
+	want, okW := wantRaw.(map[string]any)
+	got, okG := gotRaw.(map[string]any)
+	if !okW || !okG || len(want) != len(got) {
+		return false
+	}
+	for k, v := range want {
+		gv, exists := got[k]
+		if !exists || !exactValueMatch(v, gv) {
+			return false
+		}
+	}
+	return true
+}
+
+func exactValueMatch(want, got any) bool {
+	switch w := want.(type) {
+	case map[string]any:
+		return exactMapMatch(w, got)
+	case []any:
+		g, ok := got.([]any)
+		if !ok || len(w) != len(g) {
+			return false
+		}
+		for i := range w {
+			if !exactValueMatch(w[i], g[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return want == got
+	}
 }
 
 func partitionReaderOwnedBy(existing map[string]any, ref V1Alpha2ClusterRef) bool {

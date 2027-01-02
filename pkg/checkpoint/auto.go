@@ -184,9 +184,27 @@ func (a *AutoCheckpointer) CheckpointOnShutdown(ctx context.Context, tip uint64)
 	return nil
 }
 
+func (a *AutoCheckpointer) clearCandidate() {
+	if a.candidate == nil {
+		return
+	}
+	staleClaim := a.candidate.claim
+	a.candidate = nil
+	if staleClaim != nil {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = a.manager.ReleasePublisherClaim(releaseCtx, staleClaim)
+		cancel()
+	}
+}
+
 func (a *AutoCheckpointer) create(ctx context.Context) (uint64, error) {
+	return a.createWithBudget(ctx, 1)
+}
+
+func (a *AutoCheckpointer) createWithBudget(ctx context.Context, fencedRetries int) (uint64, error) {
 	tip := a.material.Tip()
 	if latest := a.manager.Latest(); latest != nil && latest.Index >= tip {
+		a.clearCandidate()
 		return latest.Index, nil
 	}
 	if a.candidate != nil {
@@ -202,12 +220,16 @@ func (a *AutoCheckpointer) create(ctx context.Context) (uint64, error) {
 			}
 			if errors.Is(err, ErrPublisherFenced) {
 				a.candidate = nil
-				return a.create(ctx)
+				if fencedRetries > 0 {
+					return a.createWithBudget(ctx, fencedRetries-1)
+				}
+				return 0, err
 			}
 			if err != nil {
 				if errors.Is(err, ErrStaleCheckpoint) {
-					a.candidate = nil
-					if latest := a.manager.Latest(); latest != nil {
+					staleIndex := a.candidate.Index
+					a.clearCandidate()
+					if latest := a.manager.Latest(); latest != nil && latest.Index >= staleIndex {
 						return latest.Index, nil
 					}
 				}
@@ -217,8 +239,9 @@ func (a *AutoCheckpointer) create(ctx context.Context) (uint64, error) {
 			return 0, fmt.Errorf("checkpoint certification callback is required")
 		} else if err := a.publish(ctx, a.candidate); err != nil {
 			if errors.Is(err, ErrStaleCheckpoint) {
-				a.candidate = nil
-				if latest := a.manager.Latest(); latest != nil {
+				staleIndex := a.candidate.Index
+				a.clearCandidate()
+				if latest := a.manager.Latest(); latest != nil && latest.Index >= staleIndex {
 					return latest.Index, nil
 				}
 			}
@@ -304,7 +327,7 @@ func (a *AutoCheckpointer) create(ctx context.Context) (uint64, error) {
 		releaseClaim = false
 	}
 	a.candidate = root
-	return a.create(ctx)
+	return a.createWithBudget(ctx, fencedRetries)
 }
 
 func (a *AutoCheckpointer) keepPublisherClaim(ctx context.Context, initial *PublisherClaim, work func(context.Context) error) (*PublisherClaim, error) {

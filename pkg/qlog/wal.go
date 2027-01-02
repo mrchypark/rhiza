@@ -172,7 +172,20 @@ func (w *WAL) SetMaxBytes(max int64) error {
 	return nil
 }
 
-var defaultMaxSize int64 = 64 * 1024 * 1024 // 64MB per segment
+const defaultSegmentMaxBytes int64 = 64 * 1024 * 1024 // 64MB per segment
+
+var defaultMaxSize atomic.Int64
+
+func init() {
+	defaultMaxSize.Store(defaultSegmentMaxBytes)
+}
+
+func defaultWALSegmentMaxBytes() int64 {
+	if v := defaultMaxSize.Load(); v > 0 {
+		return v
+	}
+	return defaultSegmentMaxBytes
+}
 
 // ConfigureDefaultSegmentMaxBytes sets the default per-segment WAL size.
 func ConfigureDefaultSegmentMaxBytes(n int64) error {
@@ -180,7 +193,7 @@ func ConfigureDefaultSegmentMaxBytes(n int64) error {
 		return fmt.Errorf("wal_segment_max_bytes %d out of range [64KiB, 4GiB]", n)
 	}
 	if n > 0 {
-		defaultMaxSize = n
+		defaultMaxSize.Store(n)
 	}
 	return nil
 }
@@ -208,7 +221,7 @@ func open(dir string, deferCleanup bool) (*WAL, error) {
 
 	w := &WAL{
 		dir:          dir,
-		maxSize:      defaultMaxSize,
+		maxSize:      defaultWALSegmentMaxBytes(),
 		deferCleanup: deferCleanup,
 		syncDir:      syncDir,
 		remove:       os.Remove,
@@ -264,7 +277,7 @@ func OpenReadOnly(dir string) (*WAL, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil, fmt.Errorf("WAL path is not a directory")
 	}
-	w := &WAL{dir: dir, maxSize: defaultMaxSize, readOnly: true}
+	w := &WAL{dir: dir, maxSize: defaultWALSegmentMaxBytes(), readOnly: true}
 	if err := w.loadSegmentsReadOnly(); err != nil {
 		w.closeSegments()
 		return nil, fmt.Errorf("inspect WAL: %w", err)

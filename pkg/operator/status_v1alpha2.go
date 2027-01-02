@@ -288,7 +288,7 @@ func (s *V1Alpha2StatusStore) compareAndSwapQueue(ctx context.Context, old V1Alp
 	err = s.Kube.Put(ctx, p+"/status", obj, &response)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
-		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %v", ErrV1Alpha2StatusConflict, err)
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: %w", ErrV1Alpha2StatusConflict, err)
 	}
 	if err == nil {
 		result, e := s.snapshot(old.ref, response)
@@ -301,12 +301,18 @@ func (s *V1Alpha2StatusStore) compareAndSwapQueue(ctx context.Context, old V1Alp
 		if readErr == nil && live.resourceVersion != old.resourceVersion && sameJSON(live.object["status"], statusRaw) {
 			return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: matching readback cannot identify the writer", ErrV1Alpha2StatusOutcomeUnknown)
 		}
+		if err != nil {
+			return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: update and diagnostic readback did not establish the result: %w", ErrV1Alpha2StatusOutcomeUnknown, err)
+		}
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: update and diagnostic readback did not establish the result", ErrV1Alpha2StatusOutcomeUnknown)
 	}
 	// A failed or malformed response may follow an applied write. Never retry it.
 	live, readErr := s.Load(ctx, old.ref)
 	if readErr == nil && live.resourceVersion != old.resourceVersion && sameJSON(live.object["status"], statusRaw) {
 		return live, nil
+	}
+	if err != nil {
+		return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: update or readback could not establish the result: %w", ErrV1Alpha2StatusOutcomeUnknown, err)
 	}
 	return V1Alpha2StatusSnapshot{}, fmt.Errorf("%w: update or readback could not establish the result", ErrV1Alpha2StatusOutcomeUnknown)
 }

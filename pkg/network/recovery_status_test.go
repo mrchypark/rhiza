@@ -68,7 +68,7 @@ func TestRecoveryArchiveEndpointRequiresBearerAndPublishes(t *testing.T) {
 	server.SetRecoveryArchive("admin-token", func(ctx context.Context) error {
 		called = true
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > recoveryArchiveTimeout {
+		if !ok || time.Until(deadline) > recoveryArchiveTimeout() {
 			t.Fatal("recovery archive callback has no bounded context")
 		}
 		return nil

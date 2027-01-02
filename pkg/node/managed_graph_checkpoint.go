@@ -124,14 +124,10 @@ func (n *Node) publishManagedGraphCheckpoint(ctx context.Context) error {
 			return nil
 		}
 	}
-	// A trusted, actually admitted new runtime may need its first positive cut.
-	// The control proposal is not an application write or a bootstrap signal.
-	if n.material.Tip() == 0 {
-		if err := n.advanceManagedGraphCheckpointCut(ctx); err != nil {
-			return err
-		}
-	}
-	if err := n.replayLocalDecisions(ctx); err != nil {
+	// A trusted, actually admitted runtime at tip 0 or resting on a
+	// reconfiguration terminal slot needs a valid non-boundary cut before
+	// capturing an immutable pair.
+	if err := n.ensureManagedCheckpointCutReady(ctx); err != nil {
 		return err
 	}
 	files, cut, cleanup, err := n.material.CheckpointFilesAt(ctx)
@@ -141,6 +137,11 @@ func (n *Node) publishManagedGraphCheckpoint(ctx context.Context) error {
 	defer cleanup()
 	if cut == 0 || cut > uint64(n.core.Tip()) {
 		return fmt.Errorf("managed Graph pair cut lies outside certified history")
+	}
+	if n.config.EnableReconfiguration {
+		if _, historyErr := n.core.CheckpointMembership(quepaxa.Slot(cut)); historyErr != nil {
+			return historyErr
+		}
 	}
 	if fence, _, exists := n.core.LatestPreparedCheckpoint(); exists && fence > quepaxa.Slot(cut) {
 		return n.reconcileManagedGraphCapturedFence(ctx, quepaxa.Slot(cut), fmt.Errorf("managed Graph captured cut %d is below prepared fence %d", cut, fence))
@@ -617,6 +618,32 @@ func (n *Node) prepareManagedGraphPeerCheckpoint(ctx context.Context, sender que
 		return err
 	}
 	return n.core.PrepareCheckpoint(ctx, seal)
+}
+
+func (n *Node) ensureManagedCheckpointCutReady(ctx context.Context) error {
+	if err := n.replayLocalDecisions(ctx); err != nil {
+		return err
+	}
+	if n.config.EnableReconfiguration {
+		if _, pending := n.core.PendingReconfiguration(); pending {
+			return fmt.Errorf("checkpoint deferred during active reconfiguration")
+		}
+	}
+	needAdvance := n.material.Tip() == 0
+	if !needAdvance && n.config.EnableReconfiguration {
+		if _, err := n.core.CheckpointMembership(quepaxa.Slot(n.material.Tip())); err != nil {
+			needAdvance = true
+		}
+	}
+	if needAdvance {
+		if err := n.advanceManagedGraphCheckpointCut(ctx); err != nil {
+			return err
+		}
+		if err := n.replayLocalDecisions(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (n *Node) managedGraphCheckpointCluster(cut quepaxa.Slot) quepaxa.Cluster {

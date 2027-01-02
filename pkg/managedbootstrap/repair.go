@@ -696,6 +696,9 @@ func ManagedRepairConfig(ctx context.Context, kube *operator.Kubernetes, ref ope
 		return empty, noop, errors.New("historical repair requires existing adoption and WAL")
 	}
 	c := cfg.Runtime
+	if c.ObjStoreProvider == "" {
+		c.ObjStoreProvider = "s3"
+	}
 	if c.ObjStoreProvider != "s3" && c.ObjStoreProvider != "gcs" && c.ObjStoreProvider != "azure" {
 		return empty, noop, errors.New("unsupported managed repair storage")
 	}

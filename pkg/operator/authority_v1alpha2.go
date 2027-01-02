@@ -293,7 +293,7 @@ func updateV1Alpha2AdmissionStatus(ctx context.Context, store *V1Alpha2StatusSto
 	err = store.Kube.Put(ctx, p+"/status", obj, &response)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
-		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("%w: %v", ErrV1Alpha2StatusConflict, err)
+		return V1Alpha2AdmissionSnapshot{}, "", fmt.Errorf("%w: %w", ErrV1Alpha2StatusConflict, err)
 	}
 	if err == nil {
 		snap, e := store.snapshot(old.status.ref, response)
@@ -312,7 +312,7 @@ func updateV1Alpha2AdmissionStatus(ctx context.Context, store *V1Alpha2StatusSto
 		}
 	}
 	if err != nil {
-		return V1Alpha2AdmissionSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: admission update outcome unknown: %v", ErrV1Alpha2StatusOutcomeUnknown, err)
+		return V1Alpha2AdmissionSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: admission update outcome unknown: %w", ErrV1Alpha2StatusOutcomeUnknown, err)
 	}
 	return V1Alpha2AdmissionSnapshot{}, V1Alpha2CASUnknown, fmt.Errorf("%w: admission update outcome unknown", ErrV1Alpha2StatusOutcomeUnknown)
 }

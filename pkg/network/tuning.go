@@ -17,9 +17,29 @@ type Tuning struct {
 	MaxRequestBodyBytes      int64
 }
 
-var activeMaxRequestBodyBytes atomic.Int64
+const (
+	defaultPeerRPCTimeout           = 5 * time.Second
+	defaultPeerIdleTimeout          = 30 * time.Second
+	defaultCheckpointPrepareTimeout = 5 * time.Minute
+	defaultRecoveryStatusTimeout    = 2 * time.Second
+	defaultRecoveryArchiveTimeout   = 30 * time.Second
+)
+
+var (
+	activePeerRPCTimeout           atomic.Int64
+	activePeerIdleTimeout          atomic.Int64
+	activeCheckpointPrepareTimeout atomic.Int64
+	activeRecoveryStatusTimeout    atomic.Int64
+	activeRecoveryArchiveTimeout   atomic.Int64
+	activeMaxRequestBodyBytes      atomic.Int64
+)
 
 func init() {
+	activePeerRPCTimeout.Store(int64(defaultPeerRPCTimeout))
+	activePeerIdleTimeout.Store(int64(defaultPeerIdleTimeout))
+	activeCheckpointPrepareTimeout.Store(int64(defaultCheckpointPrepareTimeout))
+	activeRecoveryStatusTimeout.Store(int64(defaultRecoveryStatusTimeout))
+	activeRecoveryArchiveTimeout.Store(int64(defaultRecoveryArchiveTimeout))
 	activeMaxRequestBodyBytes.Store(MaxRequestBodyBytes)
 }
 
@@ -44,24 +64,59 @@ func ConfigureTuning(t Tuning) error {
 		return fmt.Errorf("max_request_body_bytes %d must be at least 1024", t.MaxRequestBodyBytes)
 	}
 	if t.PeerRPCTimeout > 0 {
-		peerRPCTimeout = t.PeerRPCTimeout
+		activePeerRPCTimeout.Store(int64(t.PeerRPCTimeout))
 	}
 	if t.PeerIdleTimeout > 0 {
-		peerIdleTimeout = t.PeerIdleTimeout
+		activePeerIdleTimeout.Store(int64(t.PeerIdleTimeout))
 	}
 	if t.CheckpointPrepareTimeout > 0 {
-		checkpointPrepareTimeout = t.CheckpointPrepareTimeout
+		activeCheckpointPrepareTimeout.Store(int64(t.CheckpointPrepareTimeout))
 	}
 	if t.RecoveryStatusTimeout > 0 {
-		recoveryStatusTimeout = t.RecoveryStatusTimeout
+		activeRecoveryStatusTimeout.Store(int64(t.RecoveryStatusTimeout))
 	}
 	if t.RecoveryArchiveTimeout > 0 {
-		recoveryArchiveTimeout = t.RecoveryArchiveTimeout
+		activeRecoveryArchiveTimeout.Store(int64(t.RecoveryArchiveTimeout))
 	}
 	if t.MaxRequestBodyBytes > 0 {
 		activeMaxRequestBodyBytes.Store(t.MaxRequestBodyBytes)
 	}
 	return nil
+}
+
+func peerRPCTimeout() time.Duration {
+	if v := activePeerRPCTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultPeerRPCTimeout
+}
+
+func peerIdleTimeout() time.Duration {
+	if v := activePeerIdleTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultPeerIdleTimeout
+}
+
+func checkpointPrepareTimeout() time.Duration {
+	if v := activeCheckpointPrepareTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultCheckpointPrepareTimeout
+}
+
+func recoveryStatusTimeout() time.Duration {
+	if v := activeRecoveryStatusTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultRecoveryStatusTimeout
+}
+
+func recoveryArchiveTimeout() time.Duration {
+	if v := activeRecoveryArchiveTimeout.Load(); v > 0 {
+		return time.Duration(v)
+	}
+	return defaultRecoveryArchiveTimeout
 }
 
 func maxRequestBodyBytes() int64 {

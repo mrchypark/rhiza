@@ -39,7 +39,6 @@ var (
 )
 
 const leaderEpochSize Slot = 16
-var frozenRecoveryTimeout = 500 * time.Millisecond
 const readIndexMembershipWait = 10 * time.Second
 
 type leaderTiming struct {
@@ -133,6 +132,7 @@ type Core struct {
 	preparedCheckpoints map[Slot][32]byte
 	pendingPrepares     map[Slot]pendingCheckpointPrepare
 	sealedRoots         map[[32]byte]SealedCheckpoint
+	earliestSealSlot    map[[32]byte]Slot
 	recorders           map[Slot]ISR
 	recordLocks         [64]sync.Mutex
 	maxRetainedBytes    int64
@@ -196,8 +196,8 @@ func newCore(nodeID NodeID, config *Cluster, wal *qlog.WAL, transport Transport)
 		nodeID: nodeID, config: config, wal: wal, transport: transport,
 		priority: randomPriority,
 		nextSlot: 1, pipeline: make(chan struct{}, 64), pipelineExclusive: make(chan struct{}, 1), recoveryGate: make(chan struct{}, 1), localExecutionOwner: make(chan struct{}, 1), localCheckpointGate: make(chan struct{}, 1), tipChanged: make(chan struct{}),
-		decided: make(map[Slot]DecidedValue), durable: make(map[Slot]bool), logged: make(map[Slot]bool), byHash: make(map[ValueHash]Slot), values: make(map[ValueHash][]byte), valueDurable: make(map[ValueHash]bool), prefixes: make(map[Slot][32]byte), preparedCheckpoints: make(map[Slot][32]byte), pendingPrepares: make(map[Slot]pendingCheckpointPrepare), sealedRoots: make(map[[32]byte]SealedCheckpoint), recorders: make(map[Slot]ISR),
-		maxRetainedBytes: DefaultMaxRetainedDecisionBytes, maxRetainedSlots: DefaultMaxRetainedDecisionSlots, decisionLocs: make(map[Slot]qlog.EntryLocation), coldBase: 1,
+		decided: make(map[Slot]DecidedValue), durable: make(map[Slot]bool), logged: make(map[Slot]bool), byHash: make(map[ValueHash]Slot), values: make(map[ValueHash][]byte), valueDurable: make(map[ValueHash]bool), prefixes: make(map[Slot][32]byte), preparedCheckpoints: make(map[Slot][32]byte), pendingPrepares: make(map[Slot]pendingCheckpointPrepare), sealedRoots: make(map[[32]byte]SealedCheckpoint), earliestSealSlot: make(map[[32]byte]Slot), recorders: make(map[Slot]ISR),
+		maxRetainedBytes: DefaultMaxRetainedDecisionBytes, maxRetainedSlots: maxRetainedDecisionSlots(), decisionLocs: make(map[Slot]qlog.EntryLocation), coldBase: 1,
 		coldLeaderSchedules: make(map[Slot][]NodeID), pinnedValues: make(map[ValueHash]int), recentStaged: make(map[ValueHash]struct{}),
 		pendingValueSeq: make(map[ValueHash]uint64), pendingDecisionSeq: make(map[Slot]uint64), decisionSeq: make(map[Slot]uint64), slotAppendBytes: make(map[Slot]int64),
 		now: time.Now, epochStart: make(map[uint64]time.Time), timings: make(map[NodeID]leaderTiming),
@@ -367,16 +367,17 @@ func (c *Core) RecoverFrozenMembership(ctx context.Context) bool {
 		return false
 	}
 
+	recoveryTimeout := frozenRecoveryTimeoutDuration()
 	c.frozenRecoveryMu.Lock()
 	now := c.now()
-	if !c.frozenRecoveryAt.IsZero() && now.Sub(c.frozenRecoveryAt) < frozenRecoveryTimeout {
+	if !c.frozenRecoveryAt.IsZero() && now.Sub(c.frozenRecoveryAt) < recoveryTimeout {
 		c.frozenRecoveryMu.Unlock()
 		return false
 	}
 	c.frozenRecoveryAt = now
 	c.frozenRecoveryMu.Unlock()
 
-	recoveryCtx, cancel := context.WithTimeout(ctx, frozenRecoveryTimeout)
+	recoveryCtx, cancel := context.WithTimeout(ctx, recoveryTimeout)
 	defer cancel()
 	from := tip + 1
 	type pageResult struct {
@@ -3463,9 +3464,9 @@ func (c *Core) ensureDurableThroughOwned(ctx context.Context, through Slot) erro
 			}
 			c.durableThrough = next
 		}
-		c.advanceDurableThroughLocked()
-		c.evictColdDecisionsLocked()
 	}
+	c.advanceDurableThroughLocked()
+	c.evictColdDecisionsLocked()
 	if len(pending) == 0 {
 		return ctx.Err()
 	}
@@ -3818,7 +3819,7 @@ func (c *Core) acceptDecision(decision Decision) error {
 	value := DecidedValue{Slot: decision.Slot, Hash: decision.Proposal.Hash, Value: append([]byte(nil), decision.Proposal.Value...), Certificate: certificate}
 	c.values[decision.Proposal.Hash] = append([]byte(nil), decision.Proposal.Value...)
 	if seal, checkpoint, _ := DecodeCheckpointSeal(decision.Proposal.Value); checkpoint {
-		c.sealedRoots[seal.RootHash] = SealedCheckpoint{CheckpointSeal: seal, DecisionSlot: decision.Slot}
+		c.recordSealedRootLocked(seal, decision.Slot)
 	}
 	c.putDecidedLocked(decision.Slot, value)
 	c.durable[decision.Slot] = false
@@ -5089,7 +5090,7 @@ func (c *Core) recover() error {
 			c.values[decision.Proposal.Hash] = value
 			c.valueDurable[decision.Proposal.Hash] = true
 			if seal, checkpoint, _ := DecodeCheckpointSeal(value); checkpoint {
-				c.sealedRoots[seal.RootHash] = SealedCheckpoint{CheckpointSeal: seal, DecisionSlot: decision.Slot}
+				c.recordSealedRootLocked(seal, decision.Slot)
 			}
 			c.durable[decision.Slot] = true
 			c.logged[decision.Slot] = true

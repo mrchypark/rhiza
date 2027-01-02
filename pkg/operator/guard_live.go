@@ -255,31 +255,73 @@ func drainLiveSourcePods(ctx context.Context, client *http.Client, pods []object
 		// Best-effort abort on all target pods (including any that timed out
 		// while still draining) so a partial drain never leaves live Blue pods
 		// stuck in draining/drained phase before archive seal.
-		var abortWG sync.WaitGroup
-		for _, tp := range targets {
-			abortEndpoint := strings.TrimSuffix(tp.endpoint, "/recovery/drain") + "/recovery/drain-abort"
-			abortWG.Add(1)
-			go func(ep string) {
-				defer abortWG.Done()
-				abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				req, err := http.NewRequestWithContext(abortCtx, http.MethodPost, ep, bytes.NewReader(payload))
-				if err != nil {
-					return
-				}
-				req.Header.Set("Authorization", "Bearer "+adminToken)
-				req.Header.Set("Content-Type", "application/json")
-				resp, err := client.Do(req)
-				if err == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-					_ = resp.Body.Close()
-				}
-			}(abortEndpoint)
+		abortEndpoints := make([]string, len(targets))
+		for i, tp := range targets {
+			abortEndpoints[i] = strings.TrimSuffix(tp.endpoint, "/recovery/drain") + "/recovery/drain-abort"
 		}
-		abortWG.Wait()
+		postLiveDrainAbort(context.Background(), client, abortEndpoints, adminToken, payload)
 		return joined
 	}
 	return nil
+}
+
+// abortLiveSourcePodsDrain best-effort posts /recovery/drain-abort to all
+// running verified source pods so a pre-seal failure after drainLiveSourcePods
+// never leaves live Blue pods stuck holding client writes.
+func abortLiveSourcePodsDrain(ctx context.Context, client *http.Client, pods []object, adminToken, operation, targetUID string) {
+	if client == nil || adminToken == "" || !validInitDigest(operation) || targetUID == "" {
+		return
+	}
+	var endpoints []string
+	for _, pod := range pods {
+		if !guardProbeRunning(pod) {
+			continue
+		}
+		podIP := str(nested(pod, "status", "podIP"))
+		if podIP == "" {
+			continue
+		}
+		port := podRecoveryProbePort(pod)
+		endpoints = append(endpoints, "http://"+net.JoinHostPort(podIP, strconv.Itoa(port))+"/recovery/drain-abort")
+	}
+	if len(endpoints) == 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Operation string `json:"operation"`
+		TargetUID string `json:"targetUID"`
+	}{
+		Operation: operation,
+		TargetUID: targetUID,
+	})
+	if err != nil {
+		return
+	}
+	postLiveDrainAbort(ctx, client, endpoints, adminToken, payload)
+}
+
+func postLiveDrainAbort(ctx context.Context, client *http.Client, endpoints []string, adminToken string, payload []byte) {
+	var abortWG sync.WaitGroup
+	for _, ep := range endpoints {
+		abortWG.Add(1)
+		go func(endpoint string) {
+			defer abortWG.Done()
+			abortCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(abortCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+				_ = resp.Body.Close()
+			}
+		}(ep)
+	}
+	abortWG.Wait()
 }
 
 // notifyLiveSourcePodsHandoff pushes verified Ready Green pod endpoints to all

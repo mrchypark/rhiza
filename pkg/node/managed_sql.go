@@ -610,38 +610,96 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 			before.AppliedTip < uint64(base) || before.CertifiedTip < uint64(base) {
 			return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
 		}
+		allowManagedCompaction := isManagedAppendOnlyProtocol(n.managedApplicationProtocol())
+		adoption := n.managedStartup.verifiedAdoption
 		if base == b.Index {
 			if root != b.RootHash || prefix != b.PrefixHash {
 				return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
 			}
-		} else if adoption := n.managedStartup.verifiedAdoption; adoption != nil {
-			if adoption.BaseSeal == nil || adoption.WALIdentity != before.WALIdentity {
+		} else if adoption == nil && allowManagedCompaction {
+			seal, _, sealedOK := verifiedCompactedAppendOnlySeal(n.core)
+			if !sealedOK || before.AppliedTip < uint64(seal.Index) || before.CertifiedTip < uint64(seal.Index) {
+				return fail(fmt.Errorf("managed host local checkpoint compaction is not backed by a certified seal"))
+			}
+		}
+		if adoption != nil {
+			if adoption.WALIdentity != before.WALIdentity || (!allowManagedCompaction && adoption.BaseSeal == nil) {
 				return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
 			}
 			membership, membershipErr := n.core.MembershipHistory()
 			if membershipErr != nil || adoption.Membership == nil || !membershipHistoryHasPrefix(*adoption.Membership, membership) || n.core.Tip() < adoption.Tip {
 				return fail(errors.Join(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"), membershipErr))
 			}
-			if base == adoption.BaseSeal.Index {
+			adoptionBase := adoptionBaseSlot(*adoption)
+			if adoption.BaseSeal != nil && base == adoptionBase {
 				adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
 				if root != adoption.BaseSeal.RootHash || prefix != adoption.BaseSeal.PrefixHash || !adoptedOK || adoptedPrefix != adoption.PrefixHash {
 					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
 				}
-			} else if base < adoption.BaseSeal.Index {
+			} else if adoption.BaseSeal == nil && base == b.Index {
+				adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
+				if !adoptedOK || adoptedPrefix != adoption.PrefixHash {
+					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+				}
+			} else if base < adoptionBase {
+				return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+			} else if allowManagedCompaction {
+				seal, _, sealedOK := verifiedCompactedAppendOnlySeal(n.core)
+				if !sealedOK || before.AppliedTip < uint64(seal.Index) || before.CertifiedTip < uint64(seal.Index) {
+					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+				}
+				if base <= adoption.Tip {
+					adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
+					if !adoptedOK || adoptedPrefix != adoption.PrefixHash {
+						return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+					}
+				}
+			} else {
 				return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
 			}
 		}
 	} else if floor > 0 {
+		allowManagedCompaction := isManagedAppendOnlyProtocol(n.managedApplicationProtocol())
 		adoption := n.managedStartup.verifiedAdoption
-		if adoption == nil || adoption.BaseSeal == nil || adoption.WALIdentity != before.WALIdentity {
-			return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
-		}
-		base, root, ok := n.core.RecoveryRoot()
-		prefix, prefixOK := n.core.PrefixHash(adoption.BaseSeal.Index)
-		adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
-		membership, membershipErr := n.core.MembershipHistory()
-		if !ok || base != adoption.BaseSeal.Index || root != adoption.BaseSeal.RootHash || !prefixOK || prefix != adoption.BaseSeal.PrefixHash || !adoptedOK || adoptedPrefix != adoption.PrefixHash || n.core.Tip() < adoption.Tip || membershipErr != nil || adoption.Membership == nil || !membershipHistoryHasPrefix(*adoption.Membership, membership) {
-			return fail(errors.Join(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"), membershipErr))
+		if adoption == nil {
+			if !allowManagedCompaction {
+				return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
+			}
+			seal, _, sealedOK := verifiedCompactedAppendOnlySeal(n.core)
+			if !sealedOK || before.AppliedTip < uint64(seal.Index) || before.CertifiedTip < uint64(seal.Index) {
+				return fail(fmt.Errorf("managed host local checkpoint compaction is not backed by a certified seal"))
+			}
+		} else {
+			if adoption.WALIdentity != before.WALIdentity {
+				return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
+			}
+			membership, membershipErr := n.core.MembershipHistory()
+			if membershipErr != nil || adoption.Membership == nil || !membershipHistoryHasPrefix(*adoption.Membership, membership) || n.core.Tip() < adoption.Tip {
+				return fail(errors.Join(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"), membershipErr))
+			}
+			adoptionBase := adoptionBaseSlot(*adoption)
+			if allowManagedCompaction && floor > adoptionBase {
+				seal, _, sealedOK := verifiedCompactedAppendOnlySeal(n.core)
+				if !sealedOK || before.AppliedTip < uint64(seal.Index) || before.CertifiedTip < uint64(seal.Index) {
+					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+				}
+				if floor <= adoption.Tip {
+					adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
+					if !adoptedOK || adoptedPrefix != adoption.PrefixHash {
+						return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+					}
+				}
+			} else {
+				if adoption.BaseSeal == nil {
+					return fail(fmt.Errorf("managed host requires a verified prepared checkpoint adoption"))
+				}
+				base, root, ok := n.core.RecoveryRoot()
+				prefix, prefixOK := n.core.PrefixHash(adoption.BaseSeal.Index)
+				adoptedPrefix, adoptedOK := n.core.PrefixHash(adoption.Tip)
+				if !ok || base != adoption.BaseSeal.Index || root != adoption.BaseSeal.RootHash || !prefixOK || prefix != adoption.BaseSeal.PrefixHash || !adoptedOK || adoptedPrefix != adoption.PrefixHash {
+					return fail(fmt.Errorf("managed host checkpoint adoption no longer matches actual WAL"))
+				}
+			}
 		}
 	}
 	resolved := before.WALIdentity != "" && before.AppliedTip <= before.CertifiedTip && (localRead || before.RecorderTip <= before.CertifiedTip && before.AppliedTip == before.CertifiedTip)

@@ -35,12 +35,6 @@ func managedKVExecutionPolicy(policy sqlpolicy.MaterializationPolicy) bool {
 	return policy == sqlpolicy.ManagedSQLKVMaterializationPolicy || policy == sqlpolicy.ManagedRequestMaterializationPolicy || policy == sqlpolicy.ManagedGraphRequestMaterializationPolicy
 }
 
-var (
-	peerRPCTimeout           = 5 * time.Second
-	checkpointPrepareTimeout = 5 * time.Minute
-	peerIdleTimeout          = 30 * time.Second
-)
-
 // Keep-alive protects active streams during long peer computations. Superseded
 // configuration transports are retired explicitly instead of accumulating.
 func newPeerQUICConfig(maxIdleTimeout time.Duration) *quic.Config {
@@ -387,7 +381,7 @@ func newTransportWithProfile(clusterID types.ClusterID, localID quepaxa.NodeID, 
 			MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},
 			ClientSessionCache: tls.NewLRUClientSessionCache(len(config.Members)),
 		},
-		quic: newPeerQUICConfig(peerIdleTimeout), dynamic: make(map[uint]*Transport),
+		quic: newPeerQUICConfig(peerIdleTimeout()), dynamic: make(map[uint]*Transport),
 	}, nil
 }
 
@@ -620,6 +614,11 @@ func (t *Transport) connectionDiagnosticHandle(ctx context.Context, to quepaxa.N
 		return nil, nil, diagnostic, &peerRPCError{diagnostic: diagnostic, cause: fmt.Errorf("unknown node: %s", to)}
 	}
 	peer := t.peers[to]
+	if peer == nil {
+		diagnostic.ConnectionElapsed = time.Since(started)
+		diagnostic.Phase, diagnostic.Elapsed = "connection-gate", diagnostic.ConnectionElapsed
+		return nil, nil, diagnostic, &peerRPCError{diagnostic: diagnostic, cause: fmt.Errorf("uninitialized peer connection: %s", to)}
+	}
 	if !t.retired.Load() {
 		if h := peer.fast.Load(); h != nil && !h.retired.Load() && h.conn.Context().Err() == nil {
 			h.refs.Add(1)
@@ -750,11 +749,11 @@ func (t *Transport) connectionDiagnosticHandle(ctx context.Context, to quepaxa.N
 }
 
 func (t *Transport) call(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, error) {
-	return t.callWithTimeout(ctx, to, request, peerRPCTimeout)
+	return t.callWithTimeout(ctx, to, request, peerRPCTimeout())
 }
 
 func (t *Transport) callWithRelease(ctx context.Context, to quepaxa.NodeID, request *peerfb.RequestT) (*peerfb.ResponseT, func(), error) {
-	ctx, cancel := context.WithTimeout(ctx, peerRPCTimeout)
+	ctx, cancel := context.WithTimeout(ctx, peerRPCTimeout())
 	defer cancel()
 	return t.callContextWithRelease(ctx, to, request)
 }
@@ -1029,6 +1028,9 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 	if peer != t {
 		return peer.prepareCheckpoint(ctx, seal, policy)
 	}
+	if _, local := t.members[t.localID]; !local {
+		return fmt.Errorf("checkpoint initiator is not a voter")
+	}
 	required := len(t.members)/2 + 1
 	fixed := policy != checkpointOrdinary
 	if fixed {
@@ -1049,7 +1051,7 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 	}
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan error, len(t.members)-1)
+	results := make(chan error, len(t.members))
 	pending := 0
 	for _, member := range t.members {
 		if member.ID == t.localID {
@@ -1062,7 +1064,7 @@ func (t *Transport) prepareCheckpoint(ctx context.Context, seal quepaxa.Checkpoi
 			if fixed {
 				request.Hash = digest[:]
 			}
-			response, err := t.callWithTimeout(callCtx, member.ID, request, checkpointPrepareTimeout)
+			response, err := t.callWithTimeout(callCtx, member.ID, request, checkpointPrepareTimeout())
 			if fixed && err == nil {
 				if response == nil || response.ErrorCode != 0 || response.ClusterId != string(t.clusterID) ||
 					response.ConfigId != uint64(t.configID) || response.ProposerId != string(member.ID) ||
@@ -1135,8 +1137,8 @@ func (t *Transport) PreVerifyCheckpoint(ctx context.Context, value []byte) {
 		return
 	}
 	timeout := checkpointPreVerifyPeerTimeout
-	if checkpointPrepareTimeout > 0 && checkpointPrepareTimeout < timeout {
-		timeout = checkpointPrepareTimeout
+	if prepareTimeout := checkpointPrepareTimeout(); prepareTimeout > 0 && prepareTimeout < timeout {
+		timeout = prepareTimeout
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -1184,6 +1186,9 @@ func (t *Transport) findHandle(peer *peerConnection, conn *quic.Conn) *activePee
 
 func (t *Transport) invalidate(to quepaxa.NodeID, conn *quic.Conn) {
 	peer := t.peers[to]
+	if peer == nil {
+		return
+	}
 	peer.mu.Lock()
 	h := t.findHandle(peer, conn)
 	if peer.handle == h && h != nil {
@@ -1213,6 +1218,9 @@ func (t *Transport) invalidateHandle(to quepaxa.NodeID, h *activePeerConn) {
 		return
 	}
 	peer := t.peers[to]
+	if peer == nil {
+		return
+	}
 	peer.mu.Lock()
 	if peer.handle == h {
 		peer.fast.Store(nil)
@@ -1234,6 +1242,9 @@ func (t *Transport) invalidateHandle(to quepaxa.NodeID, h *activePeerConn) {
 
 func (t *Transport) release(to quepaxa.NodeID, conn *quic.Conn) {
 	peer := t.peers[to]
+	if peer == nil {
+		return
+	}
 	peer.mu.Lock()
 	h := t.findHandle(peer, conn)
 	peer.mu.Unlock()

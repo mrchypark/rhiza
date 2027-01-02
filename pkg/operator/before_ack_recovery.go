@@ -312,6 +312,7 @@ type V1Alpha2BeforeAckRequest struct {
 	// Only planned live deployments can drain client admission. Automatic
 	// disaster recovery must not depend on a reachable source quorum.
 	liveDrain                           func(context.Context) error
+	liveDrainAbort                      func(context.Context)
 	liveFlush                           func(context.Context) (uint64, error)
 	Source                              V1Alpha2ClusterRef
 	RequestID, SourceRoot, SourcePrefix string
@@ -442,6 +443,15 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 	open := func() (*recovery.ReadOnlyView, error) {
 		return recovery.OpenReadOnlyViewForApplicationProtocol(ctx, bucket, r.SourcePrefix, 1, source, policy, window, protocol, r.SourceBootstrap.Reconfiguration, r.graphIndexes...)
 	}
+	drainedLive := false
+	sealAttempted := false
+	defer func() {
+		if drainedLive && !sealAttempted && req.liveDrainAbort != nil {
+			abortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req.liveDrainAbort(abortCtx)
+		}
+	}()
 	if !sealed {
 		if err := emptyBeforeAckTarget(ctx, bucket, r.TargetPrefix); err != nil {
 			return zero, err
@@ -527,6 +537,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 				if err := req.liveDrain(ctx); err != nil {
 					return zero, fmt.Errorf("drain planned source: %w", err)
 				}
+				drainedLive = true
 				if req.liveFlush != nil {
 					flushedTip, err := req.liveFlush(ctx)
 					if err != nil {
@@ -577,6 +588,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 			if err := req.liveDrain(ctx); err != nil {
 				return zero, fmt.Errorf("drain planned source: %w", err)
 			}
+			drainedLive = true
 			if req.liveFlush != nil {
 				flushedTip, err := req.liveFlush(ctx)
 				if err != nil {
@@ -590,6 +602,7 @@ func executeBeforeAckRecovery(ctx context.Context, store *V1Alpha2StatusStore, b
 				}
 			}
 		}
+		sealAttempted = true
 		if err := sealBeforeAckSource(ctx, bucket, r); err != nil {
 			return zero, err
 		}

@@ -138,7 +138,7 @@ func (t *Transport) BroadcastEphemeral(ctx context.Context, topic string, payloa
 	if err != nil {
 		return err
 	}
-	active, err := t.transportFor(t.currentCluster())
+	active, err := t.transportForCurrent()
 	if err != nil {
 		return nil
 	}
