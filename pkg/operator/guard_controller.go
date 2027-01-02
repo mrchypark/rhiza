@@ -873,9 +873,14 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 		return stage, fmt.Errorf("reserved recovery target replaced")
 	}
 	annotations := asObject(nested(live, "metadata", "annotations"))
-	if targetRef.UID == "" || targetRef.UID == ref.UID || annotations[guardSource] != id || annotations[guardParent] != ref.Name || annotations[guardParentUID] != ref.UID || !sameJSON(mustMarshal(live["spec"]), mustMarshal(spec)) {
+	if targetRef.UID == "" || targetRef.UID == ref.UID || annotations[guardSource] != id || annotations[guardParent] != ref.Name || annotations[guardParentUID] != ref.UID || !sameGuardTargetSpec(live["spec"], mustMarshal(spec)) {
 		return stage, fmt.Errorf("guarded target identity or spec mismatch")
 	}
+	var liveSpec V1Alpha2ClusterSpec
+	if err := decodeV1Alpha2(mustMarshal(live["spec"]), &liveSpec); err != nil || (liveSpec.PodDisruptionBudget != nil && liveSpec.PodDisruptionBudget.Enabled == nil) {
+		return stage, fmt.Errorf("guarded target identity or spec mismatch")
+	}
+	spec.PodDisruptionBudget = liveSpec.PodDisruptionBudget
 	requireRoster := len(source.Target.VoterIDs) != 0
 	committed, err := initializeManagedCandidate(ctx, k, targetRef, p, &stage)
 	if err != nil {
@@ -902,6 +907,28 @@ func stageGuardTarget(ctx context.Context, k *Kubernetes, source guardStage, p V
 		stage.Target.VoterIDs = nil
 	}
 	return stage, nil
+}
+
+// sameGuardTargetSpec compares a staged target CR spec against the expected
+// desired spec while ignoring non-membership podDisruptionBudget toggles so
+// editing spec.podDisruptionBudget on the source CR cannot wedge an in-flight
+// DR, BlueGreen, or LiveBlueGreen transition.
+func sameGuardTargetSpec(liveRaw any, desiredRaw []byte) bool {
+	stripPDB := func(raw []byte) ([]byte, bool) {
+		var m map[string]json.RawMessage
+		if json.Unmarshal(raw, &m) != nil || m == nil {
+			return nil, false
+		}
+		delete(m, "podDisruptionBudget")
+		b, err := json.Marshal(m)
+		return b, err == nil
+	}
+	liveNorm, ok1 := stripPDB(mustMarshal(liveRaw))
+	desiredNorm, ok2 := stripPDB(desiredRaw)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return sameJSON(liveNorm, desiredNorm)
 }
 
 func installGuardPin(ctx context.Context, k *Kubernetes, p V1Alpha2RuntimeProfile, t V1Alpha2BeforeAckTarget, hash [32]byte) error {

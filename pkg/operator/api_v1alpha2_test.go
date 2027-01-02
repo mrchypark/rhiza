@@ -187,6 +187,17 @@ func TestPhase1ClusterValidation(t *testing.T) {
 		{"48 hours", func(c *V1Alpha2Cluster) { c.Spec.ProvisionalRetentionSeconds = phase1Int64(48 * 60 * 60) }, false}, {"negative retention", func(c *V1Alpha2Cluster) { c.Spec.ProvisionalRetentionSeconds = phase1Int64(-1) }, true},
 		{"retention max", func(c *V1Alpha2Cluster) { c.Spec.ProvisionalRetentionSeconds = phase1Int64(9223372036) }, false},
 		{"retention over max", func(c *V1Alpha2Cluster) { c.Spec.ProvisionalRetentionSeconds = phase1Int64(9223372037) }, true},
+		{"pdb enabled false", func(c *V1Alpha2Cluster) {
+			v := false
+			c.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &v}
+		}, false},
+		{"pdb enabled true", func(c *V1Alpha2Cluster) {
+			v := true
+			c.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &v}
+		}, false},
+		{"pdb missing enabled", func(c *V1Alpha2Cluster) {
+			c.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{}
+		}, true},
 		{"logical id nbsp", func(c *V1Alpha2Cluster) { c.Spec.LogicalID = "\u00a0" }, true},
 		{"logical id em space", func(c *V1Alpha2Cluster) { c.Spec.LogicalID = "\u2003" }, true},
 		{"logical id unicode", func(c *V1Alpha2Cluster) { c.Spec.LogicalID = "\u00a0한\u2003" }, false},
@@ -504,5 +515,48 @@ func TestV1Alpha2AuxiliaryVolumesAndPodTemplate(t *testing.T) {
 		if _, err := DecodeV1Alpha2Cluster([]byte(tc)); err == nil {
 			t.Errorf("expected invalid case to be rejected: %s", tc)
 		}
+	}
+}
+
+func TestValidateV1Alpha2ClusterUpdatePodDisruptionBudget(t *testing.T) {
+	f, tr := false, true
+	// ManagedPVC allows toggling podDisruptionBudget and preserves normalizePVCDefaults parity.
+	base := phase1Cluster()
+	create := "Create"
+	base.Spec.GenesisIntent = &create
+	base.Spec.ApplicationProtocol = "rhiza-managed-request-append-only/v1"
+	base.Spec.RuntimeProfileRef = &V1Alpha2RuntimeProfileRef{Name: "runtime", Key: "runtime.json"}
+	base.Spec.PersistentVolume = &V1Alpha2PersistentVolume{Size: "20Gi"}
+	base.Spec.AutomaticRecovery = "OFF"
+
+	disable := base
+	disable.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &f}
+	if err := ValidateV1Alpha2ClusterUpdate(base, disable); err != nil {
+		t.Fatalf("ManagedPVC disable PDB update failed: %v", err)
+	}
+	enable := disable
+	enable.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &tr}
+	if err := ValidateV1Alpha2ClusterUpdate(disable, enable); err != nil {
+		t.Fatalf("ManagedPVC re-enable PDB update failed: %v", err)
+	}
+	missingEnabled := base
+	missingEnabled.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{}
+	if err := ValidateV1Alpha2ClusterUpdate(base, missingEnabled); err == nil {
+		t.Fatal("expected podDisruptionBudget without enabled field to be rejected")
+	}
+	// Explicit PVC defaults match omitted defaults; non-default deletionPolicy change is rejected.
+	explicitDefaults := base
+	grace := int64(30)
+	ret := int64(172800)
+	explicitDefaults.Spec.FailureGraceSeconds = &grace
+	explicitDefaults.Spec.ProvisionalRetentionSeconds = &ret
+	explicitDefaults.Spec.DeletionPolicy = "Orphan"
+	if err := ValidateV1Alpha2ClusterUpdate(base, explicitDefaults); err != nil {
+		t.Fatalf("explicit PVC defaults should match omitted defaults: %v", err)
+	}
+	changedPolicy := base
+	changedPolicy.Spec.DeletionPolicy = "Delete"
+	if err := ValidateV1Alpha2ClusterUpdate(base, changedPolicy); err == nil {
+		t.Fatal("changing deletionPolicy on ManagedPVC must be rejected")
 	}
 }

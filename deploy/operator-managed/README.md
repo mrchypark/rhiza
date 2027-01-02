@@ -259,10 +259,11 @@ Per-CR/generation storage paths do not themselves replace storage IAM isolation.
 Healthy-quorum replacement runs in the Host and engine after bootstrap.
 Keep the operator running for replica changes. The standard overlay alone
 does not enable disaster recovery. [Guarded recovery](../../docs/guarded-before-ack-recovery.md)
-requires a new NoPVC reference host, an immutable profile, additional RBAC
-and a dedicated Service. It excludes embedded apps. Guarded Async requires
-explicit consent to lose acknowledged but unpublished writes on manual or automatic
-recovery.
+requires a new NoPVC reference host or an embedded Go application wrapped with
+`managedruntime.WithGuardProbe` (which also enables pod-native `LiveBlueGreen`
+handoff), an immutable profile, additional RBAC and a dedicated Service.
+Guarded Async requires explicit consent to lose acknowledged but unpublished
+writes on manual or automatic recovery.
 
 See the [operator contract](../operator/README.md) for ownership and recovery limits.
 

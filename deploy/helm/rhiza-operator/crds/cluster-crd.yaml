@@ -64,7 +64,7 @@ spec:
               required: [logicalID, replicas, workload]
               x-kubernetes-validations:
                 - rule: 'has(self.persistentVolume) == has(oldSelf.persistentVolume) && (!has(self.persistentVolume) || (self.persistentVolume == oldSelf.persistentVolume && self.workload == oldSelf.workload && (has(self.automaticRecovery) ? self.automaticRecovery : "OFF") == (has(oldSelf.automaticRecovery) ? oldSelf.automaticRecovery : "OFF") && (has(self.failureGraceSeconds) ? self.failureGraceSeconds : 30) == (has(oldSelf.failureGraceSeconds) ? oldSelf.failureGraceSeconds : 30) && (has(self.deletionPolicy) ? self.deletionPolicy : "Orphan") == (has(oldSelf.deletionPolicy) ? oldSelf.deletionPolicy : "Orphan") && (has(self.provisionalRetentionSeconds) ? self.provisionalRetentionSeconds : 172800) == (has(oldSelf.provisionalRetentionSeconds) ? oldSelf.provisionalRetentionSeconds : 172800)))'
-                  message: persistent voter configuration is immutable except for managed replicas and partitionReaders
+                  message: persistent voter configuration is immutable except for managed replicas, podDisruptionBudget and partitionReaders
                 - rule: '!has(self.persistentVolume) || (has(self.applicationProtocol) && has(self.genesisIntent) && self.genesisIntent == "Create" && has(self.runtimeProfileRef) && (!has(self.automaticRecovery) || self.automaticRecovery == "OFF") && size(self.workload.podTemplate.spec.containers) >= 1)'
                   message: persistent voters require at least one app container, recovery OFF and genesis with a runtime profile
                 - rule: '!has(self.applicationProtocol) || (has(self.genesisIntent) && (self.genesisIntent == "Create" || self.genesisIntent == "Seed"))'
@@ -307,6 +307,12 @@ spec:
                   type: string
                   enum: [Orphan, Delete]
                   default: Orphan
+                podDisruptionBudget:
+                  type: object
+                  required: [enabled]
+                  properties:
+                    enabled:
+                      type: boolean
                 partitionReaders:
                   type: array
                   maxItems: 32

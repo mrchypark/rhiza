@@ -71,15 +71,20 @@ func (g *guardWriters) verifyActivationAccess(ctx context.Context) error {
 		return fmt.Errorf("missing guard access scope")
 	}
 	pin, handoff := guardPinName(ref), guardHandoffName(ref)
-	for _, item := range []struct{ group, resource, verb, name string }{
+	checks := []struct{ group, resource, verb, name string }{
 		{"", "configmaps", "create", ""},
 		{"", "configmaps", "get", pin},
 		{"", "configmaps", "get", handoff},
 		{"", "services", "update", g.profile.Service},
 		{"rhiza.mrchypark.dev", "rhizaclusters/status", "update", ref.Name},
-		{"policy", "poddisruptionbudgets", "create", ""},
-		{"policy", "poddisruptionbudgets", "get", g.target.Deployment + "-pdb"},
-	} {
+	}
+	if g.target.Spec.PodDisruptionBudgetEnabled() {
+		checks = append(checks,
+			struct{ group, resource, verb, name string }{"policy", "poddisruptionbudgets", "create", ""},
+			struct{ group, resource, verb, name string }{"policy", "poddisruptionbudgets", "get", g.target.Deployment + "-pdb"},
+		)
+	}
+	for _, item := range checks {
 		if err := guardAccess(ctx, k, item.group, item.resource, item.verb, item.name); err != nil {
 			return err
 		}

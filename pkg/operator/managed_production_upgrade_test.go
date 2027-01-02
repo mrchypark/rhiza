@@ -85,13 +85,16 @@ func seededManagedClusterJSON(t *testing.T, deletionPolicy, image string) []byte
 }
 
 func TestReconcileV1Alpha2ManagedProductionPolicies(t *testing.T) {
+	depName, err := V1Alpha2GenesisDeploymentName(phase2Ref.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name      string
-		policy    string
-		wantOwner bool
+		name   string
+		policy string
 	}{
-		{name: "orphan-default", policy: "", wantOwner: false},
-		{name: "delete-owned", policy: "Delete", wantOwner: true},
+		{name: "orphan-default", policy: ""},
+		{name: "delete-owned", policy: "Delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rawCluster := seededManagedClusterJSON(t, tc.policy, "")
@@ -122,12 +125,217 @@ func TestReconcileV1Alpha2ManagedProductionPolicies(t *testing.T) {
 			if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
 				t.Fatalf("ReconcileV1Alpha2ManagedProduction(%s): %v", tc.name, err)
 			}
+			// New PDBs are owned by the generation's Deployment so Kubernetes GC
+			// deletes them automatically whenever the Deployment is removed.
 			owners, _ := pdb["metadata"].(map[string]any)["ownerReferences"].([]any)
-			if (len(owners) > 0) != tc.wantOwner {
-				t.Fatalf("policy=%q ownerReferences=%v wantOwner=%t", tc.policy, owners, tc.wantOwner)
+			if len(owners) != 1 {
+				t.Fatalf("policy=%q expected Deployment ownerReference, got %v", tc.policy, owners)
+			}
+			owner := owners[0].(map[string]any)
+			if owner["apiVersion"] != "apps/v1" || owner["kind"] != "Deployment" || owner["name"] != depName || owner["uid"] != "deployment" || owner["controller"] != true {
+				t.Fatalf("policy=%q unexpected PDB ownerReference: %+v", tc.policy, owner)
 			}
 		})
 	}
+
+	// Verify backward compatibility: pre-upgrade active clusters with legacy
+	// Orphan (unowned) or Delete (RhizaCluster-owned) PDBs still reconcile cleanly.
+	for _, tc := range []struct {
+		name   string
+		policy string
+		owners []any
+	}{
+		{name: "legacy-orphan-unowned", policy: "", owners: nil},
+		{name: "legacy-delete-cr-owned", policy: "Delete", owners: []any{map[string]any{
+			"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster",
+			"name": phase2Ref.Name, "uid": phase2Ref.UID, "controller": true,
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawCluster := seededManagedClusterJSON(t, tc.policy, "")
+			labels := map[string]string{guardClusterLabel: phase2Ref.UID, guardGenerationLabel: "0"}
+			existing := map[string]any{
+				"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+				"metadata": map[string]any{"name": depName + "-pdb", "namespace": phase2Ref.Namespace, "uid": "pdb-legacy", "labels": labels, "ownerReferences": tc.owners},
+				"spec":     map[string]any{"maxUnavailable": 1, "selector": map[string]any{"matchLabels": labels}},
+			}
+			b, _ := json.Marshal(existing)
+			kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "/rhizaclusters/") {
+					return phase2Response(200, string(rawCluster)), nil
+				}
+				if strings.Contains(r.URL.Path, "/poddisruptionbudgets/") && r.Method == http.MethodGet {
+					return phase2Response(200, string(b)), nil
+				}
+				return phase2Response(404, ""), nil
+			}).Kube
+			if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+				t.Fatalf("legacy PDB compatibility failed (%s): %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestReconcileV1Alpha2ManagedProductionDisabledPDB(t *testing.T) {
+	resetRetiredMetricsForTest(t)
+	rawCluster := seededManagedClusterJSON(t, "", "")
+	var obj map[string]any
+	if err := json.Unmarshal(rawCluster, &obj); err != nil {
+		t.Fatal(err)
+	}
+	obj["spec"].(map[string]any)["podDisruptionBudget"] = map[string]any{"enabled": false}
+	disabledJSON, _ := json.Marshal(obj)
+	depName, err := V1Alpha2GenesisDeploymentName(phase2Ref.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdbName := depName + "-pdb"
+
+	t.Run("skips creation and deletes existing PDB when disabled", func(t *testing.T) {
+		resetRetiredMetricsForTest(t)
+		var mu sync.Mutex
+		pdbExists := true
+		postCount := 0
+		deleteCount := 0
+		kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/rhizaclusters/"):
+				return phase2Response(200, string(disabledJSON)), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets") && r.Method == http.MethodPost:
+				postCount++
+				return phase2Response(201, "{}"), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets/"+pdbName) && r.Method == http.MethodGet:
+				if !pdbExists {
+					return phase2Response(404, ""), nil
+				}
+				b, _ := json.Marshal(object{
+					"apiVersion": "policy/v1",
+					"kind":       "PodDisruptionBudget",
+					"metadata": object{
+						"name":      pdbName,
+						"namespace": phase2Ref.Namespace,
+						"uid":       "pdb-uid-1",
+						"labels": object{
+							guardClusterLabel:    phase2Ref.UID,
+							guardGenerationLabel: "0",
+						},
+					},
+					"spec": object{
+						"maxUnavailable": 1,
+						"selector": object{
+							"matchLabels": object{
+								guardClusterLabel:    phase2Ref.UID,
+								guardGenerationLabel: "0",
+							},
+						},
+					},
+				})
+				return phase2Response(200, string(b)), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets/"+pdbName) && r.Method == http.MethodDelete:
+				deleteCount++
+				pdbExists = false
+				return phase2Response(200, `{"status":"Success"}`), nil
+			default:
+				return phase2Response(404, ""), nil
+			}
+		}).Kube
+		if err := kube.ConfigureDeletion(phase2Ref.Namespace, phase2Ref.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+			t.Fatalf("ReconcileV1Alpha2ManagedProduction(disabled): %v", err)
+		}
+		if postCount != 0 {
+			t.Fatalf("expected 0 PDB POSTs when disabled, got %d", postCount)
+		}
+		if deleteCount != 1 || pdbExists {
+			t.Fatalf("expected existing PDB deleted when disabled: deleteCount=%d exists=%v", deleteCount, pdbExists)
+		}
+	})
+
+	t.Run("tolerates 403 on PDB GET when disabled", func(t *testing.T) {
+		resetRetiredMetricsForTest(t)
+		kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/rhizaclusters/") {
+				return phase2Response(200, string(disabledJSON)), nil
+			}
+			if strings.Contains(r.URL.Path, "/poddisruptionbudgets/") {
+				return phase2Response(403, `{"message":"forbidden"}`), nil
+			}
+			return phase2Response(404, ""), nil
+		}).Kube
+		if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+			t.Fatalf("expected 403 on PDB GET to be ignored when PDB disabled: %v", err)
+		}
+	})
+
+	t.Run("managed PVC creates StatefulSet-owned PDB and toggles off/on cleanly", func(t *testing.T) {
+		resetRetiredMetricsForTest(t)
+		var pvcObj map[string]any
+		_ = json.Unmarshal(rawCluster, &pvcObj)
+		pvcObj["spec"].(map[string]any)["persistentVolume"] = map[string]any{"size": "10Gi"}
+		pvcObj["spec"].(map[string]any)["automaticRecovery"] = "OFF"
+		pvcEnabledJSON, _ := json.Marshal(pvcObj)
+		pvcObj["spec"].(map[string]any)["podDisruptionBudget"] = map[string]any{"enabled": false}
+		pvcDisabledJSON, _ := json.Marshal(pvcObj)
+
+		var mu sync.Mutex
+		currentJSON := pvcEnabledJSON
+		var livePDB map[string]any
+		kube := phase2Store(t, func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.Contains(r.URL.Path, "/rhizaclusters/"):
+				return phase2Response(200, string(currentJSON)), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets") && r.Method == http.MethodPost:
+				_ = json.NewDecoder(r.Body).Decode(&livePDB)
+				livePDB["metadata"].(map[string]any)["uid"] = "sts-pdb-uid"
+				return phase2Response(201, "{}"), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets/"+pdbName) && r.Method == http.MethodGet:
+				if livePDB == nil {
+					return phase2Response(404, ""), nil
+				}
+				b, _ := json.Marshal(livePDB)
+				return phase2Response(200, string(b)), nil
+			case strings.HasSuffix(r.URL.Path, "/poddisruptionbudgets/"+pdbName) && r.Method == http.MethodDelete:
+				livePDB = nil
+				return phase2Response(200, `{"status":"Success"}`), nil
+			default:
+				return phase2Response(404, ""), nil
+			}
+		}).Kube
+		if err := kube.ConfigureDeletion(phase2Ref.Namespace, phase2Ref.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		// 1. Enabled -> creates StatefulSet-owned PDB.
+		if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+			t.Fatalf("managed PVC enable PDB failed: %v", err)
+		}
+		owners := livePDB["metadata"].(map[string]any)["ownerReferences"].([]any)
+		owner := owners[0].(map[string]any)
+		if owner["apiVersion"] != "apps/v1" || owner["kind"] != "StatefulSet" || owner["name"] != depName || owner["uid"] != "deployment" {
+			t.Fatalf("expected StatefulSet ownerReference, got %+v", owner)
+		}
+		// 2. Disabled -> deletes StatefulSet-owned PDB.
+		currentJSON = pvcDisabledJSON
+		if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+			t.Fatalf("managed PVC disable PDB failed: %v", err)
+		}
+		if livePDB != nil {
+			t.Fatal("expected StatefulSet-owned PDB to be deleted when disabled")
+		}
+		// 3. Re-enabled -> clears cache and recreates PDB.
+		currentJSON = pvcEnabledJSON
+		if err := ReconcileV1Alpha2ManagedProduction(context.Background(), kube, phase2Ref); err != nil {
+			t.Fatalf("managed PVC re-enable PDB failed: %v", err)
+		}
+		if livePDB == nil {
+			t.Fatal("expected PDB recreated when re-enabled")
+		}
+	})
 }
 
 func TestReconcileV1Alpha2ManagedImageUpgrade(t *testing.T) {

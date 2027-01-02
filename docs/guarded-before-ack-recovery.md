@@ -175,7 +175,8 @@ ConfigMap creation, ReplicaSet listing and named Service update. The host
 gains ConfigMap get and named Service get (to observe recovery annotations
 before proposing replica scale). Both accounts must already be able to create
 `SelfSubjectAccessReview` requests. Before sealing, the operator checks pin
-creation/read, Service update, target status update and PodDisruptionBudget
+creation/read, Service update, target status update and (unless
+`spec.podDisruptionBudget.enabled` is `false`) PodDisruptionBudget
 creation/read; the staged host checks read access to its exact anchor pin.
 
 Restrict Service edits like recovery commands. Protect CR status, workloads,
@@ -189,7 +190,12 @@ PVC workloads are unsupported.
 
 Since v0.38.0, an application can open `managedruntime.OpenAppFromEnvironment`
 in managed mode and wrap its HTTP handler with
-`managedruntime.WithGuardProbe(handler, app)`. Route **every** SQL writer,
+`managedruntime.WithGuardProbe(handler, app)`. Since v0.57.1,
+`WithGuardProbe` also wires embedded pod-native `LiveBlueGreen` handoff
+(`managedruntime.WithLiveHandoff`), enabling zero-downtime `LiveBlueGreen`
+upgrades (`rhiza.mrchypark.dev/upgrade-strategy: LiveBlueGreen`) without a
+separate gateway Pod (an external `serve-handoff-gateway` remains optional
+when needed for large streaming uploads). Route **every** SQL writer,
 including migrations, background jobs and restarted processes, through that
 guarded runtime. Do not start a parallel direct database. The seal revokes
 authority for new writes and linearizable reads; it does not kill processes,
@@ -257,8 +263,17 @@ physical node loss, or safe integration of an arbitrary application.
 - A seal cannot be rolled back. Preserve the source, Service, reservation,
   target and pin on failure. Restore missing permissions or connectivity and
   let the same operation reconcile. Never clear the reservation or redirect
-  traffic back to the sealed source. The generated `rhiza-dr-` target has
-  automatic recovery disabled; this is not a chained failover mechanism.
+  traffic back to the sealed source. The generated `rhiza-dr-` target preserves
+  `spec.automaticRecovery` and arms for subsequent recovery bounded by
+  `Policy.cooldownSeconds` and `Policy.maxRecoveriesPerDay` (tracked in
+  `status.recoveryHistory`).
+- After Service cutover, the operator verifies cutover lineage and records
+  `status.recoveryHistory` on the successor CR and `status.retired` on the
+  retired predecessor CR. Once `spec.provisionalRetentionSeconds` elapses
+  (default 48h; `0` disables automatic deletion) and the successor is armed
+  with durable lineage history, the operator deletes the retired Deployment
+  (and cleans up its managed `<deployment>-pdb` PodDisruptionBudget) while
+  preserving S3 archives and the retired CR audit record.
 
 ## Resuming after a Service replacement
 

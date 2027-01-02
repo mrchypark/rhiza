@@ -60,5 +60,5 @@ which stay restricted to the control namespace Role).
   verbs: [get]
 - apiGroups: [policy]
   resources: [poddisruptionbudgets]
-  verbs: [get, create]
+  verbs: [get, create, delete]
 {{- end -}}

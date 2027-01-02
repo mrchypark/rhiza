@@ -28,20 +28,29 @@ type V1Alpha2Cluster struct {
 	Status     json.RawMessage            `json:"status,omitempty"`
 }
 
+type V1Alpha2PodDisruptionBudgetSpec struct {
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
 type V1Alpha2ClusterSpec struct {
-	PersistentVolume            *V1Alpha2PersistentVolume     `json:"persistentVolume,omitempty"`
-	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef    `json:"runtimeProfileRef,omitempty"`
-	ApplicationProtocol         string                        `json:"applicationProtocol,omitempty"`
-	GenesisIntent               *string                       `json:"genesisIntent,omitempty"`
-	SeedSource                  *V1Alpha2SeedSource           `json:"seedSource,omitempty"`
-	LogicalID                   string                        `json:"logicalID"`
-	Replicas                    *int32                        `json:"replicas"`
-	Workload                    V1Alpha2Workload              `json:"workload"`
-	AutomaticRecovery           string                        `json:"automaticRecovery,omitempty"`
-	FailureGraceSeconds         *int64                        `json:"failureGraceSeconds,omitempty"`
-	ProvisionalRetentionSeconds *int64                        `json:"provisionalRetentionSeconds,omitempty"`
-	DeletionPolicy              string                        `json:"deletionPolicy,omitempty"`
-	PartitionReaders            []V1Alpha2PartitionReaderSpec `json:"partitionReaders,omitempty"`
+	PersistentVolume            *V1Alpha2PersistentVolume        `json:"persistentVolume,omitempty"`
+	RuntimeProfileRef           *V1Alpha2RuntimeProfileRef       `json:"runtimeProfileRef,omitempty"`
+	ApplicationProtocol         string                           `json:"applicationProtocol,omitempty"`
+	GenesisIntent               *string                          `json:"genesisIntent,omitempty"`
+	SeedSource                  *V1Alpha2SeedSource              `json:"seedSource,omitempty"`
+	LogicalID                   string                           `json:"logicalID"`
+	Replicas                    *int32                           `json:"replicas"`
+	Workload                    V1Alpha2Workload                 `json:"workload"`
+	AutomaticRecovery           string                           `json:"automaticRecovery,omitempty"`
+	FailureGraceSeconds         *int64                           `json:"failureGraceSeconds,omitempty"`
+	ProvisionalRetentionSeconds *int64                           `json:"provisionalRetentionSeconds,omitempty"`
+	DeletionPolicy              string                           `json:"deletionPolicy,omitempty"`
+	PodDisruptionBudget         *V1Alpha2PodDisruptionBudgetSpec `json:"podDisruptionBudget,omitempty"`
+	PartitionReaders            []V1Alpha2PartitionReaderSpec    `json:"partitionReaders,omitempty"`
+}
+
+func (s V1Alpha2ClusterSpec) PodDisruptionBudgetEnabled() bool {
+	return s.PodDisruptionBudget == nil || s.PodDisruptionBudget.Enabled == nil || *s.PodDisruptionBudget.Enabled
 }
 
 // V1Alpha2PartitionIndexSpec declares a local SQLite read index on a partition reader.
@@ -245,6 +254,9 @@ func ValidateV1Alpha2Cluster(c V1Alpha2Cluster) error {
 	}
 	if v := c.Spec.ProvisionalRetentionSeconds; v != nil && (*v < 0 || *v > math.MaxInt64/int64(time.Second)) {
 		return fmt.Errorf("invalid provisionalRetentionSeconds")
+	}
+	if c.Spec.PodDisruptionBudget != nil && c.Spec.PodDisruptionBudget.Enabled == nil {
+		return fmt.Errorf("podDisruptionBudget.enabled is required")
 	}
 	if err := validateV1Alpha2PodTemplate(c.Spec.Workload.PodTemplate); err != nil {
 		return err
@@ -527,6 +539,7 @@ func ValidateV1Alpha2ClusterUpdate(old, next V1Alpha2Cluster) error {
 		previous = normalizePVCDefaults(previous)
 		comparableNext = normalizePVCDefaults(comparableNext)
 		previous.Replicas = comparableNext.Replicas
+		previous.PodDisruptionBudget = comparableNext.PodDisruptionBudget
 		previous.PartitionReaders = comparableNext.PartitionReaders
 	}
 	if !reflect.DeepEqual(old.Spec.PersistentVolume, next.Spec.PersistentVolume) || old.Spec.PersistentVolume != nil && !reflect.DeepEqual(previous, comparableNext) {

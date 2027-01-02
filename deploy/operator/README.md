@@ -29,7 +29,7 @@ not a second image published by the operator release.
 
 | Component | Current responsibility |
 | --- | --- |
-| `rhiza-operator` | Validate the profile Secret, create and verify the Deployment, and commit genesis/bootstrap authority. Apply Host-approved replica changes. Only an explicitly guarded reference host supports the generation switch described below. |
+| `rhiza-operator` | Validate the profile Secret, create and verify the Deployment, and commit genesis/bootstrap authority. Apply Host-approved replica changes. Only an explicitly guarded reference host or embedded app wrapped with `managedruntime.WithGuardProbe` supports the generation switch described below. |
 | Kubernetes Deployment/kubelet | Maintain Pod count and restart containers. A replacement Pod has a new identity; Pod loss is not a certified leave, and restart alone does not grant voting authority. |
 | Reference managed host | Run the background replacement loop, discover gated candidates, admit one learner at a time through certified ADD-first repair, and serve authenticated private leave from a surviving Host. |
 | Rhiza engine | Validate WAL identity, membership and certified history, catch up the learner, and certify/apply decisions. |
@@ -125,11 +125,11 @@ deployment configuration.
 
 Set `spec.replicas` to seed the voter roster. After genesis it is the desired
 size, not proof of certified membership. Choose a single writer: a manual
-change to the CR's `/scale` or one autoscaler. Do not use this procedure
-for a fixed PVC roster. A guarded recovery deployment participates through the
-same Host-approved steps when reconfiguration is enabled; its pinned image,
-template and profile remain immutable, ordinary Pod replacement and upgrades
-stay prohibited, and automatic recovery/arming pauses while a step is active.
+change to the CR's `/scale` or one autoscaler. A guarded recovery deployment
+participates through the same Host-approved steps when reconfiguration is
+enabled; 1-Pod replacement repair and `BlueGreen`/`LiveBlueGreen`/`Rolling`
+upgrades remain supported, while automatic recovery/arming pauses while a
+scale step is active.
 Recovery annotations on the guarded Service take precedence over new scale
 proposals; an already-active step pauses recovery without clearing those
 annotations, and arming resumes against the certified roster after completion.
@@ -184,8 +184,8 @@ path means one epoch leader submits first, not that one voter decides alone.
 
 The shipped [RBAC](rbac.yaml) grants more than this reconciliation path uses.
 The operator Role can get, create and delete Secrets across its namespace;
-it can also get/update cluster and recovery status and has broader Pod, Service
-and recovery-object access than ordinary request serving. The Host Role can
+it can also get/update `RhizaCluster` status and manage Pods, Services,
+Deployments and PodDisruptionBudgets across its namespace. The Host Role can
 read cluster resources and get/update cluster status across the namespace by
 default. If the optional legacy fencer manifest is applied, its Role can also
 get every Secret and get/create/update every ConfigMap in the namespace. Secret
@@ -227,18 +227,20 @@ available on ready nodes. Restore the original quorum for ordinary managed
 deployments. Neither a Pod deletion nor a timeout proves termination,
 recreation prevention or completion of outstanding storage work.
 
-## Guarded reference-host recovery
+## Guarded recovery
 
 Managed storage defaults to `before-ack` and also accepts `async`. Neither
-durability setting alone enables recovery. Only a new NoPVC reference host
-with an immutable runtime profile, pinned images, additional RBAC and a
-dedicated Service supports [guarded recovery](../../docs/guarded-before-ack-recovery.md).
+durability setting alone enables recovery. Both a NoPVC reference host and an
+embedded Go application wrapped with `managedruntime.WithGuardProbe` (using an
+immutable runtime profile, pinned images, additional RBAC and a dedicated
+Service) support [guarded recovery](../../docs/guarded-before-ack-recovery.md)
+and `LiveBlueGreen` cutover.
 The controller permanently seals the source archive and verifies the replacement
 before switching the Service. Automatic modes A/B can trigger on operator
 isolation even if the source still has quorum. OFF permits manual requests only.
 Guarded Async requires `async-v1` and `allowDataLoss: true`; manual and
 automatic recovery can both lose acknowledged writes beyond the sealed prefix.
-This path excludes embedded runtimes and PVCs.
+This path excludes PVC workloads.
 
 For the before-ack guard, the `guarded-recovery-rbac.yaml` supplement grants the
 operator `create` on `serviceaccounts/token` for the named managed-host
@@ -247,11 +249,10 @@ that ServiceAccount, not merely inspect permissions. Restrict the operator
 principal and namespace accordingly. The guard requests short-lived tokens
 bound to the exact staged Pods and authenticates each token before reviewing
 the host's permissions; the host also needs the self-review permissions in the
-supplement. Set the Secret resource name in the supplement to the exact
-SQL-only Secret, the exact guard Service for annotation reads, and the host
-access to the target RhizaCluster and its status, Pods, ReplicaSet and
-Deployment. Do not grant the SQL client access to
-the host's runtime-profile Secret or admin credentials.
+supplement. Scope the supplement to the exact guard Service for annotation reads
+and the host access to the target RhizaCluster and its status, Pods, ReplicaSet
+and Deployment. Do not grant SQL clients access to the host's runtime-profile
+Secret or admin credentials.
 
 These identity and authorization checks are point-in-time evidence. Permission
 or identity may change between the last review and the archive seal; the check
@@ -291,14 +292,26 @@ Submit resources with strict server-side field validation (for example,
 otherwise be pruned before admission. Actual API-server admission validation
 is required in CI; schema inspection alone is not that validation.
 
-The managed reference host requires exactly one workload container.
-Schema acceptance is not proof that an arbitrary image implements
-the reference host or a safe restore integration. Automatic recovery defaults to OFF,
-provisional retention defaults to 48 hours, and deletion defaults to Orphan.
-The policy controls the managed PodDisruptionBudget's owner reference.
-Even with `Orphan`, the generated Deployment references the CR as its
-owner. Deleting the CR can therefore remove the workload. Neither policy
-authorizes deletion of application storage evidence.
+Managed workloads support 1..64 containers (the primary app container plus
+optional sidecars); schema acceptance is not proof that an arbitrary image
+implements the reference host or a safe restore integration. Automatic recovery
+defaults to OFF, provisional retention defaults to 48 hours, and deletion
+defaults to Orphan. Managed PodDisruptionBudgets (`maxUnavailable: 1`) are
+enabled by default and can be disabled per cluster with
+`spec.podDisruptionBudget.enabled: false` (which also removes any existing
+managed PDB for that cluster and skips activation PDB SSAR checks). Newly
+created managed PDBs reference the generation's workload (`Deployment` or
+`StatefulSet`) as their owner so Kubernetes garbage collection removes the PDB
+automatically whenever the workload is deleted; legacy pre-upgrade PDBs
+matching `deletionPolicy` (`Orphan` unowned or `Delete` CR-owned) remain
+accepted for zero-downtime upgrades and are explicitly cleaned up alongside the
+retired Deployment after `provisionalRetentionSeconds` (when greater than 0).
+Before rolling back the operator to `v0.1.12` or earlier, remove
+`spec.podDisruptionBudget` from CRs and delete workload-owned `*-pdb` objects
+so the older operator recreates legacy-owned PDBs cleanly. Even with `Orphan`,
+the generated Deployment references the CR as its owner. Deleting the CR can
+therefore remove the workload. Neither policy authorizes deletion of
+application storage evidence.
 
 Recovery targets the exact same-namespace cluster name and UID. Read the live
 authorized binding and fresh UID before creating a request: the example UID

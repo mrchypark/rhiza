@@ -106,3 +106,40 @@ func TestDeletePodAllowlistStillRequiresRBACAndUID(t *testing.T) {
 		})
 	}
 }
+
+func TestDeletePodDisruptionBudgetScopeAndUID(t *testing.T) {
+	k := &Kubernetes{BaseURL: "https://not-used.invalid", TokenFile: "/not-a-token"}
+	if err := k.DeletePodDisruptionBudget(t.Context(), "target", "rhiza-pdb", "exact-uid"); err == nil || strings.Contains(err.Error(), "token") {
+		t.Fatalf("unconfigured scope must reject before reading token: %v", err)
+	}
+	if err := k.ConfigureDeletion("target", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.DeletePodDisruptionBudget(t.Context(), "other", "rhiza-pdb", "exact-uid"); err == nil || strings.Contains(err.Error(), "token") {
+		t.Fatalf("outside-scope namespace must reject before reading token: %v", err)
+	}
+	if err := k.DeletePodDisruptionBudget(t.Context(), "target", "rhiza-pdb", ""); err == nil || strings.Contains(err.Error(), "token") {
+		t.Fatalf("empty UID must reject before reading token: %v", err)
+	}
+
+	var calls atomic.Int32
+	srvKube, _, closeServer := testKubernetes(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		var options object
+		if req.Method != http.MethodDelete || req.URL.Path != "/apis/policy/v1/namespaces/target/poddisruptionbudgets/rhiza-pdb" || json.NewDecoder(req.Body).Decode(&options) != nil || nested(options, "preconditions", "uid") != "exact-uid" {
+			t.Error("incorrect scoped PDB deletion request")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"Success"}`))
+	}))
+	defer closeServer()
+	if err := srvKube.ConfigureDeletion("target", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err := srvKube.DeletePodDisruptionBudget(t.Context(), "target", "rhiza-pdb", "exact-uid"); err != nil {
+		t.Fatalf("expected PDB delete to succeed: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("requests=%d", calls.Load())
+	}
+}

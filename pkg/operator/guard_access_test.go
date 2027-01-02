@@ -16,21 +16,26 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 	pin := guardPinName(ref)
 	handoff := guardHandoffName(ref)
 	for _, tc := range []struct {
-		name, deny string
-		host, ok   bool
+		name, deny   string
+		host, ok     bool
+		disablePDB   bool
 	}{
-		{"operator complete", "", false, true},
-		{"operator no create", "configmaps/create/", false, false},
-		{"operator pin only", "configmaps/get/" + handoff, false, false},
-		{"operator handoff occupied", handoff, false, false},
-		{"operator handoff unavailable", "handoff-unavailable", false, false},
-		{"operator cannot route", "services/update/public-sql", false, false},
-		{"operator review unavailable", "unavailable", false, false},
-		{"operator uncertain", "uncertain", false, false},
-		{"operator pin occupied", pin, false, false},
-		{"host complete", "", true, true},
-		{"host cannot read", "configmaps/get/" + pin, true, false},
-		{"host cannot read SQL secret", "secrets/get/sql-only", true, false},
+		{"operator complete", "", false, true, false},
+		{"operator no create", "configmaps/create/", false, false, false},
+		{"operator pin only", "configmaps/get/" + handoff, false, false, false},
+		{"operator handoff occupied", handoff, false, false, false},
+		{"operator handoff unavailable", "handoff-unavailable", false, false, false},
+		{"operator cannot route", "services/update/public-sql", false, false, false},
+		{"operator no pdb create", "poddisruptionbudgets/create/", false, false, false},
+		{"operator no pdb get", "poddisruptionbudgets/get/candidate-pdb", false, false, false},
+		{"operator pdb disabled skips pdb create", "poddisruptionbudgets/create/", false, true, true},
+		{"operator pdb disabled skips pdb get", "poddisruptionbudgets/get/candidate-pdb", false, true, true},
+		{"operator review unavailable", "unavailable", false, false, false},
+		{"operator uncertain", "uncertain", false, false, false},
+		{"operator pin occupied", pin, false, false, false},
+		{"host complete", "", true, true, false},
+		{"host cannot read", "configmaps/get/" + pin, true, false, false},
+		{"host cannot read SQL secret", "secrets/get/sql-only", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			token := "operator"
@@ -69,6 +74,9 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 				}
 				attrs := asObject(nested(req, "spec", "resourceAttributes"))
 				key := str(attrs["resource"]) + "/" + str(attrs["verb"]) + "/" + str(attrs["name"])
+				if tc.disablePDB && str(attrs["resource"]) == "poddisruptionbudgets" {
+					t.Errorf("unexpected PDB SSAR when podDisruptionBudget.enabled=false: %s", key)
+				}
 				if attrs["namespace"] != ref.Namespace || tc.host && key != "configmaps/get/"+pin && key != "secrets/get/sql-only" {
 					t.Errorf("wrong scope: %s", key)
 				}
@@ -84,7 +92,12 @@ func TestGuardAccessBeforeSeal(t *testing.T) {
 			if tc.host {
 				err = VerifyGuardHostAccess(t.Context(), k, ref, "sql-only")
 			} else {
-				g := guardWriters{kube: k, profile: profile, target: guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref}, Deployment: "candidate"}}
+				targetStage := guardStage{Target: V1Alpha2BeforeAckTarget{Ref: ref}, Deployment: "candidate"}
+				if tc.disablePDB {
+					disabled := false
+					targetStage.Spec.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &disabled}
+				}
+				g := guardWriters{kube: k, profile: profile, target: targetStage}
 				err = g.verifyActivationAccess(t.Context())
 			}
 			if (err == nil) != tc.ok {

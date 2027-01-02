@@ -34,15 +34,22 @@ func ReconcileV1Alpha2ManagedProduction(ctx context.Context, kube *Kubernetes, r
 	if err != nil {
 		return err
 	}
+	workloadUID := snapshot.Authority().Binding.DeploymentUID
+	workloadKind := "Deployment"
+	if c.Spec.ManagedPVC() {
+		workloadKind = "StatefulSet"
+	}
+	if !c.Spec.PodDisruptionBudgetEnabled() {
+		cleanupManagedPDB(ctx, kube, ref, name, workloadKind, workloadUID, "disabled")
+		return nil
+	}
+	clearManagedPDBCleanupState(ref.UID)
 	labels := map[string]string{"rhiza.mrchypark.dev/cluster-uid": ref.UID, "rhiza.mrchypark.dev/generation": "0"}
-	owner := []any(nil)
 	policy := c.Spec.DeletionPolicy
 	if policy == "" {
 		policy = "Orphan"
 	}
-	if policy == "Delete" {
-		owner = []any{map[string]any{"apiVersion": V1Alpha2APIVersion, "kind": "RhizaCluster", "name": ref.Name, "uid": ref.UID, "controller": true}}
-	}
+	owner := []any{map[string]any{"apiVersion": "apps/v1", "kind": workloadKind, "name": name, "uid": workloadUID, "controller": true}}
 	pdbName := name + "-pdb"
 	desired := map[string]any{
 		"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
@@ -81,11 +88,16 @@ func ReconcileV1Alpha2ManagedProduction(ctx context.Context, kube *Kubernetes, r
 	if json.Unmarshal(b, &got) != nil || got.APIVersion != "policy/v1" || got.Kind != "PodDisruptionBudget" || got.Metadata.Name != pdbName || got.Metadata.Namespace != ref.Namespace || got.Metadata.UID == "" || got.Metadata.DeletionTimestamp != nil || !reflect.DeepEqual(got.Metadata.Labels, labels) {
 		return fmt.Errorf("managed PodDisruptionBudget identity mismatch")
 	}
-	if policy == "Delete" && !bootstrapOwner(v1alpha2BootstrapMetadata{OwnerReferences: got.Metadata.OwnerReferences}, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) {
+	// Accept workload-owned PDBs (Deployment/StatefulSet, so Kubernetes GC
+	// cleans up the PDB automatically when the workload is deleted) as well as
+	// legacy pre-upgrade PDBs matching deletionPolicy (Orphan unowned or Delete
+	// CR-owned) so existing clusters upgrade without disruption.
+	meta := v1alpha2BootstrapMetadata{OwnerReferences: got.Metadata.OwnerReferences}
+	workloadOwned := workloadUID != "" && bootstrapOwner(meta, "apps/v1", workloadKind, name, workloadUID)
+	legacyDeleteOwned := policy == "Delete" && bootstrapOwner(meta, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID)
+	legacyOrphan := policy == "Orphan" && len(got.Metadata.OwnerReferences) == 0
+	if !workloadOwned && !legacyDeleteOwned && !legacyOrphan {
 		return fmt.Errorf("managed PodDisruptionBudget owner mismatch")
-	}
-	if policy == "Orphan" && len(got.Metadata.OwnerReferences) != 0 {
-		return fmt.Errorf("managed PodDisruptionBudget is not orphaned")
 	}
 	selector, _ := json.Marshal(map[string]any{"matchLabels": labels})
 	if !sameJSON(got.Spec["maxUnavailable"], json.RawMessage("1")) || len(bytes.TrimSpace(got.Spec["minAvailable"])) != 0 || !sameJSON(got.Spec["selector"], selector) {
