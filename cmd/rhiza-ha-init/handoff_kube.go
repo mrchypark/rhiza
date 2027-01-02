@@ -17,6 +17,7 @@ const (
 	generationLabel = "rhiza.mrchypark.dev/generation"
 	cutoverMarker   = "rhiza.mrchypark.dev/recovery-cutover"
 	sourceMarker    = "rhiza.mrchypark.dev/recovery-source"
+	armedMarker     = "rhiza.mrchypark.dev/embedded-guard-armed"
 )
 
 var (
@@ -38,6 +39,7 @@ type handoffController struct {
 	api                                   handoffAPI
 	ns, service, serviceUID, source       string
 	recordUID, operation, target, cutover string
+	initialCutover, initialArmed          string
 	blueHosts                             []string
 	observedBlue, acknowledged            bool
 }
@@ -154,6 +156,8 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		if uid != c.source {
 			return errors.New("initial Service selector changed")
 		}
+		c.initialCutover = m.Annotations[cutoverMarker]
+		c.initialArmed = m.Annotations[armedMarker]
 		c.observedBlue = true
 	} else {
 		if ack == "" {
@@ -174,9 +178,33 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 			return nil
 		}
 		digest := m.Annotations[cutoverMarker]
-		if uid != target || m.Annotations[sourceMarker] != c.source || !handoffDigest.MatchString(digest) ||
-			(c.cutover != "" && c.cutover != digest) {
+		armed := m.Annotations[armedMarker]
+		src, hasSrc := m.Annotations[sourceMarker]
+		if uid != target || !handoffDigest.MatchString(digest) {
 			return errors.New("missing or changed cutover evidence")
+		}
+		if c.cutover == "" {
+			if digest == c.initialCutover {
+				return errors.New("missing or changed cutover evidence")
+			}
+			// armEmbeddedGuard removes recovery-source once the successor
+			// records recoveryHistory and arms. Accept either the immediate
+			// cutover annotation (recovery-source == Blue) or an already-armed
+			// successor with a fresh cutover digest and fresh armed stamp.
+			if hasSrc {
+				if src != c.source {
+					return errors.New("missing or changed cutover evidence")
+				}
+			} else if !handoffDigest.MatchString(armed) || armed == c.initialArmed {
+				return errors.New("missing or changed cutover evidence")
+			}
+		} else {
+			if c.cutover != digest {
+				return errors.New("missing or changed cutover evidence")
+			}
+			if hasSrc && src != c.source && src != target {
+				return errors.New("missing or changed cutover evidence")
+			}
 		}
 		c.cutover = digest
 		phase = "green"

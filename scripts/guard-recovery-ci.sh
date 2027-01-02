@@ -480,7 +480,7 @@ if [ "$scenario" = bluegreen ]; then
   TEST_CONTEXT="kind-$namespace" TEST_NAMESPACE="$namespace" TEST_NAMESPACE_UID="$RHIZA_HOST_NAMESPACE_UID" \
     NEW_WRITER="$RHIZA_GUARD_NEXT_IMAGE" TMPDIR="$logs" sh scripts/test-guard-livebluegreen.sh
   target=$(k get svc rhiza-sql -o json | jq -er --arg old "$uid" --arg svc "$svc_uid" '
-    select(.metadata.uid==$svc and .metadata.annotations["rhiza.mrchypark.dev/recovery-source"]==$old and
+    select(.metadata.uid==$svc and (.metadata.annotations["rhiza.mrchypark.dev/recovery-source"]//$old)==$old and
       (.metadata.annotations["rhiza.mrchypark.dev/recovery-cutover"]|test("^[0-9a-f]{64}$"))) |
     .spec.selector["rhiza.mrchypark.dev/cluster-uid"] | select(.!=$old and length>0)')
   same_old

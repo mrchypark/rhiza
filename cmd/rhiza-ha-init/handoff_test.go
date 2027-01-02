@@ -17,6 +17,8 @@ import (
 type gateAPI struct {
 	control                                        map[string]string
 	recordUID, selected, serviceUID, digest, ready string
+	sourceAnn, armed                               string
+	omitSource                                     bool
 	conflict                                       bool
 	acks                                           int
 }
@@ -31,7 +33,21 @@ func (a *gateAPI) Get(_ context.Context, path string, out any) error {
 		value = map[string]any{"metadata": meta, "data": a.control}
 	case path == "/api/v1/namespaces/ns/services/sql":
 		meta["name"], meta["uid"] = "sql", a.serviceUID
-		meta["annotations"] = map[string]string{cutoverMarker: a.digest, sourceMarker: "blue"}
+		ann := map[string]string{}
+		if a.digest != "" {
+			ann[cutoverMarker] = a.digest
+		}
+		if !a.omitSource {
+			src := a.sourceAnn
+			if src == "" {
+				src = "blue"
+			}
+			ann[sourceMarker] = src
+		}
+		if a.armed != "" {
+			ann[armedMarker] = a.armed
+		}
+		meta["annotations"] = ann
 		value = map[string]any{"metadata": meta, "spec": map[string]any{"selector": labels, "ports": []any{map[string]any{"port": 8080, "targetPort": 8080, "protocol": "TCP"}}}}
 	case strings.HasPrefix(path, "/api/v1/namespaces/ns/pods?labelSelector="):
 		meta["uid"], meta["labels"] = "pod", labels
@@ -470,4 +486,76 @@ func TestHandoffUnifiedRESTHeadersQuerySSEAndAdminSplit(t *testing.T) {
 			t.Fatalf("expected sealed REST GET retried on green=201, got %d", code)
 		}
 	})
+}
+
+func TestHandoffSurvivesPostCutoverArming(t *testing.T) {
+	ctx := t.Context()
+	api, c := newGateFixture()
+	// Simulate a 2nd-generation Blue cluster that already carries prior cutover and armed annotations.
+	api.digest = strings.Repeat("1", 64)
+	api.armed = strings.Repeat("2", 64)
+	api.omitSource = true
+	if err := c.sync(ctx); err != nil {
+		t.Fatalf("initial blue sync failed: %v", err)
+	}
+	api.drain()
+	if err := c.sync(ctx); err != nil || c.gateway.status.Phase != "drained" {
+		t.Fatalf("drain sync failed: err=%v phase=%s", err, c.gateway.status.Phase)
+	}
+
+	// Manual selector edit to Green reusing Blue's stale cutover digest must fail closed.
+	api.selected = "green"
+	api.omitSource = false
+	api.sourceAnn = "blue"
+	if err := c.sync(ctx); err == nil {
+		t.Fatal("stale prior-generation cutover digest was accepted")
+	}
+
+	// Real operator cutover writes a fresh cutover digest and recovery-source=blue.
+	api.digest = strings.Repeat("3", 64)
+	api.armed = ""
+	if err := c.sync(ctx); err != nil || c.gateway.status.Phase != "green" {
+		t.Fatalf("cutover sync failed: err=%v phase=%s", err, c.gateway.status.Phase)
+	}
+
+	// After recordGuardCutover succeeds, armEmbeddedGuard removes recovery-source
+	// and writes a fresh embedded-guard-armed stamp. Gateway must stay green.
+	api.omitSource = true
+	api.armed = strings.Repeat("4", 64)
+	if err := c.sync(ctx); err != nil || c.gateway.status.Phase != "green" {
+		t.Fatalf("gateway broke after Green armed and cleared recovery-source: err=%v phase=%s", err, c.gateway.status.Phase)
+	}
+
+	// A later incident on Green sets recovery-source=green; gateway must stay green.
+	api.omitSource = false
+	api.sourceAnn = "green"
+	if err := c.sync(ctx); err != nil || c.gateway.status.Phase != "green" {
+		t.Fatalf("gateway broke on Green incident annotation: err=%v phase=%s", err, c.gateway.status.Phase)
+	}
+
+	// An unrelated recovery-source must still fail closed.
+	api.sourceAnn = "rogue"
+	if err := c.sync(ctx); err == nil {
+		t.Fatal("unrelated recovery-source was accepted after cutover")
+	}
+
+	// Also verify the race where Green arms BEFORE the gateway's first poll after cutover.
+	api2, c2 := newGateFixture()
+	api2.digest = strings.Repeat("5", 64)
+	api2.armed = strings.Repeat("6", 64)
+	api2.omitSource = true
+	if err := c2.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api2.drain()
+	if err := c2.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api2.selected = "green"
+	api2.digest = strings.Repeat("7", 64)
+	api2.armed = strings.Repeat("8", 64)
+	api2.omitSource = true
+	if err := c2.sync(ctx); err != nil || c2.gateway.status.Phase != "green" {
+		t.Fatalf("gateway failed when Green armed before first post-cutover poll: err=%v phase=%s", err, c2.gateway.status.Phase)
+	}
 }
