@@ -616,10 +616,7 @@ func (n *Node) inspectManagedApplicationAtCut(ctx context.Context, fresh, localR
 			if root != b.RootHash || prefix != b.PrefixHash {
 				return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
 			}
-		} else if adoption == nil {
-			if !allowManagedCompaction {
-				return fail(fmt.Errorf("managed restored runtime no longer covers its verified generation base"))
-			}
+		} else if adoption == nil && allowManagedCompaction {
 			seal, _, sealedOK := verifiedCompactedAppendOnlySeal(n.core)
 			if !sealedOK || before.AppliedTip < uint64(seal.Index) || before.CertifiedTip < uint64(seal.Index) {
 				return fail(fmt.Errorf("managed host local checkpoint compaction is not backed by a certified seal"))
