@@ -16,6 +16,7 @@ import (
 const (
 	defaultRetiredRetention        = 48 * time.Hour
 	defaultRetiredOverdueThreshold = 24 * time.Hour
+	managedPDBForbiddenRetryDelay  = 5 * time.Minute
 )
 
 // V1Alpha2RetiredStatus records when a guarded old-generation RhizaCluster was
@@ -34,9 +35,18 @@ type retiredClusterMetricState struct {
 	overdue             bool
 }
 
+type managedPDBCleanupState struct {
+	namespace  string
+	checked    bool
+	retryAfter time.Time
+	warned     bool
+}
+
 var (
 	retiredClustersMu         sync.Mutex
 	retiredClustersByUID      = map[string]retiredClusterMetricState{}
+	managedPDBCleanupMu       sync.Mutex
+	managedPDBCleanupByUID    = map[string]managedPDBCleanupState{}
 	retiredDeploymentsCleaned atomic.Uint64
 	retiredDeleteWarned       sync.Map // key: cluster UID
 	retiredDeleteIssued       sync.Map // key: cluster UID
@@ -80,6 +90,12 @@ func clearRetiredClusterMetric(uid string) {
 	retiredDeleteIssued.Delete(uid)
 }
 
+func clearManagedPDBCleanupState(uid string) {
+	managedPDBCleanupMu.Lock()
+	delete(managedPDBCleanupByUID, uid)
+	managedPDBCleanupMu.Unlock()
+}
+
 func pruneRetiredClusters(scopeNamespace string, seenUID map[string]bool) {
 	retiredClustersMu.Lock()
 	for uid, st := range retiredClustersByUID {
@@ -90,6 +106,13 @@ func pruneRetiredClusters(scopeNamespace string, seenUID map[string]bool) {
 		}
 	}
 	retiredClustersMu.Unlock()
+	managedPDBCleanupMu.Lock()
+	for uid, st := range managedPDBCleanupByUID {
+		if (scopeNamespace == "" || st.namespace == scopeNamespace) && !seenUID[uid] {
+			delete(managedPDBCleanupByUID, uid)
+		}
+	}
+	managedPDBCleanupMu.Unlock()
 }
 
 func parseV1Alpha2RetiredStatus(s V1Alpha2StatusSnapshot) (*V1Alpha2RetiredStatus, bool) {
@@ -192,6 +215,16 @@ func successorLineageEntryForSource(successor V1Alpha2StatusSnapshot, sourceUID 
 func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, profile V1Alpha2RuntimeProfile, snapshot V1Alpha2StatusSnapshot, spec V1Alpha2ClusterSpec) error {
 	existing, hasExisting := parseV1Alpha2RetiredStatus(snapshot)
 	if hasExisting && existing.DeploymentCleaned {
+		_, autoDelete := retiredRetentionDuration(spec)
+		if autoDelete || !spec.PodDisruptionBudgetEnabled() {
+			reason := "retired"
+			if !spec.PodDisruptionBudgetEnabled() {
+				reason = "disabled"
+			}
+			if depName, err := V1Alpha2GenesisDeploymentName(ref.UID); err == nil {
+				cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", snapshot.Authority().Binding.DeploymentUID, reason)
+			}
+		}
 		recordRetiredClusterMetric(ref, false, false)
 		return nil
 	}
@@ -252,6 +285,9 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 	if err != nil {
 		return err
 	}
+	if !spec.PodDisruptionBudgetEnabled() {
+		cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", adm.Authority().Binding.DeploymentUID, "disabled")
+	}
 	var dep object
 	depPath := "/apis/apps/v1/namespaces/" + ref.Namespace + "/deployments/" + depName
 	depExists := true
@@ -272,6 +308,9 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 	pastRetention := now.Sub(retired.RetiredAt) >= overdueThreshold
 
 	if !depExists {
+		if autoDelete {
+			cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", adm.Authority().Binding.DeploymentUID, "retired")
+		}
 		if _, issued := retiredDeleteIssued.LoadAndDelete(ref.UID); issued {
 			retiredDeploymentsCleaned.Add(1)
 		}
@@ -324,6 +363,7 @@ func reconcileRetiredGuardCluster(ctx context.Context, kube *Kubernetes, ref V1A
 				}
 			}
 			if !depExists {
+				cleanupManagedPDB(ctx, kube, ref, depName, "Deployment", adm.Authority().Binding.DeploymentUID, "retired")
 				if _, issued := retiredDeleteIssued.LoadAndDelete(ref.UID); issued {
 					retiredDeploymentsCleaned.Add(1)
 				}
@@ -369,4 +409,143 @@ func persistRetiredStatus(ctx context.Context, kube *Kubernetes, snapshot V1Alph
 		return V1Alpha2StatusSnapshot{}, fmt.Errorf("persist retired status: %s", obs)
 	}
 	return updated.status, nil
+}
+
+func managedPDBMatchesCluster(pdb object, ref V1Alpha2ClusterRef, depName, workloadKind, workloadUID string) bool {
+	pdbName := depName + "-pdb"
+	var got struct {
+		APIVersion, Kind string
+		Metadata         struct {
+			Name, Namespace, UID string
+			Labels               map[string]string
+			OwnerReferences      []v1alpha2BootstrapOwner
+			DeletionTimestamp    *string
+		}
+		Spec map[string]json.RawMessage
+	}
+	b, err := json.Marshal(pdb)
+	if err != nil || json.Unmarshal(b, &got) != nil {
+		return false
+	}
+	if got.APIVersion != "policy/v1" || got.Kind != "PodDisruptionBudget" ||
+		got.Metadata.Name != pdbName || got.Metadata.Namespace != ref.Namespace ||
+		got.Metadata.UID == "" || got.Metadata.DeletionTimestamp != nil {
+		return false
+	}
+	if len(got.Metadata.Labels) != 2 || got.Metadata.Labels[guardClusterLabel] != ref.UID || got.Metadata.Labels[guardGenerationLabel] != "0" {
+		return false
+	}
+	wantSelector, _ := json.Marshal(map[string]any{
+		"matchLabels": map[string]string{
+			guardClusterLabel:    ref.UID,
+			guardGenerationLabel: "0",
+		},
+	})
+	if !sameJSON(got.Spec["maxUnavailable"], json.RawMessage("1")) ||
+		len(got.Spec["minAvailable"]) != 0 ||
+		!sameJSON(got.Spec["selector"], wantSelector) {
+		return false
+	}
+	if len(got.Metadata.OwnerReferences) > 0 {
+		meta := v1alpha2BootstrapMetadata{OwnerReferences: got.Metadata.OwnerReferences}
+		if bootstrapOwner(meta, V1Alpha2APIVersion, "RhizaCluster", ref.Name, ref.UID) {
+			return true
+		}
+		if workloadUID != "" && workloadKind != "" && bootstrapOwner(meta, "apps/v1", workloadKind, depName, workloadUID) {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func cleanupManagedPDB(ctx context.Context, kube *Kubernetes, ref V1Alpha2ClusterRef, depName, workloadKind, workloadUID, reason string) {
+	now := retiredClock()
+	managedPDBCleanupMu.Lock()
+	st := managedPDBCleanupByUID[ref.UID]
+	if st.checked || (!st.retryAfter.IsZero() && now.Before(st.retryAfter)) {
+		managedPDBCleanupMu.Unlock()
+		return
+	}
+	managedPDBCleanupMu.Unlock()
+
+	logPrefix := "guard_retired_pdb"
+	if reason == "disabled" {
+		logPrefix = "managed_pdb"
+	}
+	markChecked := func() {
+		managedPDBCleanupMu.Lock()
+		managedPDBCleanupByUID[ref.UID] = managedPDBCleanupState{namespace: ref.Namespace, checked: true}
+		managedPDBCleanupMu.Unlock()
+	}
+	recordForbidden := func(pdbName string, err error) {
+		managedPDBCleanupMu.Lock()
+		cur := managedPDBCleanupByUID[ref.UID]
+		shouldWarn := !cur.warned
+		managedPDBCleanupByUID[ref.UID] = managedPDBCleanupState{
+			namespace:  ref.Namespace,
+			retryAfter: now.Add(managedPDBForbiddenRetryDelay),
+			warned:     true,
+		}
+		managedPDBCleanupMu.Unlock()
+		if shouldWarn {
+			log.Printf("%s_cleanup_skipped cluster=%s/%s uid=%s pdb=%s err=%v",
+				logPrefix, ref.Namespace, ref.Name, ref.UID, pdbName, err)
+		}
+	}
+
+	pdbName := depName + "-pdb"
+	pdbPath := "/apis/policy/v1/namespaces/" + ref.Namespace + "/poddisruptionbudgets/" + pdbName
+	var pdb object
+	if err := kube.Get(ctx, pdbPath, &pdb); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			markChecked()
+			return
+		}
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+			recordForbidden(pdbName, err)
+			return
+		}
+		return
+	}
+	if nested(pdb, "metadata", "deletionTimestamp") != nil {
+		return
+	}
+	pdbUID := str(nested(pdb, "metadata", "uid"))
+	if pdbUID == "" || !managedPDBMatchesCluster(pdb, ref, depName, workloadKind, workloadUID) {
+		return
+	}
+	if err := kube.DeletePodDisruptionBudget(ctx, ref.Namespace, pdbName, pdbUID); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			markChecked()
+			return
+		}
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+			recordForbidden(pdbName, err)
+			return
+		}
+		managedPDBCleanupMu.Lock()
+		cur := managedPDBCleanupByUID[ref.UID]
+		shouldWarn := !cur.warned
+		cur.namespace = ref.Namespace
+		cur.warned = true
+		managedPDBCleanupByUID[ref.UID] = cur
+		managedPDBCleanupMu.Unlock()
+		if shouldWarn {
+			log.Printf("%s_cleanup_skipped cluster=%s/%s uid=%s pdb=%s err=%v",
+				logPrefix, ref.Namespace, ref.Name, ref.UID, pdbName, err)
+		}
+		return
+	}
+	var after object
+	if getErr := kube.Get(ctx, pdbPath, &after); getErr != nil {
+		var apiErr *APIError
+		if errors.As(getErr, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			markChecked()
+			log.Printf("%s_cleaned cluster=%s/%s uid=%s pdb=%s",
+				logPrefix, ref.Namespace, ref.Name, ref.UID, pdbName)
+		}
+	}
 }

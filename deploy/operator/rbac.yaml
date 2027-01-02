@@ -43,7 +43,7 @@ rules:
     verbs: [get]
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
-    verbs: [get, create]
+    verbs: [get, create, delete]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, create, update]

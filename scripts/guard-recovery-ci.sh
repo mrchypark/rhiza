@@ -512,13 +512,14 @@ if [ "$scenario" = bluegreen ]; then
   while :; do
     if k get rhizacluster "$source_name" -o json | jq -e --arg dst "$target" '
         .status.retired.successorUID==$dst and .status.retired.deploymentCleaned==true' >/dev/null &&
-       k get deployments -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json | jq -e '.items|length==0' >/dev/null; then
+       k get deployments -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json | jq -e '.items|length==0' >/dev/null &&
+       k get poddisruptionbudgets -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o json | jq -e '.items|length==0' >/dev/null; then
       break
     fi
     if [ "$(date +%s)" -ge "$gc_deadline" ]; then
-      echo "retired Blue Deployment was not auto-cleaned after LiveBlueGreen cutover" >&2
+      echo "retired Blue Deployment or PDB was not auto-cleaned after LiveBlueGreen cutover" >&2
       k get rhizacluster "$source_name" -o jsonpath='{.status}' >&2; echo >&2
-      k get deployments -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o wide >&2 || true
+      k get deployments,poddisruptionbudgets -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o wide >&2 || true
       exit 1
     fi
     sleep 1

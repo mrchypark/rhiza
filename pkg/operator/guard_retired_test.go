@@ -27,12 +27,18 @@ func resetRetiredMetricsForTest(t *testing.T) {
 		retiredDeleteIssued.Delete(k)
 		return true
 	})
+	managedPDBCleanupMu.Lock()
+	managedPDBCleanupByUID = map[string]managedPDBCleanupState{}
+	managedPDBCleanupMu.Unlock()
 	origClock := retiredClock
 	t.Cleanup(func() {
 		retiredClock = origClock
 		retiredClustersMu.Lock()
 		retiredClustersByUID = map[string]retiredClusterMetricState{}
 		retiredClustersMu.Unlock()
+		managedPDBCleanupMu.Lock()
+		managedPDBCleanupByUID = map[string]managedPDBCleanupState{}
+		managedPDBCleanupMu.Unlock()
 		retiredDeploymentsCleaned.Store(0)
 	})
 }
@@ -44,9 +50,13 @@ type retiredMockServer struct {
 	selectedUID      string
 	clusters         map[string]map[string]json.RawMessage
 	deployments      map[string]object
+	pdbs             map[string]object
 	deleteStatus     int
+	pdbDeleteStatus  int
 	retainTerminated bool
 	deletedUIDs      []string
+	deletedPDBUIDs   []string
+	pdbGetCalls      int
 	statusUpdates    int
 }
 
@@ -132,6 +142,32 @@ func (m *retiredMockServer) handler() http.Handler {
 			} else {
 				delete(m.deployments, depName)
 			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"Success"}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/policy/v1/namespaces/"+m.ns+"/poddisruptionbudgets/"):
+			m.pdbGetCalls++
+			pdbName := strings.TrimPrefix(r.URL.Path, "/apis/policy/v1/namespaces/"+m.ns+"/poddisruptionbudgets/")
+			pdb, ok := m.pdbs[pdbName]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(pdb)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/apis/policy/v1/namespaces/"+m.ns+"/poddisruptionbudgets/"):
+			if m.pdbDeleteStatus != 0 && m.pdbDeleteStatus != http.StatusOK {
+				w.WriteHeader(m.pdbDeleteStatus)
+				return
+			}
+			pdbName := strings.TrimPrefix(r.URL.Path, "/apis/policy/v1/namespaces/"+m.ns+"/poddisruptionbudgets/")
+			body, _ := io.ReadAll(r.Body)
+			var opts struct {
+				Preconditions struct {
+					UID string `json:"uid"`
+				} `json:"preconditions"`
+			}
+			_ = json.Unmarshal(body, &opts)
+			m.deletedPDBUIDs = append(m.deletedPDBUIDs, opts.Preconditions.UID)
+			delete(m.pdbs, pdbName)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"Success"}`))
 		default:
@@ -253,6 +289,30 @@ func TestReconcileRetiredGuardClusterLifecycleAndTTLGC(t *testing.T) {
 				},
 			},
 		},
+		pdbs: map[string]object{
+			depName + "-pdb": {
+				"apiVersion": "policy/v1",
+				"kind":       "PodDisruptionBudget",
+				"metadata": object{
+					"name":      depName + "-pdb",
+					"namespace": ns,
+					"uid":       "pdb-uid-old",
+					"labels": object{
+						guardClusterLabel:    srcRef.UID,
+						guardGenerationLabel: "0",
+					},
+				},
+				"spec": object{
+					"maxUnavailable": 1,
+					"selector": object{
+						"matchLabels": object{
+							guardClusterLabel:    srcRef.UID,
+							guardGenerationLabel: "0",
+						},
+					},
+				},
+			},
+		},
 	}
 	srv := httptest.NewTLSServer(mock.handler())
 	defer srv.Close()
@@ -311,6 +371,9 @@ func TestReconcileRetiredGuardClusterLifecycleAndTTLGC(t *testing.T) {
 	}
 	if len(mock.deletedUIDs) != 1 || mock.deletedUIDs[0] != "dep-uid-old" {
 		t.Fatalf("expected deployment dep-uid-old deleted, got %v", mock.deletedUIDs)
+	}
+	if len(mock.deletedPDBUIDs) != 1 || mock.deletedPDBUIDs[0] != "pdb-uid-old" {
+		t.Fatalf("expected retired PDB pdb-uid-old deleted alongside deployment, got %v", mock.deletedPDBUIDs)
 	}
 	snap, _ = store.Load(context.Background(), srcRef)
 	st, ok = parseV1Alpha2RetiredStatus(snap)
@@ -569,5 +632,202 @@ func TestReconcileRetiredGuardClusterTerminatingDeploymentStaysOverdueUntil404(t
 	_, rem, overdue, cleaned = GuardRetiredMetrics()
 	if rem != 0 || overdue != 0 || cleaned != 1 {
 		t.Fatalf("expected rem=0 overdue=0 cleaned=1 after 404, got rem=%d overdue=%d cleaned=%d", rem, overdue, cleaned)
+	}
+}
+
+func TestReconcileRetiredGuardClusterPDBRetroactiveAndSafety(t *testing.T) {
+	resetRetiredMetricsForTest(t)
+	ns := "prod"
+	srcRef := V1Alpha2ClusterRef{Namespace: ns, Name: "app", UID: "uid-retro"}
+	dstRef := V1Alpha2ClusterRef{Namespace: ns, Name: "rhiza-dr-new", UID: "uid-new"}
+	depName, err := V1Alpha2GenesisDeploymentName(srcRef.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoverAt := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	cleanedAt := cutoverAt.Add(time.Hour)
+	makePDB := func(uid, labelUID, selectorUID string, owners []any) object {
+		meta := object{
+			"name":      depName + "-pdb",
+			"namespace": ns,
+			"uid":       uid,
+			"labels": object{
+				guardClusterLabel:    labelUID,
+				guardGenerationLabel: "0",
+			},
+		}
+		if len(owners) > 0 {
+			meta["ownerReferences"] = owners
+		}
+		return object{
+			"apiVersion": "policy/v1",
+			"kind":       "PodDisruptionBudget",
+			"metadata":   meta,
+			"spec": object{
+				"maxUnavailable": 1,
+				"selector": object{
+					"matchLabels": object{
+						guardClusterLabel:    selectorUID,
+						guardGenerationLabel: "0",
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Already-deploymentCleaned CR with leftover PDB cleans up PDB once, then skips future GETs.
+	mock := &retiredMockServer{
+		t:           t,
+		ns:          ns,
+		serviceName: "app-svc",
+		selectedUID: dstRef.UID,
+		clusters: map[string]map[string]json.RawMessage{
+			srcRef.Name: makeRetiredTestCluster(ns, srcRef.Name, srcRef.UID, 0, map[string]any{"OperationID": "op"}, nil, &V1Alpha2RetiredStatus{
+				RetiredAt:         cutoverAt,
+				SuccessorUID:      dstRef.UID,
+				DeploymentCleaned: true,
+				CleanedAt:         &cleanedAt,
+			}),
+		},
+		pdbs: map[string]object{
+			depName + "-pdb": makePDB("pdb-retro", srcRef.UID, srcRef.UID, nil),
+		},
+	}
+	srv := httptest.NewTLSServer(mock.handler())
+	defer srv.Close()
+	kube := newRetiredTestKube(t, srv, ns)
+	store := &V1Alpha2StatusStore{Kube: kube}
+	profile := V1Alpha2RuntimeProfile{Service: "app-svc"}
+	oneHour := int64(3600)
+	zero := int64(0)
+
+	// provisionalRetentionSeconds=0 must NOT auto-delete leftover PDB when PDB is enabled.
+	snap, _ := store.Load(context.Background(), srcRef)
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 0 {
+		t.Fatalf("provisionalRetentionSeconds=0 deleted PDB: %v", mock.deletedPDBUIDs)
+	}
+
+	// Explicit podDisruptionBudget.enabled=false on a retired cluster MUST delete PDB even with provisionalRetentionSeconds=0.
+	disabled := false
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{
+		ProvisionalRetentionSeconds: &zero,
+		PodDisruptionBudget:         &V1Alpha2PodDisruptionBudgetSpec{Enabled: &disabled},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 || mock.deletedPDBUIDs[0] != "pdb-retro" {
+		t.Fatalf("expected disabled PDB deleted on retired cluster even with retention=0, got %v", mock.deletedPDBUIDs)
+	}
+	// Restore PDB and clear cache to verify retroactive cleanup with autoDelete enabled.
+	clearManagedPDBCleanupState(srcRef.UID)
+	mock.deletedPDBUIDs = nil
+	mock.pdbs[depName+"-pdb"] = makePDB("pdb-retro", srcRef.UID, srcRef.UID, nil)
+
+	// With autoDelete enabled, cleans up leftover PDB once, then caches checked state.
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 || mock.deletedPDBUIDs[0] != "pdb-retro" {
+		t.Fatalf("expected retroactive PDB delete, got %v", mock.deletedPDBUIDs)
+	}
+	callsAfterClean := mock.pdbGetCalls
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if mock.pdbGetCalls != callsAfterClean {
+		t.Fatalf("expected cached PDB check to avoid repeat GETs, got %d -> %d", callsAfterClean, mock.pdbGetCalls)
+	}
+
+	// 2. clearRetiredClusterMetric must NOT wipe PDB cleanup cache; pruneRetiredClusters MUST evict non-retired entries.
+	clearRetiredClusterMetric(srcRef.UID)
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if mock.pdbGetCalls != callsAfterClean {
+		t.Fatalf("clearRetiredClusterMetric wiped PDB cleanup cache: calls %d -> %d", callsAfterClean, mock.pdbGetCalls)
+	}
+	pruneRetiredClusters(ns, map[string]bool{})
+	managedPDBCleanupMu.Lock()
+	remainingCache := len(managedPDBCleanupByUID)
+	managedPDBCleanupMu.Unlock()
+	if remainingCache != 0 {
+		t.Fatalf("pruneRetiredClusters leaked %d PDB cleanup cache entries", remainingCache)
+	}
+
+	// 3. Mismatched selector/label, custom minAvailable/matchExpressions, or foreign ownerReference must NEVER be deleted.
+	clearManagedPDBCleanupState(srcRef.UID)
+	mock.pdbs[depName+"-pdb"] = makePDB("pdb-foreign", srcRef.UID, "other-cluster", nil)
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 {
+		t.Fatalf("mismatched selector PDB was unexpectedly deleted: %v", mock.deletedPDBUIDs)
+	}
+
+	customMin := makePDB("pdb-min-avail", srcRef.UID, srcRef.UID, nil)
+	customMin["spec"].(object)["minAvailable"] = 2
+	mock.pdbs[depName+"-pdb"] = customMin
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 {
+		t.Fatalf("custom minAvailable PDB was unexpectedly deleted: %v", mock.deletedPDBUIDs)
+	}
+
+	customExpr := makePDB("pdb-match-expr", srcRef.UID, srcRef.UID, nil)
+	customExpr["spec"].(object)["selector"].(object)["matchExpressions"] = []any{object{"key": "env", "operator": "Exists"}}
+	mock.pdbs[depName+"-pdb"] = customExpr
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 {
+		t.Fatalf("custom matchExpressions PDB was unexpectedly deleted: %v", mock.deletedPDBUIDs)
+	}
+
+	mock.pdbs[depName+"-pdb"] = makePDB("pdb-foreign-owner", srcRef.UID, srcRef.UID, []any{object{
+		"apiVersion": V1Alpha2APIVersion,
+		"kind":       "RhizaCluster",
+		"name":       "other",
+		"uid":        "other-uid",
+		"controller": true,
+	}})
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.deletedPDBUIDs) != 1 {
+		t.Fatalf("foreign-owned PDB was unexpectedly deleted: %v", mock.deletedPDBUIDs)
+	}
+
+	// 4. 403 Forbidden on PDB delete skips with bounded backoff and self-heals once RBAC is granted.
+	t0 := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	retiredClock = func() time.Time { return t0 }
+	mock.pdbs[depName+"-pdb"] = makePDB("pdb-403", srcRef.UID, srcRef.UID, nil)
+	mock.pdbDeleteStatus = http.StatusForbidden
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatalf("403 on PDB delete must not fail reconcile: %v", err)
+	}
+	if _, ok := mock.pdbs[depName+"-pdb"]; !ok {
+		t.Fatal("PDB should still exist after 403")
+	}
+	callsAfter403 := mock.pdbGetCalls
+	// Within backoff window: does not spam API.
+	retiredClock = func() time.Time { return t0.Add(time.Minute) }
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if mock.pdbGetCalls != callsAfter403 {
+		t.Fatalf("403 backoff should suppress repeat GETs, got %d -> %d", callsAfter403, mock.pdbGetCalls)
+	}
+	// Once RBAC is fixed and backoff elapses: retries and deletes the PDB automatically.
+	mock.pdbDeleteStatus = 0
+	retiredClock = func() time.Time { return t0.Add(managedPDBForbiddenRetryDelay + time.Second) }
+	if err := reconcileRetiredGuardCluster(context.Background(), kube, srcRef, profile, snap, V1Alpha2ClusterSpec{ProvisionalRetentionSeconds: &oneHour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mock.pdbs[depName+"-pdb"]; ok {
+		t.Fatal("expected PDB cleanup to self-heal after 403 backoff elapsed")
 	}
 }

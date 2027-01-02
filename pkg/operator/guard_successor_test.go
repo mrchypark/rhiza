@@ -677,12 +677,15 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	}
 	const base = "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters"
 	const depBase = "/apis/apps/v1/namespaces/ns/deployments/"
+	const pdbBase = "/apis/policy/v1/namespaces/ns/poddisruptionbudgets/"
 	const svcPath = "/api/v1/namespaces/ns/services/"
 	live := map[string]map[string]json.RawMessage{
 		base + "/" + parentRef.Name: sourceObj,
 		base + "/" + childRef.Name:  targetObj,
 	}
 	depDeleted := false
+	pdbDeleted := false
+	pdbName := depName + "-pdb"
 	depObj := object{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
@@ -697,6 +700,28 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 				"uid":        parentRef.UID,
 				"controller": true,
 			}},
+		},
+	}
+	pdbObj := object{
+		"apiVersion": "policy/v1",
+		"kind":       "PodDisruptionBudget",
+		"metadata": object{
+			"name":      pdbName,
+			"namespace": "ns",
+			"uid":       "pdb-uid-blue",
+			"labels": object{
+				guardClusterLabel:    parentRef.UID,
+				guardGenerationLabel: "0",
+			},
+		},
+		"spec": object{
+			"maxUnavailable": 1,
+			"selector": object{
+				"matchLabels": object{
+					guardClusterLabel:    parentRef.UID,
+					guardGenerationLabel: "0",
+				},
+			},
 		},
 	}
 	var svc object
@@ -741,6 +766,15 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(depObj)
 		case r.Method == http.MethodDelete && path == depBase+depName:
 			depDeleted = true
+			_ = json.NewEncoder(w).Encode(object{"status": "Success"})
+		case r.Method == http.MethodGet && path == pdbBase+pdbName:
+			if pdbDeleted {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(pdbObj)
+		case r.Method == http.MethodDelete && path == pdbBase+pdbName:
+			pdbDeleted = true
 			_ = json.NewEncoder(w).Encode(object{"status": "Success"})
 		default:
 			http.NotFound(w, r)
@@ -811,6 +845,9 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	if !depDeleted {
 		t.Fatal("retired Blue Deployment was not cleaned up after Green recorded LiveBlueGreen recoveryHistory")
 	}
+	if !pdbDeleted {
+		t.Fatal("retired Blue PodDisruptionBudget was not cleaned up alongside retired Deployment")
+	}
 	sourceFinal, err := store.Load(ctx, parentRef)
 	if err != nil {
 		t.Fatal(err)
@@ -818,5 +855,33 @@ func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
 	retired, ok := parseV1Alpha2RetiredStatus(sourceFinal)
 	if !ok || retired.SuccessorUID != childRef.UID || !retired.DeploymentCleaned || retired.CleanedAt == nil {
 		t.Fatalf("unexpected retired status after cleanup: ok=%v status=%+v", ok, retired)
+	}
+}
+
+func TestSameGuardTargetSpecIgnoresPodDisruptionBudget(t *testing.T) {
+	f, tr := false, true
+	replicas := int32(3)
+	base := V1Alpha2ClusterSpec{
+		LogicalID: "app",
+		Replicas:  &replicas,
+		Workload: V1Alpha2Workload{
+			PodTemplate: V1Alpha2PodTemplate{
+				Spec: V1Alpha2PodSpec{Containers: []V1Alpha2Container{{Name: "app", Image: "example/app@sha256:" + strings.Repeat("1", 64)}}},
+			},
+		},
+	}
+	withFalse := base
+	withFalse.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &f}
+	withTrue := base
+	withTrue.PodDisruptionBudget = &V1Alpha2PodDisruptionBudgetSpec{Enabled: &tr}
+
+	if !sameGuardTargetSpec(base, mustMarshal(withFalse)) || !sameGuardTargetSpec(withFalse, mustMarshal(withTrue)) {
+		t.Fatal("sameGuardTargetSpec must ignore podDisruptionBudget toggles")
+	}
+	four := int32(4)
+	diffReplicas := base
+	diffReplicas.Replicas = &four
+	if sameGuardTargetSpec(base, mustMarshal(diffReplicas)) {
+		t.Fatal("sameGuardTargetSpec must reject replica mismatch")
 	}
 }
