@@ -627,3 +627,109 @@ func TestGuardUnselectedLoggedNamespacePruning(t *testing.T) {
 		t.Fatal("unseen uid-b1 was not pruned on cluster-wide scan")
 	}
 }
+
+func TestRecordGuardCutoverAcceptsLiveBlueGreenRequestID(t *testing.T) {
+	ctx := t.Context()
+	p := testGuardProfile()
+	parentRef := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-blue"}
+	targetTpl := V1Alpha2PodTemplate{
+		Spec: V1Alpha2PodSpec{
+			Containers: []V1Alpha2Container{{Name: "app", Image: "example/app@sha256:" + strings.Repeat("2", 64)}},
+		},
+	}
+	upgradeDigest := noPVCBlueGreenDigest(targetTpl)
+	liveIntent := guardIntent{
+		version:       p.GuardVersion(),
+		originalUID:   "svc-uid",
+		upgradeDigest: upgradeDigest,
+		liveUpgrade:   true,
+	}
+	reqID := liveIntent.requestID(parentRef)
+	childRef := V1Alpha2ClusterRef{Namespace: "ns", Name: guardTargetPrefix + reqID[:40], UID: "uid-green"}
+	targetProfile := p
+	targetProfile.ProfileSecretName = noPVCTargetSecretName(reqID)
+	targetProfile.CommittedPodTemplate = &targetTpl
+
+	plan := V1Alpha2ApplicationInitPlan{
+		AssignmentID: "guard-v1-" + strings.Repeat("a", 64),
+		ClusterUID:   childRef.UID,
+	}
+	anchor := strings.Repeat("d", 64)
+	opID := strings.Repeat("e", 64)
+
+	sourceObj := makeRetiredTestCluster("ns", parentRef.Name, parentRef.UID, 0, map[string]any{
+		"OperationID":      opID,
+		"TargetAssignment": plan.AssignmentID,
+		"TargetClusterUID": childRef.UID,
+		"ServiceUID":       "svc-uid",
+	}, nil, nil)
+	targetObj := makeRetiredTestCluster("ns", childRef.Name, childRef.UID, 0, nil, nil, nil)
+	var targetSpec map[string]any
+	_ = json.Unmarshal(targetObj["spec"], &targetSpec)
+	targetSpec["workload"] = map[string]any{"podTemplate": targetTpl}
+	targetSpec["runtimeProfileRef"] = map[string]any{"name": targetProfile.ProfileSecretName}
+	targetObj["spec"] = mustMarshal(targetSpec)
+
+	const base = "/apis/rhiza.mrchypark.dev/v1alpha2/namespaces/ns/rhizaclusters"
+	live := map[string]map[string]json.RawMessage{
+		base + "/" + parentRef.Name: sourceObj,
+		base + "/" + childRef.Name:  targetObj,
+	}
+	rv := 10
+	k := incidentClient(t, func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if r.Method == http.MethodGet {
+			obj := live[path]
+			if obj == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(obj)
+			return
+		}
+		if r.Method == http.MethodPut && strings.HasSuffix(path, "/status") {
+			key := strings.TrimSuffix(path, "/status")
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var meta map[string]any
+			_ = json.Unmarshal(body["metadata"], &meta)
+			rv++
+			meta["resourceVersion"] = fmt.Sprint(rv)
+			body["metadata"] = mustMarshal(meta)
+			live[key] = body
+			_ = json.NewEncoder(w).Encode(body)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	store := &V1Alpha2StatusStore{Kube: k}
+	sourceAdm, err := LoadV1Alpha2Admission(ctx, store, parentRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetAdm, err := LoadV1Alpha2Admission(ctx, store, childRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := incidentService(childRef.UID, object{})
+	asObject(svc["metadata"])["uid"] = "svc-uid"
+	asObject(svc["metadata"])["name"] = p.Service
+	digest := guardCutoverDigest(svc, sourceAdm, childRef.UID, opID, anchor, nil)
+	asObject(asObject(svc["metadata"])["annotations"])[guardCutover] = digest
+	asObject(asObject(svc["metadata"])["annotations"])[guardSource] = parentRef.UID
+
+	updated, err := recordGuardCutover(ctx, store, targetAdm, svc, parentRef, reqID, anchor, plan, targetProfile)
+	if err != nil {
+		t.Fatalf("recordGuardCutover failed for LiveBlueGreen requestID: %v", err)
+	}
+	hist, err := guardHistory(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 1 || hist[0].SourceUID != parentRef.UID || hist[0].TargetUID != childRef.UID || hist[0].OperationID != opID || !hist[0].Planned {
+		t.Fatalf("unexpected recoveryHistory after LiveBlueGreen cutover: %+v", hist)
+	}
+}
