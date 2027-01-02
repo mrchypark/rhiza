@@ -187,6 +187,30 @@ func TestLiveBlueGreenApprovalJSONRedacted(t *testing.T) {
 	}
 }
 
+// Genesis history retains container identity, not a commitment to env/args.
+// A later matching identity must not be promoted into a full source proof.
+func TestLiveBlueGreenGenesisIdentityCannotProveTemplateHistory(t *testing.T) {
+	p, _, _ := liveVerificationFixture(t)
+	profile := p.private.approval.Profile
+	original := p.private.approval.SourceSpec.Workload.PodTemplate
+	altered := original
+	altered.Spec.Containers = append([]V1Alpha2Container(nil), original.Spec.Containers...)
+	altered.Spec.Containers[0].Args = []string{"different-argument"}
+	if guardSourceIdentity(original.Spec.Containers) != guardSourceIdentity(altered.Spec.Containers) {
+		t.Fatal("fixture unexpectedly changed the retained source identity")
+	}
+	if noPVCBlueGreenDigest(original) == noPVCBlueGreenDigest(altered) {
+		t.Fatal("fixture failed to change the complete workload")
+	}
+	ref := p.private.approval.Source
+	profile.CommittedPodTemplate = &original
+	assignment := guardAssignmentID(ref, "deployment-uid", profile)
+	profile.CommittedPodTemplate = &altered
+	if guardAssignmentID(ref, "deployment-uid", profile) != assignment {
+		t.Fatal("fixture unexpectedly bound template contents to assignment")
+	}
+}
+
 func TestLiveBlueGreenAllFormattingRedacted(t *testing.T) {
 	p, _, _ := liveVerificationFixture(t)
 	a := p.private.approval
