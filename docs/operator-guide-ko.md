@@ -71,7 +71,7 @@ kubectl -n rhiza rollout status deployment/rhiza-operator --timeout=180s
 - 인덱스가 설정된 경우 `PrepareV1Alpha2WholeGenerationRecovery`는 원본 세대를 중단하기 전에 복구 요청을 거부합니다. 이 경우 가드 복구 경로를 사용하세요.
 - `Storage.objstore_provider`는 `s3`, `gcs`, `azure` 중 하나입니다. `objstore_bucket`은 필수입니다. `objstore_prefix`에는 공통 경로를 지정하며, 운영자가 CR UID와 초기화 정보로 저장소 경로를 구분합니다. `objstore_dir` 또는 공유 파일시스템은 이 경로에서 사용할 수 없습니다.
 - S3는 `objstore_endpoint`에 URL 대신 `host[:port]`를 입력하고 리전과 접근 키를 설정합니다. TLS가 기본입니다. GCS는 `objstore_service_account`, Azure는 `objstore_azure_storage_account`와 해당 인증 방식을 사용합니다. [저장소 설정](embedded-object-storage.md)을 참고하세요. 프로필 검증만으로 버킷 접근이나 실제 쓰기가 확인되지는 않습니다.
-- NoPVC 클러스터에서는 `Storage.objstore_durability`를 `"before-ack"` 또는 `"async"`로 **명시**해야 합니다(생략 시 검증 실패). 관리형 PVC에서는 생략 시 `"before-ack"`가 기본값입니다. `before-ack`는 응답 전에 해당 결정을 아카이브에 반영해야 하며, `async`는 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
+- NoPVC 클러스터에서는 `Storage.objstore_durability`를 `"before-ack"` 또는 `"async"`로 **명시**해야 합니다(생략 시 검증 실패). NoPVC에서 `"async"`를 선택하면 `automaticRecovery: "OFF"`여도 `Policy.allowDataLoss: true`를 함께 설정해야 초기화 검증을 통과하며, 복구 시 아카이브에 미게시된 쓰기 손실을 명시적으로 감수하게 됩니다. 관리형 PVC에서는 생략 시 `"before-ack"`가 기본값입니다. `before-ack`는 응답 전에 해당 결정을 아카이브에 반영해야 하며, `async`는 아카이브가 뒤처지므로 저장소만으로 복원할 때 성공 응답을 받은 쓰기도 잃을 수 있습니다.
 
 ### 클러스터 생성과 확인
 
@@ -91,7 +91,7 @@ kubectl -n rhiza get deployment,statefulset,pod,pdb -l "rhiza.mrchypark.dev/clus
 
 초기화에는 여러 번의 조정이 필요합니다. `status.genesis`, `bootstrapPlan`과 `authority`가 생성되고, 워크로드의 소유자 UID가 CR UID와 일치하며, Pod 세 개가 Ready인지 확인합니다. 운영자의 `/readyz`는 데이터베이스 준비 상태가 아닙니다. `status.bootstrapPlan.members`는 초기 구성이지 현재 투표 노드 목록이 아닙니다.
 
-참조 호스트의 기본 HTTP 포트는 8080입니다. 일반 Deployment에 클라이언트 Service가 자동 생성되지는 않습니다. 승인된 환경에서 Ready Pod 하나에 `kubectl -n rhiza port-forward pod/POD_NAME 18080:8080`으로 연결하고, 별도 터미널에서 다음을 확인합니다. `/private/header`에는 `Authorization: Bearer <관리 토큰>` 한 줄만 넣고 읽기 권한을 제한합니다. 확인 후 포트 포워딩을 종료합니다.
+참조 호스트의 기본 HTTP 포트는 8080입니다. 일반 Deployment에 클라이언트 Service가 자동 생성되지는 않습니다. 다만 NoPVC 클러스터에서는 [guarded-recovery-rbac.yaml](../deploy/operator/guarded-recovery-rbac.yaml)(네임스페이스와 `Service` 이름 일치)을 적용하고, 프로필의 `Service` 이름으로 `rhiza.mrchypark.dev/cluster-uid: "<uid>"` 및 `rhiza.mrchypark.dev/generation: "0"` 셀렉터를 가진 전용 ClusterIP Service를 생성해야 프로덕션 조정과 스케일링이 정상 진행됩니다([가드 복구 안내](guarded-before-ack-recovery.md#source-and-routing)). 승인된 환경에서 Ready Pod 하나에 `kubectl -n rhiza port-forward pod/POD_NAME 18080:8080`으로 연결하고, 별도 터미널에서 다음을 확인합니다. `/private/header`에는 `Authorization: Bearer <관리 토큰>` 한 줄만 넣고 읽기 권한을 제한합니다. 확인 후 포트 포워딩을 종료합니다.
 
 ```sh
 curl -fsS -H @/private/header http://127.0.0.1:18080/readyz

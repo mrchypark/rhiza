@@ -117,9 +117,12 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    fields when appropriate. NoPVC clusters require `@sha256:`-pinned
    `InitImage` and `WriterImage`, `Service`, `Policy`, an explicit
    `objstore_durability` (`"before-ack"` or `"async"`), and an immutable Secret
-   (`immutable: true`). Managed PVC clusters default to `before-ack` when
-   `objstore_durability` is omitted. With `async`, acknowledged writes may not
-   yet have reached shared storage.
+   (`immutable: true`). When setting `objstore_durability: "async"` on a NoPVC
+   profile, you must also set `Policy.allowDataLoss: true` (even with
+   `automaticRecovery: "OFF"`), acknowledging that writes beyond the sealed
+   published prefix can be lost on recovery. Managed PVC clusters default to
+   `before-ack` when `objstore_durability` is omitted. With `async`,
+   acknowledged writes may not yet have reached shared storage.
 2. Create namespace `rhiza` if absent, then install the required Secret (with
    `immutable: true` for NoPVC clusters):
 
@@ -139,6 +142,15 @@ RhizaCluster, provisions storage, or enables whole-generation disaster recovery.
    kubectl apply --dry-run=server --validate=strict -f /absolute/path/to/private/cluster.yaml
    kubectl apply --validate=strict -f /absolute/path/to/private/cluster.yaml
    ```
+
+   For NoPVC clusters, also install
+   [guarded-recovery-rbac.yaml](../operator/guarded-recovery-rbac.yaml) (updated
+   for your namespace and exact `Service` name) and create the dedicated
+   ClusterIP `Service` named by `profile.Service` with TCP port targeting the
+   HTTP port and selectors `rhiza.mrchypark.dev/cluster-uid: "<cluster-uid>"`
+   and `rhiza.mrchypark.dev/generation: "0"` (see
+   [guarded-before-ack-recovery.md](../../docs/guarded-before-ack-recovery.md#source-and-routing));
+   production reconciliation and scaling require that Service to exist.
 
 Each CR sets `spec.runtimeProfileRef.name` and optionally `.key` (default
 `runtime.json`). The Secret must be in that CR's namespace and

@@ -232,15 +232,21 @@ CR과 프로필의 프로토콜·증거 형식·정책이 일치해야 합니다
    `ProfileSecretName`을 `orders-runtime`, `InitImage`를 1번의 오퍼레이터 이미지 `@sha256:` 다이제스트,
    `WriterImage`를 1번의 앱 이미지 `@sha256:` 다이제스트로 설정하고 `Service`와 `Policy`를 지정합니다.
    SQL/KV 프로토콜과 증거 형식은 그대로 두고 `PeerPort: 9000`, 피어 간 UDP 9000 통신,
-   명시적 `objstore_durability`(`"before-ack"` 또는 `"async"`), 재구성 허용 여부를 확인합니다.
+   명시적 `objstore_durability`(`"before-ack"` 또는 `"async"`; `"async"` 선택 시
+   `automaticRecovery: "OFF"`여도 `Policy.allowDataLoss: true` 필수), 재구성 허용 여부를 확인합니다.
    모든 자리표시자를 전용 공유 저장소 설정과 비공개 인증 정보로 교체합니다. Kustomize는
    Secret 내부 이미지를 바꾸거나 저장소를 만들지 않습니다.
-3. [앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 별도 파일로 복사하고
+3. [guarded-recovery-rbac.yaml](../../deploy/operator/guarded-recovery-rbac.yaml)을
+   네임스페이스(`rhiza`)와 프로필의 `Service` 이름(예: `rhiza-sql`)에 맞춰 적용합니다.
+   운영자의 프로덕션 조정과 호스트의 스케일링·가드 검사가 해당 Service를 읽어야 하므로
+   이 추가 RBAC와 아래 4번의 전용 내부 ClusterIP Service가 필수입니다.
+4. [앱 CR](../../deploy/operator-managed/embedded-application.example.yaml)을 별도 파일로 복사하고
    `metadata.namespace`를 `orders`에서 `rhiza`로, `spec.workload.podTemplate.spec.containers[0].image`를
    1번의 **앱** 이미지 `@sha256:` 다이제스트로 바꿉니다. CR 이름은 `orders`, 프로필 참조는 `orders-runtime`과
    `runtime.json`을 유지합니다. 별도 Deployment나 참조 호스트용 CR은 생성하지 않습니다.
 
 ```sh
+kubectl apply --validate=strict -f /path/to/private/guarded-recovery-rbac.yaml
 kubectl -n rhiza create secret generic orders-runtime \
   --from-file=runtime.json=/path/to/private/runtime.json \
   --dry-run=client -o yaml | kubectl patch --local -f - --type=merge -p '{"immutable":true}' -o yaml | kubectl apply -f -
@@ -248,12 +254,29 @@ kubectl -n rhiza apply --validate=strict -f /path/to/private/orders.yaml
 kubectl -n rhiza get rhizacluster orders
 uid=$(kubectl -n rhiza get rhizacluster orders -o jsonpath='{.metadata.uid}')
 test -n "$uid" || exit 1
+cat <<EOF | kubectl -n rhiza apply --validate=strict -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: rhiza-sql # 프로필의 Service 필드와 정확히 일치
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+  selector:
+    rhiza.mrchypark.dev/cluster-uid: "${uid}"
+    rhiza.mrchypark.dev/generation: "0"
+EOF
 kubectl -n rhiza get pods -l "rhiza.mrchypark.dev/cluster-uid=$uid" -o wide
 ```
 
 CR 생성만으로 기동이 끝난 것은 아닙니다. 위 설치 안내에 따라 Deployment 소유 UID와
 초기 멤버 구성을 확인하고 해당 Pod 세 개가 모두 Ready가 된 뒤, 위 목록에서 실제 Pod 하나를 선택하세요.
-선택한 이름을 `READY_POD_NAME` 변수에 설정합니다. 클라이언트 Service 없이 로컬에서만 확인할 수 있습니다.
+선택한 이름을 `READY_POD_NAME` 변수에 설정합니다. 위 내부 ClusterIP 가드 Service는
+운영자 조정·스케일링에 필요하며, 로컬 상태 확인은 외부 공개 없이 `port-forward`로 수행합니다.
 
 ```sh
 kubectl -n rhiza port-forward --address 127.0.0.1 "pod/${READY_POD_NAME:?set READY_POD_NAME first}" 18080:8080

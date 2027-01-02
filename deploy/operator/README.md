@@ -62,7 +62,9 @@ instead of applying the overlay in step 4.
    explicit `objstore_durability` (`"before-ack"` or `"async"`), reconfiguration
    enabled, peer port, and `@sha256:`-pinned `InitImage`. For NoPVC clusters,
    start from `deploy/operator-managed/profile.nopvc.example.json` and include
-   the required guard fields (`WriterImage` digest, `Service`, and `Policy`).
+   the required guard fields (`WriterImage` digest, `Service`, and `Policy`;
+   when `objstore_durability` is `"async"`, `Policy.allowDataLoss: true` is
+   required even when `automaticRecovery` is `"OFF"`).
    `InitImage` must contain `/usr/local/bin/rhiza-ha-init`; the operator
    Deployment image must provide `rhiza-operator`. The workload image must
    implement the reference host or embedded `managedruntime` contract, not
@@ -86,6 +88,12 @@ instead of applying the overlay in step 4.
    matching application protocol and the verified reference-host digest in
    place of the `registry.invalid` placeholder. Do not pre-create
    its managed Deployment or write genesis/bootstrap authority into status.
+   For NoPVC clusters, apply `deploy/operator/guarded-recovery-rbac.yaml`
+   (scoped to your namespace and `Service` name) and create the dedicated
+   ClusterIP `Service` named by `profile.Service` selecting
+   `rhiza.mrchypark.dev/cluster-uid: "<uid>"` and
+   `rhiza.mrchypark.dev/generation: "0"` (see
+   [guarded recovery](../../docs/guarded-before-ack-recovery.md#source-and-routing)).
 6. Observe the operator-created Deployment and its owner UID, completed identity
    init containers, committed bootstrap plan and the exact cluster-labelled
    Pods becoming Ready. A successful CR create or operator rollout alone is
