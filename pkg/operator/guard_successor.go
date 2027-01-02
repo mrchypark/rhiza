@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -280,6 +281,8 @@ func recordGuardCutover(ctx context.Context, store *V1Alpha2StatusStore, a V1Alp
 				return promoteBreakGlassOrphan(ctx, store, a, svc, parent, id, anchor, plan, p)
 			}
 			source, err = archivedGuardParent(ctx, store, parent, ref, svc, plan)
+		} else if errors.Is(err, errGuardHandoffMissingCutover) && str(asObject(nested(svc, "metadata", "annotations"))[guardPromoteOrphan]) == ref.UID {
+			return promoteBreakGlassOrphan(ctx, store, a, svc, parent, id, anchor, plan, p)
 		}
 	}
 	if err != nil {

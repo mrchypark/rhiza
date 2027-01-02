@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -71,6 +72,8 @@ func stageGuardHandoff(ctx context.Context, k *Kubernetes, source V1Alpha2Admiss
 	return nil
 }
 
+var errGuardHandoffMissingCutover = errors.New("guard handoff missing Service cutover annotation")
+
 // loadGuardHandoff is only for a parent GET returning 404. A staged handoff
 // alone never authorizes activation: recordGuardCutover must still match the
 // existing Service digest and verify the original request and reservation.
@@ -83,8 +86,11 @@ func loadGuardHandoff(ctx context.Context, k *Kubernetes, svc object, parent, ta
 	var h guardHandoff
 	if decodeV1Alpha2([]byte(raw), &h) != nil || h.Authority.Owner.Namespace != parent.Namespace ||
 		h.Authority.Owner.UID != parent.UID || h.Authority.Owner.Name != parent.Name ||
-		!guardSelector(svc, target.UID) || !validInitDigest(str(nested(svc, "metadata", "annotations", guardCutover))) {
+		!guardSelector(svc, target.UID) {
 		return zero, fmt.Errorf("guard handoff missing matching cutover or parent binding")
+	}
+	if !validInitDigest(str(nested(svc, "metadata", "annotations", guardCutover))) {
+		return zero, errGuardHandoffMissingCutover
 	}
 	status := object{}
 	if h.History != nil {

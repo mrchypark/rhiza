@@ -359,6 +359,9 @@ func (req V1Alpha2BeforeAckRequest) authorize(ctx context.Context, store *V1Alph
 	}
 	health, err := assessV1Alpha2Quorum(ctx, store, req.Source, auto.AdminToken, auto.Policy, true, time.Now(), auto.SuspectedSince, auto.Completed, probe, intent)
 	if err != nil {
+		if errors.Is(err, errGuardProbeInventoryChanged) {
+			return err
+		}
 		return errors.Join(errGuardObservationReset, err)
 	}
 	if health.Generation != auto.Authority.Generation || health.Decision != AutoRecover || health.QuorumVerified {
@@ -934,8 +937,8 @@ func verifyBeforeAckCutoverReadyWithOptions(ctx context.Context, store *V1Alpha2
 func sameAdmissionReservationState(live, prev V1Alpha2AdmissionSnapshot) bool {
 	if live.Authority() != prev.Authority() ||
 		!sameJSON(live.status.object["spec"], prev.status.object["spec"]) ||
-		!sameJSON(live.Evidence(), prev.Evidence()) ||
-		!sameJSON(live.Transition(), prev.Transition()) ||
+		!optionalJSONEqual(live.Evidence(), prev.Evidence()) ||
+		!optionalJSONEqual(live.Transition(), prev.Transition()) ||
 		live.EverApplicationReserved() != prev.EverApplicationReserved() {
 		return false
 	}
@@ -945,7 +948,10 @@ func sameAdmissionReservationState(live, prev V1Alpha2AdmissionSnapshot) bool {
 		return false
 	}
 	return reflect.DeepEqual(live.status.repair, prev.status.repair) &&
-		reflect.DeepEqual(live.status.replicaStep, prev.status.replicaStep)
+		reflect.DeepEqual(live.status.replicaStep, prev.status.replicaStep) &&
+		reflect.DeepEqual(live.status.replicaCheck, prev.status.replicaCheck) &&
+		reflect.DeepEqual(live.status.appliedVoterCount, prev.status.appliedVoterCount) &&
+		reflect.DeepEqual(live.status.appliedVoterIDs, prev.status.appliedVoterIDs)
 }
 
 func (r beforeAckSealRequest) forkOptions(owner string) recovery.ForkOptions {

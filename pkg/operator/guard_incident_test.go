@@ -233,11 +233,12 @@ func TestClearGuardClockWhenDisabled(t *testing.T) {
 			called = true
 			t.Errorf("unexpected HTTP %s %s", r.Method, r.URL.Path)
 		})
-		if err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc); err != nil {
+		cleared, err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if called {
-			t.Fatal("expected no API calls when quorum-lost-since is absent")
+		if cleared || called {
+			t.Fatalf("expected no API calls when quorum-lost-since is absent, cleared=%t called=%t", cleared, called)
 		}
 	})
 
@@ -257,8 +258,12 @@ func TestClearGuardClockWhenDisabled(t *testing.T) {
 			asObject(live["metadata"])["resourceVersion"] = "12"
 			_ = json.NewEncoder(w).Encode(live)
 		})
-		if err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc); err != nil {
+		cleared, err := clearGuardClockWhenDisabled(ctx, k, incidentPath, svc)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if !cleared {
+			t.Fatal("expected cleared=true when stale quorum-lost-since was removed")
 		}
 		select {
 		case updated := <-puts:

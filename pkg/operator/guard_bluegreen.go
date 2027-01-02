@@ -570,15 +570,15 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		return err
 	}
 	if embeddedLiveHandoff && len(readyTargetPods) > 0 {
-		// Push verified Green endpoints to Blue pods BEFORE switching the
-		// Service selector and propagate any failure so queued writes on Blue
-		// are guaranteed to receive Green targets before cutover commits.
+		// Push verified Green endpoints to live drained Blue pods before
+		// switching the Service selector. Because the source archive is
+		// already irreversibly sealed and Green is verified Ready, a dead or
+		// restarted Blue pod must not permanently block Service cutover.
 		freshSourcePods, err := sourceWriters.verifySourceWriters(ctx, source)
 		if err != nil {
-			return fmt.Errorf("re-verify source writers before live handoff notify: %w", err)
-		}
-		if err := notifyLiveSourcePodsHandoff(ctx, guardHTTPClient(), freshSourcePods, readyTargetPods, p.Storage.AdminToken, requestID, t.Ref.UID); err != nil {
-			return fmt.Errorf("notify live source pods handoff: %w", err)
+			log.Printf("guard_live_handoff_notify_nonfatal stage=verify_source err=%v", err)
+		} else if err := notifyLiveSourcePodsHandoff(ctx, guardHTTPClient(), freshSourcePods, readyTargetPods, p.Storage.AdminToken, requestID, t.Ref.UID); err != nil {
+			log.Printf("guard_live_handoff_notify_nonfatal stage=notify err=%v", err)
 		}
 	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)

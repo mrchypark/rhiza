@@ -108,6 +108,7 @@ func TestReconcileV1Alpha2PartitionReadersIndependentScaleAndIsolation(t *testin
 		t.Fatal(err)
 	}
 	kube := &Kubernetes{BaseURL: srv.URL, Namespace: "ns", TokenFile: tok, Client: srv.Client()}
+	kube.ConfigureDeletion("ns", "ns")
 	ref := V1Alpha2ClusterRef{Namespace: "ns", Name: "app", UID: "uid-1"}
 	profile := V1Alpha2RuntimeProfile{
 		ProfileSecretName: "runtime",

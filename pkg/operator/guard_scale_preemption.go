@@ -42,7 +42,7 @@ func guardScaleState(s V1Alpha2StatusSnapshot) (*guardScale, error) {
 		return nil, fmt.Errorf("guard scale source differs from applied voter roster")
 	}
 	scale := &guardScale{step: step, digest: hashJSON([]any{ids, step, s.replicaCheck, s.repair})}
-	if r := s.repair; r != nil {
+	if r := s.repair; r != nil && (r.State == "Closed" || r.Plan.Generation == step.Generation) {
 		if replicaStepClosedRepairMatches(step, *r, s.Authority()) || replicaStepTerminalMatches(step, *r, s.Authority()) {
 			expected := slices.Clone(ids)
 			if step.To > step.From {

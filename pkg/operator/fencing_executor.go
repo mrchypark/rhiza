@@ -136,7 +136,8 @@ func (e *FencingExecutor) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "trailing request", 400)
 		return
 	}
-	uid, err := e.authenticate(r.Context(), r.Header.Get("Authorization"), message.Identity)
+	allowDeleting := message.Action == "stop" || message.Action == "drain" || message.Action == "exit" || message.Action == "never-bound-exit"
+	uid, err := e.authenticate(r.Context(), r.Header.Get("Authorization"), message.Identity, allowDeleting)
 	if err != nil {
 		if transientFenceAuthority(err) {
 			http.Error(w, "authority unavailable", http.StatusServiceUnavailable)
@@ -224,7 +225,7 @@ func transientFenceAuthority(err error) bool {
 	return errors.As(err, &network)
 }
 
-func (e *FencingExecutor) authenticate(ctx context.Context, authorization string, id fencing.Identity) (string, error) {
+func (e *FencingExecutor) authenticate(ctx context.Context, authorization string, id fencing.Identity, allowDeleting bool) (string, error) {
 	token, ok := strings.CutPrefix(authorization, "Bearer ")
 	if !ok || token == "" || id.PodUID == "" || id.RunID == "" || id.SourceClusterID == "" {
 		return "", fmt.Errorf("fencing: bound token required")
@@ -265,7 +266,7 @@ func (e *FencingExecutor) authenticate(ctx context.Context, authorization string
 	if err := e.Kube.Get(ctx, e.controller().corePath("pods", name), &pod); err != nil {
 		return "", err
 	}
-	if str(nested(pod, "metadata", "uid")) != id.PodUID || nested(pod, "metadata", "deletionTimestamp") != nil {
+	if str(nested(pod, "metadata", "uid")) != id.PodUID || (!allowDeleting && nested(pod, "metadata", "deletionTimestamp") != nil) {
 		return "", fmt.Errorf("fencing: Pod incarnation differs")
 	}
 	sa := str(nested(pod, "spec", "serviceAccountName"))
