@@ -12,16 +12,11 @@ import (
 	"github.com/mrchypark/rhiza/pkg/network"
 )
 
-// WithGuardProbe reserves /recovery/probe on the application's own HTTP
-// listener for operator challenges. It exposes no application or admin API.
+// WithGuardProbe reserves /recovery/probe (and embedded LiveBlueGreen
+// /recovery/drain, /recovery/handoff when supported) on the application's own
+// HTTP listener for operator challenges. It exposes no application or admin API.
 func WithGuardProbe(next http.Handler, app App) http.Handler {
-	a, ok := app.(interface {
-		GuardProbe(context.Context, string, string) (network.RecoveryProbe, error)
-	})
-	if !ok {
-		return next
-	}
-	return GuardProbeHandler(next, a.GuardProbe)
+	return WithLiveHandoff(next, app)
 }
 
 // GuardProbeHandler serves a managed Host's GuardProbe method on the same

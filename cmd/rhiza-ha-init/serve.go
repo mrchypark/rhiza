@@ -40,7 +40,9 @@ func serveManagedWithTLS(ctx context.Context, cfg managedsql.Config, listen stri
 		return err
 	}
 	if cfg.ExperimentalGenerationGuard {
-		handler = managedruntime.GuardProbeHandler(handler, host.GuardProbe)
+		handler = managedruntime.LiveHandoffHandler(handler, host.GuardProbe, host.AuthorizeGuardAdmin, managedruntime.LiveHandoffOptions{
+			ReadPostPaths: []string{"/query"},
+		})
 	}
 	listener, err := net.Listen("tcp", listen)
 	if err != nil {

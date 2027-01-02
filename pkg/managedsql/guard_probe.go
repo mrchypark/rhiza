@@ -38,6 +38,20 @@ func guardProbeFlushRequested(ctx context.Context) bool {
 	return v
 }
 
+// AuthorizeGuardAdmin verifies that authorization matches the node's
+// guarded AdminToken in constant time without exposing the token value.
+func (h *Host) AuthorizeGuardAdmin(authorization string) error {
+	if h == nil {
+		return ErrGuardProbeForbidden
+	}
+	token := h.cfg.Runtime.AdminToken
+	if !h.cfg.ExperimentalGenerationGuard || token == "" ||
+		subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+token)) != 1 {
+		return ErrGuardProbeForbidden
+	}
+	return nil
+}
+
 // GuardProbe answers a fresh operator challenge using the guarded linearizable
 // path, never local readiness. Authorization is the entire Bearer header.
 func (h *Host) GuardProbe(ctx context.Context, authorization, nonce string) (network.RecoveryProbe, error) {

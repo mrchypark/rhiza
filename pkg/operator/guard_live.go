@@ -1,16 +1,21 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -151,4 +156,198 @@ func flushLiveSourceArchive(ctx context.Context, client *http.Client, pods []obj
 		lastErr = fmt.Errorf("no running source pod available for live archive flush (fallback voters=%d/%d)", len(fallbackVoters), quorum)
 	}
 	return 0, lastErr
+}
+
+// hasLiveHandoffConfigMap reports whether an external handoff-gateway
+// ConfigMap (<service>-handoff) exists in the operator's namespace. When
+// absent (404), LiveBlueGreen uses embedded pod-native /recovery/drain and
+// /recovery/handoff directly on the Blue application pods.
+func hasLiveHandoffConfigMap(ctx context.Context, k *Kubernetes, service string) (bool, error) {
+	if !validNamespace(service) {
+		return false, fmt.Errorf("invalid live handoff service name")
+	}
+	var cm object
+	path := "/api/v1/namespaces/" + k.Namespace + "/configmaps/" + service + "-handoff"
+	if err := k.Get(ctx, path, &cm); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("check live handoff ConfigMap: %w", err)
+	}
+	return true, nil
+}
+
+// drainLiveSourcePods asks all running verified source Blue pods in parallel
+// to drain in-flight HTTP writes via POST /recovery/drain (authenticated with
+// AdminToken). Every running source pod must confirm drained=true before the
+// operator proceeds to seal the source archive.
+func drainLiveSourcePods(ctx context.Context, client *http.Client, pods []object, adminToken, operation, targetUID string) error {
+	if client == nil || adminToken == "" || !validInitDigest(operation) || targetUID == "" {
+		return fmt.Errorf("embedded live drain requires verified source pods, admin token, operation, and target UID")
+	}
+	type targetPod struct {
+		endpoint string
+		name     string
+	}
+	var targets []targetPod
+	for _, pod := range pods {
+		if !guardProbeRunning(pod) {
+			continue
+		}
+		podIP := str(nested(pod, "status", "podIP"))
+		if podIP == "" {
+			continue
+		}
+		port := podRecoveryProbePort(pod)
+		targets = append(targets, targetPod{
+			endpoint: "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + "/recovery/drain",
+			name:     str(nested(pod, "metadata", "name")),
+		})
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("no running source pod available for embedded live drain")
+	}
+	payload, err := json.Marshal(struct {
+		Operation string `json:"operation"`
+		TargetUID string `json:"targetUID"`
+	}{
+		Operation: operation,
+		TargetUID: targetUID,
+	})
+	if err != nil {
+		return err
+	}
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for i, tp := range targets {
+		wg.Add(1)
+		go func(idx int, t targetPod) {
+			defer wg.Done()
+			callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(callCtx, http.MethodPost, t.endpoint, bytes.NewReader(payload))
+			if err != nil {
+				errs[idx] = fmt.Errorf("drain %s: %w", t.name, err)
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				errs[idx] = fmt.Errorf("drain %s: %w", t.name, err)
+				return
+			}
+			var out struct {
+				Drained   bool   `json:"drained"`
+				Operation string `json:"operation"`
+				Phase     string `json:"phase"`
+			}
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || decErr != nil || !out.Drained || out.Operation != operation || (out.Phase != "drained" && out.Phase != "green") {
+				errs[idx] = fmt.Errorf("drain %s failed: status=%d drained=%v phase=%q err=%v", t.name, resp.StatusCode, out.Drained, out.Phase, decErr)
+			}
+		}(i, tp)
+	}
+	wg.Wait()
+	if joined := errors.Join(errs...); joined != nil {
+		// Best-effort abort on all target pods (including any that timed out
+		// while still draining) so a partial drain never leaves live Blue pods
+		// stuck in draining/drained phase before archive seal.
+		var abortWG sync.WaitGroup
+		for _, tp := range targets {
+			abortEndpoint := strings.TrimSuffix(tp.endpoint, "/recovery/drain") + "/recovery/drain-abort"
+			abortWG.Add(1)
+			go func(ep string) {
+				defer abortWG.Done()
+				abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				req, err := http.NewRequestWithContext(abortCtx, http.MethodPost, ep, bytes.NewReader(payload))
+				if err != nil {
+					return
+				}
+				req.Header.Set("Authorization", "Bearer "+adminToken)
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+					_ = resp.Body.Close()
+				}
+			}(abortEndpoint)
+		}
+		abortWG.Wait()
+		return joined
+	}
+	return nil
+}
+
+// notifyLiveSourcePodsHandoff pushes verified Ready Green pod endpoints to all
+// running Blue source pods in parallel (best-effort after Service cutover) so
+// Blue pods immediately forward queued writes and late-arriving requests to Green.
+func notifyLiveSourcePodsHandoff(ctx context.Context, client *http.Client, sourcePods, targetPods []object, adminToken, operation, targetUID string) {
+	if client == nil || adminToken == "" || !validInitDigest(operation) || targetUID == "" {
+		return
+	}
+	var greenAddrs []string
+	for _, pod := range targetPods {
+		if !guardProbeRunning(pod) {
+			continue
+		}
+		podIP := str(nested(pod, "status", "podIP"))
+		if podIP == "" {
+			continue
+		}
+		greenAddrs = append(greenAddrs, net.JoinHostPort(podIP, strconv.Itoa(podRecoveryProbePort(pod))))
+	}
+	if len(greenAddrs) == 0 {
+		return
+	}
+	payload, err := json.Marshal(struct {
+		Operation string   `json:"operation"`
+		TargetUID string   `json:"targetUID"`
+		Targets   []string `json:"targets"`
+	}{
+		Operation: operation,
+		TargetUID: targetUID,
+		Targets:   greenAddrs,
+	})
+	if err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, pod := range sourcePods {
+		if !guardProbeRunning(pod) {
+			continue
+		}
+		podIP := str(nested(pod, "status", "podIP"))
+		if podIP == "" {
+			continue
+		}
+		endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(podRecoveryProbePort(pod))) + "/recovery/handoff"
+		podName := str(nested(pod, "metadata", "name"))
+		wg.Add(1)
+		go func(ep, name string) {
+			defer wg.Done()
+			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(callCtx, http.MethodPost, ep, bytes.NewReader(payload))
+			if err != nil {
+				return
+			}
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				log.Printf("guard_live_handoff_notify pod=%s err=%v", name, err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				log.Printf("guard_live_handoff_notify pod=%s status=%d", name, resp.StatusCode)
+			}
+		}(endpoint, podName)
+	}
+	wg.Wait()
 }

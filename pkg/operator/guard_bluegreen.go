@@ -410,9 +410,27 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		Guards:       intent,
 		Automatic:    nil, // Planned blue-green upgrade: no failure-grace delay.
 	}
+	embeddedLiveHandoff := false
 	if intent.liveUpgrade {
-		req.liveDrain = func(ctx context.Context) error {
-			return drainLiveGateway(ctx, k, p.Service, intent.uid, ref.UID, t.Ref.UID, requestID)
+		externalGateway, err := hasLiveHandoffConfigMap(ctx, k, p.Service)
+		if err != nil {
+			return err
+		}
+		if externalGateway {
+			req.liveDrain = func(ctx context.Context) error {
+				return drainLiveGateway(ctx, k, p.Service, intent.uid, ref.UID, t.Ref.UID, requestID)
+			}
+		} else {
+			embeddedLiveHandoff = true
+			req.liveDrain = func(ctx context.Context) error {
+				// Re-verify live source pod inventory right before sending
+				// AdminToken so terminated/reassigned Pod IPs are never drained.
+				freshPods, err := sourceWriters.verifySourceWriters(ctx, source)
+				if err != nil {
+					return fmt.Errorf("re-verify source writers before embedded live drain: %w", err)
+				}
+				return drainLiveSourcePods(ctx, guardHTTPClient(), freshPods, p.Storage.AdminToken, requestID, t.Ref.UID)
+			}
 		}
 		if p.GuardVersion() == AsyncVersion {
 			req.liveFlush = func(ctx context.Context) (uint64, error) {
@@ -452,6 +470,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	}
 	samePassLive := false
 	var initDone, readyDone time.Time
+	var readyTargetPods []object
 	if stage.DeploymentRV != "" {
 		members, err := CollectV1Alpha2BootstrapMembers(ctx, k, t.Ref, stage.Deployment, t.Assignment.DeploymentUID, targetProfile.InitImage, len(t.Bootstrap.Members), targetProfile.PeerPort, targetProfile)
 		if err != nil || !reflect.DeepEqual(members, t.Bootstrap.Members) {
@@ -492,6 +511,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 			}
 			if embeddedGuardPodsReady(pods) {
 				if err := guardTargetReady(waitCtx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err == nil {
+					readyTargetPods = pods
 					break
 				}
 			}
@@ -522,6 +542,7 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 		if err := guardTargetReady(ctx, pods, t, targetProfile.Storage.AdminToken, result.Cut.Tip); err != nil {
 			return err
 		}
+		readyTargetPods = pods
 	}
 	target, err := LoadV1Alpha2Admission(ctx, store, t.Ref)
 	if err != nil {
@@ -540,6 +561,15 @@ func reconcileNoPVCBlueGreen(ctx context.Context, k *Kubernetes, ref V1Alpha2Clu
 	}
 	if err := stageGuardHandoff(ctx, k, reserved, t.Ref, history); err != nil {
 		return err
+	}
+	if embeddedLiveHandoff && len(readyTargetPods) > 0 {
+		// Push verified Green endpoints to Blue pods BEFORE switching the
+		// Service selector so any transient failure or operator crash before
+		// k.Put(svc) is automatically retried on the next reconcile pass and
+		// queued writes start draining to Green immediately.
+		if freshSourcePods, err := sourceWriters.verifySourceWriters(ctx, source); err == nil {
+			notifyLiveSourcePodsHandoff(ctx, guardHTTPClient(), freshSourcePods, readyTargetPods, p.Storage.AdminToken, requestID, t.Ref.UID)
+		}
 	}
 	applyGuardCutover(svc, reserved, t.Ref, result, history)
 	if err := k.Put(ctx, path, svc, nil); err != nil {
